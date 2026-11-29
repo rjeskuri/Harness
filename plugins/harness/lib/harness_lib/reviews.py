@@ -8,13 +8,15 @@ gathered so far) and `tickets.json` (the out-of-scope findings ticketed so far, 
      "blocking": [...], "low": [...], "outside": [...], "pr": null, "review_id": null}
 
 and each finding is {"path", "line", "severity", "body"} as harness-pr's load_findings normalises
-it. See docs/design.md (State).
+it. A round may also hold `dismissed` (#515): the findings the owner dismissed (dismissals.py),
+each with `from` (blocking, low or outside), `why` and `url` added. See docs/design.md (State).
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 
 from harness_lib.text import harness_home, read_json, write_json
@@ -82,6 +84,12 @@ def blocking(rnd):
     return [f for f in found if isinstance(f, dict)] if isinstance(found, list) else []
 
 
+def dismissed(rnd):
+    """The round's dismissed findings (its optional `dismissed` list), [] when absent or broken."""
+    found = rnd.get("dismissed") if isinstance(rnd, dict) else None
+    return [f for f in found if isinstance(f, dict)] if isinstance(found, list) else []
+
+
 # --------------------------------------------------------------- rulings
 def load_rulings(key, ticket):
     """The `Ruling:` lines recorded for the ticket, in first-seen order; [] when none or broken."""
@@ -98,6 +106,14 @@ def add_rulings(key, ticket, lines):
         rulings += new
         write_json(rulings_path(key, ticket), rulings, prefix=PREFIX)
     return rulings
+
+
+# --------------------------------------------------------------- the GPT check's brief
+def text_sha256(text):
+    """The sha256 hex digest of `text` encoded as UTF-8: harness-pr's `brief_sha256`, the digest of the
+    exact brief Sol checked, saved in the paired findings' receipt and compared before a saved result is
+    posted (#514). The tools make no digest themselves, so it lives here."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 # --------------------------------------------------------------- out-of-scope tickets

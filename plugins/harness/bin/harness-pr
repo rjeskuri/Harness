@@ -9,6 +9,7 @@ Usage:
     harness-pr review P --findings F [--checked TEXT] [--model NAME]
     harness-pr findings N [--worktree PATH] --review F [--rulings R] [--model NAME] [--json]
     harness-pr findings N --latest [--json]
+    harness-pr findings N --refresh [--worktree PATH] [--json]
     harness-pr checks P [--wait] [--timeout 1200] [--json]
     harness-pr ready P [--ticket N]
     harness-pr comments P [--since ISO] [--unresolved] [--json]
@@ -51,23 +52,40 @@ at the head (headRefOid) instead: it refuses a head behind main, a latest harnes
 or of a commit the head adds only clean merges of main to (autoland.at_head), and that review's high or medium
 findings whatever the commit dates; a failed read of these refuses too. A finding without a recognisable severity
 counts as high; low findings never refuse, and ready names them in one warning line. When the review's summary
-counts more high plus medium findings than it lists, the refusal says how many more. --accept-findings on land
-overrides only the findings (and a failed read of the review's inline comments); ready has no override. land on a
-PR that is already merged skips every check.
+counts more high plus medium findings than it lists, the refusal says how many more (counted before dismissals).
+A high or medium finding the owner dismissed (#516: his `dismiss <path>:<line> <why>` line, or `dismiss <path>
+<why>` for one listed with no line, on a ticket the gate reads or on the PR, harness_lib/dismissals.py, read only
+when such a finding is listed) refuses neither ready nor land; a request that dismisses nothing and a failed read
+are each one warning, and a failed read keeps every finding counted. Both name an inline finding at the line it
+was posted on, the place a selector matches. --accept-findings on land overrides only the findings (and a failed
+read of the review's inline comments) and reads no dismissal; ready has no override. land on a PR that is already
+merged skips every check.
 
 findings splits a review by the files the ticket branch changed (`git diff --name-only` from the merge-base of HEAD
 and origin/main, else main): high and medium on a changed file block, low on one is low, anything else is outside.
-It records the round (harness_lib/reviews.py; the same HEAD replaces the latest round), writes
-round-<k>-blocking.json, round-<k>-review.json and notes.md (Low findings, Out of scope, Rulings, gathered over
-every round) under ~/.claude/harness/repos/<key>/reviews/N/, and prints the `harness-work stage` record: review
-pass in round 1, then fix pass or fail. A review with no findings array exits 1 and records nothing; --latest
-prints the latest round and writes nothing (and makes no gh call). With an open PR for the branch (`gh pr list
---head <branch> --state open`) it posts round-<k>-review.json there as `review` would (post_review) and records the
-PR and the review id; a PR head that is not the worktree's HEAD (or gh failing) refuses before anything is posted or
-recorded; no open PR records the round with a warning and posts nothing. Then, with an open PR, each high or medium
+With an open PR, a finding the owner dismissed (#517: his `dismiss` lines on ticket N or the PR, resolved against
+the local rounds, else the PR's harness reviews on GitHub) leaves blocking, low and outside for the round's
+`dismissed` and is neither posted nor ticketed; an unmatched request and a failed read are each one warning.
+It records the round (harness_lib/reviews.py; the same HEAD replaces the latest round, replaced-snapshots.json keeping
+what that one raised and when, for the dismissals made against it), writes
+round-<k>-blocking.json, round-<k>-review.json and notes.md (Low findings, Out of scope, Dismissed, Set aside,
+Rulings, gathered over every round) under ~/.claude/harness/repos/<key>/reviews/N/, and prints the `harness-work
+stage` record: review pass in round 1, then fix pass or fail. A review with no findings array exits 1 and records
+nothing; --latest prints the latest round and writes nothing (and makes no gh call). --refresh (#518), alone of the
+modes, applies the owner's current dismissals to the latest round again (its head the worktree's clean HEAD, its PR
+the round's else the branch's open one; otherwise, or on a failed read, exit 1 writing nothing): the same round
+rebuilt in place, its round-<k>-blocking.json and notes.md rewritten, nothing posted or ticketed, no harness-gpt,
+`record` null. With an open PR for the branch (`gh pr list --head <branch> --state open`) it posts
+round-<k>-review.json there as `review` would (post_review) and records the PR and the review id; a PR head that is
+not the worktree's HEAD (or gh failing) refuses before anything is posted or recorded; no open PR records the round
+with a warning and posts nothing. Then, with an open PR, each high or medium
 outside finding of any recorded round not ticketed yet (by path and body, kept in tickets.json) becomes a proposed
 bug ticket under the ticket's epic (`harness-board task create`, the body on stdin, naming this round's PR), its
 number on the notes line; a failed create is a warning, and the next round with a PR tries it again.
+--gpt-check (#534) runs harness-gpt check, saves Sol's unrated candidates and its prior-blocker calls in the
+receipt and stops at a `triage` result naming the candidates file, posting and recording nothing; --gpt-triage V
+then takes the reviewer's verdicts on them, publishes the accepted ones beside the Claude findings and records the
+round, the set-aside ones and the overridden calls in notes.md under Set aside.
 
 learn lists the PRs merged since `since` (--since, else `last_run` in ~/.claude/harness/repos/<key>/learn.json, else
 7 days ago), each with its ticket (t/N- branch), its review rounds' findings and its conversation without the
@@ -118,10 +136,14 @@ try:
     from harness_lib.issues import Issues, Rest
     from harness_lib.repo import RepoError, repo_facts, worktree_entries
     from harness_lib.canary import SMOKE, run_canary
+    from harness_lib.dismissals import (apply as apply_dismissals, github_snapshots, read as read_dismissals,
+                                        resolve as resolve_dismissals, review_comments as lib_review_comments,
+                                        review_findings as lib_review_findings)
     from harness_lib.autoland import (CONVERSATION, at_head, behind_main, check_entries as lib_check_entries,
                                       evaluate, fetch_origin, gate_settings, gather_facts, overall, review_counts)
-    from harness_lib.reviews import (add_rulings, add_ticket, finding_key, latest_round, load_rounds, load_tickets,
-                                     reviews_dir, save_round)
+    from harness_lib.owner_comments import answer_rounds, fetch as fetch_owner_comments
+    from harness_lib.reviews import (add_rulings, add_ticket, dismissed as round_dismissed, finding_key, latest_round,
+                                     load_rounds, load_rulings, load_tickets, reviews_dir, save_round, text_sha256)
     from harness_lib.settings import setting, settings_env
 except Exception as exc:  # no state key can be guessed without the lib: one line, exit 1
     sys.exit(f"harness-pr: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
@@ -130,9 +152,7 @@ HERE = Path(__file__).resolve().parent
 TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 TICKET_BRANCH = re.compile(r"^t/(\d+)-")
 MARKER = "<!-- harness-review -->"
-BODY_FINDING = re.compile(r"^- (`[^`]*`|\(no path\)) \[(\w+)\] (.*)$")     # a finding listed in a review's body
 REVIEW_COUNT = re.compile(r"^Harness review \([^)]*\): (\d+) findings?\b")       # a review's summary line: the total only
-INLINE_SEVERITY = re.compile(r"^\[(\w+)\]")                                        # an inline finding's prefix
 LANDED = "Landed in"
 RESOLUTION = "**Resolution**"
 HIGH_RISK = "High risk: review the data and live-system paths before merging."
@@ -160,6 +180,7 @@ GH_TIMEOUT = 60
 PUSH_TIMEOUT = 180
 TOOL_TIMEOUT = 180
 DEFAULT_CHECKED = "the diff against the ticket's definition of done"
+DEFAULT_MODEL = "opus"       # findings' reviewer without --model
 LAND_FIELDS = ("isDraft,mergeable,headRefName,headRefOid,closingIssuesReferences,statusCheckRollup,title,url,state,"
                "labels")
 TICKET_FIELDS = "state,labels,comments"   # what land reads of each ticket the PR closes
@@ -179,6 +200,10 @@ SMOKE_TIMEOUT = 300.0        # seconds it may take (HARNESS_SMOKE_TIMEOUT)
 CATCH_UP_ROUNDS = 3          # land --catch-up: merges of main at most
 CATCH_UP_TIMEOUT = 420.0     # land --catch-up: seconds for all its check waits, one call under the Bash tool's 600 s
 LEARN_DAYS = 7               # learn: the window without --since or a recorded run
+BRIEF_LIMIT = 64000          # characters of brief harness-gpt reads (its run refuses more)
+GPT_POLICY = 2               # the gpt receipt's policy: a receipt recorded under another is checked again (#519;
+                             # 2: Sol's findings are unrated candidates for Opus's triage, #534)
+OMIT_PRIVATE = "HARNESS_GPT_OMIT_PRIVATE"    # 1 or true: no ticket Context section and no owner answers for Sol
 
 
 def plural(n, word):
@@ -703,6 +728,33 @@ def diff_lines(text):
     return found
 
 
+def fix_lines(root, base, head):
+    """{(path, new-side line)} of the lines `head` added or changed since `base`: the `+` lines of the zero-context
+    diff, no context lines (unlike the inline placement's diff_lines over the full diff)."""
+    return diff_lines(git_ok(root, "diff", "--unified=0", "--no-color", "--no-ext-diff", base, head))
+
+
+def merged_findings(groups, unresolved):
+    """The findings of `groups` in order, one entry per finding_key ([path, body]); an unresolved prior blocker's key
+    keeps the blocker as recorded, whichever reviewer repeated it."""
+    blockers = {tuple(finding_key(f)): f for f in unresolved}
+    merged, seen = [], set()
+    for group in groups:
+        for f in group:
+            k = tuple(finding_key(f))
+            if k not in seen:
+                seen.add(k)
+                merged.append(blockers.get(k, f))
+    return merged
+
+
+def off_fix_demoted(findings, lines, prior):
+    """`findings` with each new high or medium (its key not one of the `prior` blockers') whose (path, line) is not
+    in `lines` recorded as low (#519); a finding with no line is off the fix."""
+    return [dict(f, severity="low") if f["severity"] in ("high", "medium") and tuple(finding_key(f)) not in prior
+            and (f["path"], f["line"]) not in lines else f for f in findings]
+
+
 def review_body(model, findings, outside):
     c = severity_counts(findings)
     parts = [f"Harness review ({model}): {plural(len(findings), 'finding')}, {c['high']} high, "
@@ -766,6 +818,20 @@ def post_review(repo, number, findings, model, checked, head=None, receipt_marke
     return review_id, inline, outside
 
 
+def update_review(repo, number, review_id, findings, inline, model, checked, receipt_marker):
+    """Rewrite the body of the harness review `review_id` on PR `number` (#517) to the one post_review would post
+    for `findings`, those in `inline` already posted inline and the rest listed, the receipt marker kept; its inline
+    comments stay as they are. Problem when the id is unknown or the PUT fails."""
+    if not isinstance(review_id, int) or isinstance(review_id, bool):
+        raise Problem("the review's id is unknown")
+    if findings:
+        body = review_body(model, findings, [f for f in findings if f not in inline])
+    else:
+        body = f"Harness review: no findings. Checked: {checked}\n\n{MARKER}"
+    gh(["api", "-X", "PUT", f"repos/{repo.slug()}/pulls/{number}/reviews/{review_id}", "--input", "-"], repo.root,
+       stdin=json.dumps({"body": body + "\n\n" + receipt_marker}))
+
+
 def cmd_review(args):
     repo = open_repo()
     number = args.number
@@ -816,12 +882,23 @@ def notes_line(f, outside):
     return f"{line} {OUTSIDE_NOTE}" if outside else line
 
 
+def set_aside_line(f):
+    """One `### Set aside` bullet (#534): a Sol candidate Opus set aside, or a prior blocker whose call by Sol it
+    overrode, with Opus's reason."""
+    if f.get("sol"):
+        return (f"- {where(f)} [{f.get('severity')}] {one_line(f.get('body') or '')} (Sol: {f['sol']}; Opus: "
+                f"{f.get('verdict')}, {one_line(f.get('why') or '')})")
+    return f"- {where(f)} {one_line(f.get('body') or '')} (set aside: {one_line(f.get('why') or '')})"
+
+
 def notes_text(rounds, rulings, tickets=()):
-    """notes.md from every round and every ruling: Low findings, Out of scope, Rulings, each once and each left out
-    when empty. An out-of-scope line whose finding was ticketed ends in ` -> #<n>`."""
+    """notes.md from every round and every ruling: Low findings, Out of scope, Dismissed, Set aside, Rulings, each once
+    and each left out when empty. An out-of-scope line whose finding was ticketed ends in ` -> #<n>`; a dismissed one
+    ends in `(dismissed: <why>)`."""
     numbers = {tuple(t["key"]): t["number"] for t in tickets}
-    low, out_of_scope = [], []
+    low, out_of_scope, gone, aside = [], [], [], []
     for rnd in rounds:
+        aside += [set_aside_line(f) for f in as_findings(rnd.get("set_aside"))]
         low += [notes_line(f, False) for f in as_findings(rnd.get("low"))]
         for f in as_findings(rnd.get("outside")):
             if f.get("severity") == "low":
@@ -829,7 +906,9 @@ def notes_text(rounds, rulings, tickets=()):
                 continue
             n = numbers.get(tuple(finding_key(f)))
             out_of_scope.append(notes_line(f, True) + (f" -> #{n}" if n else ""))
-    sections = [("Low findings", low), ("Out of scope", out_of_scope), ("Rulings", [f"- {r}" for r in rulings])]
+        gone += [f"{notes_line(f, False)} (dismissed: {one_line(f.get('why') or '')})" for f in round_dismissed(rnd)]
+    sections = [("Low findings", low), ("Out of scope", out_of_scope), ("Dismissed", gone), ("Set aside", aside),
+                ("Rulings", [f"- {r}" for r in rulings])]
     parts = [f"### {name}\n" + "\n".join(dict.fromkeys(lines)) for name, lines in sections if lines]
     return "\n\n".join(parts) + "\n" if parts else ""
 
@@ -934,12 +1013,16 @@ def create_ticket(repo, f, epic, pr, number):
     return n
 
 
-def ticket_outside(repo, key, number, pr):
+def ticket_outside(repo, key, number, pr, held=()):
     """A ticket for each high or medium outside finding of any recorded round not ticketed yet (by path and body),
-    so one whose create failed is tried again even when no later review repeats it; the new numbers."""
+    so one whose create failed is tried again even when no later review repeats it; the new numbers. A finding whose
+    key any round dismissed, or one of `held` (this call's dismissals' keys), gets none."""
+    rounds = load_rounds(key, number)
     recorded = {tuple(t["key"]) for t in load_tickets(key, number)}
+    recorded |= {tuple(finding_key(f)) for rnd in rounds for f in round_dismissed(rnd)}
+    recorded |= {tuple(k) for k in held}
     wanted = []
-    for f in (f for rnd in load_rounds(key, number) for f in as_findings(rnd.get("outside"))):
+    for f in (f for rnd in rounds for f in as_findings(rnd.get("outside"))):
         k = tuple(finding_key(f))
         if f.get("severity") in ("high", "medium") and k not in recorded:
             recorded.add(k)
@@ -962,6 +1045,75 @@ def ticket_outside(repo, key, number, pr):
     return made
 
 
+def raised(rnd):
+    """The findings a round's reviewers raised: its blocking, low and outside ones and the dismissed ones among them,
+    not a prior blocker dismissed before Sol was sent it (`from` `prior`)."""
+    return (as_findings(rnd.get("blocking")) + as_findings(rnd.get("low")) + as_findings(rnd.get("outside"))
+            + [f for f in round_dismissed(rnd) if f.get("from") != "prior"])
+
+
+def kept_snapshots(key, number, name):
+    """The snapshots reviews/N/<name> keeps ([] when it holds none)."""
+    older = read_json(os.path.join(reviews_dir(key, number), name))
+    return older if isinstance(older, list) else []
+
+
+def owner_dismissals(repo, number, pr, strict=False):
+    """(dismissed, unmatched) as dismissals.resolve gives them (#517): the owner's `dismiss <path>:<line> <why>` and
+    `dismiss <path> <why>` lines on ticket `number` and on PR `pr`, each resolved against the ticket's local rounds
+    (each round's `at` with what it raised), the same-head rounds they replaced (replaced-snapshots.json) and
+    github-snapshots.json, or, with no round recorded, the PR's harness reviews on GitHub, which that file keeps so
+    a comment older than a rebuilt cache still resolves later. A failed read is one warning and dismisses nothing
+    (Problem when `strict`); each request that dismisses nothing is one warning naming its selector, the reason and
+    the comment's URL."""
+    try:
+        requests = read_dismissals(repo.root, [number], pr)
+        if not requests:
+            return [], []
+        rounds = load_rounds(repo.key, number)
+        kept = os.path.join(reviews_dir(repo.key, number), "github-snapshots.json")
+        if rounds:
+            snapshots = ([{"at": rnd.get("at"), "findings": raised(rnd)} for rnd in rounds]
+                         + kept_snapshots(repo.key, number, "replaced-snapshots.json")
+                         + kept_snapshots(repo.key, number, "github-snapshots.json"))
+        else:
+            snapshots = github_snapshots(repo.root, pr)
+            write_json(kept, snapshots, prefix=".findings-")
+    except Problem as err:
+        if strict:
+            raise Problem(f"PR #{pr}: cannot read the owner's dismissals ({err}); nothing refreshed") from None
+        warn("harness-pr", f"PR #{pr}: cannot read the owner's dismissals ({err}); every finding counts")
+        return [], []
+    dismissed, unmatched = resolve_dismissals(requests, snapshots)
+    for u in unmatched:
+        warn("harness-pr", f"PR #{pr}: dismiss {u['selector']} on {u['source']} dismisses nothing: {u['reason']}"
+                           + (f" ({u['url']})" if u.get("url") else ""))
+    return dismissed, unmatched
+
+
+def without_dismissed(splits, dismissed):
+    """(kept, gone): each of the `splits` ({"blocking": [...], "low": [...], "outside": [...]}) without the findings
+    a dismissal holds, and those findings, each with `from` (its split), `why` and `url`."""
+    kept, gone = {}, []
+    for name, found in splits.items():
+        kept[name], dropped = apply_dismissals(found, dismissed)
+        gone += [dict(f, **{"from": name}) for f in dropped]
+    return kept, gone
+
+
+def carried_dismissals(unresolved, origins, held):
+    """Each dismissal of `held` whose key is an unresolved prior blocker's key before a rename carried it
+    (`origins`, parallel to `unresolved`), again under the key the blocker carries now (#517), so a dismissal made
+    at its old path holds it on a receipt replay too."""
+    by_key = {tuple(d["key"]): d for d in held}
+    out = []
+    for f, origin in zip(unresolved, origins):
+        d = by_key.get(tuple(origin)) if isinstance(origin, list) else None
+        if d is not None and tuple(finding_key(f)) != tuple(origin):
+            out.append(dict(d, key=list(finding_key(f))))
+    return out
+
+
 def flatten_brief(value):
     if isinstance(value, str):
         yield value
@@ -970,8 +1122,251 @@ def flatten_brief(value):
             yield from flatten_brief(child)
 
 
+def omit_private(main):
+    """HARNESS_GPT_OMIT_PRIVATE is 1 or true: the environment, else `env` in the main checkout's
+    .claude/settings.json."""
+    return (setting(OMIT_PRIVATE, settings_env(main, ("settings.json",))) or "").lower() in ("1", "true")
+
+
+def gpt_brief(repo, number, ticket, rulings, review, prior_blockers):
+    """Sol's brief, untrimmed: the ticket's binding sections and the owner's answers to every needs-input question
+    on it, the supporting context (Context section, epic goal, the saved rulings then this call's, each once), what
+    was left out, the review mode and the prior blockers. A failed read of the owner's login or the ticket's
+    comments is a Problem; with HARNESS_GPT_OMIT_PRIVATE neither is read and the Context section is left out."""
+    sections = ticket.get("sections") if isinstance(ticket.get("sections"), dict) else {}
+    parent = ticket.get("parent") if isinstance(ticket.get("parent"), dict) else {}
+    omitted, answers, ticket_context = [], [], sections.get("context") or ""
+    if omit_private(repo.main):
+        omitted = [f"context.ticket_context: left out ({OMIT_PRIVATE})",
+                   f"binding.owner_answers: the owner's answers withheld by the project setting {OMIT_PRIVATE}"]
+        ticket_context = ""
+    else:
+        try:
+            login, comments = fetch_owner_comments(repo.root, [number])
+        except Problem as err:
+            raise Problem(f"cannot read the owner's answers on #{number}: {err}; GPT check incomplete") from None
+        answers = answer_rounds(comments.get(number) or [], login)
+    return {"binding": {"request": sections.get("request") or "", "outline": sections.get("outline") or "",
+                        "definition_of_done": list(sections.get("definition_of_done") or []),
+                        "tests": list(sections.get("tests") or []), "owner_answers": answers},
+            "context": {"ticket_context": ticket_context, "epic_goal": parent.get("goal") or "",
+                        "rulings": list(dict.fromkeys(load_rulings(repo.key, number) + rulings))},
+            "omitted": omitted, "review": review, "prior_blockers": prior_blockers}
+
+
+def secret_field(brief):
+    """`<part>.<key>` of the first brief field holding a secret-shaped string, or None."""
+    for part, value in brief.items():
+        for key, child in (value.items() if isinstance(value, dict) else [("", value)]):
+            if any(pattern.search(text) for text in flatten_brief(child) for _, pattern in COMPILED):
+                return f"{part}.{key}" if key else part
+    return None
+
+
+def fitted_brief(brief, limit=BRIEF_LIMIT):
+    """The brief as the compact JSON harness-gpt reads, at most `limit` characters: the oldest rulings dropped (the
+    newest kept while it fits), then the ticket context and the epic goal cut, then the newest ruling dropped, each
+    trim named in `omitted`. binding, review and prior_blockers are never trimmed; when they alone exceed the limit,
+    a Problem naming the size."""
+    context = brief["context"]
+    rulings = context["rulings"]
+    kept = dict(context)
+
+    def encode():
+        notes = list(brief["omitted"])
+        dropped = len(rulings) - len(kept["rulings"])
+        if dropped:
+            notes.append(f"context.rulings: the {dropped} oldest of {len(rulings)} dropped")
+        for key in ("ticket_context", "epic_goal"):
+            if kept[key] != context[key]:
+                notes.append(f"context.{key}: cut to its first {len(kept[key])} of {len(context[key])} characters")
+        return json.dumps(dict(brief, context=dict(kept), omitted=notes), separators=(",", ":"))
+
+    text = encode()
+    while len(text) > limit and len(kept["rulings"]) > 1:
+        kept["rulings"] = kept["rulings"][1:]
+        text = encode()
+    for key in ("ticket_context", "epic_goal"):
+        while len(text) > limit and kept[key]:
+            kept[key] = kept[key][:max(0, len(kept[key]) - (len(text) - limit))]
+            text = encode()
+    if len(text) > limit and kept["rulings"]:
+        kept["rulings"] = []
+        text = encode()
+    if len(text) > limit:
+        raise Problem(f"GPT check incomplete: the brief is {len(text)} characters with nothing left to trim but its "
+                      f"binding part, review and prior blockers, over the {limit} harness-gpt reads")
+    return text
+
+
+def checked_but_dismissed(brief, receipt, held):
+    """Did Sol check this brief but for prior blockers the owner has dismissed since (#517)? The receipt's prior
+    blockers, less those `held` dismisses, are the brief's, and the brief with the receipt's has its digest."""
+    sent, saved = receipt.get("prior_blockers"), receipt.get("brief_sha256")
+    if not isinstance(sent, list) or not saved or apply_dismissals(sent, held)[0] != brief["prior_blockers"]:
+        return False
+    try:
+        return text_sha256(fitted_brief(dict(brief, prior_blockers=sent))) == saved
+    except Problem:
+        return False
+
+
+def triage_candidates(number, head, receipt):
+    """The candidates file of a GPT check (#534): Sol's findings, unrated, and its call on each prior blocker sent
+    to it, each numbered from 1 in Sol's (the brief's) order."""
+    return {"ticket": number, "head": head,
+            "candidates": [{"id": i, **c} for i, c in enumerate(receipt["candidates"], 1)],
+            "prior": [{"id": i, **f, "sol": "fixed" if fixed else "unresolved"}
+                      for i, (f, fixed) in enumerate(zip(receipt["prior_blockers"], receipt["prior_fixed"]), 1)]}
+
+
+def triage_verdicts(path, receipt):
+    """Opus's verdicts (#534) on the receipt's candidates and prior blockers: ({id: verdict}, {id: verdict}), one
+    verdict per id; a Problem naming the first one missing, repeated, unknown or incomplete (an accept without a
+    severity, a set-aside or an override of Sol's call without a reason)."""
+    try:
+        data = json.loads(read_text(path, "verdicts file"))
+    except ValueError:
+        raise Problem(f"{path}: the verdicts are not JSON") from None
+    if not isinstance(data, dict):
+        raise Problem(f"{path}: the verdicts are not a JSON object")
+    sol = ["fixed" if fixed else "unresolved" for fixed in receipt["prior_fixed"]]
+    out = []
+    for part, count, choices in (("candidates", len(receipt["candidates"]), ("accept", "set-aside")),
+                                 ("prior", len(sol), ("fixed", "unresolved"))):
+        given = data.get(part, [])
+        if not isinstance(given, list):
+            raise Problem(f"{path}: {part} is not a list")
+        by_id = {}
+        for v in given:
+            i = v.get("id") if isinstance(v, dict) else None
+            if type(i) is not int or not 1 <= i <= count or i in by_id:
+                raise Problem(f"{path}: {part} verdict {one_line(json.dumps(v))[:80]} names no {part} id of the "
+                              "candidates file, or one already judged")
+            if v.get("verdict") not in choices:
+                raise Problem(f"{path}: {part} id {i}: the verdict is not {' or '.join(choices)}")
+            reason = v.get("reason")
+            reasoned = isinstance(reason, str) and bool(reason.strip())
+            if v["verdict"] == "accept" and v.get("severity") not in SEVERITIES:
+                raise Problem(f"{path}: candidates id {i}: an accept needs a severity, high, medium or low")
+            if v["verdict"] == "set-aside" and not reasoned:
+                raise Problem(f"{path}: candidates id {i}: a set-aside needs a reason")
+            if part == "prior" and v["verdict"] != sol[i - 1] and not reasoned:
+                raise Problem(f"{path}: prior id {i}: overriding Sol's call ({sol[i - 1]}) needs a reason")
+            by_id[i] = v
+        missing = [str(i) for i in range(1, count + 1) if i not in by_id]
+        if missing:
+            raise Problem(f"{path}: no verdict for {part} id {', '.join(missing)}")
+        out.append(by_id)
+    return out
+
+
+def triaged_findings(repo, receipt, verdicts, head, fork):
+    """(findings, unresolved, origins, set_aside) after Opus's verdicts (#534): the Claude findings the check saved,
+    then each prior blocker Opus calls unresolved (one renamed since the review base at its new path, its line
+    unknown; origins: each one's key before that), then each candidate Opus accepts, at the severity it gave, one
+    entry per finding_key (merged_findings). set_aside holds each candidate it set aside and each prior blocker whose
+    call by Sol it overrode, with its reason (`why`)."""
+    cands, prior = verdicts
+    blockers, calls = receipt["prior_blockers"], receipt["prior_fixed"]
+    unresolved = [dict(f) for i, f in enumerate(blockers, 1) if prior[i]["verdict"] == "unresolved"]
+    origins = [finding_key(f) for f in unresolved]
+    base = receipt["base"]
+    if unresolved and base != fork:
+        fields = nul_fields(git_ok(repo.root, "diff", "--find-renames", "--name-status", "--diff-filter=R", "-z",
+                                   base, head))
+        renames = dict(zip(fields[1::3], fields[2::3]))
+        for f in unresolved:
+            if f["path"] in renames:
+                f["path"] = renames[f["path"]]
+                f["line"] = None  # without a verified line mapping, include it in the review body
+    accepted, set_aside = [], []
+    for i, c in enumerate(receipt["candidates"], 1):
+        v = cands[i]
+        if v["verdict"] == "accept":
+            accepted.append({"path": c["path"], "line": c["line"], "severity": v["severity"], "body": c["body"]})
+        else:
+            set_aside.append({"path": c["path"], "line": c["line"], "body": c["body"], "why": one_line(v["reason"])})
+    findings = merged_findings([[dict(f) for f in receipt["findings"]], unresolved, accepted], unresolved)
+    for i, (f, fixed) in enumerate(zip(blockers, calls), 1):
+        sol = "fixed" if fixed else "unresolved"
+        if prior[i]["verdict"] != sol:
+            set_aside.append({**f, "sol": sol, "verdict": prior[i]["verdict"], "why": one_line(prior[i]["reason"])})
+    return findings, unresolved, origins, set_aside
+
+
+def round_files(key, number, k):
+    """Round k's files under reviews/N: {"blocking", "review", "notes"}."""
+    folder = reviews_dir(key, number)
+    return {"blocking": os.path.join(folder, f"round-{k}-blocking.json"),
+            "review": os.path.join(folder, f"round-{k}-review.json"),
+            "notes": os.path.join(folder, "notes.md")}
+
+
+def refresh_findings(args):
+    """findings N --refresh (#518): the owner's dismissals applied again to the latest round at its head, with no
+    review, no post, no ticket and no stage to record. The round keeps its number, `at`, head, base, pr, review_id,
+    reviewers, fork, mode and set_aside; its blocking, low and outside are rebuilt from them plus its dismissed
+    findings (each back in its `from` list, a `prior` one in blocking), less what the current dismissals hold."""
+    number = args.number
+    others = [flag for flag, given in (("--review", args.review), ("--gpt-check", args.gpt_check),
+                                       ("--gpt-triage", args.gpt_triage), ("--head", args.head),
+                                       ("--rulings", args.rulings), ("--model", args.model),
+                                       ("--latest", args.latest)) if given]
+    if others:
+        raise Problem(f"--refresh takes no {', '.join(others)}")
+    repo = open_repo(args.worktree)
+    key = repo.key
+    rnd = latest_round(key, number)
+    if rnd is None:
+        raise Problem(f"no review round recorded for #{number}")
+    head = git_ok(repo.root, "rev-parse", "HEAD").strip()
+    if rnd.get("head") != head:
+        raise Problem(f"the latest round is of {str(rnd.get('head') or '')[:7] or 'no known commit'}, the worktree "
+                      f"at {head[:7]}; record a review of this head instead")
+    if dirty_files(repo.root):
+        raise Problem("the working tree has uncommitted changes; commit or discard them first")
+    pr = rnd.get("pr")
+    pr = pr if isinstance(pr, int) and not isinstance(pr, bool) else branch_pr(repo, number, head)
+    if pr is None:
+        raise Problem(f"no PR to read the owner's dismissals on (harness-pr open {number} first)")
+    owned, unmatched = owner_dismissals(repo, number, pr, strict=True)
+    receipt = read_json(os.path.join(reviews_dir(key, number), f"gpt-{pr}-{head}.json"))
+    carried = (carried_dismissals(as_findings(receipt.get("unresolved")), receipt.get("unresolved_keys") or [], owned)
+               if isinstance(receipt, dict) else [])  # a prior blocker carried across a rename (the triage's)
+    held = owned + carried
+    splits = {name: as_findings(rnd.get(name)) for name in ("blocking", "low", "outside")}
+    prior = []
+    for f in round_dismissed(rnd):
+        origin = f.get("from")
+        f = {name: value for name, value in f.items() if name not in ("from", "why", "url")}
+        (prior if origin == "prior" else splits.get(origin, splits["blocking"])).append(f)
+    kept, dismissed = without_dismissed(splits, held)
+    back, still = apply_dismissals(prior, held)
+    kept["blocking"] += back
+    dismissed += [dict(f, **{"from": "prior"}) for f in still]
+    saved = {name: value for name, value in rnd.items() if name not in ("round", "dismissed")}
+    saved.update(kept, **({"dismissed": dismissed} if dismissed else {}))
+    k = save_round(key, number, saved)["round"]
+    files = round_files(key, number, k)
+    blocking, low, outside = kept["blocking"], kept["low"], kept["outside"]
+    write_json(files["blocking"], blocking, prefix=".findings-")
+    write_text(files["notes"], notes_text(load_rounds(key, number), load_rulings(key, number),
+                                          load_tickets(key, number)), prefix=".findings-")
+    out = {"ticket": number, "round": k, "head": head, "base": rnd.get("base"), "review_base": head,
+           "blocking": blocking, "low": low, "outside": outside, "files": files, "record": None, "refreshed": True,
+           "pr": pr, "review_id": rnd.get("review_id"), "tickets": [],
+           **({"dismissed": dismissed} if dismissed else {}), **({"unmatched": unmatched} if unmatched else {})}
+    lines = [f"#{number} review round {k} refreshed: {len(blocking)} blocking, {len(dismissed)} dismissed; "
+             "no stage to record"]
+    emit(args.json, out, "\n".join(lines + [f"{name}: {short_home(path)}" for name, path in files.items()]))
+    return 0
+
+
 def cmd_findings(args):
-    if not args.gpt_check or args.latest:
+    if args.refresh:
+        return refresh_findings(args)
+    if not (args.gpt_check or args.gpt_triage) or args.latest:
         return record_findings(args)
     repo = open_repo(args.worktree)
     folder = Path(reviews_dir(repo.key, args.number))
@@ -984,7 +1379,7 @@ def cmd_findings(args):
 def record_findings(args, repo=None):
     number = args.number
     if args.latest:
-        if args.review or args.rulings or args.gpt_check:
+        if args.review or args.rulings or args.gpt_check or args.gpt_triage:
             raise Problem("--latest takes no --review or --rulings")
         repo = open_repo(args.worktree)
         rnd = latest_round(repo.key, number)
@@ -993,7 +1388,11 @@ def record_findings(args, repo=None):
             return 1
         emit(args.json, rnd, round_text(number, rnd))
         return 0
-    if not args.review and not args.gpt_check:
+    if args.gpt_check and args.gpt_triage:
+        raise Problem("--gpt-check and --gpt-triage are two calls: the check, then Opus's triage of its candidates")
+    if args.gpt_triage and args.review:
+        raise Problem("--gpt-triage takes no --review: the --gpt-check call saved the Claude findings")
+    if not args.review and not args.gpt_check and not args.gpt_triage:
         raise Problem("findings needs --review F (or --latest)")
     repo = repo or open_repo(args.worktree)
     rulings = ruling_lines(read_text(args.rulings, "rulings file")) if args.rulings else []
@@ -1010,20 +1409,35 @@ def record_findings(args, repo=None):
     if args.head and (head != args.head or dirty_files(repo.root)):
         raise Problem("the reviewed head or working tree changed; review the clean pushed head again")
     fork = merge_base(repo.root)
-    model, checked = args.model, DEFAULT_CHECKED
-    reviewers, unresolved = [], []
-    if args.gpt_check:
+    model, checked = args.model or DEFAULT_MODEL, DEFAULT_CHECKED
+    reviewers, unresolved, origins = [], [], []        # origins: each unresolved blocker's key before a rename
+    held, unmatched = None, []                          # the owner's dismissals, read once with an open PR
+    set_aside = []                                      # what Opus's triage set aside of Sol's claims (#534)
+    mode = None                                         # the GPT check's scope: full or fix (#519)
+    gpt = args.gpt_check or bool(args.gpt_triage)
+    if gpt:
+        flag = "--gpt-check" if args.gpt_check else "--gpt-triage"
         branch = TICKET_BRANCH.match(current_branch(repo.root) or "")
         if not args.head or not branch or int(branch.group(1)) != number:
-            raise Problem("--gpt-check requires the pinned head of this ticket's branch")
+            raise Problem(f"{flag} requires the pinned head of this ticket's branch")
+        field = secret_field({"context": {"rulings": rulings}})      # every path, a recovered post included
+        if field:
+            raise Problem(f"the brief's {field} holds a secret-shaped value; GPT check incomplete")
         pr = branch_pr(repo, number, head)
         if pr is None:
             raise Problem("open the draft PR before requesting the GPT check")
         expected_pr = pr
         receipt_path = str(Path(reviews_dir(repo.key, number)) / f"gpt-{pr}-{head}.json")
         receipt = read_json(receipt_path)
+        if not (isinstance(receipt, dict) and type(receipt.get("policy")) is int and receipt["policy"] == GPT_POLICY
+                and isinstance(receipt.get("candidates"), list)):
+            receipt = None                     # none, or an older policy's check (#519, #534): Sol checks it again
+        if args.gpt_triage:
+            if receipt is None:
+                raise Problem(f"no --gpt-check ran for {head[:7]} on PR #{pr}; run it before --gpt-triage")
+            verdicts = triage_verdicts(args.gpt_triage, receipt)
         previous = latest_round(repo.key, number)
-        recovering = isinstance(receipt, dict)
+        recovering = receipt is not None
         if recovering:
             current = latest_harness_review(api_list(repo, f"repos/{repo.slug()}/pulls/{pr}/reviews"))
             if current and current.get("commit_id") == head and receipt["marker"] in current["body"]:
@@ -1032,22 +1446,34 @@ def record_findings(args, repo=None):
                 recovering = False
             else:
                 receipt.update(posted=False, review_id=None)
-        if recovering:
-            findings, reviewers = receipt["findings"], receipt["reviewers"]
-            unresolved = receipt.get("unresolved", [])
-        else:
-            if not args.review and not (previous and (previous.get("head") != head or receipt)):
-                raise Problem("a first review requires the Claude findings file; check --latest before retrying")
+    if args.gpt_triage:
+        if not recovering:
+            raise Problem(f"PR #{pr}'s latest harness review is not the one this check saved; run --gpt-check again")
+        held, unmatched = owner_dismissals(repo, number, pr)
+        findings, unresolved, origins, set_aside = triaged_findings(repo, receipt, verdicts, head, fork)
+        receipt.update(unresolved=unresolved, unresolved_keys=origins)   # what --refresh carries across a rename
+        mode = receipt["mode"]
+        if mode == "fix":                                  # a fix re-check judges what the fix changed (#519)
+            rounds = load_rounds(repo.key, number)
+            earlier = rounds[:-1] if rounds and rounds[-1].get("head") == head else rounds
+            prior = {tuple(finding_key(f)) for f in as_findings(earlier[-1].get("blocking") if earlier else None)
+                     + unresolved}
+            findings = off_fix_demoted(findings, fix_lines(repo.root, receipt["base"], head), prior)
+        reviewers = receipt["reviewers"]
+        rulings = list(dict.fromkeys(receipt.get("rulings", []) + rulings))
+    elif args.gpt_check:
+        paired = previous and previous.get("reviewers")
+        refusal = None
+        if not args.review and not (previous and (previous.get("head") != head or receipt)):
+            refusal = "a first review requires the Claude findings file; check --latest before retrying"
+        elif previous and not paired and not args.review:
+            refusal = "previous review was local only; continue locally or obtain a fresh paired review"
+        if refusal and not recovering:
+            raise Problem(refusal)
+        if not (recovering and receipt["posted"]):                 # GitHub holds no review of this head yet
+            held, unmatched = owner_dismissals(repo, number, pr)    # before the brief: no dismissed prior blocker
             ticket = show_ticket(repo, number)
-            sections = ticket.get("sections") or {}
-            brief = {key: sections.get(key) for key in ("request", "definition_of_done", "tests")}
-            paired = previous and previous.get("reviewers")
-            if previous and not paired and not args.review:
-                raise Problem("previous review was local only; continue locally or obtain a fresh paired review")
-            brief["prior_blockers"] = previous.get("blocking", []) if paired else []
-            raw = "\n".join(flatten_brief(brief))
-            if any(pattern.search(raw) for _, pattern in COMPILED):
-                raise Problem("ticket context contains a secret-shaped value; GPT check incomplete")
+            prior_blockers = apply_dismissals(previous.get("blocking", []), held)[0] if paired else []
             review_base = fork
             if paired:
                 prior = previous.get("head") or ""
@@ -1056,88 +1482,132 @@ def record_findings(args, repo=None):
                         repo.root, "merge-base", "--is-ancestor", fork, prior).returncode == 0
                     if base_covered and git(repo.root, "merge-base", "--is-ancestor", prior, head).returncode == 0:
                         review_base = prior
+            review = {"mode": "full" if review_base == fork else "fix", "base": review_base}
+            brief = gpt_brief(repo, number, ticket, rulings, review, prior_blockers)
+            field = secret_field(brief)
+            if field:
+                raise Problem(f"the brief's {field} holds a secret-shaped value; GPT check incomplete")
+            text = fitted_brief(brief)
+            digest = text_sha256(text)
+            if recovering and receipt.get("brief_sha256") != digest and not checked_but_dismissed(brief, receipt, held):
+                if refusal:                                                # Sol checked other inputs: check again
+                    raise Problem(refusal)
+                recovering = False
+        if not recovering:
             reply = tool("harness-gpt", ["check", "--head", head, "--base", review_base, "--brief-stdin"],
-                         repo.root, stdin=json.dumps(brief), timeout=1080)
+                         repo.root, stdin=text, timeout=1080)
             try:
                 report = json.loads(reply.stdout)
                 if report["head"] != head or report["model"] != "gpt-6.2-sol" or not isinstance(report["findings"], list):
                     raise ValueError()
                 fixed = report["prior_fixed"]
-                prior_blockers = brief["prior_blockers"]
                 if (not isinstance(fixed, list) or len(fixed) != len(prior_blockers)
                         or any(type(value) is not bool for value in fixed)):
                     raise ValueError()
-                unresolved = [dict(f) for f, resolved in zip(prior_blockers, fixed) if not resolved]
-                if unresolved and review_base != fork:
-                    fields = nul_fields(git_ok(repo.root, "diff", "--find-renames", "--name-status", "--diff-filter=R",
-                                               "-z", review_base, head))
-                    renames = dict(zip(fields[1::3], fields[2::3]))
-                    for f in unresolved:
-                        if f["path"] in renames:
-                            f["path"] = renames[f["path"]]
-                            f["line"] = None  # without a verified line mapping, include it in the review body
-                findings.extend(f for f in unresolved if f not in findings)
+                candidates = []                    # Sol's findings, unrated: Opus's triage rates or sets aside each
                 for f in report["findings"]:
-                    if f not in findings:
-                        findings.append(f)
-            except (KeyError, TypeError, ValueError):
+                    c = {"path": f["path"], "line": f["line"], "body": f["body"]}
+                    if c not in candidates:
+                        candidates.append(c)
+            except (AttributeError, KeyError, TypeError, ValueError):
                 raise Problem("GPT check did not return findings for the requested head") from None
-            reviewers = ([args.model] if args.review else []) + [report["model"]]
-            receipt = {"findings": findings, "reviewers": reviewers, "unresolved": unresolved,
+            reviewers = ([model] if args.review else []) + [report["model"]]
+            receipt = {"findings": findings, "reviewers": reviewers, "candidates": candidates,
+                       "prior_blockers": prior_blockers, "prior_fixed": fixed, "rulings": rulings,
+                       "brief_sha256": digest, "mode": review["mode"], "base": review_base, "policy": GPT_POLICY,
                        "marker": f"<!-- harness-gpt-{uuid.uuid4()} -->"}
             write_json(receipt_path, receipt, prefix=".gpt-")
+        if git_ok(repo.root, "rev-parse", "HEAD").strip() != head or dirty_files(repo.root):
+            raise Problem("the reviewed head or working tree changed during the GPT check")
+        cands = triage_candidates(number, head, receipt)       # Opus's triage comes next: nothing posted yet
+        cands_path = str(Path(reviews_dir(repo.key, number)) / f"gpt-{pr}-{head}-candidates.json")
+        write_json(cands_path, cands, prefix=".gpt-")
+        out = {"ticket": number, "head": head, "pr": pr, "result": "triage", "candidates_file": cands_path}
+        emit(args.json, out, f"#{number} GPT check at {head[:7]}: {plural(len(cands['candidates']), 'candidate')} "
+                             f"and {plural(len(cands['prior']), 'prior blocker')} for the reviewer's triage; then "
+                             f"harness-pr findings {number} --head {head} --gpt-triage <verdicts>\n"
+                             f"candidates: {short_home(cands_path)}")
+        return 0
+    if gpt:
         model = " + ".join(reviewers)
         checked += f" (reviewed by {model})"
         if git_ok(repo.root, "rev-parse", "HEAD").strip() != head or dirty_files(repo.root):
             raise Problem("the reviewed head or working tree changed during the GPT check")
     blocking, low, outside = split_findings(findings, touched_files(repo.root, fork))
-    for f in unresolved:
-        if f in outside:
-            outside.remove(f)
-            blocking.append(f)
+    blocker_keys = {tuple(finding_key(f)) for f in unresolved}
+    for f in [f for f in outside if tuple(finding_key(f)) in blocker_keys]:
+        outside.remove(f)
+        blocking.append(f)
     pr = branch_pr(repo, number, head)                 # refuses before anything is posted or recorded
-    if args.gpt_check and pr != expected_pr:
+    if gpt and pr != expected_pr:
         raise Problem("the open PR changed during the GPT check")
     if args.head and pr is None:
         raise Problem("open the draft PR before publishing the review")
+    if pr is not None and held is None:                # the GPT check read them before its brief
+        held, unmatched = owner_dismissals(repo, number, pr)
+    held = (held or []) + carried_dismissals(unresolved, origins, held or [])
+    kept, dismissed = without_dismissed({"blocking": blocking, "low": low, "outside": outside}, held)
+    blocking, low, outside = kept["blocking"], kept["low"], kept["outside"]
     published = blocking + low
     if args.head:
         published.extend(f for f in outside if f["severity"] == "low")
     review_id = None
     inline, off = [], []
-    if args.gpt_check:
+    if gpt:
         if receipt.get("posted"):
             review_id = receipt.get("review_id")
+            if isinstance(receipt.get("published"), list) and receipt["published"] != published:
+                try:                                   # the dismissals (or verdicts) changed: it shows what is left
+                    update_review(repo, pr, review_id, published, receipt.get("inline") or [], model, checked,
+                                  receipt["marker"])
+                    receipt["published"] = published
+                except Problem as err:
+                    warn("harness-pr", f"PR #{pr}: cannot update review {review_id} to the findings the owner's "
+                                       f"dismissals leave ({err}); it still shows the ones it posted")
         else:
             review_id, inline, off = post_review(repo, pr, published, model, checked, head, receipt["marker"])
-            receipt.update(posted=True, review_id=review_id)
+            receipt.update(posted=True, review_id=review_id, published=published, inline=inline)
         write_json(receipt_path, receipt, prefix=".gpt-")
     elif pr is not None:
         review_id, inline, off = post_review(repo, pr, published, model, checked, args.head)
 
     key = repo.key
     rounds = load_rounds(key, number)
-    earlier = rounds[:-1] if rounds and rounds[-1].get("head") == head else rounds
+    replaced = rounds[-1] if rounds and rounds[-1].get("head") == head else None
+    earlier = rounds[:-1] if replaced else rounds
     base = earlier[-1].get("head") if earlier else fork
-    rnd = save_round(key, number, {"at": now_iso(), "head": head, "base": base, "blocking": blocking, "low": low,
-                                   "outside": outside, "pr": pr, "review_id": review_id,
-                                   **({"reviewers": reviewers, "fork": fork} if reviewers else {})})
+    if gpt and earlier and earlier[-1].get("reviewers"):     # the prior blockers the owner dismissed
+        seen = {tuple(finding_key(f)) for f in dismissed}
+        seen |= {tuple(o) for f, o in zip(unresolved, origins) if tuple(finding_key(f)) in seen}
+        for f in apply_dismissals(as_findings(earlier[-1].get("blocking")), held or [])[1]:
+            if tuple(finding_key(f)) not in seen:
+                seen.add(tuple(finding_key(f)))
+                dismissed.append(dict(f, **{"from": "prior"}))
+    if replaced is not None:        # its dated snapshot outlives it, for the dismissals made against what it raised
+        snapshot = {"at": replaced.get("at"), "findings": raised(replaced)}
+        older = kept_snapshots(key, number, "replaced-snapshots.json")
+        if snapshot not in older:
+            write_json(os.path.join(reviews_dir(key, number), "replaced-snapshots.json"), older + [snapshot],
+                       prefix=".findings-")
+    found = {"blocking": blocking, "low": low, "outside": outside, **({"dismissed": dismissed} if dismissed else {}),
+             **({"set_aside": set_aside} if set_aside else {})}
+    rnd = save_round(key, number, {"at": now_iso(), "head": head, "base": base, **found, "pr": pr,
+                                   "review_id": review_id,
+                                   **({"reviewers": reviewers, "fork": fork, "mode": mode} if reviewers else {})})
     k = rnd["round"]
-    folder = reviews_dir(key, number)
-    files = {"blocking": os.path.join(folder, f"round-{k}-blocking.json"),
-             "review": os.path.join(folder, f"round-{k}-review.json"),
-             "notes": os.path.join(folder, "notes.md")}
+    files = round_files(key, number, k)
     write_json(files["blocking"], blocking, prefix=".findings-")
     write_json(files["review"], published, prefix=".findings-")
     all_rulings = add_rulings(key, number, rulings)
-    tickets = ticket_outside(repo, key, number, pr) if pr is not None else []
+    tickets = ticket_outside(repo, key, number, pr, [d["key"] for d in held or []]) if pr is not None else []
     write_text(files["notes"], notes_text(load_rounds(key, number), all_rulings, load_tickets(key, number)),
                prefix=".findings-")
 
     stage, result = ("review", "pass") if k == 1 else ("fix", "fail" if blocking else "pass")
     out = {"ticket": number, "round": k, "head": head, "base": base, "review_base": head, "blocking": blocking,
            "low": low, "outside": outside, "files": files, "record": {"stage": stage, "result": result},
-           "pr": pr, "review_id": review_id, "tickets": tickets}
+           "pr": pr, "review_id": review_id, "tickets": tickets,
+           **({"dismissed": dismissed} if dismissed else {}), **({"unmatched": unmatched} if unmatched else {})}
     lines = [f"#{number} review round {k}: {len(blocking)} blocking, {len(low)} low, "
              f"{len(outside)} outside; record: harness-work stage {number} {stage} {result}"]
     if pr is not None:
@@ -1251,53 +1721,49 @@ def short(text, n=100):
     return text if len(text) <= n else text[:n - 3] + "..."
 
 
-def gate_severity(value):
-    """A finding's severity for the review gate: one of SEVERITIES, else high (fail closed)."""
-    sev = str(value or "").lower()
-    return sev if sev in SEVERITIES else "high"
-
-
 def review_findings(repo, slug, number, review):
-    """([(severity, "path:line [severity] body")], unlisted) of a harness review: the body's list and the inline
-    comments, [] when it says "no findings"; a finding without a recognisable severity is high. unlisted is how
-    many more high plus medium findings the summary line counts than are listed, the counts read by
-    autoland.review_counts (a summary it cannot read: how many more findings of any severity the total counts,
-    each as high)."""
+    """([finding], unlisted) of a harness review: its findings as posted, dismissals.review_findings' dicts (path,
+    line, severity, body: the body's list and the inline comments, none when it says "no findings"; a finding
+    without a recognisable severity is high), each with `text`, how a refusal names it (`path:line [severity] body`,
+    an inline comment as it reads at the line it was posted on, original_line else line, the place a `dismiss`
+    selector matches; cut to 100 characters). The inline comments are the review's in the PR's pulls/N/comments
+    (dismissals.review_comments): GitHub's reviews/<id>/comments gives them no line (#533). unlisted is how many
+    more high plus medium findings the summary line counts than are listed, the counts read by
+    autoland.review_counts (a summary it cannot read: how many more findings of any severity the total counts, each
+    as high)."""
     body = review.get("body") or ""
     if body.startswith("Harness review: no findings."):
         return [], 0
-    found = []
-    for line in body.splitlines():
-        m = BODY_FINDING.match(line)
-        if m:
-            found.append((gate_severity(m.group(2)), f"{m.group(1).strip('`')} [{m.group(2)}] {short(m.group(3))}"))
-    for c in api_list(repo, f"repos/{slug}/pulls/{number}/reviews/{review.get('id')}/comments"):
-        if not isinstance(c, dict):
-            continue
-        text = (c.get("body") or "").replace(MARKER, "").strip()
-        line = c.get("line") or c.get("original_line")
-        place = f"{c.get('path') or '(no path)'}" + (f":{line}" if line else "")
-        m = INLINE_SEVERITY.match(text)
-        found.append((gate_severity(m.group(1) if m else None), f"{place} {short(text)}"))
+    comments = lib_review_comments(api_list(repo, f"repos/{slug}/pulls/{number}/comments"), review.get("id"))
+    found = lib_review_findings(review, comments)
+    listed = len(found) - len(comments)               # the body's list first, then one per inline comment in order
+    for f in found[:listed]:
+        place = f"{f['path']}:{f['line']}" if f["path"] and f["line"] is not None else f["path"] or "(no path)"
+        f["text"] = f"{place} [{f['severity']}] {short(f['body'])}"
+    for f, c in zip(found[listed:], comments):        # at the line a selector matches: where it was posted (#516)
+        place = f"{c.get('path') or '(no path)'}" + (f":{f['line']}" if f["line"] is not None else "")
+        f["text"] = f"{place} {short((c.get('body') or '').replace(MARKER, '').strip())}"
     counts = review_counts(body)
     if counts is not None:
-        listed = sum(1 for sev, _ in found if sev != "low")
-        return found, max(counts["high"] + counts["medium"] - listed, 0)
+        blockers = sum(1 for f in found if f["severity"] != "low")
+        return found, max(counts["high"] + counts["medium"] - blockers, 0)
     m = REVIEW_COUNT.match(body)
     return found, max(int(m.group(1)) - len(found), 0) if m else 0
 
 
 def review_gate(repo, number):
-    """(the latest harness review, its high and medium findings, its low findings, how many more high or medium
-    findings its summary counts than it lists) when that review has findings and no commit on the PR is newer than
-    it; else (review or None, [], [], 0). A failing gh call raises Problem."""
+    """(the latest harness review, its high and medium findings, its low findings (review_findings' dicts), how
+    many more high or medium findings its summary counts than it lists, the PR's reviews) when that review has
+    findings and no commit on the PR is newer than it; else (review or None, [], [], 0, the reviews). A failing gh
+    call raises Problem."""
     slug = repo.slug()
-    review = latest_harness_review(api_list(repo, f"repos/{slug}/pulls/{number}/reviews"))
+    reviews = api_list(repo, f"repos/{slug}/pulls/{number}/reviews")
+    review = latest_harness_review(reviews)
     if review is None:
-        return None, [], [], 0
+        return None, [], [], 0, reviews
     found, unlisted = review_findings(repo, slug, number, review)
     if not found and not unlisted:
-        return review, [], [], 0
+        return review, [], [], 0, reviews
     submitted = parse_iso(review.get("submitted_at"))
     for c in api_list(repo, f"repos/{slug}/pulls/{number}/commits"):
         meta = c.get("commit") if isinstance(c, dict) else None
@@ -1307,9 +1773,27 @@ def review_gate(repo, number):
             person = meta.get(who)
             when = when or (parse_iso(person.get("date")) if isinstance(person, dict) else None)
         if when is not None and when > submitted:
-            return review, [], [], 0
-    return (review, [text for sev, text in found if sev != "low"], [text for sev, text in found if sev == "low"],
-            unlisted)
+            return review, [], [], 0, reviews
+    return (review, [f for f in found if f["severity"] != "low"], [f for f in found if f["severity"] == "low"],
+            unlisted, reviews)
+
+
+def undismissed(repo, number, tickets, reviews, blocking):
+    """The `blocking` findings the owner has not dismissed (#516, harness_lib.dismissals): his `dismiss <path>:<line>
+    <why>` and `dismiss <path> <why>` lines on the tickets `tickets()` names and on PR `number`, each resolved in the
+    PR's harness reviews (`reviews` as the gate read them; the PR's review comments read again) and matched by
+    finding_key. Any failed read, `tickets()` included, is one warning naming it, and every finding still counts;
+    each request that dismisses nothing is one warning naming its selector and why."""
+    try:
+        requests = read_dismissals(repo.root, tickets(), number)
+        snapshots = github_snapshots(repo.root, number, reviews)
+    except Problem as err:
+        warn("harness-pr", f"PR #{number}: cannot read the owner's dismissals ({err}); every finding counts")
+        return blocking
+    dismissed, unmatched = resolve_dismissals(requests, snapshots)
+    for u in unmatched:
+        warn("harness-pr", f"PR #{number}: dismiss {u['selector']} on {u['source']} dismisses nothing: {u['reason']}")
+    return apply_dismissals(blocking, dismissed)[0]
 
 
 def unaddressed(number, review, blocking, unlisted, after="no commit after it"):
@@ -1325,11 +1809,15 @@ def cmd_ready(args):
     repo = open_repo()
     number = args.number
     try:
-        review, blocking, lows, unlisted = review_gate(repo, number)
+        review, blocking, lows, unlisted, reviews = review_gate(repo, number)
     except Problem as err:
         raise Problem(f"cannot check the harness review findings of PR #{number}: {err}") from None
+    if blocking:                              # only a listed blocker reads the owner's dismissals (#516)
+        def tickets():
+            return [args.ticket] if args.ticket else closing_numbers(pr_view(repo, number, "closingIssuesReferences"))
+        blocking = undismissed(repo, number, tickets, reviews, blocking)
     if blocking or unlisted:
-        raise Problem(unaddressed(number, review, blocking, unlisted)
+        raise Problem(unaddressed(number, review, [f["text"] for f in blocking], unlisted)
                       + f"; fix them, push, then harness-pr ready {number}")
     gh(["pr", "ready", str(number)], repo.root)
     view = pr_view(repo, number, "url,title,closingIssuesReferences,labels")
@@ -1353,7 +1841,8 @@ def cmd_ready(args):
     if waits:
         print(waits)
     if lows:
-        warn("harness-pr", f"PR #{number}: {plural(len(lows), 'low finding')} left for the owner: " + "; ".join(lows))
+        warn("harness-pr", f"PR #{number}: {plural(len(lows), 'low finding')} left for the owner: "
+             + "; ".join(f["text"] for f in lows))
     if not tickets:
         warn("harness-pr", f"PR #{number} names no ticket (no Closes #N, no --ticket); no status changed")
     if error:
@@ -1886,10 +2375,11 @@ def land_gate(repo, number, view, accept):
     """The head checks, autoland's rules that hold for any land, at the view's headRefOid: not behind main; the
     latest harness review at the head (of the head itself, or of a commit the head adds only clean merges of main
     to: autoland.at_head, after a fetch of origin in the main checkout); and that review's high or medium findings,
-    judged at the head whatever the commit dates (review_gate's date rule is ready's only). No harness review
-    proceeds; low findings never refuse. A failed read the head checks need refuses whatever the flags;
-    --accept-findings turns only the findings refusal, or a failed read of the review's inline comments, into a
-    warning."""
+    judged at the head whatever the commit dates (review_gate's date rule is ready's only), less those the owner
+    dismissed (undismissed: the tickets the PR closes and the PR itself). No harness review proceeds; low findings
+    never refuse. A failed read the head checks need refuses whatever the flags; --accept-findings turns only the
+    findings refusal, or a failed read of the review's inline comments, into a warning naming every listed high or
+    medium finding, and reads no dismissal (they cannot change whether it lands)."""
     main, head, branch = repo.main, str(view.get("headRefOid") or ""), str(view.get("headRefName") or "")
     try:
         if not head:
@@ -1903,7 +2393,8 @@ def land_gate(repo, number, view, accept):
                       f"into {branch or 'its branch'} and push, then harness-pr land {number} once the checks at "
                       "the new head are green")
     try:
-        review = latest_harness_review(api_list(repo, f"repos/{slug}/pulls/{number}/reviews"))
+        reviews = api_list(repo, f"repos/{slug}/pulls/{number}/reviews")
+        review = latest_harness_review(reviews)
         reviewed = str(review.get("commit_id") or "") if review else ""
         covered = review is None or reviewed == head
         if not covered:
@@ -1927,10 +2418,12 @@ def land_gate(repo, number, view, accept):
         warn("harness-pr",
              f"cannot check the harness review findings of PR #{number} ({err}); landing it (--accept-findings)")
         return
-    blocking = [text for sev, text in found if sev != "low"]
+    blocking = [f for f in found if f["severity"] != "low"]
+    if blocking and not accept:               # a listed blocker, no override: read the owner's dismissals (#516)
+        blocking = undismissed(repo, number, lambda: closing_numbers(view), reviews, blocking)
     if not blocking and not unlisted:
         return
-    said = unaddressed(number, review, blocking, unlisted,
+    said = unaddressed(number, review, [f["text"] for f in blocking], unlisted,
                        "no commit after it" if reviewed == head else "only clean merges of main after it")
     if not accept:
         raise Problem(said + f"; fix them and push, or harness-pr land {number} --accept-findings to land it anyway")
@@ -2664,9 +3157,15 @@ def parser():
     fd.add_argument("--head", help="require a clean worktree and open PR at the reviewed commit; pin the review to it")
     fd.add_argument("--review", metavar="F", help="the reviewer's output: its findings array, then the verdict")
     fd.add_argument("--rulings", metavar="R", help="a file whose `Ruling:` lines go in the notes")
-    fd.add_argument("--model", metavar="NAME", default="opus", help="the reviewer's model, named in the posted review")
-    fd.add_argument("--gpt-check", action="store_true", help="run an independent Sol check before publishing")
+    fd.add_argument("--model", metavar="NAME",
+                    help=f"the reviewer's model, named in the posted review ({DEFAULT_MODEL})")
+    fd.add_argument("--gpt-check", action="store_true",
+                    help="run an independent Sol check and stop at its candidates for the reviewer's triage")
+    fd.add_argument("--gpt-triage", metavar="V",
+                    help="the reviewer's verdicts on the GPT check's candidates at --head: publish and record")
     fd.add_argument("--latest", action="store_true", help="print the latest recorded round; write nothing")
+    fd.add_argument("--refresh", action="store_true",
+                    help="apply the owner's dismissals to the latest round again, at its head; no review, no post")
     fd.add_argument("--json", action="store_true")
 
     ck = sub.add_parser("checks", help="the PR's checks: 0 green, 1 failed, 8 pending")
