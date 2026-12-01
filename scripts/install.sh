@@ -35,6 +35,50 @@ for p in harness; do
   fi
 done
 
+python3 - "$HERE/.codex/rules/harness.rules" "$HOME/.codex/rules/harness.rules" <<'EOF' || exit 1
+import fcntl
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+
+source, target = map(Path, sys.argv[1:])
+try:
+    policy = source.read_bytes()
+    begin, end = policy.splitlines()[0], policy.splitlines()[-1]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Serialize installers across the read/replace, including a first install with no target yet.
+    directory = os.open(target.parent, os.O_RDONLY)
+    fcntl.flock(directory, fcntl.LOCK_EX)
+    before = target.read_bytes() if target.exists() else b""
+    if begin in before or end in before:
+        block = re.compile(b"^" + re.escape(begin) + b"\r?\n.*?^" + re.escape(end) + b"(?:\r?\n|$)", re.M | re.S)
+        if before.count(begin) != 1 or before.count(end) != 1 or not block.search(before):
+            sys.exit(f"{target}: ambiguous Harness rule markers; existing rules preserved")
+        after = block.sub(lambda _: policy, before)
+    else:
+        after = before + (b"\n" if before and not before.endswith(b"\n") else b"") + policy
+    if before == after:
+        print(f"{target}: already up to date")
+    else:
+        if target.is_symlink():
+            sys.exit(f"{target}: managed by a symlink; merge {source} at its source")
+        tmp = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+        try:
+            with tmp:
+                tmp.write(after)
+                if target.exists():
+                    os.fchmod(tmp.fileno(), stat.S_IMODE(target.stat().st_mode))
+            os.replace(tmp.name, target)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+        print(f"{target}: installed Harness rules")
+except OSError as error:
+    sys.exit(f"cannot install Codex rules: {error}")
+EOF
+
 mkdir -p "$HOME/.claude"
 if [ -f "$HOME/.claude/CLAUDE.md" ] && ! cmp -s "$HERE/user/CLAUDE.md" "$HOME/.claude/CLAUDE.md"; then
   cp "$HOME/.claude/CLAUDE.md" "$HOME/.claude/CLAUDE.md.bak-$(date +%Y-%m-%d)"

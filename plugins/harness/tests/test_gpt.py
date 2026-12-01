@@ -72,7 +72,8 @@ pathlib.Path(args[args.index("-o") + 1]).write_text(checked if "--output-schema"
         self.assertIn("source/app.py", call["files"])
         self.assertFalse(any(".env" in x or "credentials" in x or "service-account" in x or "secrets.yaml" in x or "private.py" in x for x in call["files"]))
         self.assertIn("gpt-6-astra", call["args"])
-        self.assertIn("never", call["args"])
+        self.assertEqual(call["args"][:4], ["--no-daemon", "-a", "never", "exec"])
+        self.assertIn("--ignore-rules", call["args"])
 
     def test_snapshot_rejects_credential_documents_before_reading_blobs(self):
         module = runpy.run_path(str(TOOL))
@@ -119,7 +120,9 @@ pathlib.Path(args[args.index("-o") + 1]).write_text(checked if "--output-schema"
                                capture_output=True, text=True)
         self.assertEqual(reply.returncode, 0, reply.stderr)
         call = json.loads(self.log.read_text())
+        self.assertEqual(call["args"][:4], ["--no-daemon", "-a", "never", "exec"])
         self.assertIn("--ignore-user-config", call["args"])
+        self.assertIn("--ignore-rules", call["args"])
         self.assertNotIn("--ephemeral", call["args"])
         self.assertEqual(call["args"][call["args"].index("resume") + 1], "550e8400-e29b-41d4-a716-446655440000")
         self.assertEqual(call["input"], "What about storage?")
@@ -205,7 +208,9 @@ pathlib.Path(args[args.index("-o") + 1]).write_text(checked if "--output-schema"
         p = self.call("check", "--head", self.git("rev-parse", "HEAD"), "--base", self.git("rev-parse", "main"))
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(json.loads(p.stdout)["findings"], [])
-        self.assertIn("gpt-6.2-sol", json.loads(self.log.read_text())["args"])
+        args = json.loads(self.log.read_text())["args"]
+        self.assertEqual(args[:4], ["--no-daemon", "-a", "never", "exec"])
+        self.assertIn("gpt-6.2-sol", args)
         (self.repo / ".env").write_text("fixture changed")
         self.git("commit", "-qam", "excluded")
         self.log.unlink()
