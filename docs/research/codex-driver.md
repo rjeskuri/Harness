@@ -33,6 +33,10 @@ The result leaves acceptance of this model and effort unknown. The other efforts
 
 `codex exec --help` exited 0. It describes `--json` as “Print events to stdout as JSONL” and `-o, --output-last-message <FILE>` as the destination for the last agent message. Its descriptions establish the interface only.
 
+## Terminal approval policy
+
+`codex --help` lists `-a, --ask-for-approval <APPROVAL_POLICY>` as a global option and describes `never` as returning execution failures to the model. `codex --no-daemon -a never exec --help` exited 0 and printed the exec usage on this installation. This verifies argument placement. A live allowed shell command and a denied shell command still need to be exercised with an active Harness hook. The expected result is that the former succeeds, the latter returns its denial, and neither interrupts another terminal.
+
 ## Remaining runtime questions
 
 - Hook denial, tool payloads, hook failure behavior and headless trust.
