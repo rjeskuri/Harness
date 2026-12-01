@@ -16,7 +16,8 @@ import uuid
 
 LIB = Path(__file__).resolve().parents[1] / "lib"
 sys.path.insert(0, str(LIB))
-from harness_lib.cli import Parser
+from harness_lib.cli import Parser, Problem
+from harness_lib.gpt import UNAVAILABLE, gpt_status
 from harness_lib.backups import SETTING, secret, sensitive_patterns
 from harness_lib.secret_patterns import COMPILED
 from harness_lib.settings import committed_env, glob_match, patterns as parse_patterns, setting_from
@@ -184,11 +185,16 @@ def ask(mode, folder, prompt, conversation=False, resume=None):
         schema = folder / "schema.json"
         schema.write_text(json.dumps(SCHEMA))
         args.extend(["--output-schema", str(schema)])
-    proc = subprocess.run(args + ["-"], input=prompt, cwd=folder, text=True, stdout=subprocess.PIPE if conversation else subprocess.DEVNULL,
-                          stderr=subprocess.PIPE, timeout=960 if mode == "check" else 480)
-    if proc.returncode or not output.is_file() or not output.read_text().strip():
-        # Codex diagnostics can include the entire prompt. Do not replay them into ticket logs.
-        raise ValueError(f"Codex {model} returned no usable answer (exit {proc.returncode}); check Codex login/model access")
+    try:
+        proc = subprocess.run(args + ["-"], input=prompt, cwd=folder, text=True,
+                              stdout=subprocess.PIPE if conversation else subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, timeout=960 if mode == "check" else 480)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as err:
+        raise ConnectionError(f"Codex {model} unavailable") from err
+    if proc.returncode:
+        raise ConnectionError(f"Codex {model} failed (exit {proc.returncode}); check Codex login/model access")
+    if not output.is_file() or not output.read_text().strip():
+        raise ValueError(f"Codex {model} returned no usable answer; check Codex login/model access")
     session = None
     if conversation:
         for line in proc.stdout.splitlines():
@@ -263,6 +269,9 @@ def run(args):
     brief = sys.stdin.read(64001) if args.brief_stdin else args.brief
     if len(brief) > 64000 or has_secret(brief):
         raise ValueError("brief too large or contains a secret-shaped value")
+    status = gpt_status(str(repo))
+    if status["mode"] != "on" and not status["available"]:
+        raise ConnectionError(status["reason"])
     if args.mode == "check" and sol_check_off():
         # Owner's kill switch (2026-11-28): no Codex call; Claude's review stands alone and the coder's fixes of the
         # prior blockers are taken as done, so a fix round never blocks on Sol.
@@ -292,7 +301,12 @@ def run(args):
                   "them. Inspect only the supplied material. Use read-only commands. No repository code execution.\n"
                   f"Revision: {head or 'new project'}. {len(allowed)} source files available; {skipped} excluded.\n"
                   + brief)
-        answer, session = ask(args.mode, folder, prompt, conversation=bool(workspace))
+        try:
+            answer, session = ask(args.mode, folder, prompt, conversation=bool(workspace))
+        except ConnectionError:
+            if args.mode == "check" or status["mode"] != "auto":
+                raise
+            answer, session = ask(args.mode, folder, prompt, conversation=bool(workspace))
         if workspace:
             try:
                 open_terminal(folder, session, workspace)
@@ -346,7 +360,9 @@ def main():
     args = parser.parse_args()
     try:
         print(run(args))
-    except (OSError, ValueError, subprocess.SubprocessError) as err:
+    except ConnectionError as err:
+        parser.exit(UNAVAILABLE, f"harness-gpt: {err}\n")
+    except (Problem, OSError, ValueError, subprocess.SubprocessError) as err:
         parser.exit(1, f"harness-gpt: {err}\n")
 
 

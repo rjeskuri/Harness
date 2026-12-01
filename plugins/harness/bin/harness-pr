@@ -144,6 +144,7 @@ try:
     from harness_lib.owner_comments import answer_rounds, fetch as fetch_owner_comments
     from harness_lib.reviews import (add_rulings, add_ticket, dismissed as round_dismissed, finding_key, latest_round,
                                      load_rounds, load_rulings, load_tickets, reviews_dir, save_round, text_sha256)
+    from harness_lib.gpt import gpt_status, UNAVAILABLE
     from harness_lib.settings import setting, settings_env
 except Exception as exc:  # no state key can be guessed without the lib: one line, exit 1
     sys.exit(f"harness-pr: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
@@ -910,6 +911,7 @@ def notes_text(rounds, rulings, tickets=()):
     sections = [("Low findings", low), ("Out of scope", out_of_scope), ("Dismissed", gone), ("Set aside", aside),
                 ("Rulings", [f"- {r}" for r in rulings])]
     parts = [f"### {name}\n" + "\n".join(dict.fromkeys(lines)) for name, lines in sections if lines]
+    parts.extend(dict.fromkeys(f"GPT review: off ({rnd['gpt_off']})" for rnd in rounds if rnd.get("gpt_off")))
     return "\n\n".join(parts) + "\n" if parts else ""
 
 
@@ -1366,7 +1368,7 @@ def refresh_findings(args):
 def cmd_findings(args):
     if args.refresh:
         return refresh_findings(args)
-    if not (args.gpt_check or args.gpt_triage) or args.latest:
+    if not (args.head or args.gpt_check or args.gpt_triage) or args.latest:
         return record_findings(args)
     repo = open_repo(args.worktree)
     folder = Path(reviews_dir(repo.key, args.number))
@@ -1376,7 +1378,7 @@ def cmd_findings(args):
         return record_findings(args, repo)
 
 
-def record_findings(args, repo=None):
+def record_findings(args, repo=None, fallback=None, fallback_pr=None):
     number = args.number
     if args.latest:
         if args.review or args.rulings or args.gpt_check or args.gpt_triage:
@@ -1414,6 +1416,21 @@ def record_findings(args, repo=None):
     held, unmatched = None, []                          # the owner's dismissals, read once with an open PR
     set_aside = []                                      # what Opus's triage set aside of Sol's claims (#534)
     mode = None                                         # the GPT check's scope: full or fix (#519)
+    state = gpt_status(repo.root) if args.head or args.gpt_check or args.gpt_triage else None
+    if state and (state["mode"] == "off" or (state["mode"] == "auto" and not state["available"]
+                                            and not args.gpt_triage)):
+        fallback = state["reason"]
+    if fallback:
+        branch = TICKET_BRANCH.match(current_branch(repo.root) or "")
+        if not args.head or not branch or int(branch.group(1)) != number:
+            raise Problem("a Claude-only round requires the pinned head of this ticket's branch")
+        if not args.review:
+            emit(args.json, {"result": "claude-review", "head": head, "reason": fallback},
+                 f"GPT review: off ({fallback}); submit fresh Claude findings for this head")
+            return 0
+        args.gpt_check = False
+        reviewers = [model]
+        mode = "claude"
     gpt = args.gpt_check or bool(args.gpt_triage)
     if gpt:
         flag = "--gpt-check" if args.gpt_check else "--gpt-triage"
@@ -1462,7 +1479,7 @@ def record_findings(args, repo=None):
         reviewers = receipt["reviewers"]
         rulings = list(dict.fromkeys(receipt.get("rulings", []) + rulings))
     elif args.gpt_check:
-        paired = previous and previous.get("reviewers")
+        paired = previous and "gpt-6.2-sol" in previous.get("reviewers", [])
         refusal = None
         if not args.review and not (previous and (previous.get("head") != head or receipt)):
             refusal = "a first review requires the Claude findings file; check --latest before retrying"
@@ -1494,8 +1511,20 @@ def record_findings(args, repo=None):
                     raise Problem(refusal)
                 recovering = False
         if not recovering:
-            reply = tool("harness-gpt", ["check", "--head", head, "--base", review_base, "--brief-stdin"],
-                         repo.root, stdin=text, timeout=1080)
+            attempts = 2 if state["mode"] == "auto" else 1
+            for attempt in range(attempts):
+                reply = tool("harness-gpt", ["check", "--head", head, "--base", review_base, "--brief-stdin"],
+                             repo.root, check=False, stdin=text, timeout=1080)
+                if reply.returncode == 0:
+                    break
+                if reply.returncode != UNAVAILABLE or state["mode"] != "auto":
+                    raise Problem(f"GPT check incomplete: {one_line(reply.stderr) or reply.returncode}")
+                if attempt + 1 == attempts:
+                    reason = "Codex unavailable after one retry"
+                    Path(receipt_path).unlink(missing_ok=True)
+                    if not args.review:
+                        write_json(receipt_path + ".unavailable", {"reason": reason}, prefix=".gpt-")
+                    return record_findings(args, repo, reason, pr)
             try:
                 report = json.loads(reply.stdout)
                 if report["head"] != head or report["model"] != "gpt-6.2-sol" or not isinstance(report["findings"], list):
@@ -1517,6 +1546,7 @@ def record_findings(args, repo=None):
                        "brief_sha256": digest, "mode": review["mode"], "base": review_base, "policy": GPT_POLICY,
                        "marker": f"<!-- harness-gpt-{uuid.uuid4()} -->"}
             write_json(receipt_path, receipt, prefix=".gpt-")
+            Path(receipt_path + ".unavailable").unlink(missing_ok=True)
         if git_ok(repo.root, "rev-parse", "HEAD").strip() != head or dirty_files(repo.root):
             raise Problem("the reviewed head or working tree changed during the GPT check")
         cands = triage_candidates(number, head, receipt)       # Opus's triage comes next: nothing posted yet
@@ -1539,6 +1569,14 @@ def record_findings(args, repo=None):
         outside.remove(f)
         blocking.append(f)
     pr = branch_pr(repo, number, head)                 # refuses before anything is posted or recorded
+    if state and state["mode"] == "auto" and args.head and args.review and not gpt and not fallback:
+        marker = Path(reviews_dir(repo.key, number)) / f"gpt-{pr}-{head}.json.unavailable"
+        if marker.is_file():
+            fallback, reviewers, mode = "Codex unavailable after one retry", [model], "claude"
+    if fallback and (git_ok(repo.root, "rev-parse", "HEAD").strip() != head or dirty_files(repo.root)):
+        raise Problem("the reviewed head or working tree changed during the review")
+    if fallback_pr is not None and pr != fallback_pr:
+        raise Problem("the open PR changed during the GPT check")
     if gpt and pr != expected_pr:
         raise Problem("the open PR changed during the GPT check")
     if args.head and pr is None:
@@ -1569,6 +1607,11 @@ def record_findings(args, repo=None):
             receipt.update(posted=True, review_id=review_id, published=published, inline=inline)
         write_json(receipt_path, receipt, prefix=".gpt-")
     elif pr is not None:
+        if fallback:
+            # A later triage must never publish a saved pair over a new local review of the same head.
+            old_receipt = Path(reviews_dir(repo.key, number)) / f"gpt-{pr}-{head}.json"
+            old_receipt.unlink(missing_ok=True)
+            checked += f" (reviewed by {model})"
         review_id, inline, off = post_review(repo, pr, published, model, checked, args.head)
 
     key = repo.key
@@ -1592,7 +1635,7 @@ def record_findings(args, repo=None):
     found = {"blocking": blocking, "low": low, "outside": outside, **({"dismissed": dismissed} if dismissed else {}),
              **({"set_aside": set_aside} if set_aside else {})}
     rnd = save_round(key, number, {"at": now_iso(), "head": head, "base": base, **found, "pr": pr,
-                                   "review_id": review_id,
+                                   "review_id": review_id, **({"gpt_off": fallback} if fallback else {}),
                                    **({"reviewers": reviewers, "fork": fork, "mode": mode} if reviewers else {})})
     k = rnd["round"]
     files = round_files(key, number, k)
@@ -3134,8 +3177,12 @@ def parser():
     ap = Parser(prog="harness-pr", description="Pull requests for tickets: open, review, findings, checks, ready, "
                                                "comments, learn, awaiting, land, gate, revert.")
     sub = ap.add_subparsers(dest="cmd",
-                            metavar="{open,review,findings,checks,ready,comments,learn,awaiting,land,gate,revert}")
+                            metavar="{gpt-status,open,review,findings,checks,ready,comments,learn,awaiting,land,gate,revert}")
     sub.required = True
+
+    status = sub.add_parser("gpt-status", help="show GPT policy and availability")
+    status.add_argument("--worktree", default=".", metavar="PATH")
+    status.add_argument("--json", action="store_true")
 
     op = sub.add_parser("open", help="push the ticket branch and open (or update) its draft PR")
     op.add_argument("number", type=number_arg, metavar="N", help="the ticket")
@@ -3223,7 +3270,14 @@ def parser():
     return ap
 
 
-COMMANDS = {"open": cmd_open, "review": cmd_review, "findings": cmd_findings, "checks": cmd_checks, "ready": cmd_ready,
+def cmd_gpt_status(args):
+    status = gpt_status(os.path.abspath(args.worktree))
+    emit(args.json, status, f"{status['mode']}: {status['reason']}")
+    return 0
+
+
+COMMANDS = {"gpt-status": cmd_gpt_status, "open": cmd_open, "review": cmd_review, "findings": cmd_findings,
+            "checks": cmd_checks, "ready": cmd_ready,
             "comments": cmd_comments, "learn": cmd_learn,
             "awaiting": cmd_awaiting, "land": cmd_land,
             "gate": cmd_gate, "revert": cmd_revert}

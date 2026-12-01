@@ -27,6 +27,8 @@ class Gpt(unittest.TestCase):
         fake.write_text("""#!/usr/bin/env python3
 import json, pathlib, sys
 args = sys.argv[1:]
+if args == ["login", "status"]:
+    sys.exit(0)
 root = pathlib.Path.cwd()
 receipt = {"args": args, "input": sys.stdin.read(), "files": sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())}
 if (root / "changes.diff").exists():
@@ -44,6 +46,7 @@ pathlib.Path(args[args.index("-o") + 1]).write_text(checked if "--output-schema"
         # A fresh HOME and no HARNESS_SOL_CHECK, so the owner's Sol switch on this machine does not reach the tool.
         self.env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"], HOME=str(self.root / "owner"))
         self.env.pop("HARNESS_SOL_CHECK", None)
+        self.env.pop("HARNESS_GPT", None)
         self.git("init", "-q", "-b", "main")
         for name in ("app.py", ".env", "credentials/example.py", "secrets.yaml", "aws-credentials.toml", "service-account-prod-us.yaml"):
             p = self.repo / name
