@@ -3,8 +3,8 @@
 a headless `/harness:work`, and `check` and `reset` are its deterministic half.
 
 Usage:
-    python3 scripts/loop_smoke.py run --sandbox PATH [--plugin DIR] [--timeout MINUTES]
-    python3 scripts/loop_smoke.py check --sandbox PATH --ticket N [--json]
+    python3 scripts/loop_smoke.py run --sandbox PATH [--driver claude|codex] [--manual-land] [--plugin DIR] [--timeout MINUTES]
+    python3 scripts/loop_smoke.py check --sandbox PATH --ticket N [--expect landed|ready] [--json]
     python3 scripts/loop_smoke.py reset --sandbox PATH [--json]
 
 Guard, every command: PATH must be a git clone whose `origin` URL's last path part, without `.git`, is
@@ -34,6 +34,10 @@ its lines printed, then the log path and the elapsed time. Exit: check's. A fail
 or a timeout prints one `FAIL ...` line naming it and exits 1 (a timeout runs no check). It never pushes and never
 registers the sandbox in projects.json; it runs on the claude login (no apiKeyHelper), the subscription.
 
+With --driver codex, run checks driver selection, creates the ticket, dispatches only that ticket and polls its
+run record through harness-work runs --sweep --json. --manual-land labels the ticket and checks for an open issue
+in review with a ready PR and no merged PR or blocked label. A timeout stops the sandbox run's process group.
+
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
 from __future__ import annotations
@@ -41,6 +45,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import signal
 import subprocess
@@ -137,26 +142,44 @@ def worktrees(path: str) -> list[tuple[str, str]]:
 
 # ---------------------------------------------------------------------------------------------- check
 
-def check_issue(path: str, n: int, repo: str | None) -> tuple[bool, str]:
+def check_issue(path: str, n: int, repo: str | None, ready: bool = False) -> tuple[bool, str]:
     try:
-        state = str(gh_json(path, "issue", "view", str(n), "--json", "state", repo=repo).get("state", ""))
-    except (RuntimeError, AttributeError) as exc:
+        fields = "state,labels" if ready else "state"
+        issue = gh_json(path, "issue", "view", str(n), "--json", fields, repo=repo)
+        state = str(issue.get("state", ""))
+        if ready:
+            labels = {label.get("name") for label in issue.get("labels", []) if isinstance(label, dict)}
+            ok = state == "OPEN" and "status:in-review" in labels and "status:blocked" not in labels
+            statuses = sorted(label for label in labels if isinstance(label, str) and label.startswith("status:"))
+            return ok, f"issue #{n} is {state} with {', '.join(statuses) or 'no status label'}"
+    except (RuntimeError, AttributeError, TypeError) as exc:
         return False, f"issue #{n}: {exc}"
     return state == "CLOSED", f"issue #{n} is {state or 'of no state'}"
 
 
-def check_pr(path: str, n: int, repo: str | None) -> tuple[bool, str]:
+def check_pr(path: str, n: int, repo: str | None, ready: bool = False) -> tuple[bool, str]:
     try:
-        prs = gh_json(path, "pr", "list", "--state", "all", "--json", "number,state,headRefName", "--limit", "100",
-                      repo=repo)
+        fields = "number,state,headRefName" + (",isDraft" if ready else "")
+        limit = 100
+        while True:
+            prs = gh_json(path, "pr", "list", "--state", "all", "--json", fields, "--limit", str(limit), repo=repo)
+            if not ready or len(prs) < limit:
+                break
+            # A ready result also rules out an earlier merge from this ticket.
+            limit *= 2
         ours = [pr for pr in prs if str(pr.get("headRefName", "")).startswith(f"t/{n}-")]
     except (RuntimeError, AttributeError, TypeError) as exc:
         return False, f"pull requests: {exc}"
     merged = [pr for pr in ours if pr.get("state") == "MERGED"]
     if merged:
-        return True, f"PR #{merged[0]['number']} from {merged[0]['headRefName']} is MERGED"
+        return not ready, f"PR #{merged[0]['number']} from {merged[0]['headRefName']} is MERGED"
     if not ours:
         return False, f"no pull request from t/{n}-*"
+    if ready:
+        for pr in ours:
+            if pr.get("state") == "OPEN" and pr.get("isDraft") is False:
+                return True, f"PR #{pr['number']} from {pr['headRefName']} is ready for review"
+        return False, f"no open, non-draft pull request from t/{n}-*"
     seen = ", ".join(f"#{pr.get('number')} {pr.get('state')}" for pr in ours)
     return False, f"no merged pull request from t/{n}-* ({seen})"
 
@@ -175,11 +198,12 @@ def check_worktree(path: str, n: int, repo: str | None) -> tuple[bool, str]:
     return True, f"no worktree of t/{n}-* left"
 
 
-def check(path: str, repo: str | None, n: int, as_json: bool) -> int:
-    checks = []
-    for name, fn in (("issue", check_issue), ("pr", check_pr), ("worktree", check_worktree)):
-        ok, detail = fn(path, n, repo)
-        checks.append({"name": name, "ok": ok, "detail": detail})
+def check(path: str, repo: str | None, n: int, as_json: bool, expect: str = "landed") -> int:
+    ready = expect == "ready"
+    results = [("issue", check_issue(path, n, repo, ready)), ("pr", check_pr(path, n, repo, ready))]
+    if not ready:
+        results.append(("worktree", check_worktree(path, n, repo)))
+    checks = [{"name": name, "ok": ok, "detail": detail} for name, (ok, detail) in results]
     all_ok = all(c["ok"] for c in checks)
     if as_json:
         print(json.dumps({"ticket": n, "ok": all_ok, "checks": checks}))
@@ -306,10 +330,12 @@ def session_env(plugin: str) -> dict:
     return env
 
 
-def create_ticket(path: str, plugin: str, stamp: str) -> tuple[int | None, str]:
+def create_ticket(path: str, plugin: str, stamp: str, manual_land: bool = False) -> tuple[int | None, str]:
     """(the new issue's number, its URL), or (None, why not)."""
     argv = [os.path.join(plugin, "bin", "harness-board"), "task", "create", "--repo", path,
             "--title", f"{TITLE} {stamp}", "--body-file", "-", "--size", "S", "--risk", "low", "--json"]
+    if manual_land:
+        argv += ["--label", "manual-land"]
     try:
         p = subprocess.run(argv, cwd=path, env=session_env(plugin), input=ticket_body(stamp),
                            capture_output=True, text=True, timeout=TIMEOUT)
@@ -346,17 +372,148 @@ def since(start: float) -> str:
     return f"{seconds // 60}m{seconds % 60:02d}s"
 
 
-def run_smoke(path: str, repo: str | None, plugin: str, plugin_dir: bool, minutes: float) -> int:
+def codex_work(path, plugin, args, timeout):
+    env = session_env(plugin)
+    env.update(HARNESS_DRIVER="codex", CLAUDE_PROJECT_DIR=path, HARNESS_SESSION_PROJECT=path)
+    argv = [os.path.join(plugin, "bin", "harness-work"), *args, "--json"]
+    p = subprocess.run(argv, cwd=path, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                       text=True, timeout=timeout)
+    if p.returncode:
+        raise RuntimeError(f"harness-work {args[0]}: {one_line(p.stderr or p.stdout) or f'exit {p.returncode}'}")
+    return json.loads(p.stdout)
+
+
+def smoke_records(rows, path, n, run_id=None):
+    """Runs listings span every project. Only this smoke ticket in this clone can be observed or stopped."""
+    if not isinstance(rows, list):
+        raise ValueError("expected a list of run records")
+    for row in rows:
+        if (not isinstance(row, dict) or row.get("ticket") != n or row.get("driver") != "codex"
+                or not row.get("id") or (run_id is not None and run_id != row["id"])):
+            continue
+        try:
+            same_repo = os.path.samefile(row.get("repo") or "", path)
+        except OSError:
+            continue
+        if same_repo:
+            yield row
+
+
+def local_smoke_records(path, n, run_id=None):
+    """The dispatcher can time out before returning its launch receipt. Read only local run state."""
+    rows = []
+    folder = os.path.expanduser("~/.claude/harness/runs")
+    if run_id is not None:
+        if os.path.basename(run_id) != run_id:
+            raise ValueError("invalid smoke run id")
+        names = [os.path.join(folder, run_id + ".json")]
+    else:
+        names = glob.glob(os.path.join(folder, f"*-{n}-*.json"))
+    for name in names:
+        try:
+            with open(name, encoding="utf-8") as source:
+                rows.append(json.load(source))
+        except (FileNotFoundError, ValueError):
+            continue
+    return list(smoke_records(rows, path, n, run_id))
+
+
+def stop_codex_run(path, n, launched):
+    records = local_smoke_records(path, n, launched["id"] if launched else None)
+    if not records:
+        if launched is None:
+            raise RuntimeError("no matching local Codex launch record")
+        records = [launched]
+    for row in records:
+        if row.get("ended_at"):
+            continue
+        pid = row.get("pid")
+        if type(pid) is not int or pid <= 1:
+            raise RuntimeError(f"run {row['id']} has no recorded process group")
+        try:
+            if os.getpgid(pid) != pid or pid == os.getpgrp():
+                raise RuntimeError(f"run {row['id']} has no separate process group")
+            # A detached launcher can finish and its PID can be reused before a sweep.
+            # Check the leader's start time against the run record before signaling it.
+            proc = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], env=dict(os.environ, LC_ALL="C"),
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=KILL_GRACE)
+            if proc.returncode == 1 and not proc.stdout.strip() and not proc.stderr.strip():
+                continue
+            if proc.returncode:
+                raise RuntimeError(f"cannot inspect process {pid}: {one_line(proc.stderr)}")
+            born = time.mktime(time.strptime(proc.stdout.strip(), "%a %b %d %H:%M:%S %Y"))
+            start = datetime.fromisoformat(row["started_at"].replace("Z", "+00:00")).timestamp()
+            if abs(born - start) > 5:
+                raise RuntimeError(f"process {pid} start time differs from run {row['id']}")
+            os.killpg(pid, signal.SIGTERM)
+            until = time.monotonic() + KILL_GRACE
+            while time.monotonic() < until:
+                os.killpg(pid, 0)
+                time.sleep(0.1)
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def run_codex(path, repo, plugin, n, minutes, manual_land):
+    deadline = time.monotonic() + minutes * 60
+    receipt = None
+    scope = ["--sweep-ticket", str(n)]
+    try:
+        result = codex_work(path, plugin, ["dispatch", "--only", str(n), *scope], minutes * 60)
+        launched = list(smoke_records(result["launched"], path, n))
+        if len(launched) != 1:
+            raise RuntimeError(f"expected one Codex launch for #{n}, got {len(launched)}")
+        receipt = launched[0]
+        run_id = receipt["id"]
+        print(f"launched Codex run {run_id} for #{n}", flush=True)
+        while time.monotonic() < deadline:
+            rows = codex_work(path, plugin, ["runs", "--sweep", *scope], max(0, deadline - time.monotonic()))
+            if any(r.get("ended_at") for r in smoke_records(rows, path, n, run_id)):
+                return check(path, repo, n, False, "ready" if manual_land else "landed")
+            time.sleep(max(0, min(2, deadline - time.monotonic())))
+        raise TimeoutError
+    except (subprocess.TimeoutExpired, TimeoutError):
+        reason = f"timed out after {minutes:g} min"
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        reason = str(exc)
+        if receipt is None:
+            print(f"FAIL Codex smoke #{n}: {reason}")
+            return 1
+    print(f"FAIL Codex smoke #{n}: {reason}", flush=True)
+    try:
+        stop_codex_run(path, n, receipt)
+    except (KeyError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f"could not confirm shutdown of #{n}: {exc}", file=sys.stderr)
+    return 1
+
+
+def run_smoke(path: str, repo: str | None, plugin: str, plugin_dir: bool, minutes: float,
+              driver: str = "claude", manual_land: bool = False) -> int:
     start = time.monotonic()
+    if driver == "codex":
+        # Older plugins ignore HARNESS_DRIVER and would dispatch Claude.
+        try:
+            choice = codex_work(path, plugin, ["driver"], TIMEOUT)
+            if not isinstance(choice, dict) or choice.get("driver") != "codex":
+                raise ValueError("the selected plugin did not resolve the Codex driver")
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            print(f"FAIL Codex driver selection: {exc}")
+            return 1
     if reset(path, repo, False) != 0:
         print("loop_smoke: reset failed, so no ticket was created", file=sys.stderr)
         return 1
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    n, detail = create_ticket(path, plugin, stamp)
+    n, detail = create_ticket(path, plugin, stamp, manual_land)
     if n is None:
         print(f"FAIL could not create the {TITLE} ticket: {detail}")
         return 1
     print(f"ok created #{n} {detail}".rstrip(), flush=True)
+
+    if driver == "codex":
+        result = run_codex(path, repo, plugin, n, minutes, manual_land)
+        print(f"elapsed {since(start)}")
+        return result
 
     folder = os.path.join(os.path.expanduser("~"), ".claude", "harness", "smoke")
     os.makedirs(folder, exist_ok=True)
@@ -396,7 +553,7 @@ def minutes_arg(text: str) -> float:
         value = float(text)
     except ValueError:
         raise argparse.ArgumentTypeError(f"not a number of minutes: {text!r}") from None
-    if not value > 0:
+    if not math.isfinite(value) or value <= 0:
         raise argparse.ArgumentTypeError(f"not more than 0 minutes: {text!r}")
     return value
 
@@ -407,27 +564,32 @@ def main() -> int:
     p_check = sub.add_parser("check", help="assert ticket N's issue closed, PR merged and worktree gone")
     p_check.add_argument("--sandbox", required=True, help="the local harness-sandbox clone")
     p_check.add_argument("--ticket", required=True, type=int, help="the issue number")
+    p_check.add_argument("--expect", choices=("landed", "ready"), default="landed")
     p_check.add_argument("--json", action="store_true")
     p_reset = sub.add_parser("reset", help="close the open Loop smoke issues, their PRs and worktrees")
     p_reset.add_argument("--sandbox", required=True, help="the local harness-sandbox clone")
     p_reset.add_argument("--json", action="store_true")
     p_run = sub.add_parser("run", help="reset, create a Loop smoke ticket, run /harness:work on it headless, check")
     p_run.add_argument("--sandbox", required=True, help="the local harness-sandbox clone")
+    p_run.add_argument("--driver", choices=("claude", "codex"), default="claude")
+    p_run.add_argument("--manual-land", action="store_true", help="expect the Codex ticket to stop at review")
     p_run.add_argument("--plugin", metavar="DIR", help="load this plugin folder (a branch's plugins/harness) in "
                        "place of the installed harness")
     p_run.add_argument("--timeout", type=minutes_arg, default=45.0, metavar="MINUTES",
                        help="kill the session after this many minutes (decimals allowed, default 45)")
     args = parser.parse_args()
+    if args.command == "run" and args.manual_land and args.driver != "codex":
+        parser.error("--manual-land requires --driver codex")
     try:
         path, repo = guard(args.sandbox)
     except Refused as exc:
         print(f"loop_smoke: {exc}", file=sys.stderr)
         return REFUSED
     if args.command == "check":
-        return check(path, repo, args.ticket, args.json)
+        return check(path, repo, args.ticket, args.json, args.expect)
     if args.command == "run":
         plugin = os.path.abspath(os.path.expanduser(args.plugin)) if args.plugin else DEFAULT_PLUGIN
-        return run_smoke(path, repo, plugin, bool(args.plugin), args.timeout)
+        return run_smoke(path, repo, plugin, bool(args.plugin), args.timeout, args.driver, args.manual_land)
     return reset(path, repo, args.json)
 
 
