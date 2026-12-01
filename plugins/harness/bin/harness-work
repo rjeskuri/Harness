@@ -12,9 +12,10 @@ Usage:
     harness-work stage N <stage> pass|fail [--tier T] [--effort E]
     harness-work cost N [--pr P] [--json | --markdown]
     harness-work dispatch [--max 10] [--venue headless|bg | --api] [--dry-run] [--only N[,N...] | --after N]
+    harness-work dispatch --only N --sweep-ticket N [--max M] [--dry-run]
     harness-work dispatch --all-projects [--max 8] [--dry-run]
     harness-work dispatch --install-launchd | --uninstall-launchd
-    harness-work runs [--sweep] [--all]
+    harness-work runs [--sweep] [--sweep-ticket N] [--all]
     harness-work waves [--all] [--refresh]
     harness-work wave drop ID N
     harness-work budget [status | exhaust api|cloud|subscription --reason TEXT [--hours 24]
@@ -2237,13 +2238,20 @@ def routing_of(repo):
     return routing
 
 
+def ticket_records(records, repo, ticket):
+    """A ticket sweep only acts on records that identify this checkout explicitly."""
+    return [r for r in records if r.get("ticket") == ticket and isinstance(r.get("repo"), str)
+            and r["repo"] and canonical_path(r["repo"]) == repo.main]
+
+
 def cmd_dispatch(repo, args):
     if args.max < 1:
         raise Problem("--max must be at least 1")
     routing = routing_of(repo)       # once per dispatch, whatever the run does next
     agents = Agents()
     records = load_runs()
-    sweep(records, agents, wants_json(args), dry_run=args.dry_run)
+    to_sweep = records if args.sweep_ticket is None else ticket_records(records, repo, args.sweep_ticket)
+    sweep(to_sweep, agents, wants_json(args), dry_run=args.dry_run)
     api_until = exhausted_until(load_budgets()["api"])    # after the sweep, which can be what exhausts it
     if args.venue == "headless" and api_until:
         raise Problem(f"the api budget is exhausted until {iso(api_until)}; nothing started. Dispatch "
@@ -2579,16 +2587,20 @@ def cmd_wave_drop(repo, args):
 
 def cmd_runs(args):
     agents = Agents()
-    records = load_runs()
+    records = load_runs(args.sweep_ticket)
+    if args.sweep_ticket is not None:
+        records = ticket_records(records, open_repo(None), args.sweep_ticket)
     if args.sweep:
         sweep(records, agents, wants_json(args))
     cutoff = now() - RECENT
-    try:                    # the tickets dispatch would skip for the cap, in the repository of the cwd
-        repo = open_repo(None)
-        mine = [r for r in records if of_repo(r, repo)]
-        capped = set(redispatch_candidates(repo, mine, live_runs(mine, agents), capped_only=True)[2].values())
-    except Problem:         # not in a repository: nothing to mark
-        capped = set()
+    capped = set()
+    if args.sweep_ticket is None:
+        try:                    # the tickets dispatch would skip for the cap, in the repository of the cwd
+            repo = open_repo(None)
+            mine = [r for r in records if of_repo(r, repo)]
+            capped.update(redispatch_candidates(repo, mine, live_runs(mine, agents), capped_only=True)[2].values())
+        except Problem:         # not in a repository: nothing to mark
+            pass
     shown = []
     for record in records:
         ended = parse_iso(record.get("ended_at"))
@@ -3284,6 +3296,8 @@ def parser():
                      help=f"run dispatch --all-projects --max {ALL_PROJECTS_MAX} hourly (a LaunchAgent); "
                           f"dispatches nothing now")
     job.add_argument("--uninstall-launchd", action="store_true", help="remove that LaunchAgent")
+    dispatch.add_argument("--sweep-ticket", type=issue_number, metavar="N",
+                          help="sweep only this checkout's ticket N before dispatch; requires --only N")
     pick = dispatch.add_mutually_exclusive_group()
     pick.add_argument("--only", type=ticket_list, metavar="N[,N...]",
                       help="consider only these tickets (each ready, or in progress with an ended run); "
@@ -3298,6 +3312,8 @@ def parser():
 
     runs = sub.add_parser("runs", parents=[with_json], help="dispatched runs, alive or ended in the last 24 h")
     runs.add_argument("--sweep", action="store_true", help="close ended runs and classify their outcome")
+    runs.add_argument("--sweep-ticket", type=issue_number, metavar="N",
+                      help="limit listing and any sweep to ticket N in this checkout; omit cap annotations")
     runs.add_argument("--all", action="store_true", help="every run on record")
 
     waves_ = sub.add_parser("waves", parents=[with_repo, with_json],
@@ -3371,9 +3387,11 @@ def main():
         given = [flag for flag, on in (("--all-projects", args.all_projects), ("--max", args.max is not None),
                                        ("--venue", args.venue), ("--api", args.api), ("--dry-run", args.dry_run),
                                        ("--only", args.only is not None), ("--after", args.after is not None),
-                                       ("--repo", args.repo)) if on]
+                                       ("--repo", args.repo), ("--sweep-ticket", args.sweep_ticket is not None)) if on]
         if (args.install_launchd or args.uninstall_launchd) and given:
             ap.error(f"dispatch: --install-launchd and --uninstall-launchd take no {given[0]}")
+        if args.sweep_ticket is not None and args.only != [args.sweep_ticket]:
+            ap.error("dispatch: --sweep-ticket N requires matching --only N")
         if args.api:
             if args.venue == "bg":
                 ap.error("dispatch: --api is --venue headless and cannot go with --venue bg")
