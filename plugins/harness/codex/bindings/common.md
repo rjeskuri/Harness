@@ -1,0 +1,1 @@
+Use the shell tool for Bash commands and apply_patch for edits. Start each role with `harness-work role start` in place of an Agent call. The harness tools and gh are on PATH. Invoke each `/harness:<skill>` as `$<skill>`.
