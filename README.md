@@ -119,6 +119,8 @@ Under `env` in the project's `.claude/settings.json`; `.claude/settings.local.js
 
 Machine-wide, under `env` in `~/.claude/settings.json`: `HARNESS_API_KEY_CMD` (default reads the keychain entry above), `HARNESS_NOTIFY_APP`, `HARNESS_NOTIFY_SOUND`, `HARNESS_SECRET_SCAN`, `CLAUDE_VERIFY_TIMEOUT`.
 
+Run `harness-work driver` to see the primary driver for dispatch. `HARNESS_DRIVER` defaults to `claude`. Selecting `codex` currently stops dispatch until the Codex launcher is available.
+
 ## Budgets
 
 | Work | Bills to |

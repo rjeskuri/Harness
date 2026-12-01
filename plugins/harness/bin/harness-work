@@ -241,7 +241,7 @@ try:
     from harness_lib.settings import committed_env, other_project, project_setting, setting_from
     from harness_lib.registry import load_registry
     from harness_lib.cli import Parser, Problem, emit, issue_number, run_main, table
-    from harness_lib import backups, cost, reviews, timeline, waves
+    from harness_lib import backups, cost, drivers, reviews, timeline, waves
     from harness_lib.text import age_text as ago_text
     from harness_lib.text import first_line, harness_home, last_line, one_line, parse_iso, parse_iso_seconds
     from harness_lib.text import read_json
@@ -2237,9 +2237,28 @@ def routing_of(repo):
     return routing
 
 
+def cmd_driver(repo, args):
+    choice = drivers.resolve_driver(repo.main)
+    if choice["problem"] and not args.json:
+        raise Problem(choice["problem"])
+    source = choice["from"]
+    if source == "project":
+        source += f" {repo.main}/.claude/settings.json"
+    elif source == "machine":
+        source += " ~/.claude/settings.json"
+    emit(args.json, choice, f"driver: {choice['driver']} (from {source})")
+    if choice["problem"]:
+        sys.exit(1)
+
+
 def cmd_dispatch(repo, args):
     if args.max < 1:
         raise Problem("--max must be at least 1")
+    choice = drivers.resolve_driver(repo.main)
+    if choice["problem"]:
+        raise Problem(choice["problem"])
+    if choice["driver"] == "codex":
+        raise Problem("the Codex launcher is not built yet; nothing started")
     routing = routing_of(repo)       # once per dispatch, whatever the run does next
     agents = Agents()
     records = load_runs()
@@ -2410,6 +2429,11 @@ def autodispatch_repo(project):
     repo = Repo(project.path)
     if setting_from(AUTODISPATCH, committed_env(repo.main)) != "1":
         return None, f"not opted in ({AUTODISPATCH} is not 1 in .claude/settings.json at origin/main)"
+    choice = drivers.resolve_driver(repo.main)
+    if choice["problem"]:
+        raise Problem(choice["problem"])
+    if choice["driver"] == "codex":
+        return None, "driver codex"
     incidents = [f"#{i.get('number')}" for i in issues(repo).list(["incident"], "open")]
     if incidents:
         return None, f"incident {', '.join(incidents)} open"
@@ -2442,7 +2466,8 @@ def cmd_dispatch_all(args):
             if repo is None:
                 entry.update(status="skipped", why=why)
                 if not as_json:
-                    print(f"{project.name}: skipped, {why}", flush=True)
+                    line = f"skip {project.name}: {why}" if why == "driver codex" else f"{project.name}: skipped, {why}"
+                    print(line, flush=True)
                 continue
             routing = routing_of(repo)
             if not as_json:
@@ -3219,7 +3244,7 @@ def parser():
     nested_json.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print JSON")
     ap = Parser(prog="harness-work", description="Ticket worktrees, attempts, dispatch, runs and budgets.")
     sub = ap.add_subparsers(dest="cmd",
-                            metavar="{start,attempt,stage,cost,dispatch,cloud,runs,waves,wave,budget,worktrees,"
+                            metavar="{start,attempt,stage,cost,driver,dispatch,cloud,runs,waves,wave,budget,worktrees,"
                                     "branches,worktree,backup}")
     sub.required = True
 
@@ -3263,6 +3288,8 @@ def parser():
     output.add_argument("--markdown", action="store_true", help="print the Cost block of the Resolution")
     cost_.add_argument("--landed-by", metavar="loop|hand",
                        help="who landed the PR, kept in the record (default: the saved record's)")
+
+    sub.add_parser("driver", parents=[with_repo, with_json], help="show the selected ticket driver and its source")
 
     dispatch = sub.add_parser("dispatch", parents=[with_repo, with_json],
                               help="start and launch a session per ready ticket")
@@ -3403,7 +3430,7 @@ def main():
             cmd_dispatch_all(args)
         else:
             command = {"start": cmd_start, "attempt": cmd_attempt, "stage": cmd_stage, "cost": cmd_cost, "dispatch": cmd_dispatch,
-                       "cloud": cmd_cloud, "waves": cmd_waves, "wave": cmd_wave_drop, "worktrees": cmd_worktrees,
+                       "driver": cmd_driver, "cloud": cmd_cloud, "waves": cmd_waves, "wave": cmd_wave_drop, "worktrees": cmd_worktrees,
                        "branches": cmd_branches, "worktree": cmd_worktree_remove}[args.cmd]
             command(open_repo(args.repo), args)
     except Problem as err:
