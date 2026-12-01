@@ -209,3 +209,22 @@ The sandbox stays out of `projects.json`.
 ### Working without a Codex subscription
 
 Set `HARNESS_GPT=off` in your shell or set `"env": {"HARNESS_GPT": "off"}` in `~/.claude/settings.json`. To choose for an entire project, commit the setting in its `.claude/settings.json`; this overrides the machine and shell. Run `harness-pr gpt-status --json` to see the effective choice and reason. The default `auto` uses Claude alone when Codex is unavailable. Choose `on` to require the independent GPT check.
+
+### Codex terminal approvals
+
+Run `git config core.hooksPath .githooks` once in each Harness clone Codex works in. Its linked worktrees share that setting. The hooks reject commits on main and non-fast-forward pushes.
+
+To enable the project policy across linked worktrees, trust the **main clone**. Its path is the first entry in `git worktree list`. Start Codex in that clone and accept the trust prompt, or add the following entry to `~/.codex/config.toml` with the clone’s absolute path.
+
+```toml
+[projects."/absolute/path/to/Harness"]
+trust_level = "trusted"
+```
+
+Running `codex exec --trust` from the main clone also saves that decision for future sessions, even with `--ephemeral`. A saved entry for one ticket worktree applies only there. A command-line `-c 'projects."<path>".trust_level="trusted"'` override does not activate project config or rules. [Codex 0.172.0 trust lookup](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/config/src/loader/mod.rs#L1074-L1107)
+
+Start a new Codex terminal in the clone or a linked worktree. With trust, Codex loads `.codex/config.toml` and `.codex/rules/harness.rules`. The project selects `approval_policy = "never"` and `sandbox_mode = "workspace-write"`. Its rules allow `git`, `gh`, `harness-board`, `harness-pr`, `harness-work`, `harness-red` and `harness-gpt` to run outside the sandbox. An unmatched command such as `curl` keeps the sandbox’s network restrictions. Without project trust, Codex skips the project settings and rules. In a no-prompt workspace-write session, a Git index write or a `gh` network request can then fail back to the model without an approval pop-up.
+
+The rules refuse the listed force-push, GitHub deletion, secret and keychain command prefixes. Codex checks leading arguments, so reordered or combined flags and forced refspecs can miss a forbidden prefix. Git and GitHub CLI extensions and subprocesses inherit the access granted to those executables. The Git pre-push hook checks the proposed ref updates when it runs. Git’s `--no-verify` option skips that hook. You can inspect a decision without executing a command with `codex execpolicy check --rules .codex/rules/harness.rules -- git push --force`. [Codex prefix-rule semantics](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/execpolicy/README.md)
+
+For other terminals, `sh scripts/install.sh` installs the Harness rules at `~/.codex/rules/harness.rules`. To make new terminals prompt-free by default, set the top-level `approval_policy = "never"` in `~/.codex/config.toml`. For one terminal use `codex -a never`. The installer preserves your existing configuration and rules outside its marked block. Harness read-only consultations explicitly ignore terminal rules, including on resume. [Codex approval settings](https://developers.openai.com/codex/agent-approvals-security)
