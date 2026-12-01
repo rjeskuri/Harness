@@ -1475,6 +1475,12 @@ def of_repo(record, repo):
             or str(record.get("id", "")).startswith(repo.key + "-"))
 
 
+def ticket_records(records, repo, ticket):
+    """A ticket sweep only acts on records that identify this checkout explicitly."""
+    return [r for r in records if r.get("ticket") == ticket and isinstance(r.get("repo"), str)
+            and r["repo"] and canonical_path(r["repo"]) == repo.main]
+
+
 # --------------------------------------------------------------- launching
 def launch(repo, ticket, venue, effort=None):
     """Start one session for a started ticket and write its run record. `effort` (a level or None) goes to the
@@ -2236,12 +2242,6 @@ def routing_of(repo):
         warn(problem)
         REPORTED.add(one_line(problem))
     return routing
-
-
-def ticket_records(records, repo, ticket):
-    """A ticket sweep only acts on records that identify this checkout explicitly."""
-    return [r for r in records if r.get("ticket") == ticket and isinstance(r.get("repo"), str)
-            and r["repo"] and canonical_path(r["repo"]) == repo.main]
 
 
 def cmd_dispatch(repo, args):
