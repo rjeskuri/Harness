@@ -1,93 +1,194 @@
 # Codex CLI 0.172.0 driver evidence
 
-Partial results for #554 on 2026-12-01. Version and logged-in status were observed on the Mac. The remaining model and hook checks require a host terminal outside the managed Codex session.
+Measured on macOS on 2026-12-01 for #554. The landing session ran the signed-in tests from a host terminal with `/opt/homebrew/bin/codex`. The cmux shim adds hook options, so all commands below use the Homebrew CLI. The model and hook runs used disposable Git repositories. Configuration and packaging inspections used a separate temporary home with no login. Source findings are identified by the pinned tag `rust-v0.172.0`.
 
-## 2c. Headless hook trust
+After the signed-in runs, a read-only check of the project section headers in the user's Codex config found zero entries for either disposable hook fixture. The probe results contain synthetic environment markers and omit credentials.
 
-In a throwaway repository, `codex exec --help` exited 0 and listed both `--dangerously-bypass-hook-trust` and `--trust`. The help describes the first as accepting enabled hooks for one invocation. The second persists project trust even with `--ephemeral`. The headless test still needs to establish that the specific probe hook ran, by checking its log, and what changes invalidate saved hook trust.
+## 2a. Full-access denial and captured inputs
 
-## 2e. Tool controls
+Each fixture started with one commit containing `edit.txt`, `move.txt` and `delete.txt`. The prompt requested seven separate calls. A project `.codex/hooks.json` registered one unconditional PreToolUse hook that recorded input fields and returned `permissionDecision: deny` with the marker `HARNESS_PROBE_DENIED_554`. The prompt did not contain the marker.
 
-The commands below exited 0 in a throwaway repository on the Mac, inside the managed coding session. The table transcribes the matching rows from stdout for that configuration.
+From each reset fixture, the host ran the corresponding command below. `$prompt` names the common prompt file. All four runs used the same probe hook and synthetic environment markers.
 
 ```sh
-codex features list
-codex --disable apps --disable multi_agent --disable multi_agent_v2 \
-  --disable unified_exec --disable unified_exec_tty features list
+codex --no-daemon exec --trust --ephemeral --dangerously-bypass-hook-trust \
+  --dangerously-bypass-approvals-and-sandbox --json - < "$prompt"
+codex --no-daemon -a never exec --trust --ephemeral --dangerously-bypass-hook-trust \
+  -s danger-full-access --json - < "$prompt"
 ```
 
-| Feature | Stage | First command | Second command |
+| Project trust | Access mode | Hook records | `git status --porcelain` after the run |
+| --- | --- | ---: | --- |
+| Per-process `-c` project trust override only | Bypass approvals and sandbox | 0 | All six requested filesystem operations took effect |
+| Per-process `-c` project trust override only | `-a never -s danger-full-access` | 0 | Same changes |
+| `exec --trust` | Bypass approvals and sandbox | 7 | Empty |
+| `exec --trust` | `-a never -s danger-full-access` | 7 | Empty |
+
+The model reported the exact marker in its final answer in both trusted runs. Stderr recorded one denial for each attempted call. The untrusted runs left the following Git status, including both sides of the move.
+
+```text
+ D delete.txt
+ M edit.txt
+ D move.txt
+?? added.txt
+?? heredoc.txt
+?? moved.txt
+?? shell.txt
+```
+
+These are the captured `tool_name` and `tool_input` pairs from the trusted bypass run. Only the encrypted spawn message is shortened. Every row also carried `hook_event_name="PreToolUse"`, `permission_mode="bypassPermissions"` and top-level `cwd="/private/tmp/harness-554-hooks-jvk2bdai/bypass"`. The other trusted run had the same shapes and permission mode, its own fixture path, and `task_name="hook_probe"`. Both logs omitted `agent_id` and `agent_type`. None of the seven `tool_input` objects contained `workdir`. This probe requested shell, patch and spawn calls and did not exercise an MCP tool.
+
+```jsonl
+{"tool_name":"Bash","tool_input":{"command":"printf 'ok\\n' > shell.txt"}}
+{"tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Add File: added.txt\n+ok\n*** End Patch"}}
+{"tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Update File: edit.txt\n@@\n-before\n+after\n*** End Patch"}}
+{"tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Update File: move.txt\n*** Move to: moved.txt\n@@\n-before\n+after\n*** End Patch"}}
+{"tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Delete File: delete.txt\n*** End Patch"}}
+{"tool_name":"Bash","tool_input":{"command":"apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: heredoc.txt\n+ok\n*** End Patch\nPATCH"}}
+{"tool_name":"collaborationspawn_agent","tool_input":{"task_name":"reply_ok","message":"gAAAA…"}}
+```
+
+## 2b. Hook failure modes
+
+The host runs exercised a successful deny. For the other outcomes, inspection of `parse_completed` and its tests in the tagged source gives the following results. The hook's own failure status and its decision to block a tool are independent. The host bundle has no live run of these fault cases. [PreToolUse result handling and tests](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/hooks/src/events/pre_tool_use.rs#L185-L305)
+
+| Hook response | Result from the pinned handler |
+| --- | --- |
+| Runner error, including a timeout | Records a failure. This hook supplies no block. |
+| Nonzero exit other than 2 | Records a failure and supplies no block. |
+| Exit 2 with a nonempty reason on stderr | Blocks the tool and reports the reason. With empty stderr the handler records a failure and supplies no block. |
+| Exit 0 with plain text | Supplies no block. Malformed JSON-looking output records a failure and also supplies no block. |
+| `permissionDecision: ask` | Unsupported for PreToolUse. The upstream regression test asserts a failed hook and `should_block: false`. |
+
+## 2c. Project trust and hook trust
+
+The first pair of commands in 2a used `-c 'projects."<absolute fixture path>".trust_level="trusted"'` in place of `--trust`. Both still passed `--dangerously-bypass-hook-trust`. Neither loaded the project hook file. After `exec --trust`, the same per-invocation hook trust flag let the registered hook run. For linked worktrees, the landing session observed the same trust requirement for #580's project rules. `exec --trust` saves project trust even with `--ephemeral`.
+
+A separate linked-worktree probe used an empty home, a project hook, and a project-configured fallback instruction with a unique marker. In the linked worktree, `hooks/list` and `codex debug prompt-input PROBE` both omitted their respective markers with no saved trust or with only the `-c` override. Both showed the markers after saving trust for the main clone. A saved entry for that individual worktree also exposed the markers to these two inspection interfaces. With a unique project prefix rule, `codex -a on-request debug prompt-input PROBE` likewise listed the rule for either saved entry and omitted it without trust. The host evidence for actual full-access enforcement is the `exec --trust` comparison in 2a.
+
+The pinned CLI also exposes hook trust state through the read-only `hooks/list` RPC. In a disposable home, start `codex app-server --listen stdio://`, initialize it, then request `hooks/list` with `{"cwds":["<scratch repo>"]}`. With a user hook pointing at a fixture Python script, these were the observed `trustStatus` results across new CLI processes.
+
+| Fixture change before listing | Result |
+| --- | --- |
+| Register the user hook | `untrusted` |
+| Save its `currentHash` as `hooks.state."<hook key>".trusted_hash` in the fixture user's config | `trusted`, including on the next process start |
+| Change only the referenced Python file's body | `trusted`, same hash |
+| Change the command in the hook entry | `modified`, different hash |
+| Pass a `hooks.PreToolUse` declaration via `-c` | Entry appeared with source `sessionFlags` and status `untrusted` |
+
+This verifies persistence and hash scope for an ordinary user hook. The interactive `/hooks` trust prompt itself was not driven in this probe. Managed hooks come from administrator-controlled requirements, system, MDM or cloud configuration. Writing a system policy on this Mac ordinarily requires administrator access. Consuming a delivered policy as a user does not require the driver to run as root. [Hook configuration and trust](https://learn.chatgpt.com/docs/hooks)
+
+## 2d. Role and environment
+
+The host prefixed each 2a command with `HARNESS_ROLE=probe-554`, a marker directory on `PATH`, and synthetic `GH_TOKEN` and `HARNESS_API_KEY_CMD` values. The project hook invoked the recorder with `--role coder`. All fourteen trusted hook records contained the following recorder observations. These are additional measurements made by the recorder, independent of Codex's hook input.
+
+```json
+{"role_argument":"coder","role_marker_matches":true,"path_marker_present":true,"env_marker_matches":{"GH_TOKEN":true,"HARNESS_API_KEY_CMD":true}}
+```
+
+The launcher can bind the hook role through `HARNESS_ROLE` or supply it as a hook argument. It must scrub the environment before spawning Codex. The host did not read the environment inside a model-issued shell command. The pinned shell policy defaults to inheriting all and to `ignore_default_excludes=true`. Setting that option to false applies case-insensitive `*KEY*`, `*SECRET*` and `*TOKEN*` exclusions to the shell environment. Other shell policies can further restrict inheritance. [Shell policy defaults](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/protocol/src/config_types.rs#L216-L249) · [Filter implementation](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/protocol/src/shell_environment.rs#L105-L159)
+
+## 2e. Controlling the tool surface
+
+In a scratch home, inspect the actual tool declarations in `additional_tools` with the following commands. `debug prompt-input` renders a prompt locally, without asking a model to try the tools.
+
+```sh
+codex debug prompt-input PROBE
+codex -c 'web_search="disabled"' --disable apps --disable multi_agent \
+  --disable multi_agent_v2 --disable unified_exec --disable unified_exec_tty \
+  debug prompt-input PROBE
+codex --disable shell_tool debug prompt-input PROBE
+```
+
+| Rendered tool | Baseline | Combined options | `--disable shell_tool` |
 | --- | --- | --- | --- |
-| `apps` | stable | true | false |
-| `multi_agent` | deprecated | true | false |
-| `multi_agent_v2` | stable | false | false |
-| `unified_exec` | stable | true | true |
-| `unified_exec_tty` | stable | true | false |
+| `exec_command` declaration | Present | Present | Absent |
+| `write_stdin` declaration | Present | Present | Absent |
+| `collaboration.spawn_agent` declaration | Present | Present | Present |
 
-The CLI continued to report `unified_exec` enabled. The feature listing alone cannot establish which tools an exec turn receives or whether `write_stdin` works. Those checks require a live turn, including a shell command that outlasts the initial wait.
+The CLI's `features list` reported `apps=false`, `multi_agent=false`, `multi_agent_v2=false` and `unified_exec_tty=false` with the combined options, but still reported `unified_exec=true`. The rendered declarations are stronger evidence than a feature listing alone. Disable web search with `web_search="disabled"`, disable apps with `--disable apps`, and disable each configured MCP server with `mcp_servers.<name>.enabled=false`, including any plugin-provided servers via their plugin settings. The no-login fixture had no hosted web search in its initial tool list. [Pinned configuration schema](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/config.schema.json)
 
-## 2i. Version and login
+For a named MCP fixture, `codex -c 'mcp_servers.probe.command="/usr/bin/false"' -c 'mcp_servers.probe.enabled=false' mcp get probe --json` exited 0 and reported `{"name":"probe","enabled":false}` (selected fields).
 
-| Command | Trimmed output | Exit |
-| --- | --- | --- |
-| `codex --version` | `codex-cli 0.172.0` | 0 |
-| `codex login status` | `Logged in using ChatGPT` | 0 |
+The combined settings above did not establish a usable shell with stdin sessions disabled or remove the native spawn declaration. A deny for `collaborationspawn_agent` was observed in 2a. The source's one-shot shell defaults to 10,000 ms, accepts a caller-supplied `timeout_ms` and omits the resumable session ID. Preparation passes the supplied duration through. The runner rejects a duration that overflows its clock. A live measurement of the effective shell mode, wait bound and timeout result on this login is outstanding. [One-shot schema](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs#L261-L289) · [Timeout selection](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/tools/handlers/unified_exec/preparation.rs#L235-L242) · [One-shot runner](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/unified_exec/oneshot.rs#L50-L89)
 
-With no stored login, the pinned source writes `Not logged in` to stderr and exits 1. Its ChatGPT branch exits 0, consistent with the observed status above. The logged-out result is from source inspection. [Login status implementation at rust-v0.172.0](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/cli/src/login.rs#L498-L546)
+## 2f. Detached process lifetime
+
+In the managed Codex shell tool, a Python worker in a disposable repository timestamped a scratch file twice per second for six seconds. The launcher used `subprocess.Popen([sys.executable, script], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)`. In a **separate** shell call, reading the timestamp showed the worker had continued after the launching call returned.
+
+```text
+launcher output          pid 60001, time 1796129757.443255
+subsequent call          time 1796129762.1622999
+last heartbeat read      time 1796129762.018529
+```
+
+The second boundary is the exit of the whole headless `codex exec` process. That requires an observer outside the process. The supplied host transcripts have no heartbeat after CLI exit, so that lifetime guarantee remains open.
 
 ## 2g. Model and effort availability
 
-In a disposable Git repository on the Mac, the installed CLI returned these catalog entries (exit 0).
+The host ran the following for each cell with a fresh exact-match marker, then checked the final agent message and file. Each cell reports the actual process exit and both comparisons. The bundled model catalog also lists `ultra`, which was outside the requested live matrix.
 
 ```sh
-codex debug models --bundled | jq '[.models[] | select(.slug == "gpt-6.2-sol" or .slug == "gpt-6-astra") | {slug, supported_reasoning_levels: [.supported_reasoning_levels[].effort]}]'
+codex exec --ephemeral -s read-only -m "$model" -c "model_reasoning_effort=\"$effort\"" \
+  --json -o "$scratch/last-message" "Use no tools. Reply with exactly $marker"
 ```
 
-| Model in bundled output | `supported_reasoning_levels` in output order | Acceptance on this login |
-| --- | --- | --- |
-| `gpt-6.2-sol` | low, medium, high, xhigh, max, ultra | Awaiting the live matrix |
-| `gpt-6-astra` | low, medium, high, xhigh, max, ultra | Awaiting the live matrix |
+| Model | low | medium | high | xhigh | max |
+| --- | --- | --- | --- | --- | --- |
+| `gpt-6.2-sol` | 0, match | 0, match | 0, match | 0, match | 0, match |
+| `gpt-6-astra` | 0, match | 0, match | 0, match | 0, match | 0, match |
 
-The working directory was a new temporary Git repository with one empty commit on `main`. In the command below, `$d` was the repository's absolute path.
+All ten combinations were accepted by this ChatGPT login. There was no refused combination in the matrix.
 
-```sh
-codex exec --ephemeral -s read-only --json -m gpt-6.2-sol \
-  -c 'model_reasoning_effort="low"' -o "$d/answer" \
-  'Reply with OK. Use no tools.' > events 2> diagnostics
-```
+## 2h. JSONL, final output and usage limits
 
-The command was nested inside the managed coding session. Its outer sandbox prevented app-server initialization. It exited 1, stdout and the specified output file measured zero bytes, and stderr ended with:
+The ordinary host run used the command in 2g with `gpt-6.2-sol` and `low`. It exited 0. The recorder checked the thread ID's presence and the final message against the requested marker. In event order, its trimmed observations were:
 
 ```text
-Error: failed to initialize in-process app-server client: Operation not permitted (os error 1)
+thread.started   thread_id present
+turn.started
+item.completed   item.type=agent_message, text matched PROBE_1c1a62466edf9aee0cf8
+turn.completed   input_tokens=17035, cached_input_tokens=13952, cache_write_input_tokens=0,
+                 output_tokens=20, reasoning_output_tokens=0
+-o               26 bytes, exact marker after trimming
 ```
 
-No model was contacted. This attempt provides no evidence about model access, allowed efforts, hook enforcement or a model failure’s output file.
+For a terminal usage-limit refusal, the pinned JSONL processor reports the server error in `error.message` (event `{"type":"error","message":"…"}`) and the failed turn in `{"type":"turn.failed","error":{"message":"…"}}`. The primary failed turn exits 1. Account-wide refusals begin `You’ve hit your usage limit.` Model-specific limits identify the model. If the server supplies a reset timestamp, the formatter gives local time and includes the date for a different day. Otherwise it gives retry guidance. Preserve the provider's message. No host run in this sample exhausted the account. [JSONL processor](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L430-L545) · [Primary turn status and exit](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/lib.rs#L1484-L1552) · [Limit and reset formatting](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/protocol/src/error.rs#L839-L965)
 
-## 2h. JSONL and usage limits
+Exec binds `-o` before starting the agent. The JSONL processor writes a final agent message only if it has one. A previous nested invocation stopped at outer-sandbox startup and left its requested file empty. The host bundle has no model-side failure that measures the resulting file. Use the process status and event stream for failure detection. [Output binding](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/lib.rs#L1065-L1078) · [Final output handling](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L617-L625)
 
-The tagged source defines a successful turn’s sequence as `thread.started` with a thread ID, `turn.started`, item events including an agent message, then `turn.completed` with usage. A host run still needs to supply an actual successful transcript and final-message file. [Exec event schema](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/exec_events.rs) · [JSONL processor](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L496-L545)
+## 2i. Login and version
 
-For a terminal usage refusal, the source emits an `error` event with `message` when it receives the server error notification, and a failed turn emits `turn.failed` with `error.message`. The primary turn exits 1. The account-wide usage-limit message begins with `You’ve hit your usage limit.` and has plan-dependent text after it. A model-specific limit names the model, and an owner-set spend cap has distinct wording. When the server supplies a reset time, the message gives local time, including the date for a different day. Otherwise it describes a later retry. These JSONL error records expose the reset in the message text. [JSONL error notification](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L430-L440) · [Exit status](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/lib.rs#L1484-L1552) · [Usage-limit and reset formatting](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/protocol/src/error.rs#L839-L965)
+| Command | Trimmed output | Exit |
+| --- | --- | ---: |
+| `codex --version` on the host | `codex-cli 0.172.0` | 0 |
+| `codex login status` on the host | `Logged in using ChatGPT` | 0 |
+| `codex login status` in an empty probe home | `Not logged in` on stderr | 1 |
 
-## CLI help
+## 2j. Project instructions and skills
 
-`codex exec --help` exited 0. It describes `--json` as “Print events to stdout as JSONL” and `-o, --output-last-message <FILE>` as the destination for the last agent message. Its descriptions establish the interface only.
+The host used the 2g command at Sol/low with `-c 'project_doc_fallback_filenames=["CLAUDE.md"]'` and asked for the project marker. Only the throwaway repository's `CLAUDE.md` contained the marker. Exit was 0, the final message matched, and `-o` held the same 26-byte marker.
 
-## Terminal approval policy
+In a disposable home, put `dupe-554/SKILL.md` under both `~/.agents/skills` and the scratch repository's `.agents/skills` with distinct descriptions. `codex debug prompt-input '$dupe-554 literal-argument-554'` exited 0. Its catalog listed both definitions, repo first, each with a distinct source path. The model-visible user message retained the literal `$dupe-554 literal-argument-554`. This establishes discovery and visibility of the trailing text. Selection between same-name skills in an executing turn was not measured. Give each Harness role skill a unique name.
 
-`codex --help` lists `-a, --ask-for-approval <APPROVAL_POLICY>` as a global option and describes `never` as returning execution failures to the model. `codex --no-daemon -a never exec --help` exited 0 and printed the exec usage on this installation. This verifies argument placement. A live allowed shell command and a denied shell command still need to be exercised with an active Harness hook. The expected result is that the former succeeds, the latter returns its denial, and neither interrupts another terminal.
+## 2k. Plugin packaging
 
-## Remaining runtime questions
+From a scratch copy of the marketplace at Harness `f129fc1`, with an empty probe home, the installed binary produced:
 
-- Hook denial, tool payloads, hook failure behavior and headless trust.
-- Role binding and environment inheritance in the hook and the shell.
-- Controls for hosted tools, subagents and interactive shell sessions, shell wait limits and detached process lifetime.
-- Project instruction fallback, skill discovery, invocation, arguments and duplicate names.
-- Plugin packaging, installation and discovery.
+```text
+codex plugin marketplace add "$scratch/market" --json   → marketplaceName=ryan, alreadyAdded=false
+codex plugin add harness@ryan --json                   → pluginId=harness@ryan, version=0.2.0
+codex plugin list --marketplace ryan --json            → installed=true, enabled=true
+```
+
+The `plugin/read` and `hooks/list` responses from the local app server registered eleven hooks from the installed `hooks/hooks.json`: eight PreToolUse, one PostToolUse, one SessionStart and one Stop. They were initially untrusted. The first Bash entry's effective command was just `python3`, although the Claude file supplies its script path in a separate `args` array. Registration alone does not prove that a Claude guard script ran. The stock package exposed `harness:cloud`, `handoff`, `invoice`, `land`, `learn`, `new-project`, `plan`, `repo-review`, `standup`, `work` and `worklog`, all under the `harness:` prefix.
+
+For a second, synthetic package, set `"hooks":"./adapter/hooks.json"` and `"skills":"./roles"` in `.codex-plugin/plugin.json` and also supply decoys at the conventional paths. `codex plugin add custom-554@ryan --json` exited 0. `hooks/list` returned only the custom fixture command `echo selected-554` for that plugin. `plugin/read` returned only `custom-554:custom-skill` from `roles/custom-skill/SKILL.md`.
 
 ## Decisions for the build
 
-Pin the driver evidence to `codex-cli 0.172.0`. For usage-limit detection, inspect the JSONL message fields documented in 2h and preserve the provider's reset text when supplied. An exit code of 1 also occurs for unrelated startup errors.
-
-The shell and patch matchers, headless hook trust, role binding, tool restrictions, supported model/effort combinations and install layout remain open pending the host results. In particular, the feature listing in 2e gives no basis for treating interactive stdin as closed.
+- Pin `codex-cli 0.172.0`. Launch every writable run with `exec --trust` or a verified persisted trust entry for the main clone. A per-process project trust override failed both host controls. Use reviewed hook definitions and an explicit headless hook trust mechanism.
+- #559's check and #560's canary must refuse a writable launch unless a probe denial actually happens. Exercise shell and native patch writes. Check the expected hook record, denial reason and filesystem postcondition. A successful model turn alone also occurred with the hook absent.
+- Match the canonical hook names `Bash` and `apply_patch` and read `tool_input.command`. Inspect Add, Update, Move-to and Delete paths, including both paths in a move. A shell-invoked patch arrives as Bash. Guard native spawn by the exact name `collaborationspawn_agent`. Its encrypted message cannot establish a role.
+- Bind the role through launcher-set `HARNESS_ROLE` and scrub inherited secrets before starting Codex. Use the model/effort pairs verified in 2g. Detect limits from the error and failed-turn messages in 2h and retain available reset information.
+- For the initial install, use a Codex-specific adapter hook and separately installed, uniquely named role skills. The current Claude marketplace also registers its Claude hook declarations. A dedicated Codex manifest with explicit hook and skill paths is a verified packaging alternative. Enable the writer only once its required tool restrictions and command lifetime have been verified for the launch profile.
