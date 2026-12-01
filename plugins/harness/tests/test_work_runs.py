@@ -12,6 +12,32 @@ import unittest
 from work_support import *  # noqa: F401,F403
 
 
+class LaunchReservation(WorkTest):
+    def test_an_orphaned_dispatch_reservation_expires(self):
+        self.scenario(issues=[issue()], ready=[ready_row(12)])
+        self.write_run(12, venue="bg", dispatch_pid=self.dead_pid())
+        self.assertIn("skip #12: live run", self.ok("dispatch", "--dry-run").stdout)
+        self.assertIsNone(self.run_records()[0]["ended_at"])
+        later = self.env(HARNESS_NOW=iso_ago(minutes=-4))
+        self.assertIn("would start #12", self.ok("dispatch", "--dry-run", env=later).stdout)
+        self.assertTrue(self.run_records()[0]["ended_at"])
+
+    def test_failed_launch_frees_its_slot_and_retry_in_same_second_has_a_distinct_record(self):
+        self.scenario(issues=[issue()], ready=[ready_row(12)])
+        clock = {"HARNESS_NOW": iso_ago(seconds=0)}
+        failed = self.work("dispatch", "--only", "12", "--max", "1",
+                           env=self.env(HARNESS_CLAUDE="/usr/bin/false", **clock))
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        [first] = self.run_records()
+        self.assertEqual(first["outcome"], "error")
+        self.assertTrue(first["ended_at"])
+        retry = self.ok_json("dispatch", "--only", "12", "--max", "1", "--json", env=self.env(**clock))
+        [second] = retry["launched"]
+        self.assertEqual(first["started_at"], second["started_at"])
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(len(self.run_records()), 2)
+
+
 class RedispatchCap(WorkTest):
     """Ticket #29: the redispatch-cap skip names the way forward (finish it in this session), carries its numbers
     in --json, and `runs` marks the capped ticket's newest ended record. The time in the skip line is the last
@@ -893,9 +919,28 @@ class Runs(WorkTest):
         self.addCleanup(later.wait)
         self.addCleanup(later.kill)
         self.write_run(12, pid=later.pid, started_at=iso_ago(hours=1))   # the pid now belongs to a younger process
-        [row] = self.ok_json("runs", "--sweep", "--json")
+        log = os.path.join(self.tmp, "ps.json")
+        folder = self.mk("ps-bin")
+        executable(os.path.join(folder, "ps"), f"""#!{sys.executable}
+import json, sys
+with open({log!r}, "w") as out:
+    json.dump(sys.argv[1:], out)
+print("S 00:01")
+""")
+        [row] = self.ok_json("runs", "--sweep", "--json", env=self.env(PATH=folder + ":" + self.env()["PATH"]))
+        self.assertEqual(self.read_json(log), ["-o", "stat=,etime=", "-p", str(later.pid)])
         self.assertTrue(row["ended_at"])
         self.assertEqual(row["outcome"], "error")
+
+    def test_sweep_keeps_a_running_pid_when_ps_cannot_execute(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.write_run(12, pid=child.pid, started_at=iso_ago(hours=1))
+        folder = self.mk("ps-bin")
+        executable(os.path.join(folder, "ps"), "#!/absent-ps-interpreter\n")
+        [row] = self.ok_json("runs", "--sweep", "--json", env=self.env(PATH=folder + ":" + self.env()["PATH"]))
+        self.assertIsNone(row["ended_at"])
 
     def test_runs_lists_recent_runs_and_all_with_all(self):
         self.write_run(12, ended_at=iso_ago(days=3), outcome="ok", pid=1)
