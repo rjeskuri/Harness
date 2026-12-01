@@ -7,12 +7,123 @@ Run: python3 -m unittest discover -s plugins/harness/tests -p "test_work_dispatc
 
 from __future__ import annotations
 
+import fcntl
 import unittest
 
 from work_support import *  # noqa: F401,F403
 
 
 # =========================================================================== dispatch
+class ConcurrentDispatch(WorkTest):
+    def dispatch(self, *flags, env=None, command=None):
+        proc = subprocess.Popen([sys.executable, *(command or [TOOL]), "dispatch", "--max", "1", *flags],
+                                cwd=self.repo, env=env or self.env(), stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+        self.addCleanup(proc.communicate)
+        self.addCleanup(proc.kill)
+        return proc
+
+    def race(self, *second_flags):
+        gate = os.path.join(self.tmp, "release")
+        setup = executable(os.path.join(self.tmp, "setup"), f"""#!{sys.executable}
+import os, time
+open({gate + ".waiting"!r}, "a").close()
+while not os.path.exists({gate!r}):
+    time.sleep(0.02)
+""")
+        self.scenario(issues=[issue(), issue(13)], ready=[ready_row(12), ready_row(13)])
+        first = self.dispatch("--after", "11", env=self.env(HARNESS_WORKTREE_SETUP=setup))
+        self.addCleanup(write, gate, "")
+        self.assertTrue(wait_for(lambda: os.path.exists(gate + ".waiting")))
+        [reservation] = self.run_records()
+        self.assertIsNone(reservation["ended_at"])
+        self.assertIsNone(reservation["worktree"])
+        self.assertNotIn("bg_id", reservation)
+        second = self.dispatch(*second_flags)
+        out, err = second.communicate(timeout=15)
+        self.assertEqual(second.returncode, 0, out + err)
+        [swept] = self.ok_json("runs", "--sweep", "--json")
+        self.assertEqual(swept["state"], "starting")
+        self.assertIsNone(self.run_records()[0]["ended_at"])
+        self.assertIsNone(first.poll())
+        write(gate, "")
+        launched, err = first.communicate(timeout=45)
+        self.assertEqual(first.returncode, 0, launched + err)
+        self.assertEqual(len([c for c in self.claude_calls() if "--bg" in c["argv"]]), 1)
+        self.assertEqual([r["ticket"] for r in self.run_records()], [12])
+        return out
+
+    def test_check_and_reserve_is_atomic_with_two_dispatchers_inside_admission(self):
+        # Freeze the first writer after its final read. A contender with the same empty snapshot would admit
+        # a second run. Let it reuse the first worktree while setup waits, so a broken lock produces two launches.
+        gate = os.path.join(self.tmp, "admission")
+        setup = executable(os.path.join(self.tmp, "setup"), f"""#!{sys.executable}
+import os, time
+open({gate + ".setup"!r}, "a").close()
+while not os.path.exists({gate + ".finish"!r}):
+    time.sleep(0.02)
+""")
+        wrapper = write(os.path.join(self.tmp, "observe.py"), f"""import fcntl, os, runpy, sys, time
+sys.argv[0] = {TOOL!r}
+module = runpy.run_path(sys.argv[0])["main"].__globals__
+role = os.environ["RACE_ROLE"]
+def mark(event):
+    open({gate!r} + "." + event, "a").close()
+flock, save = fcntl.flock, module["save_run"]
+def observe_lock(*args):
+    try:
+        return flock(*args)
+    except BlockingIOError:
+        mark("blocked")
+        raise
+def observe_save(record):
+    if record.get("dispatch_pid") and record["worktree"] is None:
+        mark(role)
+        release = {gate!r} if role == "first" else {gate + ".setup"!r}
+        while not os.path.exists(release):
+            time.sleep(0.02)
+    return save(record)
+fcntl.flock, module["save_run"] = observe_lock, observe_save
+module["main"]()
+""")
+        self.scenario(issues=[issue()], ready=[ready_row(12)])
+        first = self.dispatch("--only", "12", command=[wrapper],
+                              env=self.env(RACE_ROLE="first", HARNESS_WORKTREE_SETUP=setup))
+        self.addCleanup(write, gate, "")
+        self.addCleanup(write, gate + ".finish", "")
+        self.assertTrue(wait_for(lambda: os.path.exists(gate + ".first")))
+        second = self.dispatch("--only", "12", command=[wrapper], env=self.env(RACE_ROLE="second"))
+        self.assertTrue(wait_for(lambda: any(os.path.exists(gate + suffix) for suffix in (".blocked", ".second"))))
+        write(gate, "")
+        self.assertTrue(wait_for(lambda: os.path.exists(gate + ".setup")))
+        out, err = second.communicate(timeout=30)
+        self.assertEqual(second.returncode, 0, out + err)
+        write(gate + ".finish", "")
+        launched, err = first.communicate(timeout=30)
+        self.assertEqual(first.returncode, 0, launched + err)
+        self.assertEqual(len([c for c in self.claude_calls() if "--bg" in c["argv"]]), 1)
+        self.assertIn("skip #12: live run", out)
+        self.assertEqual(len(self.run_records()), 1)
+
+    def test_lock_wait_times_out_before_starting_a_ticket(self):
+        self.scenario(issues=[issue()], ready=[ready_row(12)])
+        path = write(os.path.join(self.home, ".claude", "harness", "dispatch.lock"), "")
+        with open(path) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            proc = self.dispatch("--only", "12")
+            out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 1, out + err)
+        self.assertIn("timed out waiting for dispatch lock", err)
+        self.assertEqual(self.run_records(), [])
+        self.assertFalse(os.path.exists(self.worktree_path()))
+
+    def test_concurrent_dispatch_of_one_ticket_reports_its_live_run(self):
+        self.assertIn("skip #12: live run", self.race())
+
+    def test_concurrent_dispatch_of_two_tickets_shares_the_last_slot(self):
+        self.assertIn("--max 1 reached", self.race("--only", "13"))
+
+
 class Dispatch(RowsInProcess, CopiedProject, WorkTest):
     def test_dry_run_prints_the_plan_and_starts_nothing(self):
         live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "/harness:work 13"])
@@ -42,7 +153,7 @@ class Dispatch(RowsInProcess, CopiedProject, WorkTest):
 
         [record] = self.run_records()
         wt = self.worktree_path()
-        self.assertRegex(record["id"], rf"^{self.key}-12-\d{{14}}$")
+        self.assertRegex(record["id"], rf"^{self.key}-12-\d{{14}}-[0-9a-f]{{12}}$")
         self.assertEqual((record["ticket"], record["repo"], record["worktree"], record["branch"], record["venue"]),
                          (12, os.path.realpath(self.repo), wt, BRANCH, "headless"))
         self.assertIsInstance(record["pid"], int)
