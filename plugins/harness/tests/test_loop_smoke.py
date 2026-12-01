@@ -72,6 +72,33 @@ if hang:
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "MARK"}), flush=True)
 '''.replace("MARK", RESULT_MARK)
 
+FAKE_WORK = r"""
+import json, os, sys, time
+from pathlib import Path
+argv = sys.argv[1:]
+folder = Path(os.environ["HOME"])
+mode = os.environ["FAKEWORK_MODE"]
+with (folder / "work.calls").open("a") as log:
+    print(json.dumps([argv, os.getcwd(), os.environ["HARNESS_DRIVER"], os.environ["PATH"]]), file=log)
+record = {"ticket": 41, "driver": "codex", "repo": os.getcwd(), "id": "smoke-41",
+          "pid": int(os.environ["FAKEWORK_PID"]), "ended_at": None}
+if argv[0] == "driver":
+    print(json.dumps({"driver": "codex"}))
+elif argv[0] == "dispatch":
+    if mode == "dispatch-hang":
+        time.sleep(30)
+    print(json.dumps({"launched": [] if mode == "skipped" else [record]}))
+elif argv[0] == "runs":
+    ended = dict(record, ended_at="2026-01-01T00:00:00Z")
+    rows = [dict(ended, repo="/elsewhere"), dict(ended, id="different-run")]
+    if mode == "ended" and (folder / "first-sweep").exists():
+        record = ended
+    (folder / "first-sweep").touch()
+    print(json.dumps(rows + [record]))
+else:
+    sys.exit(2)
+"""
+
 MOD = {}
 
 
@@ -127,6 +154,7 @@ def setUpModule():
     # #427: the fake claude, and a plugin folder whose bin/ has a harness-board that runs the real one
     MOD["claude"] = executable(os.path.join(root, "fakeclaude", "claude"), f"#!{sys.executable}\n" + FAKE_CLAUDE)
     MOD["plugin"] = os.path.join(root, "plugin")
+    executable(os.path.join(MOD["plugin"], "bin", "harness-work"), f"#!{sys.executable}\n" + FAKE_WORK)
     executable(os.path.join(MOD["plugin"], "bin", "harness-board"),
                f'#!/bin/sh\nexec "{sys.executable}" "{BOARD}" "$@"\n')
 
@@ -490,10 +518,13 @@ class Run(SandboxTest):
         self.claude_log = os.path.join(self.tmp, "claude.log")
         self.claude = MOD["claude"]
         self.mode = ""
+        self.work_mode = "ended"
+        self.work_pid = 0
         self.homes = 0
 
     def env(self):
         env = super().env()
+        env.update(FAKEWORK_MODE=self.work_mode, FAKEWORK_PID=str(self.work_pid))
         env.update(HARNESS_CLAUDE=self.claude, FAKECLAUDE_LOG=self.claude_log, FAKECLAUDE_MODE=self.mode)
         return env
 
@@ -653,6 +684,93 @@ class Run(SandboxTest):
                 self.assertEqual(os.path.realpath(first), os.path.realpath(os.path.join(plugin, "bin")))
                 self.assertEqual(self.pushes(), "")
                 self.assertEqual(self.refs(bare), bare_refs)
+
+    def codex_run(self, clone, *args):
+        return self.run_script("run", "--sandbox", clone, "--plugin", MOD["plugin"], "--driver", "codex", *args)
+
+    def test_codex_run_dispatches_with_driver(self):
+        clone, _ = self.sandbox()
+        self.run_scenario(41)
+        p = self.codex_run(clone)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        with open(os.path.join(self.home, "work.calls")) as log:
+            selection, dispatch, *sweeps = [json.loads(line) for line in log]
+        self.assertEqual(selection[0][0], "driver")
+        self.assertEqual(dispatch[0][0], "dispatch")
+        self.assertEqual(after(dispatch[0], "--only"), "41")
+        self.assertGreaterEqual(len(sweeps), 2)
+        for argv, cwd, driver, path in [dispatch, *sweeps]:
+            self.assertEqual((os.path.realpath(cwd), driver), (os.path.realpath(clone), "codex"))
+            self.assertEqual(path.split(os.pathsep)[0], os.path.join(MOD["plugin"], "bin"))
+        self.assertTrue(all("runs" in call[0] and "--sweep" in call[0] for call in sweeps))
+        self.assertEqual(self.launches(), [])
+
+    def ready_scenario(self, state="OPEN", labels=("status:in-review",), pr_state="OPEN",
+                       draft=False, also_merged=False):
+        prs = [{"number": 42, "state": pr_state, "isDraft": draft, "headRefName": "t/41-smoke"},
+               {"number": 43, "state": "MERGED", "headRefName": "t/410-decoy"}]
+        if also_merged:
+            prs.append({"number": 44, "state": "MERGED", "headRefName": "t/41-first"})
+        self.scenario([
+            {"match": ["issue", "create"], "stdout": "https://github.com/o/harness-sandbox/issues/41"},
+            {"match": ["issue", "list"], "stdout_json": []},
+            {"match": ["issue", "view", "41"], "stdout_json": {
+                "state": state, "labels": [{"name": name} for name in labels]}},
+            {"match": ["pr", "list"], "stdout_json": prs},
+        ], default={"exit": 0})
+
+    def test_manual_land_ticket_created_with_label(self):
+        clone, _ = self.sandbox()
+        self.ready_scenario()
+        p = self.codex_run(clone, "--manual-land")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        [create] = self.creates()
+        self.assertIn("manual-land", [create[i+1] for i, a in enumerate(create) if a == "--label"])
+
+    def test_check_expect_ready_table(self):
+        clone, _ = self.sandbox()
+        for kwargs in ({}, {"state": "CLOSED"}, {"labels": ()}, {"labels": ("status:in-review", "status:blocked")},
+                       {"pr_state": "CLOSED"}, {"draft": True}, {"also_merged": True}):
+            with self.subTest(kwargs=kwargs):
+                self.ready_scenario(**kwargs)
+                p = self.run_script("check", "--sandbox", clone, "--ticket", "41", "--expect", "ready", "--json")
+                self.assertEqual(p.returncode, int(bool(kwargs)), p.stderr)
+                self.assertEqual(json.loads(p.stdout)["ok"], not kwargs)
+
+    def test_claude_run_unchanged(self):
+        clone, _ = self.sandbox()
+        self.run_scenario(41)
+        p = self.run_script("run", "--sandbox", clone, "--driver", "claude")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assert_one_ticket_and_launch(p, 41, clone)
+        self.scenario([])
+        p = self.run_script("run", "--sandbox", clone, "--manual-land")
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(self.calls(), [])
+
+    def test_codex_timeout_stops_run(self):
+        for mode in ("hang", "dispatch-hang"):
+            with self.subTest(mode=mode):
+                clone, _ = self.sandbox()
+                self.run_scenario(41)
+                worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+                try:
+                    self.work_mode, self.work_pid = mode, worker.pid
+                    p = self.codex_run(clone, "--timeout", "0.015")
+                    self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                    self.assertIn("timed out", p.stdout)
+                    self.assertLess(worker.wait(timeout=3), 0)
+                finally:
+                    worker.kill()
+                    worker.wait()
+
+    def test_codex_dispatch_skipped_fails_without_checking_an_old_run(self):
+        clone, _ = self.sandbox()
+        self.run_scenario(41)
+        self.work_mode = "skipped"
+        p = self.codex_run(clone)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertFalse(any(c["argv"][:2] == ["issue", "view"] for c in self.calls()))
 
     def test_a_session_past_the_timeout_is_killed_and_fails(self):
         # a session that outlives --timeout 0.02 (1.2 s); check itself would pass, so the one FAIL is the timeout
