@@ -399,17 +399,44 @@ def smoke_records(rows, path, n, run_id=None):
             yield row
 
 
-def stop_codex_run(path, plugin, n, run_id):
-    """Dispatch detaches the orchestrator. A timeout can precede dispatch's JSON response."""
-    rows = codex_work(path, plugin, ["runs"], KILL_GRACE)
-    for row in smoke_records(rows, path, n, run_id):
-        pid = row.get("pid")
-        if (row.get("ended_at") or str(row.get("state", "")).startswith("exited")
-                or type(pid) is not int or pid <= 1):
+def local_smoke_records(path, n):
+    """The dispatcher can time out before returning its launch receipt. Read only local run state."""
+    rows = []
+    pattern = os.path.expanduser(f"~/.claude/harness/runs/*-{n}-*.json")
+    for name in glob.glob(pattern):
+        try:
+            with open(name, encoding="utf-8") as source:
+                rows.append(json.load(source))
+        except FileNotFoundError:
             continue
+    return list(smoke_records(rows, path, n))
+
+
+def stop_codex_run(path, n, launched):
+    records = local_smoke_records(path, n)
+    if launched:
+        records = [row for row in records if row["id"] == launched["id"]] or [launched]
+    for row in records:
+        if row.get("ended_at"):
+            continue
+        pid = row.get("pid")
+        if type(pid) is not int or pid <= 1:
+            raise RuntimeError(f"run {row['id']} has no recorded process group")
         try:
             if os.getpgid(pid) != pid or pid == os.getpgrp():
                 raise RuntimeError(f"run {row['id']} has no separate process group")
+            # A detached launcher can finish and its PID can be reused before a sweep.
+            # Check the leader's start time against the run record before signaling it.
+            proc = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], env=dict(os.environ, LC_ALL="C"),
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=KILL_GRACE)
+            if proc.returncode == 1 and not proc.stdout.strip() and not proc.stderr.strip():
+                continue
+            if proc.returncode:
+                raise RuntimeError(f"cannot inspect process {pid}: {one_line(proc.stderr)}")
+            born = time.mktime(time.strptime(proc.stdout.strip(), "%a %b %d %H:%M:%S %Y"))
+            start = datetime.fromisoformat(row["started_at"].replace("Z", "+00:00")).timestamp()
+            if abs(born - start) > 5:
+                raise RuntimeError(f"process {pid} start time differs from run {row['id']}")
             os.killpg(pid, signal.SIGTERM)
             until = time.monotonic() + KILL_GRACE
             while time.monotonic() < until:
@@ -422,16 +449,18 @@ def stop_codex_run(path, plugin, n, run_id):
 
 def run_codex(path, repo, plugin, n, minutes, manual_land):
     deadline = time.monotonic() + minutes * 60
-    run_id = None
+    receipt = None
+    scope = ["--sweep-ticket", str(n)]
     try:
-        result = codex_work(path, plugin, ["dispatch", "--only", str(n)], minutes * 60)
+        result = codex_work(path, plugin, ["dispatch", "--only", str(n), *scope], minutes * 60)
         launched = list(smoke_records(result["launched"], path, n))
         if len(launched) != 1:
             raise RuntimeError(f"expected one Codex launch for #{n}, got {len(launched)}")
-        run_id = launched[0]["id"]
+        receipt = launched[0]
+        run_id = receipt["id"]
         print(f"launched Codex run {run_id} for #{n}", flush=True)
         while time.monotonic() < deadline:
-            rows = codex_work(path, plugin, ["runs", "--sweep"], max(0, deadline - time.monotonic()))
+            rows = codex_work(path, plugin, ["runs", "--sweep", *scope], max(0, deadline - time.monotonic()))
             if any(r.get("ended_at") for r in smoke_records(rows, path, n, run_id)):
                 return check(path, repo, n, False, "ready" if manual_land else "landed")
             time.sleep(max(0, min(2, deadline - time.monotonic())))
@@ -440,13 +469,13 @@ def run_codex(path, repo, plugin, n, minutes, manual_land):
         reason = f"timed out after {minutes:g} min"
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         reason = str(exc)
-        if run_id is None:
+        if receipt is None:
             print(f"FAIL Codex smoke #{n}: {reason}")
             return 1
     print(f"FAIL Codex smoke #{n}: {reason}", flush=True)
     try:
-        stop_codex_run(path, plugin, n, run_id)
-    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        stop_codex_run(path, n, receipt)
+    except (KeyError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
         print(f"could not confirm shutdown of #{n}: {exc}", file=sys.stderr)
     return 1
 

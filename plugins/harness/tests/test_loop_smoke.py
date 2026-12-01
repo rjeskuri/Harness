@@ -74,21 +74,29 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
 
 FAKE_WORK = r"""
 import json, os, sys, time
+from datetime import datetime, timezone
 from pathlib import Path
 argv = sys.argv[1:]
 folder = Path(os.environ["HOME"])
 mode = os.environ["FAKEWORK_MODE"]
 with (folder / "work.calls").open("a") as log:
     print(json.dumps([argv, os.getcwd(), os.environ["HARNESS_DRIVER"], os.environ["PATH"]]), file=log)
-record = {"ticket": 41, "driver": "codex", "repo": os.getcwd(), "id": "smoke-41",
+record = {"ticket": 41, "driver": "codex", "repo": os.getcwd(), "id": "smoke-41-test",
+          "started_at": datetime.now(timezone.utc).isoformat(),
           "pid": int(os.environ["FAKEWORK_PID"]), "ended_at": None}
 if argv[0] == "driver":
     print(json.dumps({"driver": "codex"}))
 elif argv[0] == "dispatch":
+    runs = folder / ".claude" / "harness" / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    if mode != "skipped":
+        (runs / "smoke-41-test.json").write_text(json.dumps(record))
     if mode == "dispatch-hang":
         time.sleep(30)
     print(json.dumps({"launched": [] if mode == "skipped" else [record]}))
 elif argv[0] == "runs":
+    if mode == "poll-hang":
+        time.sleep(30)
     ended = dict(record, ended_at="2026-01-01T00:00:00Z")
     rows = [dict(ended, repo="/elsewhere"), dict(ended, id="different-run")]
     if mode == "ended" and (folder / "first-sweep").exists():
@@ -520,10 +528,13 @@ class Run(SandboxTest):
         self.mode = ""
         self.work_mode = "ended"
         self.work_pid = 0
+        self.ps_bin = None
         self.homes = 0
 
     def env(self):
         env = super().env()
+        if self.ps_bin:
+            env["PATH"] = os.pathsep.join([self.ps_bin, env["PATH"]])
         env.update(FAKEWORK_MODE=self.work_mode, FAKEWORK_PID=str(self.work_pid))
         env.update(HARNESS_CLAUDE=self.claude, FAKECLAUDE_LOG=self.claude_log, FAKECLAUDE_MODE=self.mode)
         return env
@@ -698,11 +709,15 @@ class Run(SandboxTest):
         self.assertEqual(selection[0][0], "driver")
         self.assertEqual(dispatch[0][0], "dispatch")
         self.assertEqual(after(dispatch[0], "--only"), "41")
+        self.assertEqual(after(dispatch[0], "--sweep-ticket"), "41")
         self.assertGreaterEqual(len(sweeps), 2)
         for argv, cwd, driver, path in [dispatch, *sweeps]:
             self.assertEqual((os.path.realpath(cwd), driver), (os.path.realpath(clone), "codex"))
             self.assertEqual(path.split(os.pathsep)[0], os.path.join(MOD["plugin"], "bin"))
-        self.assertTrue(all("runs" in call[0] and "--sweep" in call[0] for call in sweeps))
+        for call in sweeps:
+            self.assertEqual(call[0][0], "runs")
+            self.assertIn("--sweep", call[0])
+            self.assertEqual(after(call[0], "--sweep-ticket"), "41")
         self.assertEqual(self.launches(), [])
 
     def ready_scenario(self, state="OPEN", labels=("status:in-review",), pr_state="OPEN",
@@ -749,7 +764,10 @@ class Run(SandboxTest):
         self.assertEqual(self.calls(), [])
 
     def test_codex_timeout_stops_run(self):
-        for mode in ("hang", "dispatch-hang"):
+        self.ps_bin = os.path.join(self.tmp, "inspect")
+        # The local process identity check sees the new worker's start time even in a sandbox that blocks ps.
+        executable(os.path.join(self.ps_bin, "ps"), "#!/bin/sh\nLC_ALL=C date '+%a %b %d %H:%M:%S %Y'\n")
+        for mode in ("hang", "dispatch-hang", "poll-hang"):
             with self.subTest(mode=mode):
                 clone, _ = self.sandbox()
                 self.run_scenario(41)
