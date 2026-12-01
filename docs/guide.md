@@ -109,6 +109,12 @@ The PR body is laid out the same way every time:
 
 `harness-work budget status` shows the three budgets. After a top-up, `harness-work budget reset api` clears the mark; `harness-work budget reset subscription` clears the usage-limit hold early (the same refusal never marks it again; a new one does). `harness-work budget exhaust api --reason <text>` marks it exhausted by hand, which stops `--api` runs. The session brief and the standup name an exhausted budget.
 
+## Selecting the dispatch driver
+
+Run `harness-work driver` in a checkout to see which driver dispatch will use and where the selection came from. For example, `HARNESS_DRIVER=codex harness-work driver --json` previews a one-command override. To persist a choice, set `HARNESS_DRIVER` in the `env` object of the main checkout’s `.claude/settings.json` or your `~/.claude/settings.json`. Commit project settings on the main checkout for dispatch to pick them up. An exported value wins over both files, and the project wins over the machine setting. Blank values fall through to the next source.
+
+Claude is the default. Selecting Codex currently stops single-project dispatch before it starts work. The hourly tick skips projects set to Codex.
+
 ## Hourly dispatch
 
 Off until you opt a project in and install the job. Once both are done, minute 0 of every hour runs `harness-work dispatch --all-projects --max 8`: each registered project that opted in and has no open issue labelled `incident` gets the same dispatch as `/harness:work`, in the background on the subscription, topped up to 8 live runs across all projects (runs you started count too). A project with an open incident, or not opted in, is skipped with one line in the log. An opted-in project's ready ops tickets are launched too, the way any background dispatch launches them (in its main checkout, no worktree): opting in is per project, and an ops run still waits for your OK before it deletes records or updates more than 25.
