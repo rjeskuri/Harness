@@ -87,6 +87,8 @@ record = {"ticket": 41, "driver": "codex", "repo": os.getcwd(), "id": "smoke-41-
 if argv[0] == "driver":
     print(json.dumps({"driver": "codex"}))
 elif argv[0] == "dispatch":
+    if mode == "stale-pid":
+        record["started_at"] = "2000-01-01T00:00:00+00:00"
     runs = folder / ".claude" / "harness" / "runs"
     runs.mkdir(parents=True, exist_ok=True)
     if mode != "skipped":
@@ -781,6 +783,22 @@ class Run(SandboxTest):
                 finally:
                     worker.kill()
                     worker.wait()
+
+    def test_timeout_leaves_a_recycled_process_group_alone(self):
+        clone, _ = self.sandbox()
+        self.run_scenario(41)
+        self.ps_bin = os.path.join(self.tmp, "inspect")
+        executable(os.path.join(self.ps_bin, "ps"), "#!/bin/sh\nLC_ALL=C date '+%a %b %d %H:%M:%S %Y'\n")
+        worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        try:
+            self.work_mode, self.work_pid = "stale-pid", worker.pid
+            p = self.codex_run(clone, "--timeout", "0.02")
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("start time differs", p.stderr)
+            self.assertIsNone(worker.poll())
+        finally:
+            worker.kill()
+            worker.wait()
 
     def test_codex_dispatch_skipped_fails_without_checking_an_old_run(self):
         clone, _ = self.sandbox()

@@ -399,23 +399,31 @@ def smoke_records(rows, path, n, run_id=None):
             yield row
 
 
-def local_smoke_records(path, n):
+def local_smoke_records(path, n, run_id=None):
     """The dispatcher can time out before returning its launch receipt. Read only local run state."""
     rows = []
-    pattern = os.path.expanduser(f"~/.claude/harness/runs/*-{n}-*.json")
-    for name in glob.glob(pattern):
+    folder = os.path.expanduser("~/.claude/harness/runs")
+    if run_id is not None:
+        if os.path.basename(run_id) != run_id:
+            raise ValueError("invalid smoke run id")
+        names = [os.path.join(folder, run_id + ".json")]
+    else:
+        names = glob.glob(os.path.join(folder, f"*-{n}-*.json"))
+    for name in names:
         try:
             with open(name, encoding="utf-8") as source:
                 rows.append(json.load(source))
-        except FileNotFoundError:
+        except (FileNotFoundError, ValueError):
             continue
-    return list(smoke_records(rows, path, n))
+    return list(smoke_records(rows, path, n, run_id))
 
 
 def stop_codex_run(path, n, launched):
-    records = local_smoke_records(path, n)
-    if launched:
-        records = [row for row in records if row["id"] == launched["id"]] or [launched]
+    records = local_smoke_records(path, n, launched["id"] if launched else None)
+    if not records:
+        if launched is None:
+            raise RuntimeError("no matching local Codex launch record")
+        records = [launched]
     for row in records:
         if row.get("ended_at"):
             continue
