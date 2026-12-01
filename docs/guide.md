@@ -135,6 +135,8 @@ A change to `plugins/harness/skills/work/SKILL.md` or `plugins/harness/agents/*.
 
 A run takes about 20 minutes and uses some subscription quota. `claude -p` with no `apiKeyHelper` runs on your login (`apiKeySource` is `none`), so it does not use the API key. The harness's own headless dispatch adds `apiKeyHelper`; this run does not. `--timeout` (minutes, default 45) kills a session that runs too long, and the session's output is in `~/.claude/harness/smoke/<stamp>.log`. The run never pushes to the sandbox and never adds it to `projects.json`.
 
+To exercise the Codex launcher, run `python3 scripts/loop_smoke.py run --sandbox <sandbox> --driver codex` against a plugin with Codex dispatch support. This dispatches one ticket and checks that it lands. Add `--manual-land` to exercise a ticket that must stop with an open, ready PR. Inspect that result later with `python3 scripts/loop_smoke.py check --sandbox <sandbox> --ticket N --expect ready`. The same `--plugin` and `--timeout` options apply.
+
 One-time setup, as done on 2026-11-23 after your OK:
 
 1. Create the folder with the package files first: `pyproject.toml`, `uv.lock`, `src/harness_sandbox/{__init__,stamp}.py` and `tests/{test_smoke,test_stamp}.py`. A simple way is to scaffold a throwaway folder and copy its `pyproject.toml`, `uv.lock`, `src` and `tests`. They must exist before the scaffold runs: the scaffold keeps a layout it finds, and once it has committed, the branch guard refuses edits on main.
