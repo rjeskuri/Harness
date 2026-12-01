@@ -111,7 +111,7 @@ The PR body is laid out the same way every time:
 
 ## Selecting the dispatch driver
 
-Run `harness-work driver` in a checkout to see which driver dispatch will use and where the selection came from. For example, `HARNESS_DRIVER=codex harness-work driver --json` previews a one-command override. To persist a choice, set `HARNESS_DRIVER` in the `env` object of the main checkout’s `.claude/settings.json` or your `~/.claude/settings.json`. An exported value wins over both files, and the project wins over the machine setting. Blank values fall through to the next source.
+Run `harness-work driver` in a checkout to see which driver dispatch will use and where the selection came from. For example, `HARNESS_DRIVER=codex harness-work driver --json` previews a one-command override. To persist a choice, set `HARNESS_DRIVER` in the `env` object of the main checkout’s `.claude/settings.json` or your `~/.claude/settings.json`. Commit project settings on the main checkout for dispatch to pick them up. An exported value wins over both files, and the project wins over the machine setting. Blank values fall through to the next source.
 
 Claude is the default. Selecting Codex currently stops single-project dispatch before it starts work. The hourly tick skips projects set to Codex.
 
