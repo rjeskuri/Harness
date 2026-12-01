@@ -60,6 +60,18 @@ class DriverMaterialsTests(unittest.TestCase):
         self.assertNotIn("$ARGUMENTS", rendered)
         self.assertNotIn("\n!`", rendered)
 
+    def test_skill_commands_pass_user_arguments(self):
+        for name, command in (
+            ("standup", "harness-standup"),
+            ("work", "harness-work dispatch"),
+        ):
+            with self.subTest(name=name):
+                rendered = materials.render_skill(PLUGIN, name)
+                self.assertIn(
+                    f"Run `{command}` with the arguments supplied after `${name}` in the user's message",
+                    rendered,
+                )
+
     def test_every_agent_and_supported_skill_renders(self):
         for path in (PLUGIN / "agents").glob("*.md"):
             self.assertTrue(

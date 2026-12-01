@@ -121,6 +121,11 @@ def render_skill(plugin_root, name):
         raise MaterialError(f"{relative}: expected a title")
     binding = _bindings(root, "skill", name)
     body = body[: title.end()] + "\n\n" + binding + body[title.end() :]
+    body = re.sub(
+        r"`(harness-[\w-]+(?: [\w-]+)*) \$ARGUMENTS`",
+        rf"`\1` with the arguments supplied after `${name}` in the user's message",
+        body,
+    )
     body = body.replace("$ARGUMENTS", f"the text after ${name} in the user's message")
     body = re.sub(
         r"^!`([^\r\n]+)`(?=\r?$)",
