@@ -176,7 +176,9 @@ class CodexTool(unittest.TestCase):
                        cwd=self.repo, env=self.env, check=True)
         for case, contents in (("missing", None), ("empty", ""),
                                ("untrusted", f'[projects."{self.repo}"]\ntrust_level = "untrusted"\n'),
-                               ("worktree-only", f'[projects."{worktree}"]\ntrust_level = "trusted"\n')):
+                               ("worktree-only", f'[projects."{worktree}"]\ntrust_level = "trusted"\n'),
+                               ("worktree-refused", f'[projects."{self.repo}"]\ntrust_level = "trusted"\n'
+                                f'[projects."{worktree}"]\ntrust_level = "untrusted"\n')):
             with self.subTest(case=case):
                 if contents is None:
                     self.config.unlink()

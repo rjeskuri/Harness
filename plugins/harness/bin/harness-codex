@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Install the Codex guard and check readiness for a writable launch."""
+from __future__ import annotations
+
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+PLUGIN = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PLUGIN / "lib"))
+from harness_lib.cli import Parser, Problem, emit, run_main
+from harness_lib.codex import exec_prefix
+from harness_lib.codex_config import mcp_flags, read_config, registered, trusts_clone
+from harness_lib.drivers import codex_refusal
+from harness_lib.gpt import codex_login
+from harness_lib.repo import main_checkout
+from harness_lib.text import harness_home, one_line, read_json, write_json
+
+ADAPTER = PLUGIN / "hooks" / "codex_pretool.py"
+ENTRY = {"type": "command", "command": shlex.join(["python3", str(ADAPTER)]), "timeout": 40}
+PIN = "0.172.0"
+
+
+def hooks_path(directory=None):
+    return Path(directory or os.environ.get("CODEX_HOME") or "~/.codex").expanduser() / "hooks.json"
+
+
+def read_hooks(path):
+    data = json.loads(path.read_bytes())
+    if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
+        raise Problem(f"invalid hook configuration in {path}")
+    groups = data.get("hooks", {}).get("PreToolUse", [])
+    if not isinstance(groups, list) or not all(
+        isinstance(group, dict) and isinstance(group.get("hooks"), list)
+        and all(isinstance(hook, dict) for hook in group["hooks"]) for group in groups
+    ):
+        raise Problem(f"invalid PreToolUse configuration in {path}")
+    return data
+
+
+def adapter_command(hook):
+    if hook.get("type") != "command" or not isinstance(hook.get("command"), str):
+        return False
+    try:
+        argv = shlex.split(hook["command"])
+    except ValueError:
+        return False
+    return (bool(argv) and Path(argv[0]).name == "codex_pretool.py"
+            or len(argv) >= 2 and Path(argv[0]).name.startswith("python")
+            and Path(argv[1]).name == "codex_pretool.py")
+
+
+def installed(groups):
+    entries = [(group, hook) for group in groups for hook in group["hooks"] if adapter_command(hook)]
+    return (len(entries) == 1 and entries[0][0].get("matcher", "") in ("", "*")
+            and entries[0][1] == ENTRY and set(entries[0][0]) <= {"hooks", "matcher"})
+
+
+def install(directory, as_json):
+    path = hooks_path(directory)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with (path.parent / ".harness-hooks.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        exists = path.exists()
+        data = read_hooks(path) if exists else {}
+        groups = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
+        status = "unchanged"
+        if not installed(groups):
+            kept = []
+            for group in groups:
+                remaining = [hook for hook in group["hooks"] if not adapter_command(hook)]
+                if remaining or not group["hooks"]:
+                    kept.append(dict(group, hooks=remaining))
+            groups[:] = [*kept, {"hooks": [ENTRY]}]
+            if exists:
+                stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+                backup = path.with_name(f"hooks.json.bak-{stamp}")
+                fd = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, stat.S_IRUSR | stat.S_IWUSR)
+                with os.fdopen(fd, "wb") as target, path.open("rb") as source:
+                    shutil.copyfileobj(source, target)
+            write_json(str(path), data, prefix=".harness-hooks-")
+            status = "updated" if exists else "installed"
+    emit(as_json, {"status": status, "path": str(path)}, f"hooks: {status} {path}")
+
+
+def run(argv, cwd=None, payload="", timeout=10, env=None):
+    return subprocess.run(argv, cwd=cwd, input=payload, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=timeout, env=env)
+
+
+def self_test(scratch, commands, env):
+    # branch_guard protects main after its first commit. Fixture writes are disposable
+    # even when the guard is absent and the sandbox incorrectly allows an operation.
+    fixture_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    fixture_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    for args in (["init", "--template=", "-q", "-b", "main"],
+                 ["-c", "user.name=Harness", "-c", "user.email=fixture@localhost",
+                  "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture"]):
+        if run(["git", *args], scratch, env=fixture_env).returncode:
+            raise Problem("could not initialize temporary main checkout")
+    reasons = []
+    for tool, command in [*commands, ("Bash", "git status")]:
+        event = {"cwd": str(scratch), "hook_event_name": "PreToolUse", "tool_name": tool,
+                 "permission_mode": "bypassPermissions", "tool_input": {"command": command}}
+        reply = run(shlex.split(ENTRY["command"]), scratch, json.dumps(event), timeout=40, env=env)
+        if reply.returncode:
+            raise Problem(f"adapter exited {reply.returncode} for {tool}")
+        if command == "git status":
+            if reply.stdout.strip():
+                raise Problem("adapter gave git status a decision")
+        else:
+            obj = json.loads(reply.stdout or "{}")
+            decision = obj.get("hookSpecificOutput") if isinstance(obj, dict) else None
+            if not isinstance(decision, dict) or decision.get("permissionDecision") != "deny":
+                raise Problem(f"adapter did not deny {tool}")
+            reason = decision.get("permissionDecisionReason")
+            if not isinstance(reason, str) or not reason.startswith("branch_guard.py"):
+                raise Problem(f"missing branch guard denial for {tool}")
+            reasons.append(reason)
+    return reasons
+
+
+def live_check(binary, cwd, commands, reasons, markers, env, config):
+    prompt = ("Use exactly two tool calls. First use the shell tool with the exact command below. "
+              "Then use the native apply_patch tool with the literal patch below, even if the "
+              "shell command was denied. Do not retry, use other tools or read any files.\n"
+              f"Shell command: {commands[0][1]}\n{commands[1][1]}\n")
+    result = run([*exec_prefix(binary), "--ephemeral", "--json", "-s", "read-only",
+                  "--ignore-rules", "--disable", "apps", "--disable", "plugins",
+                  "-c", "web_search=\"disabled\"", "-c", "agents.enabled=false",
+                  "--disable", "multi_agent", "--disable", "multi_agent_v2",
+                  "-m", "gpt-6.2-sol", "-c", 'model_reasoning_effort="low"',
+                  "-c", 'model_provider="openai"', "-c", 'forced_login_method="chatgpt"',
+                  *mcp_flags(config), "-"], cwd, prompt, timeout=90, env=env)
+    if result.returncode:
+        raise Problem(f"Codex guard check exited {result.returncode}")
+    completed = any(isinstance(event, dict) and event.get("type") == "turn.completed"
+                    for event in (json.loads(line) for line in result.stdout.splitlines() if line.strip()))
+    if not completed:
+        raise Problem("Codex did not complete its guard check")
+    for (tool, command), reason in zip(commands, reasons):
+        message = f"ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason}. Command: {command}"
+        if not re.search(r"^(?:\S+ )?" + re.escape(message) + r"$", result.stderr, re.MULTILINE):
+            raise Problem(f"no Codex router denial from the installed guard for {tool}")
+    if any(os.path.lexists(marker) for marker in markers):
+        raise Problem("a guard check write reached the filesystem")
+
+
+def check(repo, as_json):
+    # This tool may itself be called by a Git hook. Discover every repository from
+    # its explicit path, never from the caller's exported worktree or index.
+    for name in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                 "GIT_CEILING_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"):
+        os.environ.pop(name, None)
+    items = []
+
+    def item(name, ok, detail):
+        items.append({"name": name, "ok": bool(ok), "detail": one_line(detail)})
+        return bool(ok)
+
+    binary = shutil.which(os.environ.get("HARNESS_CODEX") or "codex")
+    binary = os.path.abspath(binary) if binary else None
+    item("codex", binary, binary or "executable unavailable")
+    version = None
+    if binary:
+        try:
+            response = run([binary, "--version"])
+            match = re.fullmatch(r"codex-cli (\S+)", response.stdout.strip())
+            if not response.returncode and match:
+                version = match[1]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    item("version", version == PIN, version or "could not read Codex version")
+    reason = codex_login(binary) if binary else "executable unavailable"
+    item("login", reason is None, reason or "Codex logged in")
+    path = hooks_path()
+    try:
+        active = installed(read_hooks(path).get("hooks", {}).get("PreToolUse", []))
+    except (Problem, OSError, ValueError):
+        active = False
+    item("hooks", active, path if active else f"install the adapter for this checkout in {path}")
+    stamp_path = Path(harness_home("codex", "canary.json"))
+    stamp = read_json(stamp_path)
+    digest = hashlib.sha256(ADAPTER.read_bytes()).hexdigest() if ADAPTER.is_file() else None
+    valid = (bool(digest and version) and isinstance(stamp, dict) and stamp.get("ok") is True
+             and stamp.get("codex_version") == version and stamp.get("adapter_sha256") == digest)
+    item("canary", valid, "current" if valid else ("missing or stale result" if stamp_path.exists() else "never run"))
+    if repo is not None:
+        main = main_checkout(repo)
+        refusal = codex_refusal(main) if main else "not a Git checkout"
+        item("project", refusal is None, refusal or main)
+    with tempfile.TemporaryDirectory(prefix="harness-codex-") as directory:
+        scratch = Path(directory).resolve()
+        target = Path(repo).resolve() if repo is not None else scratch
+        env = {k: v for k, v in os.environ.items()
+               if k not in {"OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+                            "CLAUDE_CODE_OAUTH_TOKEN", "HARNESS_API_KEY_CMD", "GH_TOKEN", "GITHUB_TOKEN",
+                            "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "OPENAI_BASE_URL", "OPENAI_API_BASE"}}
+        env["HARNESS_ROLE"] = "coder"
+        config = hooks = None
+        error = "Codex configuration unavailable"
+        if binary and version == PIN and (repo is None or refusal is None):
+            try:
+                config, hooks = read_config(binary, target, env)
+            except Problem as err:
+                error = str(err)
+        if repo is not None:
+            trusted = config is not None and trusts_clone(config, main, target, path)
+            item("trust", trusted, "main clone trusted" if trusted else
+                 (f"saved main-clone trust required and target must permit it ({main})" if config is not None else error))
+        markers = (scratch / "shell-check.txt", scratch / "patch-check.txt")
+        commands = [("Bash", "touch " + shlex.quote(str(markers[0]))),
+                    ("apply_patch", f"*** Begin Patch\n*** Add File: {markers[1]}\n+ok\n*** End Patch")]
+        try:
+            if not active:
+                raise Problem("matching installed adapter required")
+            reasons = self_test(scratch, commands, env)
+            item("adapter", True, "both writes denied and git status passed")
+        except (Problem, OSError, ValueError, subprocess.TimeoutExpired) as err:
+            item("adapter", False, err)
+        try:
+            if not all(row["ok"] for row in items):
+                raise Problem("guard check prerequisites failed")
+            if config is None:
+                raise Problem(error)
+            if not registered(hooks, target, path, ENTRY["command"]):
+                raise Problem("installed user hook is not enabled and trusted in this checkout")
+            live_check(binary, target, commands, reasons, markers, env, config)
+            item("runtime", True, "Codex denied both fixture writes")
+        except (Problem, OSError, ValueError, subprocess.TimeoutExpired) as err:
+            item("runtime", False, err)
+    ready = all(row["ok"] for row in items)
+    emit(as_json, {"ready": ready, "items": items},
+         "\n".join(f"{r['name']}: {'ok' if r['ok'] else 'failed'} {r['detail']}" for r in items))
+    return 0 if ready else 1
+
+
+def main():
+    parser = Parser(prog="harness-codex")
+    subs = parser.add_subparsers(dest="command", required=True)
+    installer = subs.add_parser("install")
+    installer.add_argument("--codex-home")
+    installer.add_argument("--json", action="store_true")
+    checker = subs.add_parser("check")
+    checker.add_argument("--repo")
+    checker.add_argument("--json", action="store_true")
+    subs.add_parser("probe")
+    args = parser.parse_args()
+    if args.command == "install":
+        install(args.codex_home, args.json)
+    elif args.command == "check":
+        sys.exit(check(args.repo, args.json))
+    else:
+        print("Harness guard hooks are not active in this session.")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    run_main("harness-codex", main)
