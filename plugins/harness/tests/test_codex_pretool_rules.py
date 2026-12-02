@@ -26,7 +26,7 @@ class CodexPretoolRules(CodexTestCase):
         reason = self.shell("rm -r notes")
         self.denied(reason, "backup_gate")
         self.assertIn("cannot ask", reason.lower())
-        self.assertIn("notes", reason)
+        self.assertIn("HARNESS_BACKUP_CAP_MB", reason)
 
     def test_backup_allow_keeps_snapshot(self):
         self.record_red()
