@@ -85,6 +85,7 @@ The main session runs Opus 5.5 at high effort. `harness-board tier N` picks the 
 | git hooks (`.githooks/`, installed by the scaffold) | commit, push | `pre-commit` refuses a commit on main or master; `pre-push` refuses a push to either, a push that is not a fast-forward and a branch deletion, whatever the command was spelled as |
 | tests first | before edits | On a `t/N-` branch, refuses source edits until a current red run exists; the test-author edits tests only, the coder and breaker never edit tests |
 | read-only guard | before Bash | Keeps planner, reviewer and researcher from changing files |
+| Codex PreToolUse adapter (`codex_pretool.py`) | Codex Bash and apply_patch | Runs the existing guards on the shell command and each patch path. A denial refuses the whole call. Hosted tools and interactive stdin need separate launch controls |
 
 Hooks run outside the sandbox with your permissions. Point `CLAUDE_VERIFY_CMD` and `HARNESS_TEST_CMD` only at commands you trust.
 
@@ -95,6 +96,7 @@ Hooks run outside the sandbox with your permissions. Point `CLAUDE_VERIFY_CMD` a
 | `harness-board` | The board: labels, epics, tasks, status, comments, needs-input, tier |
 | `harness-work` | Start a ticket's branch and worktree, record attempts, dispatch runs, budgets, worktrees |
 | `harness-red` | Prove the branch's tests fail before the implementation; the breaker's scratch copy |
+| `harness-codex` | Install Codex guard hooks and check whether a project is ready for a writable Codex run |
 | `harness-pr` | Open, review, check, mark ready and land pull requests |
 | `harness-scaffold` | Set up a new or existing repo for the harness |
 | `harness-digest` | The daily digest across projects; installs its launchd job |

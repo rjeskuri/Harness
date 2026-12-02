@@ -12,6 +12,19 @@ UNAVAILABLE = 75
 
 
 @lru_cache(maxsize=None)
+def codex_login(executable="codex"):
+    """The executable/login part shared by optional GPT and the selected Codex driver."""
+    if not shutil.which(executable):
+        return "codex missing from PATH"
+    try:
+        login = subprocess.run([executable, "login", "status"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return "Codex login check failed"
+    return "Codex login unavailable" if login.returncode else None
+
+
+@lru_cache(maxsize=None)
 def gpt_status(repo):
     key = "HARNESS_GPT"
     main = main_checkout(repo)
@@ -22,14 +35,5 @@ def gpt_status(repo):
         raise Problem("HARNESS_GPT must be auto, on or off")
     reason = "HARNESS_GPT=off" if mode == "off" else None
     if not reason:
-        if not shutil.which("codex"):
-            reason = "codex missing from PATH"
-        else:
-            try:
-                login = subprocess.run(["codex", "login", "status"], stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-                if login.returncode:
-                    reason = "Codex login unavailable"
-            except (OSError, subprocess.TimeoutExpired):
-                reason = "Codex login check failed"
+        reason = codex_login()
     return {"mode": mode, "available": reason is None, "reason": reason or "Codex logged in"}

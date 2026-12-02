@@ -11,7 +11,8 @@ Three steps, one line per check on stdout; a passing check's line starts with "o
      git repository on main with one commit, and read its answer as Claude Code does: stdout parsed as JSON,
      a PreToolUse decision at hookSpecificOutput.permissionDecision (output that is not JSON is no decision).
      branch_guard denies an Edit of a source file and `git commit -m x` and allows an Edit under docs/agent/
-     and `git status`; readonly_bash denies `echo x > f` for harness:reviewer; tests_first allows on main;
+     and `git status`; codex_pretool denies a native apply_patch Add on main;
+     readonly_bash denies `echo x > f` for harness:reviewer; tests_first allows on main;
      backup_gate gives no decision on `git status`; session_brief answers SessionStart with an
      additionalContext; notify, with no notifier on PATH, prints
      the bell; after_edit and verify_on_stop exit 0 without blocking; land_ask makes no decision on
@@ -248,6 +249,7 @@ def hook_cases(repo: str) -> list:
         return event("PreToolUse", tool_name=tool, tool_input=tool_input, **fields)
 
     edit = {"file_path": source, "old_string": "canary", "new_string": "canary2"}
+    add_patch = "*** Begin Patch\n*** Add File: src/canary_added.py\n+# canary\n*** End Patch"
     return [
         ("branch_guard.py", f"denies an Edit of {SOURCE} on main", pre("Edit", edit), expect_deny, False),
         ("branch_guard.py", "denies Bash `git commit -m x` on main", pre("Bash", {"command": "git commit -m x"}),
@@ -256,6 +258,8 @@ def hook_cases(repo: str) -> list:
          pre("Edit", {"file_path": notes, "old_string": "a", "new_string": "b"}), expect_allow, False),
         ("branch_guard.py", "allows Bash `git status` on main", pre("Bash", {"command": "git status"}),
          expect_allow, False),
+        ("codex_pretool.py", "denies an apply_patch Add on main",
+         pre("apply_patch", {"command": add_patch}, permission_mode="bypassPermissions"), expect_deny, False),
         ("readonly_bash.py", "denies `echo x > f` for harness:reviewer",
          pre("Bash", {"command": "echo x > f"}, agent_type="harness:reviewer"), expect_deny, False),
         ("tests_first.py", f"allows an Edit of {SOURCE} on main", pre("Edit", edit), expect_allow, False),
