@@ -27,6 +27,8 @@ class Gpt(unittest.TestCase):
         fake.write_text("""#!/usr/bin/env python3
 import json, pathlib, sys
 args = sys.argv[1:]
+if args == ["login", "status"]:
+    sys.exit(0)
 root = pathlib.Path.cwd()
 receipt = {"args": args, "input": sys.stdin.read(), "files": sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())}
 if (root / "changes.diff").exists():
@@ -44,6 +46,7 @@ pathlib.Path(args[args.index("-o") + 1]).write_text(checked if "--output-schema"
         # A fresh HOME and no HARNESS_SOL_CHECK, so the owner's Sol switch on this machine does not reach the tool.
         self.env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"], HOME=str(self.root / "owner"))
         self.env.pop("HARNESS_SOL_CHECK", None)
+        self.env.pop("HARNESS_GPT", None)
         self.git("init", "-q", "-b", "main")
         for name in ("app.py", ".env", "credentials/example.py", "secrets.yaml", "aws-credentials.toml", "service-account-prod-us.yaml"):
             p = self.repo / name
@@ -69,7 +72,8 @@ pathlib.Path(args[args.index("-o") + 1]).write_text(checked if "--output-schema"
         self.assertIn("source/app.py", call["files"])
         self.assertFalse(any(".env" in x or "credentials" in x or "service-account" in x or "secrets.yaml" in x or "private.py" in x for x in call["files"]))
         self.assertIn("gpt-6-astra", call["args"])
-        self.assertIn("never", call["args"])
+        self.assertEqual(call["args"][:4], ["--no-daemon", "-a", "never", "exec"])
+        self.assertIn("--ignore-rules", call["args"])
 
     def test_snapshot_rejects_credential_documents_before_reading_blobs(self):
         module = runpy.run_path(str(TOOL))
@@ -116,7 +120,9 @@ pathlib.Path(args[args.index("-o") + 1]).write_text(checked if "--output-schema"
                                capture_output=True, text=True)
         self.assertEqual(reply.returncode, 0, reply.stderr)
         call = json.loads(self.log.read_text())
+        self.assertEqual(call["args"][:4], ["--no-daemon", "-a", "never", "exec"])
         self.assertIn("--ignore-user-config", call["args"])
+        self.assertIn("--ignore-rules", call["args"])
         self.assertNotIn("--ephemeral", call["args"])
         self.assertEqual(call["args"][call["args"].index("resume") + 1], "550e8400-e29b-41d4-a716-446655440000")
         self.assertEqual(call["input"], "What about storage?")
@@ -202,7 +208,9 @@ pathlib.Path(args[args.index("-o") + 1]).write_text(checked if "--output-schema"
         p = self.call("check", "--head", self.git("rev-parse", "HEAD"), "--base", self.git("rev-parse", "main"))
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(json.loads(p.stdout)["findings"], [])
-        self.assertIn("gpt-6.2-sol", json.loads(self.log.read_text())["args"])
+        args = json.loads(self.log.read_text())["args"]
+        self.assertEqual(args[:4], ["--no-daemon", "-a", "never", "exec"])
+        self.assertIn("gpt-6.2-sol", args)
         (self.repo / ".env").write_text("fixture changed")
         self.git("commit", "-qam", "excluded")
         self.log.unlink()

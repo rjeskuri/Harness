@@ -25,6 +25,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+from pathlib import Path
 import plistlib
 import re
 import shutil
@@ -266,7 +267,7 @@ class Install(unittest.TestCase):
         shutil.copytree(os.path.join(REPO, "scripts"), os.path.join(root, "scripts"))
         shutil.copytree(os.path.join(REPO, "user"), os.path.join(root, "user"))
         write(os.path.join(root, "user", "settings.snippet.json"), json.dumps(snippet, indent=2))
-        for name in ("plugins", ".claude-plugin"):
+        for name in ("plugins", ".claude-plugin", ".codex"):
             os.symlink(os.path.join(REPO, name), os.path.join(root, name))
         return os.path.join(root, "scripts", "install.sh")
 
@@ -286,6 +287,8 @@ class Install(unittest.TestCase):
         return sorted(n for n in os.listdir(folder) if n.startswith("settings.json.bak-"))
 
     def test_install_twice(self):
+        rules = Path(self.home, ".codex", "rules", "harness.rules")
+        policy = Path(REPO, ".codex", "rules", "harness.rules").read_bytes()
         write(self.settings, json.dumps(SETTINGS, indent=4))
         with open(self.settings, encoding="utf-8") as fh:
             original = fh.read()
@@ -294,6 +297,8 @@ class Install(unittest.TestCase):
 
         p = self.install()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(rules.read_bytes(), policy)
+        last_write = rules.stat().st_mtime_ns
         self.assertIn(f"marketplace ryan: added from {REPO}", p.stdout)
         self.assertIn("plugin harness@ryan: installed (user scope)", p.stdout)
         self.assertEqual(self.lines(self.claude_log), [["--version"], ["plugin", "marketplace", "add", REPO],
@@ -345,12 +350,36 @@ class Install(unittest.TestCase):
 
         p = self.install()                                                          # again: nothing changes
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual((rules.read_bytes(), rules.stat().st_mtime_ns), (policy, last_write))
         self.assertIn("marketplace ryan: already added", p.stdout)
         self.assertIn("plugin harness@ryan: already installed", p.stdout)
         self.assertIn("~/.claude/settings.json: already up to date", p.stdout)
         with open(self.settings, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), text)
         self.assertEqual(self.backups(), [f"settings.json.bak-{today}"])
+
+    def test_codex_owner_rules_and_settings_survive_install(self):
+        folder = Path(self.home, ".codex")
+        rules = folder / "rules" / "harness.rules"
+        other = folder / "rules" / "personal.rules"
+        config = folder / "config.toml"
+        rules.parent.mkdir(parents=True)
+        config.write_bytes(b'approval_policy = "on-request"\nmodel = "my-choice"\n')
+        other.write_bytes(b"# owner file\n")
+        own = b'prefix_rule(pattern=["example"], decision="forbidden")\n'
+        rules.write_bytes(own)
+        policy = Path(REPO, ".codex", "rules", "harness.rules").read_bytes()
+        for _ in range(2):
+            result = self.install()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(rules.read_bytes(), own + policy)
+            self.assertEqual(other.read_bytes(), b"# owner file\n")
+            self.assertEqual(config.read_bytes(), b'approval_policy = "on-request"\nmodel = "my-choice"\n')
+        first, last = policy.splitlines(keepends=True)[0], policy.splitlines(keepends=True)[-1]
+        rules.write_bytes(own + first + b"# previous Harness policy\n" + last + b"# owner footer\n")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(rules.read_bytes(), own + policy + b"# owner footer\n")
 
     def test_no_settings_yet(self):
         p = self.install()

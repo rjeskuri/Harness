@@ -335,7 +335,7 @@ class PostTest(unittest.TestCase):
 
     def env(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("HARNESS_", "FAKEGH_", "GIT_", "CLAUDE_"))}
-        env.update(HOME=self.home, PATH=os.pathsep.join([BINS["fakebin"], "/usr/bin", "/bin"]),
+        env.update(HOME=self.home, HARNESS_GPT="on", PATH=os.pathsep.join([BINS["fakebin"], "/usr/bin", "/bin"]),
                    GIT_CEILING_DIRECTORIES=self.tmp, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="Test",
                    GIT_AUTHOR_EMAIL="test@localhost", GIT_COMMITTER_NAME="Test",
                    GIT_COMMITTER_EMAIL="test@localhost", HARNESS_GH=os.path.join(BINS["fakebin"], "gh"),

@@ -1,0 +1,10 @@
+# BEGIN Harness terminal rules
+# These executable prefixes are trusted in interactive terminals. Read-only consultations use --ignore-rules.
+prefix_rule(pattern=[["git", "gh"]], decision="allow")
+prefix_rule(pattern=[["harness-board", "harness-pr", "harness-work", "harness-red", "harness-gpt"]], decision="allow")
+
+prefix_rule(pattern=["git", "push", ["--force", "-f", "--force-with-lease"]], decision="forbidden")
+prefix_rule(pattern=["gh", ["repo", "release"], "delete"], decision="forbidden")
+prefix_rule(pattern=["gh", "secret", ["set", "delete"]], decision="forbidden")
+prefix_rule(pattern=["security", ["add-generic-password", "delete-generic-password"]], decision="forbidden")
+# END Harness terminal rules

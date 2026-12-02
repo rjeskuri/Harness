@@ -184,6 +184,46 @@ class DispatchDryRunStopsNothing(RowsInProcess, CopiedProject, WorkTest):
                     self.assertIsNone(saved[self.record_id(n)]["ended_at"], saved[self.record_id(n)])
                 self.assertEqual(self.bg_launches(), sorted(f"/harness:work {n}" for n in plan), out)
 
+    def test_ticket_scoped_sweep_preserves_other_tickets_and_checkouts(self):
+        other = self.other_clone()
+        for command in (["dispatch", "--only", "301"], ["runs", "--sweep"], ["runs"]):
+            with self.subTest(command=command):
+                env = self.setup_fixture(self.FIXTURES[0])
+                self.write_run(301, id="other-301-record", repo=other, pid=self.dead_pid())
+                before = self.runs_snapshot()
+                result = self.ok_json(*command, "--sweep-ticket", "301", "--json", env=env)
+                changed = {k for k, v in self.runs_snapshot().items() if before.get(k) != v}
+                sweeping = command != ["runs"]
+                self.assertEqual(changed, {self.record_id(301) + ".json"} if sweeping else set())
+                self.assertEqual(self.stops(), {"s-fin1": 1} if sweeping else {})
+                if command[0] == "runs":
+                    self.assertEqual([r["id"] for r in result], [self.record_id(301)])
+                    self.assertEqual(bool(result[0]["ended_at"]), sweeping)
+
+    def test_scoped_dispatch_counts_live_runs_outside_the_sweep(self):
+        env = self.setup_fixture(self.FIXTURES[0])
+        data = self.ok_json("dispatch", "--only", "310", "--sweep-ticket", "310", "--dry-run",
+                            "--max", "1", "--json", env=env)
+        self.assertIn(self.record_id(304), data["live"])
+        self.assertEqual(data["plan"], [])
+        self.assertEqual(self.stops(), {})
+
+    def test_scoped_dispatch_admits_a_ticket_beside_an_unreaped_dead_run(self):
+        self.scenario(issues=[issue(310)], ready=[ready_row(310)])
+        self.write_run(301, pid=self.dead_pid())
+        data = self.ok_json("dispatch", "--only", "310", "--sweep-ticket", "310", "--max", "1", "--json")
+        self.assertEqual([r["ticket"] for r in data["launched"]], [310])
+        [untouched] = [r for r in self.run_records() if r["ticket"] == 301]
+        self.assertIsNone(untouched["ended_at"])
+
+    def test_scoped_dispatch_requires_a_matching_single_ticket(self):
+        for args in ([], ["--after", "301"], ["--only", "302"], ["--only", "301,302"],
+                     ["--only", "301", "--all-projects"], ["--install-launchd"], ["--uninstall-launchd"]):
+            with self.subTest(args=args):
+                p = self.work("dispatch", "--sweep-ticket", "301", *args)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn("error: dispatch:", p.stderr)
+
     # ---- outline 2: `runs --sweep` is unchanged
     def test_runs_sweep_still_stops_the_finished_sessions_and_closes_their_records(self):
         for i, fx in enumerate(self.FIXTURES):

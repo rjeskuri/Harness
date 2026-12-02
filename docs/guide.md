@@ -109,6 +109,12 @@ The PR body is laid out the same way every time:
 
 `harness-work budget status` shows the three budgets. After a top-up, `harness-work budget reset api` clears the mark; `harness-work budget reset subscription` clears the usage-limit hold early (the same refusal never marks it again; a new one does). `harness-work budget exhaust api --reason <text>` marks it exhausted by hand, which stops `--api` runs. The session brief and the standup name an exhausted budget.
 
+## Selecting the dispatch driver
+
+Run `harness-work driver` in a checkout to see which driver dispatch will use and where the selection came from. For example, `HARNESS_DRIVER=codex harness-work driver --json` previews a one-command override. To persist a choice, set `HARNESS_DRIVER` in the `env` object of the main checkout’s `.claude/settings.json` or your `~/.claude/settings.json`. Commit project settings on the main checkout for dispatch to pick them up. An exported value wins over both files, and the project wins over the machine setting. Blank values fall through to the next source.
+
+Claude is the default. Selecting Codex currently stops single-project dispatch before it starts work. The hourly tick skips projects set to Codex.
+
 ## Hourly dispatch
 
 Off until you opt a project in and install the job. Once both are done, minute 0 of every hour runs `harness-work dispatch --all-projects --max 8`: each registered project that opted in and has no open issue labelled `incident` gets the same dispatch as `/harness:work`, in the background on the subscription, topped up to 8 live runs across all projects (runs you started count too). A project with an open incident, or not opted in, is skipped with one line in the log. An opted-in project's ready ops tickets are launched too, the way any background dispatch launches them (in its main checkout, no worktree): opting in is per project, and an ops run still waits for your OK before it deletes records or updates more than 25.
@@ -128,6 +134,8 @@ A change to `plugins/harness/skills/work/SKILL.md` or `plugins/harness/agents/*.
 - Against a branch: add `--plugin <worktree>/plugins/harness`. That session loads the branch's plugin in place of the installed one, with the branch's `bin/` first on PATH.
 
 A run takes about 20 minutes and uses some subscription quota. `claude -p` with no `apiKeyHelper` runs on your login (`apiKeySource` is `none`), so it does not use the API key. The harness's own headless dispatch adds `apiKeyHelper`; this run does not. `--timeout` (minutes, default 45) kills a session that runs too long, and the session's output is in `~/.claude/harness/smoke/<stamp>.log`. The run never pushes to the sandbox and never adds it to `projects.json`.
+
+To exercise the Codex launcher, run `python3 scripts/loop_smoke.py run --sandbox <sandbox> --driver codex` against a plugin with Codex dispatch support. This dispatches one ticket and checks that it lands. Add `--manual-land` to exercise a ticket that must stop with an open, ready PR. Inspect that result later with `python3 scripts/loop_smoke.py check --sandbox <sandbox> --ticket N --expect ready`. The same `--plugin` and `--timeout` options apply.
 
 One-time setup, as done on 2026-11-23 after your OK:
 
@@ -196,3 +204,27 @@ The sandbox stays out of `projects.json`.
 | Effort | How much reasoning a model spends per turn. Set per model under `modelSettings`; a project's `HARNESS_CODE_EFFORT` sets it for the test-author, breaker and coder and for the sessions dispatch launches; without it they take the route's effort: `xhigh` for a size:L or risk:high ticket, a risk:high review and a stage after `escalate opus xhigh`, else none. A Fable review, set by `HARNESS_REVIEW_TIER`, gets `xhigh` too |
 | Fleet, console | `claude agents`: every session on the machine |
 | Handoff | `docs/agent/handoff.md`, the note a session writes so the next one can continue |
+
+
+### Working without a Codex subscription
+
+Set `HARNESS_GPT=off` in your shell or set `"env": {"HARNESS_GPT": "off"}` in `~/.claude/settings.json`. To choose for an entire project, commit the setting in its `.claude/settings.json`; this overrides the machine and shell. Run `harness-pr gpt-status --json` to see the effective choice and reason. The default `auto` uses Claude alone when Codex is unavailable. Choose `on` to require the independent GPT check.
+
+### Codex terminal approvals
+
+Run `git config core.hooksPath .githooks` once in each Harness clone Codex works in. Its linked worktrees share that setting. The hooks reject commits on main and non-fast-forward pushes.
+
+To enable the project policy across linked worktrees, trust the **main clone**. Its path is the first entry in `git worktree list`. Start Codex in that clone and accept the trust prompt, or add the following entry to `~/.codex/config.toml` with the clone’s absolute path.
+
+```toml
+[projects."/absolute/path/to/Harness"]
+trust_level = "trusted"
+```
+
+Running `codex exec --trust` from the main clone also saves that decision for future sessions, even with `--ephemeral`. A saved entry for one ticket worktree applies only there. A command-line `-c 'projects."<path>".trust_level="trusted"'` override does not activate project config or rules. [Codex 0.172.0 trust lookup](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/config/src/loader/mod.rs#L1074-L1107)
+
+Start a new Codex terminal in the clone or a linked worktree. With trust, Codex loads `.codex/config.toml` and `.codex/rules/harness.rules`. The project selects `approval_policy = "never"` and `sandbox_mode = "workspace-write"`. Its rules allow `git`, `gh`, `harness-board`, `harness-pr`, `harness-work`, `harness-red` and `harness-gpt` to run outside the sandbox. An unmatched command such as `curl` keeps the sandbox’s network restrictions. Without project trust, Codex skips the project settings and rules. In a no-prompt workspace-write session, a Git index write or a `gh` network request can then fail back to the model without an approval pop-up.
+
+The rules refuse the listed force-push, GitHub deletion, secret and keychain command prefixes. Codex checks leading arguments, so reordered or combined flags and forced refspecs can miss a forbidden prefix. Git and GitHub CLI extensions and subprocesses inherit the access granted to those executables. The Git pre-push hook checks the proposed ref updates when it runs. Git’s `--no-verify` option skips that hook. You can inspect a decision without executing a command with `codex execpolicy check --rules .codex/rules/harness.rules -- git push --force`. [Codex prefix-rule semantics](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/execpolicy/README.md)
+
+For other terminals, `sh scripts/install.sh` installs the Harness rules at `~/.codex/rules/harness.rules`. To make new terminals prompt-free by default, set the top-level `approval_policy = "never"` in `~/.codex/config.toml`. For one terminal use `codex -a never`. The installer preserves your existing configuration and rules outside its marked block. Harness read-only consultations explicitly ignore terminal rules, including on resume. [Codex approval settings](https://developers.openai.com/codex/agent-approvals-security)
