@@ -62,8 +62,8 @@ class CodexTool(unittest.TestCase):
             detail="fixture")
         self.stamp.write_text(json.dumps(dict(stamp, **changes)))
 
-    def check(self, ready):
-        result = self.run_tool("check", "--repo", str(self.repo), "--json")
+    def check(self, ready, repo=None):
+        result = self.run_tool("check", "--repo", str(repo or self.repo), "--json")
         self.assertEqual(result.returncode, 0 if ready else 1, result.stdout + result.stderr)
         body = json.loads(result.stdout)
         self.assertIs(body["ready"], ready)
@@ -156,12 +156,38 @@ class CodexTool(unittest.TestCase):
         before = self.config.read_bytes()
         items = self.check(True)
         self.assertTrue(items["runtime"]["ok"])
+        self.assertTrue(items["trust"]["ok"])
         self.assertEqual(self.config.read_bytes(), before)
         receipt = json.loads((self.bin / "receipt").read_text())
         self.assertEqual(receipt["cwd"], str(self.repo))
         self.assertEqual(receipt["decisions"], {"Bash": "deny", "apply_patch": "deny"})
+        self.assertIn("mcp_servers.fixture.enabled=false", [arg.replace('"', "") for arg in receipt["args"]])
         self.assertNotIn("--trust", receipt["args"])
         self.assertNotIn("--dangerously-bypass-hook-trust", receipt["args"])
+
+    def test_check_requires_saved_trust_for_main_checkout(self):
+        self.install()
+        self.write_stamp()
+        worktree = self.root / "linked"
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                        "commit", "--allow-empty", "-qm", "baseline"], cwd=self.repo,
+                       env=self.env, check=True)
+        subprocess.run(["git", "worktree", "add", "-qb", "feature", str(worktree)],
+                       cwd=self.repo, env=self.env, check=True)
+        for case, contents in (("missing", None), ("empty", ""),
+                               ("untrusted", f'[projects."{self.repo}"]\ntrust_level = "untrusted"\n'),
+                               ("worktree-only", f'[projects."{worktree}"]\ntrust_level = "trusted"\n')):
+            with self.subTest(case=case):
+                if contents is None:
+                    self.config.unlink()
+                else:
+                    self.config.write_text(contents)
+                trust = self.check(False, repo=worktree)["trust"]
+                self.assertFalse(trust["ok"])
+                self.assertFalse((self.bin / "exec-started").exists())
+                self.assertEqual(self.config.read_text() if self.config.exists() else None, contents)
+        self.config.write_text(f'[projects."{self.repo}"]\ntrust_level = "trusted"\n')
+        self.assertTrue(self.check(True, repo=worktree)["trust"]["ok"])
 
     def test_runtime_requires_both_denials_and_absent_markers(self):
         self.install()
@@ -201,9 +227,32 @@ if args == ["--version"]:
 if args == ["login", "status"]:
     print("Not logged in" if mode == "login" else "Logged in using ChatGPT")
     sys.exit(1 if mode == "login" else 0)
+if "app-server" in args:
+    import re
+    config_file = Path(os.environ["CODEX_HOME"]) / "config.toml"
+    contents = config_file.read_text() if config_file.exists() else ""
+    projects = {path: {"trust_level": trust} for path, trust in
+                re.findall(r'\[projects\."([^"]+)"\]\s*trust_level = "([^"]+)"', contents)}
+    for line in sys.stdin:
+        request = json.loads(line)
+        method = request["method"]
+        if method == "initialize":
+            result = {"userAgent": "codex-cli/0.172.0"}
+        elif method == "initialized":
+            continue
+        elif method == "config/read":
+            assert request["params"]["includeLayers"] is True
+            assert Path(request["params"]["cwd"]).is_absolute()
+            layer = {"name": {"type": "user", "file": str(config_file)}, "config": {"projects": projects}}
+            result = {"config": {"mcp_servers": {"fixture": {"command": "example"}}}, "layers": [layer]}
+        else:
+            sys.exit("unexpected RPC " + method)
+        print(json.dumps({"id": request["id"], "result": result}), flush=True)
+    sys.exit(0)
 if "exec" not in args:
     sys.exit("unexpected fake Codex request: " + repr(args))
 
+(fixture / "exec-started").touch()
 cwd = Path.cwd()
 for flag in ("--cd", "-C"):
     if flag in args:
