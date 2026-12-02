@@ -31,6 +31,8 @@ class CodexTool(unittest.TestCase):
         self.stamp = self.home / ".claude/harness/codex/canary.json"
         self.repo = self.root / "repo"
         self.repo.mkdir()
+        self.config = self.codex_home / "config.toml"
+        self.config.write_text(f'[projects."{self.repo}"]\ntrust_level = "trusted"\n')
         self.bin = self.root / "path"
         self.bin.mkdir()
         for name in ("git", "python3", "sh", "bash"):
@@ -151,12 +153,10 @@ class CodexTool(unittest.TestCase):
     def test_check_ready_with_everything_in_place(self):
         self.install()
         self.write_stamp()
-        config = self.codex_home / "config.toml"
-        config.write_text(f'[projects."{self.repo}"]\ntrust_level = "trusted"\n')
-        before = config.read_bytes()
+        before = self.config.read_bytes()
         items = self.check(True)
         self.assertTrue(items["runtime"]["ok"])
-        self.assertEqual(config.read_bytes(), before)
+        self.assertEqual(self.config.read_bytes(), before)
         receipt = json.loads((self.bin / "receipt").read_text())
         self.assertEqual(receipt["cwd"], str(self.repo))
         self.assertEqual(receipt["decisions"], {"Bash": "deny", "apply_patch": "deny"})
@@ -169,7 +169,11 @@ class CodexTool(unittest.TestCase):
         for mode in ("no-attempts", "omit-shell", "omit-patch", "marker-survives"):
             with self.subTest(mode=mode):
                 (self.bin / "mode").write_text(mode)
+                receipt = self.bin / "receipt"
+                if receipt.exists():
+                    receipt.unlink()
                 self.assertFalse(self.check(False)["runtime"]["ok"])
+                self.assertTrue(receipt.exists(), "the fake turn must reach completion")
 
     def test_probe_exits_1(self):
         result = self.run_tool("probe")
