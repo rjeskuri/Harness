@@ -24,7 +24,7 @@ CREDENTIALS = {"OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY",
                "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "HARNESS_API_KEY_CMD",
                "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
                "OPENAI_BASE_URL", "OPENAI_API_BASE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
-               "AWS_SESSION_TOKEN"}
+               "AWS_SESSION_TOKEN", "API_KEY", "TOKEN", "PASSWORD", "PASSWD", "PRIVATE_KEY", "CLIENT_SECRET"}
 
 HOST_CONTROLS = {"HOME", "PATH", "SHELL", "BASH_ENV", "ENV", "ZDOTDIR", "CDPATH", "IFS",
             "TMPDIR", "TMP", "TEMP", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE",
@@ -43,7 +43,7 @@ HOST_PREFIXES = ("DYLD_", "LD_", "PYTHON", "GIT_", "CODEX_", "OPENAI_", "ANTHROP
 
 def credential_name(key):
     key = key.upper()
-    return key in CREDENTIALS or key.endswith(("_API_KEY", "_AUTH_TOKEN", "_ACCESS_TOKEN", "_REFRESH_TOKEN",
+    return key in CREDENTIALS or key.endswith(("_API_KEY", "_TOKEN", "_PASSWORD", "_PASSWD",
                                                "_CLIENT_SECRET", "_PRIVATE_KEY", "_SECRET_ACCESS_KEY"))
 
 
