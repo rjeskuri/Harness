@@ -19,8 +19,8 @@ if __name__ == "__main__":  # The supervisor starts in isolated Python in the ro
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from harness_lib.cli import Problem
-from harness_lib.codex import read_events
-from harness_lib.text import harness_home, read_json, write_json
+from harness_lib.codex import read_events, usage_reset
+from harness_lib.text import harness_home, parse_iso, read_json, write_json
 
 
 def timestamp():
@@ -132,6 +132,9 @@ def finish(key, role_id, exit_code):
         else:
             outcome = "ok"
         record.update(exit=exit_code, outcome=outcome, error=error, ended_at=timestamp())
+        if outcome == "usage-limit":
+            # Capture the provider's local reset while the launch timezone is available.
+            record["codex_reset"] = usage_reset(events["reset"], parse_iso(record["ended_at"])).isoformat()
         save_role(key, record)
 
 

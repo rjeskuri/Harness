@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import sys
 
-from work_support import CopiedProject, WorkTest, HERE, executable, setUpModule, tearDownModule, write
+from work_support import CopiedProject, WorkTest, HERE, executable, write
 
 PLUGIN = Path(HERE).parent
 CREDS = ("OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
@@ -22,6 +22,15 @@ if "debug" in args:
 if "mcp" in args:
     if not all(x in args for x in ("hooks", "apps", "plugins")):
         sys.exit("MCP discovery must disable extensions")
+    if os.environ.get("MCP_GATE"):
+        gate = Path(os.environ["MCP_GATE"])
+        gate.with_suffix(".waiting").touch()
+        for _ in range(500):
+            if gate.exists():
+                break
+            time.sleep(0.02)
+        else:
+            sys.exit("discovery gate timed out")
     if os.environ.get("MCP_CHANGE") == "commit":
         subprocess.run(["git","-c","commit.gpgsign=false","commit","-q","--allow-empty","-m","moved"], check=True)
     elif os.environ.get("MCP_CHANGE") == "dirty":

@@ -1,9 +1,11 @@
 """Independent Claude and Codex holds through the role, dispatch and budget CLIs."""
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 from work_roles_support import RoleFixture
-from work_support import issue, ready_row, setUpModule, tearDownModule, write
+from work_support import TOOL, wait_for, issue, ready_row, setUpModule, tearDownModule, write
 
 
 class CodexBudget(RoleFixture):
@@ -50,6 +52,23 @@ class CodexBudget(RoleFixture):
             self.assertOneLineError(p, "2026-11-30T13:00:00Z", "harness-work budget reset codex")
         self.assertFalse(self.calls.exists())
         self.assertFalse(list((Path(self.cache_path()).parents[1] / "roles").glob("*.json")))
+
+    def test_hold_reported_during_discovery_prevents_launch(self):
+        self.environment.update(MODE="quota", QUOTA_RETRY="Try again later.")
+        limited = self.start("planner", "--ticket", "12")
+        gate = Path(self.tmp, "release")
+        proc = subprocess.Popen([sys.executable, TOOL, "role", "start", "planner", "--brief-file", self.brief],
+                                cwd=self.repo, env=dict(self.environment, MCP_GATE=str(gate)),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertTrue(wait_for(gate.with_suffix(".waiting").exists))
+            self.wait(limited, 1)
+        finally:
+            gate.touch()
+            out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 1, out + err)
+        self.assertIn("budget reset codex", err)
+        self.assertEqual(len(self.calls.read_text().splitlines()), 1)
 
     def test_holds_are_independent(self):
         self.budget("exhaust", "subscription", "--reason", "Claude")

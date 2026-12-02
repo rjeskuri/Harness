@@ -131,9 +131,12 @@ Launch a fresh read-only Codex review with `harness-work role start reviewer --t
 |---|---|
 | Interactive sessions, including `/harness:work N` | The Max subscription |
 | Dispatched runs, `/harness:work` (the default) | The Max subscription |
+| Codex roles started with `harness-work role start` | The ChatGPT account (`codex` budget) |
 | Dispatched headless runs, `/harness:work --api` or `--venue headless` | The API key, read from the keychain |
 
 When a headless run fails on billing or auth, the API budget is marked exhausted for 24 hours, and until then `--api` and `--venue headless` are refused; dispatch without them still runs on the subscription. `harness-work budget status` shows the state; `harness-work budget reset api` clears it after a top-up.
+
+A Codex role that reports a usage limit on `harness-work role wait` holds new Codex roles until the provider’s reset, or for five hours after the run ended when no reset is available. Claude dispatch uses its own budget. Use `harness-work budget status` to see both holds and `harness-work budget reset codex` to clear the Codex hold.
 
 ## Troubleshooting
 
