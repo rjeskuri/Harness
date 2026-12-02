@@ -207,6 +207,11 @@ sys.exit(0 if json.loads(reply).get('ready') else 1)
                 self.assertNotIn("fixture-key", str(argv))
                 self.assertNotIn("fixture-token", str(argv))
 
+    def test_read_only_rejects_reintroduced_credentials(self):
+        self.environment["SHELL_MODE"] = "unsafe-policy"
+        self.assertOneLineError(self.start("reviewer"), "environment")
+        self.assert_no_launch()
+
     def test_read_only_roles_stay_read_only(self):
         for role in ("planner", "reviewer"):
             with self.subTest(role=role):
