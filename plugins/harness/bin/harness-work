@@ -211,7 +211,7 @@ empty, else the real clock; an unreadable value is one line, exit 1, before any 
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import datetime as dt
 import json
 import math
@@ -834,10 +834,14 @@ def exhausted_until(entry, at=None):
 @contextmanager
 def budget_lock():
     # The JSON inode is replaced on every write. Serialize on a stable sibling.
-    path = Path(budgets_path()).with_suffix(".lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    path = Path(budgets_path())
+    with ExitStack() as stack:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lock = stack.enter_context(path.with_suffix(".lock").open("a"))
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError as err:
+            raise Problem(f"cannot write {path}: {err.strerror or err}") from None
         yield
 
 
