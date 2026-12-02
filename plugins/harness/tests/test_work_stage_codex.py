@@ -47,6 +47,10 @@ class CodexStages(CopiedProject, WorkTest):
         entry = self.read_json(self.cache_path())["attempts"][-1]
         self.assertEqual((entry["driver"], entry["tier"], entry["effort"]), ("codex", ASTRA, "high"))
 
+        self.ok("attempt", "12", "code", "pass", "--tier", ASTRA, env=self.codex)
+        entry = self.read_json(self.cache_path())["attempts"][-1]
+        self.assertEqual((entry["tier"], entry["effort"]), (ASTRA, "high"))
+
     def test_failures_count_across_drivers(self):
         self.ok("attempt", "12", "code", "fail", env=self.env(HARNESS_DRIVER="claude"))
         result = self.ok_json("attempt", "12", "code", "fail", "--json", env=self.codex)
