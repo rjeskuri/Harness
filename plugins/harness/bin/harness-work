@@ -214,8 +214,10 @@ import argparse
 from contextlib import contextmanager
 import datetime as dt
 import json
+import math
 import fcntl
 import glob
+from pathlib import Path
 import os
 import plistlib
 import pty
@@ -244,7 +246,8 @@ try:
     from harness_lib.settings import committed_env, other_project, project_setting, setting_from
     from harness_lib.registry import load_registry
     from harness_lib.cli import Parser, Problem, emit, issue_number, run_main, table
-    from harness_lib import backups, cost, drivers, reviews, timeline, waves
+    from harness_lib import backups, codex, cost, drivers, reviews, roles, timeline, waves
+    from harness_lib.driver_materials import render_role
     from harness_lib.text import age_text as ago_text
     from harness_lib.text import first_line, harness_home, last_line, one_line, parse_iso, parse_iso_seconds
     from harness_lib.text import read_json
@@ -2261,6 +2264,76 @@ def routing_of(repo):
     return routing
 
 
+def clean_role_head(cwd, expected):
+    if git_ok(cwd, "status", "--porcelain", "--untracked-files=all").strip():
+        raise Problem(f"dirty worktree: {cwd}")
+    head = git_ok(cwd, "rev-parse", "HEAD").strip()
+    if expected and head != expected:
+        raise Problem(f"HEAD is {head}, expected {expected}")
+    return head
+
+
+def cmd_role(repo, args):
+    if args.action == "start":
+        if args.role not in ("reviewer", "planner"):
+            raise Problem(f"unsupported read-only role: {args.role}")
+        cwd = repo.main
+        if args.role == "reviewer":
+            if args.ticket is None:
+                raise Problem("reviewer requires --ticket")
+            cwd = ticket_cache(repo, args.ticket).get("worktree")
+            if not cwd or not os.path.isdir(cwd):
+                raise Problem(f"ticket #{args.ticket} has no worktree")
+            linked = Repo(cwd)
+            if linked.main != repo.main or linked.root != os.path.realpath(cwd) or linked.root == repo.main:
+                raise Problem(f"ticket #{args.ticket} has no linked worktree in this repository")
+        refusal = drivers.codex_refusal(repo.main)
+        if refusal:
+            raise Problem(refusal)
+        head = clean_role_head(cwd, args.head)
+        brief = Path(args.brief_file).read_bytes().decode("utf-8")
+        plugin = Path(HERE).parent
+        prompt = render_role(plugin, args.role) + "\n\n" + brief
+        env = codex.codex_env(child_env(repo))
+        env.update(HARNESS_ROLE=args.role, HARNESS_DRIVER="codex", HARNESS_SESSION_PROJECT=repo.main,
+                   PATH=os.pathsep.join([HERE, str(plugin / "shim"), env.get("PATH", "")]))
+        env.pop("HARNESS_TICKET", None)
+        if args.ticket is not None:
+            env["HARNESS_TICKET"] = str(args.ticket)
+        extra = codex.mcp_disables(cwd, env)
+        rid = roles.new_role_id(args.ticket, args.role)
+        folder = Path(runs_dir()) / rid
+        record = dict(id=rid, ticket=args.ticket, role=args.role, stage=args.stage, driver="codex",
+                      model=args.model, effort=args.effort, sandbox="read-only", head=head, cwd=cwd,
+                      log=str(folder / "events.jsonl"), output=str(folder / "output.txt"),
+                      brief_sha256=reviews.text_sha256(brief), started_at=iso(now()),
+                      ended_at=None, exit=None, outcome=None, error=None)
+        argv = codex.exec_argv(args.model, args.effort, "read-only", cwd, record["output"], extra)
+        refusal = drivers.codex_refusal(repo.main)
+        if refusal:
+            raise Problem(refusal)
+        clean_role_head(cwd, head)
+        roles.launch(repo.key, record, argv, env, prompt)
+        print(json.dumps({key: record[key] for key in ("id", "role", "model", "effort", "pid", "log", "output")}))
+        return
+    if args.action == "stop":
+        record = roles.stop_role(repo.key, args.id)
+        emit(args.json, record, record["outcome"])
+        return
+    if not math.isfinite(args.timeout) or args.timeout < 0:
+        raise Problem("--timeout must be a finite nonnegative number of seconds")
+    record = roles.wait_role(repo.key, args.id, args.timeout)
+    if args.json:
+        print(json.dumps(record))
+    if record["outcome"] == "ok":
+        if not args.json:
+            print(record["output"])
+    elif record["outcome"] is None:
+        sys.exit(8)
+    else:
+        raise Problem(record["error"] or record["outcome"])
+
+
 def cmd_driver(repo, args):
     choice = drivers.resolve_driver(repo.main)
     if choice["problem"] and not args.json:
@@ -3357,7 +3430,7 @@ def parser():
     nested_json.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print JSON")
     ap = Parser(prog="harness-work", description="Ticket worktrees, attempts, dispatch, runs and budgets.")
     sub = ap.add_subparsers(dest="cmd",
-                            metavar="{start,attempt,stage,cost,driver,dispatch,cloud,runs,waves,wave,budget,worktrees,"
+                            metavar="{start,attempt,stage,cost,driver,role,dispatch,cloud,runs,waves,wave,budget,worktrees,"
                                     "branches,worktree,backup}")
     sub.required = True
 
@@ -3366,6 +3439,22 @@ def parser():
     start.add_argument("number", type=issue_number, metavar="N")
     start.add_argument("--venue", default="interactive", choices=("interactive",) + VENUES + ("cloud",),
                        help="named in the start comment (dispatch passes its own)")
+
+    role = sub.add_parser("role", help="launch, wait for or stop a read-only Codex role")
+    actions = role.add_subparsers(dest="action", required=True)
+    rstart = actions.add_parser("start", parents=[with_repo, with_json])
+    rstart.add_argument("role")
+    rstart.add_argument("--ticket", type=issue_number)
+    rstart.add_argument("--brief-file", required=True)
+    rstart.add_argument("--head")
+    rstart.add_argument("--stage")
+    rstart.add_argument("--model", default="gpt-6-astra")
+    rstart.add_argument("--effort", default="high")
+    for name in ("wait", "stop"):
+        action = actions.add_parser(name, parents=[with_repo, with_json])
+        action.add_argument("id")
+        if name == "wait":
+            action.add_argument("--timeout", type=float, default=540)
 
     attempt = sub.add_parser("attempt", parents=[with_repo, with_json],
                              help="record a stage's result; prints done, retry, escalate <tier> [<effort>] or "
@@ -3549,7 +3638,7 @@ def main():
             cmd_dispatch_all(args)
         else:
             command = {"start": cmd_start, "attempt": cmd_attempt, "stage": cmd_stage, "cost": cmd_cost, "dispatch": cmd_dispatch,
-                       "driver": cmd_driver, "cloud": cmd_cloud, "waves": cmd_waves, "wave": cmd_wave_drop, "worktrees": cmd_worktrees,
+                       "role": cmd_role, "driver": cmd_driver, "cloud": cmd_cloud, "waves": cmd_waves, "wave": cmd_wave_drop, "worktrees": cmd_worktrees,
                        "branches": cmd_branches, "worktree": cmd_worktree_remove}[args.cmd]
             command(open_repo(args.repo), args)
     except Problem as err:

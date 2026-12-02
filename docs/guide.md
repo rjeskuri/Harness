@@ -113,6 +113,21 @@ The PR body is laid out the same way every time:
 
 Run `harness-work driver` in a checkout to see which driver dispatch will use and where the selection came from. For example, `HARNESS_DRIVER=codex harness-work driver --json` previews a one-command override. To persist a choice, set `HARNESS_DRIVER` in the `env` object of the main checkout’s `.claude/settings.json` or your `~/.claude/settings.json`. Commit project settings on the main checkout for dispatch to pick them up. An exported value wins over both files, and the project wins over the machine setting. Blank values fall through to the next source.
 
+A reviewer reads the ticket’s cached worktree. A planner reads the main checkout and can take an optional ticket number. Write the brief outside the checkout, or use a committed file, so the checkout stays clean. Pass the full commit SHA with `--head` to require a specific revision.
+
+```sh
+harness-work role start reviewer --ticket 12 --brief-file /tmp/review.txt --head "$(git rev-parse HEAD)"
+harness-work role start planner --brief-file /tmp/plan.txt
+harness-work role wait ID --timeout 60 --json
+harness-work role stop ID
+```
+
+Ignored files copied into a ticket worktree by `.worktreeinclude` are readable by the reviewer. The main project’s sensitive-data settings also apply to the linked checkout.
+
+On stock Codex 0.172.0, reviewer and planner shell commands run with `-s read-only`. Polling a running command with `write_stdin` stays within that sandbox.
+
+Each start prints its ID, PID, log and output paths, role, model and effort. Both roles use a fresh ChatGPT-authenticated Codex process in the read-only sandbox and default to `gpt-6-astra` at `high`. Set `--model` or `--effort` to override them, and `--stage` to label the record. Use `--repo PATH` to select the project from elsewhere. Wait exits 0 with the output path for a successful run, 8 when the timeout expires, or 1 with the failure. With `--json` it prints the record. Wait defaults to 540 seconds. Stop signals the whole process group and allows ten seconds for it to exit.
+
 Claude is the default. Selecting Codex currently stops single-project dispatch before it starts work. The hourly tick skips projects set to Codex.
 
 Before using Codex to write code, run `harness-codex install` from the Harness installation you intend to use. In Codex, review and trust that hook. From the project checkout, run `harness-codex check --repo .`. It checks the saved trust for the main clone and requires both a current canary and a fresh denial of two disposable writes. The output names each failed check. A `never run` canary means the full-access canary has yet to record a result.

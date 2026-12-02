@@ -123,6 +123,8 @@ Machine-wide, under `env` in `~/.claude/settings.json`: `HARNESS_API_KEY_CMD` (d
 
 Run `harness-work driver` to see the primary driver for dispatch. `HARNESS_DRIVER` defaults to `claude`. Selecting `codex` currently stops dispatch until the Codex launcher is available.
 
+Launch a fresh read-only Codex review with `harness-work role start reviewer --ticket N --brief-file FILE`. For a plan in the main checkout, use `harness-work role start planner --brief-file FILE`. Both run in the Codex read-only sandbox and print a run ID. Use `harness-work role wait ID` for the output path or `harness-work role stop ID` to end the run.
+
 ## Budgets
 
 | Work | Bills to |
