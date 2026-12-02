@@ -210,6 +210,10 @@ The sandbox stays out of `projects.json`.
 
 Set `HARNESS_GPT=off` in your shell or set `"env": {"HARNESS_GPT": "off"}` in `~/.claude/settings.json`. To choose for an entire project, commit the setting in its `.claude/settings.json`; this overrides the machine and shell. Run `harness-pr gpt-status --json` to see the effective choice and reason. The default `auto` uses Claude alone when Codex is unavailable. Choose `on` to require the independent GPT check.
 
+### Codex shell and patch guards
+
+For Harness-launched Codex runs, `codex_pretool.py` adapts Bash commands and patch operations to the existing branch, test and role guards. A refused patch names the guard and the affected file. For a move, the adapter checks the source and the destination. It also checks literal patches passed through Bash. Hosted tools and interactive stdin sit outside this guardrail. The launcher must restrict them and verify that a denial takes effect in the trusted checkout. [Codex driver evidence](research/codex-driver.md)
+
 ### Codex terminal approvals
 
 Run `git config core.hooksPath .githooks` once in each Harness clone Codex works in. Its linked worktrees share that setting. The hooks reject commits on main and non-fast-forward pushes.
