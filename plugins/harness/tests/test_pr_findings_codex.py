@@ -78,6 +78,9 @@ class CodexFindings(PostTest):
     def test_review_run_records_primary_provenance(self):
         self.open_pr(34, review_id=101)
         rid = self.role([BLOCKER], effort="medium")
+        receipt = Path(self.reviews_dir(), f"gpt-34-{self.head()}.json")
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        receipt.write_text('{"posted": false, "unresolved": []}', encoding="utf-8")
         ruling = Path(self.tmp, "ruling.txt")
         ruling.write_text("Ruling: preserve both inputs.\n", encoding="utf-8")
         result = self.record(rid, "--rulings", str(ruling))
@@ -123,6 +126,8 @@ class CodexFindings(PostTest):
             ("verdict object", '{"verdict":"pass"}', {}),
             ("singleton finding without array", json.dumps(BLOCKER), {}),
             ("invalid array member", ["not a finding"], {}),
+            ("high finding missing its path", [{"severity": "high", "body": "Drops an input."}], {}),
+            ("unknown severity", [dict(BLOCKER, severity="mdeium")], {}),
             ("unknown run", None, None),
         ]:
             with self.subTest(name=name):
