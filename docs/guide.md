@@ -115,6 +115,10 @@ Run `harness-work driver` in a checkout to see which driver dispatch will use an
 
 Claude is the default. Selecting Codex currently stops single-project dispatch before it starts work. The hourly tick skips projects set to Codex.
 
+Before using Codex to write code, run `harness-codex install` from the Harness installation you intend to use. In Codex, review and trust that hook. From the project checkout, run `harness-codex check --repo .`. It checks the saved trust for the main clone and requires both a current canary and a fresh denial of two disposable writes. The output names each failed check. A `never run` canary means the full-access canary has yet to record a result.
+
+The owner controls trust for each clone. See [Codex terminal approvals](#codex-terminal-approvals) for the saved project setting. To check the current session directly, ask Codex to run `harness-codex probe`. An active guard denies the tool call. If the command itself runs, it prints a diagnostic and exits 1.
+
 ## Hourly dispatch
 
 Off until you opt a project in and install the job. Once both are done, minute 0 of every hour runs `harness-work dispatch --all-projects --max 8`: each registered project that opted in and has no open issue labelled `incident` gets the same dispatch as `/harness:work`, in the background on the subscription, topped up to 8 live runs across all projects (runs you started count too). A project with an open incident, or not opted in, is skipped with one line in the log. An opted-in project's ready ops tickets are launched too, the way any background dispatch launches them (in its main checkout, no worktree): opting in is per project, and an ops run still waits for your OK before it deletes records or updates more than 25.

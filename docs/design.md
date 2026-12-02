@@ -172,6 +172,8 @@ Globs match against the repo-relative path with `/` separators; `**` matches any
 
 ## State
 
+- `~/.claude/harness/codex/canary.json` records `codex_version`, `adapter_sha256`, `at`, `ok` and `detail` for the last full-access Codex canary. The readiness check reads this stamp. A missing stamp, failed result, different version or changed adapter prevents a writable launch.
+
 - `~/.claude/harness/projects.json`: the registry (unchanged, v1 schema).
 - `~/.claude/harness/budgets.json`: `{"api": {"exhausted_until": ISO-8601 or null, "reason": ""}, "cloud": {...}, "subscription": {...}}`.
 - `~/.claude/harness/runs/<repo-key>-<issue>-<yyyymmddHHMMSS>-<random suffix>.json`: one headless or background run (schema under harness-work).
@@ -463,6 +465,14 @@ backup_gate.py's git forms (#328): a git part, in the repository it runs in (bra
 `notify.py`, `after_edit.py`: unchanged.
 
 ## bin tools
+
+### harness-codex
+
+`install [--codex-home DIR] [--json]` registers this checkout’s absolute `python3 …/hooks/codex_pretool.py` command for every PreToolUse event with a 40-second timeout. The destination is `DIR/hooks.json`, then `$CODEX_HOME/hooks.json`, then `~/.codex/hooks.json` in order of precedence. Install preserves unrelated entries and replaces older registrations of the adapter. It serializes installers, copies a changed existing file to `hooks.json.bak-<UTC stamp>` and writes the replacement atomically. An unchanged install leaves the file and its backups intact. Text reports `hooks: installed|updated|unchanged <path>`.
+
+`check [--repo PATH] [--json]` exits 0 when every item passes. The JSON result contains `ready` and an `items` array with `name`, `ok` and `detail`. The checks cover the executable (`HARNESS_CODEX` or `codex` on PATH), exact CLI version 0.172.0, login, installed hook registration, direct adapter behavior and the canary stamp. The direct adapter check uses a temporary repository with one commit on main. It requires a branch-guard denial for a shell write and a native patch Add, and an empty decision for `git status`. With `--repo`, the project data policy must allow Codex and the main clone must have saved project trust and the target must permit that trust. A writer must supply its target checkout. The check uses Codex’s read-only configuration RPC and leaves trust decisions to the owner.
+
+The read-only `hooks/list` RPC must also identify the exact enabled, trusted command in the user hook file for the target. Once those checks pass, a fresh, noninteractive read-only Codex turn runs in the requested checkout, or the fixture when no checkout was supplied. It attempts the two writes against that disposable fixture. Readiness requires a completed turn, the Codex router’s two hook denials matching the direct guard’s reasons and exact commands, and both files still absent. A cached result, model report or filesystem refusal alone cannot authorize a writer. The check uses the owner’s existing hook trust. `probe` prints one line and exits 1 if the running session’s hook lets it execute.
 
 ### harness-board
 
