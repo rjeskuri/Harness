@@ -246,7 +246,7 @@ try:
     from harness_lib.settings import committed_env, other_project, project_setting, setting_from
     from harness_lib.registry import load_registry
     from harness_lib.cli import Parser, Problem, emit, issue_number, run_main, table
-    from harness_lib import backups, codex, cost, drivers, reviews, roles, timeline, waves
+    from harness_lib import backups, codex, codex_config, cost, drivers, reviews, roles, timeline, waves
     from harness_lib.driver_materials import render_role
     from harness_lib.text import age_text as ago_text
     from harness_lib.text import first_line, harness_home, last_line, one_line, parse_iso, parse_iso_seconds
@@ -2273,46 +2273,132 @@ def clean_role_head(cwd, expected):
     return head
 
 
+WRITER_ROLES = ("test-author", "coder", "test-breaker")
+
+
+def writer_preflight(repo, cwd, role, model, effort, env):
+    checker = str(Path(HERE) / "harness-codex")
+    result = run([checker, "check", "--json", "--repo", repo.main, "--target", cwd, "--role", role,
+                  "--model", model, "--effort", effort], cwd=repo.main, env=env, timeout=180)
+    try:
+        reply = json.loads(result.stdout)
+        items = reply["items"]
+        if not isinstance(items, list) or not items:
+            raise ValueError()
+        failures = [f"{item['name']}: {item['detail']}" for item in items if item["ok"] is not True]
+    except (ValueError, KeyError, TypeError):
+        raise Problem("could not read harness-codex check readiness") from None
+    if result.returncode or failures or reply.get("ready") is not True:
+        raise Problem("Codex writer not ready: " + (", ".join(failures) or "readiness check failed"))
+
+
+def writer_scratch(repo, ticket_tree, number, scratch):
+    branch = git_ok(ticket_tree, "symbolic-ref", "--short", "HEAD").strip()
+    expected = Path(harness_home("repos", repo.key, "scratch", branch.replace("/", "-")))
+    if not scratch or Path(scratch).resolve() != expected or not expected.is_dir():
+        raise Problem(f"test-breaker requires the harness-red scratch worktree for #{number}: {expected}")
+    detached = Repo(str(expected))
+    if (detached.main != repo.main or detached.root != str(expected)
+            or git(str(expected), "symbolic-ref", "--quiet", "HEAD").returncode != 1
+            or git_ok(str(expected), "rev-parse", "HEAD") != git_ok(ticket_tree, "rev-parse", "HEAD")):
+        raise Problem(f"invalid or stale harness-red scratch for #{number}")
+    return str(expected)
+
+
+def writer_head(cwd, expected):
+    head = git_ok(cwd, "rev-parse", "HEAD").strip()
+    if expected and expected != head:
+        raise Problem(f"HEAD is {head}, expected {expected}")
+    return head
+
+
+def writer_flags(repo, plugin, cwd, model, effort, env):
+    target = Path(cwd)
+    flags = codex.role_flags(model, effort, "full", cwd)
+    config, hooks = codex_config.read_config(codex.codex_exe(), target, env, flags=flags)
+    codex.check_shell_environment(config, env)
+    home = Path(env.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    hook_file = home / "hooks.json"
+    command = shlex.join(["python3", str((plugin / "hooks/codex_pretool.py").resolve())])
+    if not codex_config.trusts_clone(config, repo.main, target, hook_file):
+        raise Problem("saved owner trust for the main clone and target worktree is required")
+    if not codex_config.registered(hooks, target, hook_file, command):
+        raise Problem("installed user guard hook must be enabled and trusted in the target worktree")
+    extra = codex_config.mcp_flags(config)
+    codex.check_role_shell([*flags, *extra], cwd, env)
+    return extra
+
+
+def role_target(repo, args):
+    """Ticket settings tree, execution directory and branch bound to the role."""
+    branch = None
+    writer = args.role in WRITER_ROLES
+    cwd = repo.main
+    if args.scratch and args.role != "test-breaker":
+        raise Problem("--scratch is only for test-breaker")
+    if args.role == "reviewer" or writer:
+        if args.ticket is None:
+            raise Problem(f"{args.role} requires --ticket")
+        cwd = ticket_cache(repo, args.ticket).get("worktree")
+        if not cwd or not os.path.isdir(cwd):
+            raise Problem(f"ticket #{args.ticket} has no worktree")
+        linked = Repo(cwd)
+        if linked.main != repo.main or linked.root != os.path.realpath(cwd) or linked.root == repo.main:
+            raise Problem(f"ticket #{args.ticket} has no linked worktree in this repository")
+    settings_tree = cwd
+    if writer:
+        branch = git_ok(cwd, "symbolic-ref", "--short", "HEAD").strip()
+        if not re.fullmatch(fr"t/{args.ticket}-[^/]+", branch):
+            raise Problem(f"worktree is not on ticket #{args.ticket}'s branch")
+    if args.role == "test-breaker":
+        cwd = writer_scratch(repo, cwd, args.ticket, args.scratch)
+    return settings_tree, cwd, branch
+
+
 def cmd_role(repo, args):
     if args.action == "start":
-        if args.role not in ("reviewer", "planner"):
+        writer = args.role in WRITER_ROLES
+        if not writer and args.role not in ("reviewer", "planner"):
             raise Problem(f"unsupported read-only role: {args.role}")
-        cwd = repo.main
-        if args.role == "reviewer":
-            if args.ticket is None:
-                raise Problem("reviewer requires --ticket")
-            cwd = ticket_cache(repo, args.ticket).get("worktree")
-            if not cwd or not os.path.isdir(cwd):
-                raise Problem(f"ticket #{args.ticket} has no worktree")
-            linked = Repo(cwd)
-            if linked.main != repo.main or linked.root != os.path.realpath(cwd) or linked.root == repo.main:
-                raise Problem(f"ticket #{args.ticket} has no linked worktree in this repository")
+        settings_tree, cwd, branch = role_target(repo, args)
         refusal = drivers.codex_refusal(repo.main)
         if refusal:
             raise Problem(refusal)
-        head = clean_role_head(cwd, args.head)
+        check_head = writer_head if writer else clean_role_head
+        head = check_head(cwd, args.head)
         brief = Path(args.brief_file).read_bytes().decode("utf-8")
         plugin = Path(HERE).parent
         prompt = render_role(plugin, args.role) + "\n\n" + brief
-        env = codex.codex_env(child_env(repo))
+        env = codex.role_settings_env(child_env(repo), Path.home(), settings_tree)
         env.update(HARNESS_ROLE=args.role, HARNESS_DRIVER="codex", HARNESS_SESSION_PROJECT=repo.main,
                    PATH=os.pathsep.join([HERE, str(plugin / "shim"), env.get("PATH", "")]))
         env.pop("HARNESS_TICKET", None)
         if args.ticket is not None:
             env["HARNESS_TICKET"] = str(args.ticket)
-        extra = codex.mcp_disables(cwd, env)
+        sandbox = "full" if writer else "read-only"
+        model = args.model or ("gpt-6.2-sol" if writer else "gpt-6-astra")
+        if writer:
+            writer_preflight(repo, cwd, args.role, model, args.effort, env)
+            extra = writer_flags(repo, plugin, cwd, model, args.effort, env)
+        else:
+            extra = codex.mcp_disables(cwd, env)
+            flags = codex.role_flags(model, args.effort, sandbox, cwd, extra)
+            config, _ = codex_config.read_config(codex.codex_exe(), Path(cwd), env, flags=flags, shell_only=True)
+            codex.check_shell_environment(config, env)
         rid = roles.new_role_id(args.ticket, args.role)
         folder = Path(runs_dir()) / rid
         record = dict(id=rid, ticket=args.ticket, role=args.role, stage=args.stage, driver="codex",
-                      model=args.model, effort=args.effort, sandbox="read-only", head=head, cwd=cwd,
+                      model=model, effort=args.effort, sandbox=sandbox, head=head, cwd=cwd,
                       log=str(folder / "events.jsonl"), output=str(folder / "output.txt"),
                       brief_sha256=reviews.text_sha256(brief), started_at=iso(now()),
                       ended_at=None, exit=None, outcome=None, error=None)
-        argv = codex.exec_argv(args.model, args.effort, "read-only", cwd, record["output"], extra)
+        argv = codex.exec_argv(model, args.effort, sandbox, cwd, record["output"], extra)
         refusal = drivers.codex_refusal(repo.main)
         if refusal:
             raise Problem(refusal)
-        clean_role_head(cwd, head)
+        if writer and role_target(repo, args) != (settings_tree, cwd, branch):
+            raise Problem("ticket worktree changed while checking writer readiness")
+        check_head(cwd, head)
         roles.launch(repo.key, record, argv, env, prompt)
         print(json.dumps({key: record[key] for key in ("id", "role", "model", "effort", "pid", "log", "output")}))
         return
@@ -3448,7 +3534,8 @@ def parser():
     rstart.add_argument("--brief-file", required=True)
     rstart.add_argument("--head")
     rstart.add_argument("--stage")
-    rstart.add_argument("--model", default="gpt-6-astra")
+    rstart.add_argument("--scratch", metavar="PATH")
+    rstart.add_argument("--model")
     rstart.add_argument("--effort", default="high")
     for name in ("wait", "stop"):
         action = actions.add_parser(name, parents=[with_repo, with_json])
