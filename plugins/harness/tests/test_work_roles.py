@@ -1,26 +1,36 @@
 """Detached read-only Codex roles (#562)."""
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import sys
-import time
 from unittest.mock import patch
 
 from work_support import CopiedProject, WorkTest, HERE, executable, setUpModule, tearDownModule, write
 
 PLUGIN = Path(HERE).parent
-CREDS = ("OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+CREDS = ("OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+         "HARNESS_API_KEY_CMD", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 FAKE = """
-import json, os, signal, subprocess, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 args = sys.argv[1:]
 if "mcp" in args:
+    if not all(x in args for x in ("hooks", "apps", "plugins")):
+        sys.exit("MCP discovery must disable extensions")
     print(json.dumps([{"name":"probe","enabled":True}]))
     sys.exit(0)
 mode = os.environ.get("MODE", "ok")
 if mode == "sleep":
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"])
+    lease = Path(os.environ["CALLS"]).with_suffix(".child")
+    r, w = os.pipe()
+    child = subprocess.Popen([sys.executable, "-c",
+        "import fcntl, os, sys, time; f=open(sys.argv[1], 'w'); fcntl.flock(f, fcntl.LOCK_EX); "
+        "os.write(int(sys.argv[2]), b'1'); time.sleep(90)", str(lease), str(w)], pass_fds=(w,))
+    os.close(w)
+    assert os.read(r, 1) == b'1'
+    os.close(r)
 with open(os.environ["CALLS"], "a") as f:
     print(json.dumps([args, sys.stdin.read(), os.getcwd(), dict(os.environ),
                       child.pid if mode == "sleep" else None]), file=f)
@@ -66,8 +76,10 @@ class WorkRoles(CopiedProject, WorkTest):
         self.assertEqual((cwd, argv[argv.index("-C")+1], argv[argv.index("-s")+1]), (self.linked, cwd, "read-only"))
         self.assertEqual(argv[argv.index("-m")+1], "gpt-6-astra")
         self.assertEqual(argv[-1], "-")
+        self.assertNotIn("--trust", argv)
+        self.assertNotIn("--dangerously-bypass-hook-trust", argv)
         for value in ('model_reasoning_effort="high"', 'web_search="disabled"', "agents.enabled=false",
-                      "apps", "plugins", "unified_exec_tty", "unified_exec"):
+                      "apps", "plugins", "hooks", "unified_exec_tty", "unified_exec"):
             self.assertIn(value, argv)
         self.assertTrue(any("mcp_servers" in v and "probe" in v and "enabled=false" in v for v in argv))
         self.assertIn("generated from agents/reviewer.md", prompt)
@@ -102,12 +114,13 @@ class WorkRoles(CopiedProject, WorkTest):
         self.environment["MODE"] = "sleep"
         run = self.start()
         self.wait(run, 8, 1)
-        child = json.loads(self.calls.read_text())[4]
+        lease = self.calls.with_suffix(".child").open()
+        self.addCleanup(lease.close)
+        with self.assertRaises(BlockingIOError):
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.ok("role", "stop", run["id"], env=self.environment)
         self.assertEqual(self.wait(run, 1)["outcome"], "stopped")
-        import subprocess
-        state = subprocess.run(["ps","-o","stat=","-p",str(child)],capture_output=True,text=True).stdout.strip()
-        self.assertTrue(not state or state.startswith("Z"), state)
+        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_refusals_launch_nothing(self):
         def refused(role, *args):
