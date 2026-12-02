@@ -26,12 +26,12 @@ if "app-server" in args:
         if method == "initialize":
             result = {}
         elif method == "config/read":
-            projects = {os.environ["MAIN"]: {"trust_level": "trusted"}}
+            projects = {} if mode == "no-trust" else {os.environ["MAIN"]: {"trust_level": "trusted"}}
             result = {"config": {"mcp_servers": {"probe": {}}}, "layers": [{"name": {
                 "type": "user", "file": str(config_home / "config.toml")}, "config": {"projects": projects}}]}
         elif method == "hooks/list":
             hook = {"source": "user", "sourcePath": str(config_home / "hooks.json"),
-                    "command": os.environ["ENTRY"], "enabled": True, "trustStatus": "trusted",
+                    "command": os.environ["ENTRY"], "enabled": mode != "disabled-hook", "trustStatus": "trusted",
                     "handlerType": "command", "eventName": "preToolUse", "async": False, "timeoutSec": 40}
             result = {"data": [{"cwd": cwd, "hooks": [hook]}]}
         elif method == "configRequirements/read":
@@ -76,7 +76,7 @@ class WriterRoles(CopiedProject, WorkTest):
 import json, os, sys, subprocess
 from pathlib import Path
 if os.environ.get('SWITCH_BRANCH'):
-    subprocess.run(['git','-C',os.environ['SWITCH_BRANCH'],'switch','-qc','switched'], check=True)
+    subprocess.run(['git','-C',os.environ['SWITCH_BRANCH'],'switch','-qc','t/12-other'], check=True)
 Path(os.environ['CHECKED']).write_text(json.dumps(sys.argv[1:]))
 reply = Path(os.environ['REPLY']).read_text()
 print(reply)
@@ -144,6 +144,13 @@ sys.exit(0 if json.loads(reply).get('ready') else 1)
                 self.environment["SHELL_MODE"] = mode
                 result = self.start("test-author")
                 self.assertOneLineError(result, "one-shot")
+                self.assert_no_launch()
+
+    def test_writer_requires_saved_target_trust_and_enabled_hook(self):
+        for mode, message in (("no-trust", "trust"), ("disabled-hook", "hook")):
+            with self.subTest(mode=mode):
+                self.environment["SHELL_MODE"] = mode
+                self.assertOneLineError(self.start("coder"), message)
                 self.assert_no_launch()
 
     def test_breaker_rejects_missing_and_non_scratch_paths(self):
