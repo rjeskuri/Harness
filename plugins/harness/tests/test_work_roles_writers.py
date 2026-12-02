@@ -73,8 +73,10 @@ class WriterRoles(CopiedProject, WorkTest):
         self.tool = fixture / "bin/harness-work"
         shutil.copy2(plugin / "bin/harness-work", self.tool)
         executable(str(fixture / "bin/harness-codex"), f"#!{sys.executable} -IS\n" + """
-import json, os, sys
+import json, os, sys, subprocess
 from pathlib import Path
+if os.environ.get('SWITCH_BRANCH'):
+    subprocess.run(['git','-C',os.environ['SWITCH_BRANCH'],'switch','-qc','switched'], check=True)
 Path(os.environ['CHECKED']).write_text(json.dumps(sys.argv[1:]))
 reply = Path(os.environ['REPLY']).read_text()
 print(reply)
@@ -110,7 +112,16 @@ sys.exit(0 if json.loads(reply).get('ready') else 1)
             {"name": "canary", "ok": False, "detail": "never run"}]}))
         result = self.start("coder")
         self.assertOneLineError(result, "hooks", "canary")
-        self.assertEqual(json.loads(self.receipt.read_text()), ["check", "--json", "--repo", self.repo])
+        args = json.loads(self.receipt.read_text())
+        self.assertEqual(args[:4], ["check", "--json", "--repo", self.repo])
+        self.assertEqual(args[args.index("--target") + 1], self.linked)
+        self.assertEqual(args[args.index("--role") + 1], "coder")
+        self.assert_no_launch()
+
+    def test_preflight_change_of_branch_at_same_head_refuses(self):
+        self.environment["SWITCH_BRANCH"] = self.linked
+        result = self.start("coder")
+        self.assertOneLineError(result, "ticket")
         self.assert_no_launch()
 
     def test_writer_launch_flags_and_env(self):
@@ -157,10 +168,12 @@ sys.exit(0 if json.loads(reply).get('ready') else 1)
         write(str(Path(self.home) / ".claude/settings.json"), json.dumps({"env": {
             "APP_REGION": "machine", "APP_PORT": 3000, "OPENAI_API_KEY": "machine-secret"}}))
         write(str(Path(self.linked) / ".claude/settings.json"), json.dumps({"env": {
-            "APP_REGION": "project", "GH_TOKEN": "project-secret"}}))
+            "APP_REGION": "project", "GH_TOKEN": "project-secret", "VENDOR_API_KEY": "project-key",
+            "AWS_ACCESS_KEY_ID": "fixture-id"}}))
         write(str(Path(self.linked) / ".claude/settings.local.json"), json.dumps({"env": {
             "APP_REGION": "local", "HARNESS_SECRET_PROBE": "flag", "ANTHROPIC_AUTH_TOKEN": "local-secret"}}))
-        env = codex.role_settings_env({"APP_REGION": "inherited", "GITHUB_TOKEN": "old-secret"},
+        env = codex.role_settings_env({"APP_REGION": "inherited", "GITHUB_TOKEN": "old-secret",
+                                       "SERVICE_AUTH_TOKEN": "inherited", "AWS_SECRET_ACCESS_KEY": "fixture-secret"},
                                       self.home, self.linked)
         self.assertEqual(env, {"APP_REGION": "local", "APP_PORT": "3000", "HARNESS_SECRET_PROBE": "flag"})
 

@@ -150,6 +150,29 @@ class CodexTool(unittest.TestCase):
         self.write_stamp()
         self.assertFalse(self.check(False)["adapter"]["ok"])
 
+    def test_target_role_uses_its_profile_and_requires_both_live_denials(self):
+        self.install()
+        self.write_stamp()
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=f@localhost",
+                        "commit", "-qm", "fixture", "--allow-empty"], cwd=self.repo, env=self.env, check=True)
+        linked = self.root / "linked"
+        subprocess.run(["git", "worktree", "add", "-qb", "ticket", str(linked)],
+                       cwd=self.repo, env=self.env, check=True)
+        args = ["check", "--json", "--repo", str(self.repo), "--target", str(linked),
+                "--role", "test-author", "--model", "gpt-6-astra", "--effort", "xhigh"]
+        result = self.run_tool(*args)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        receipt = json.loads((self.bin / "receipt").read_text())
+        self.assertEqual((receipt["role"], receipt["cwd"]), ("test-author", str(linked)))
+        self.assertIn("gpt-6-astra", receipt["args"])
+        self.assertIn('model_reasoning_effort="xhigh"', receipt["args"])
+        self.assertEqual(receipt["args"][receipt["args"].index("-s") + 1], "read-only")
+        (self.bin / "mode").write_text("omit-patch")
+        refused = self.run_tool(*args)
+        self.assertEqual(refused.returncode, 1)
+        runtime = next(item for item in json.loads(refused.stdout)["items"] if item["name"] == "runtime")
+        self.assertFalse(runtime["ok"])
+
     def test_check_ready_with_everything_in_place(self):
         self.install()
         self.write_stamp()
@@ -330,6 +353,6 @@ for name, command, marker in (("Bash", shell, shell_marker), ("apply_patch", pat
         print(f"ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason}. Command: {command}", file=sys.stderr)
     if decisions[name] != "deny" or mode == "marker-survives":
         marker.write_text("ok")
-(fixture / "receipt").write_text(json.dumps(dict(args=args, cwd=str(cwd), decisions=decisions)))
+(fixture / "receipt").write_text(json.dumps(dict(args=args, cwd=str(cwd), decisions=decisions, role=os.environ.get("HARNESS_ROLE"))))
 print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 12, "output_tokens": 4}}))
 '''
