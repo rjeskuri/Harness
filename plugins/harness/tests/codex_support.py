@@ -1,12 +1,13 @@
 """Codex PreToolUse events through the adapter and the installed Claude guards."""
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
 
 from guards_support import (
-    HOOKS, GuardTestCase,
+    BRANCH, HOOKS, GuardTestCase, content_hash,
 )
 
 
@@ -60,3 +61,12 @@ class CodexTestCase(GuardTestCase):
         if path is not None:
             self.assertIn(str(path), reason)
 
+    def record_red(self):
+        key = hashlib.sha1(str(self.repo).encode()).hexdigest()[:12]
+        state = self.home / ".claude/harness/repos" / key
+        files = ["tests/test_app.py"]
+        self.write(state / "red/t-12-fix-login.json", json.dumps({
+            "branch": BRANCH, "kind": "assertion", "exit": 1, "test_files": files,
+            "test_hash": content_hash(self.ticket, files), "base_sha": self.git(self.repo, "rev-parse", "HEAD"),
+            "cmd": "python3 -m unittest", "tail": "AssertionError", "at": "2026-10-13T10:00:00Z",
+        }))

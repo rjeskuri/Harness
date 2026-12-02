@@ -21,6 +21,7 @@ class CodexPretoolRules(CodexTestCase):
 
     def test_backup_ask_becomes_deny(self):
         self.env["HARNESS_BACKUP_CAP_MB"] = "0"
+        self.record_red()
         self.write(self.ticket / "notes/draft", "draft")
         reason = self.shell("rm -r notes")
         self.denied(reason, "backup_gate")
@@ -28,6 +29,7 @@ class CodexPretoolRules(CodexTestCase):
         self.assertIn("notes", reason)
 
     def test_backup_allow_keeps_snapshot(self):
+        self.record_red()
         self.write(self.ticket / "draft", "draft")
         self.assertIsNone(self.shell("rm draft"))
         result = subprocess.run([str(HOOKS.parent / "bin/harness-work"), "backup", "list", "--json"],

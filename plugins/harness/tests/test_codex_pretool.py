@@ -1,12 +1,11 @@
 """Codex PreToolUse events through the adapter and the installed Claude guards."""
 from __future__ import annotations
 
-import hashlib
 import json
 import shlex
 
 from codex_support import CodexTestCase, add, patch
-from guards_support import BRANCH, content_hash, setUpModule, tearDownModule
+from guards_support import setUpModule, tearDownModule
 
 
 class CodexPretoolTests(CodexTestCase):
@@ -18,16 +17,6 @@ class CodexPretoolTests(CodexTestCase):
 
     def test_read_only_shell_on_main_passes(self):
         self.assertIsNone(self.judge("git status", tool="Bash"))
-
-    def record_red(self):
-        key = hashlib.sha1(str(self.repo).encode()).hexdigest()[:12]
-        state = self.home / ".claude/harness/repos" / key
-        files = ["tests/test_app.py"]
-        self.write(state / "red/t-12-fix-login.json", json.dumps({
-            "branch": BRANCH, "kind": "assertion", "exit": 1, "test_files": files,
-            "test_hash": content_hash(self.ticket, files), "base_sha": self.git(self.repo, "rev-parse", "HEAD"),
-            "cmd": "python3 -m unittest", "tail": "AssertionError", "at": "2026-10-13T10:00:00Z",
-        }))
 
     def test_role_rules_table(self):
         source = patch(add("src/new.py"))
