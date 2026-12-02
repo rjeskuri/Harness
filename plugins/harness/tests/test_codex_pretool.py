@@ -1,7 +1,6 @@
 """Codex PreToolUse events through the adapter and the installed Claude guards."""
 from __future__ import annotations
 
-import json
 import shlex
 
 from codex_support import CodexTestCase, add, patch
