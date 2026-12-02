@@ -412,6 +412,12 @@ Every Agent call the work skill makes carries the description `#N <stage>`, whic
 
 ## Hooks
 
+### Codex stage routing
+
+When `resolve_driver` selects Codex, `harness-board tier` adds `"driver": "codex"` to its JSON. Coding stages use Sol (`gpt-6.2-sol`) at high effort, raised to xhigh for `size:L` or `risk:high`. Review uses Astra (`gpt-6-astra`) at high effort, raised to xhigh for `risk:high`. Planning uses Astra at xhigh. The three Claude code/review tier and effort overrides apply only to Claude. Codex role launches default model and effort independently from the role's stage route. Explicit options override their respective defaults.
+
+Codex attempt entries record `driver` alongside `tier`, `effort`, `stage`, `result` and `at`. Attempts from either driver contribute to the same stage's consecutive failure count, including older entries without a driver field. The second failure escalates the current Codex model to xhigh if its prior effort was lower. A second failure already at xhigh or max parks, as does a third failure. Fix retries once and then parks. A breaker failure completes its single round.
+
 ### Codex driver: enforcement
 
 `hooks/codex_pretool.py` accepts a Codex PreToolUse event on stdin. The launcher binds `--role ROLE`, or supplies `HARNESS_ROLE`. The adapter sets `agent_type` to `harness:<role>` for test-author, coder, test-breaker, reviewer, planner and researcher. With neither setting it omits the agent type for the main session. Every guard event receives an adapter-assigned `agent_id`, either `codex-main` or `codex-<role>`. This makes land_owner deny a manual-land PR even when a transcript contains an owner landing command. The owner lands it from a terminal with `harness-pr land P`. An unknown role refuses every tool. It carries across `session_id`, `transcript_path` and `permission_mode` and resolves an optional `tool_input.workdir` against the event's `cwd`.

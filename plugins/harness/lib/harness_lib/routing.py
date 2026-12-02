@@ -14,6 +14,8 @@ from __future__ import annotations
 from harness_lib.settings import setting, settings_env
 
 TIERS = ("sonnet", "opus", "fable")
+CODEX_CODER = "gpt-6.2-sol"
+CODEX_REVIEWER = "gpt-6-astra"
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 WAVE_EFFORT = "xhigh"
 REVIEW_FABLE_EFFORT = "xhigh"
@@ -140,4 +142,26 @@ def next_route(tier, effort):
         return ("opus", None)
     if tier == "opus" and effort in (None, "low", "medium", "high"):
         return ("opus", LABEL_EFFORT)
+    return None
+
+
+def _codex_route(model, effort):
+    return {"tier": model, "effort": effort, "from": "labels", "labels_tier": model}
+
+
+def codex_code_route(kind, size, risk):
+    return _codex_route(CODEX_CODER, label_effort(size, risk) or "high")
+
+
+def codex_review_route(risk):
+    return _codex_route(CODEX_REVIEWER, LABEL_EFFORT if risk == "high" else "high")
+
+
+def codex_planner_route():
+    return _codex_route(CODEX_REVIEWER, LABEL_EFFORT)
+
+
+def codex_next_route(model, effort):
+    if model in (CODEX_CODER, CODEX_REVIEWER) and effort in (None, "low", "medium", "high"):
+        return model, LABEL_EFFORT
     return None

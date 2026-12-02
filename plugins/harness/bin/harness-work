@@ -241,6 +241,8 @@ if _LIB not in sys.path:
 try:
     from harness_lib.paths import adopt_old_state, canonical_path, path_key, repo_key, same_entry
     from harness_lib.repo import NotARepository, RepoError, repo_facts, worktree_entries
+    from harness_lib.routing import (CODEX_CODER, CODEX_REVIEWER, codex_code_route, codex_next_route,
+                                     codex_planner_route, codex_review_route)
     from harness_lib.routing import EFFORTS, cached_code_route, code_route, load_routing, next_route, review_route
     from harness_lib.settings import DEFAULT_SOURCE_EXEMPT, DEFAULT_TEST_PATTERNS, patterns, setting, settings_env
     from harness_lib.settings import committed_env, other_project, project_setting, setting_from
@@ -1989,6 +1991,16 @@ def cmd_cloud(repo, args):
                                    f"--sweep`; once it is done, bring it home here with /harness:work {n}.")
 
 
+def codex_ticket_route(cache, stage):
+    if stage == "planner":
+        return codex_planner_route()
+    fields = cost.label_fields(ticket_marks(cache))
+    risk = fields["risk"] or cache.get("risk")
+    if stage == "review":
+        return codex_review_route(risk)
+    return codex_code_route(fields["type"] or cache.get("type"), fields["size"] or cache.get("size"), risk)
+
+
 def stage_route(repo, cache, stage):
     """(route tier, route effort, default tier) for `stage`: the route harness_lib.routing gives it from the cache's
     labels and the current settings (review_route for review, code_route for every other stage), and the tier an
@@ -2027,11 +2039,26 @@ def record_attempt(repo, cache, args):
     """Append args' attempt to ticket args.number's cache `cache`, write it and return the failure policy's answer
     as attempt's --json object. attempt and stage both record through here."""
     n = args.number
-    route_tier, route_effort, default_tier = stage_route(repo, cache, args.stage)
+    choice = drivers.resolve_driver(repo.main)
+    if choice["problem"]:
+        raise Problem(choice["problem"])
+    codex_driver = choice["driver"] == "codex"
+    allowed = (CODEX_CODER, CODEX_REVIEWER) if codex_driver else TIERS
+    if args.tier and args.tier not in allowed:
+        raise Problem(f"invalid tier {args.tier!r} for {choice['driver']}: choose from {', '.join(allowed)}")
+    if codex_driver:
+        route = codex_ticket_route(cache, args.stage)
+        route_tier = default_tier = route["tier"]
+        route_effort = route["effort"]
+    else:
+        route_tier, route_effort, default_tier = stage_route(repo, cache, args.stage)
     tier = args.tier or default_tier
-    effort = args.effort or (route_effort if tier == route_tier else None)
+    effort = args.effort or (route_effort if codex_driver or tier == route_tier else None)
     attempts = cache.get("attempts") if isinstance(cache.get("attempts"), list) else []
-    attempts.append({"stage": args.stage, "tier": tier, "effort": effort, "result": args.result, "at": iso(now())})
+    entry = {"stage": args.stage, "tier": tier, "effort": effort, "result": args.result, "at": iso(now())}
+    if codex_driver:
+        entry["driver"] = "codex"
+    attempts.append(entry)
     cache["attempts"] = attempts
     write_json(repo.ticket_path(n), cache)
     failures = 0
@@ -2040,7 +2067,8 @@ def record_attempt(repo, cache, args):
             break
         failures += 1
     action = cost.attempt_action(args.stage, args.result, failures)     # fix: two rounds, never escalate; breaker: done
-    nxt = next_route(tier, effort) if action == "escalate" else None
+    escalate = codex_next_route if codex_driver else next_route
+    nxt = escalate(tier, effort) if action == "escalate" else None
     if action == "escalate" and nxt is None:
         action = "park"                 # nothing above opus xhigh or an explicit fable
     next_tier, next_effort = nxt or (None, None)
@@ -2278,10 +2306,12 @@ def cmd_role(repo, args):
         if args.role not in ("reviewer", "planner"):
             raise Problem(f"unsupported read-only role: {args.role}")
         cwd = repo.main
+        cache = {}
         if args.role == "reviewer":
             if args.ticket is None:
                 raise Problem("reviewer requires --ticket")
-            cwd = ticket_cache(repo, args.ticket).get("worktree")
+            cache = ticket_cache(repo, args.ticket)
+            cwd = cache.get("worktree")
             if not cwd or not os.path.isdir(cwd):
                 raise Problem(f"ticket #{args.ticket} has no worktree")
             linked = Repo(cwd)
@@ -2303,12 +2333,15 @@ def cmd_role(repo, args):
         extra = codex.mcp_disables(cwd, env)
         rid = roles.new_role_id(args.ticket, args.role)
         folder = Path(runs_dir()) / rid
+        route = codex_ticket_route(cache, "review" if args.role == "reviewer" else args.role)
+        model = args.model or route["tier"]
+        effort = args.effort or route["effort"]
         record = dict(id=rid, ticket=args.ticket, role=args.role, stage=args.stage, driver="codex",
-                      model=args.model, effort=args.effort, sandbox="read-only", head=head, cwd=cwd,
+                      model=model, effort=effort, sandbox="read-only", head=head, cwd=cwd,
                       log=str(folder / "events.jsonl"), output=str(folder / "output.txt"),
                       brief_sha256=reviews.text_sha256(brief), started_at=iso(now()),
                       ended_at=None, exit=None, outcome=None, error=None)
-        argv = codex.exec_argv(args.model, args.effort, "read-only", cwd, record["output"], extra)
+        argv = codex.exec_argv(model, effort, "read-only", cwd, record["output"], extra)
         refusal = drivers.codex_refusal(repo.main)
         if refusal:
             raise Problem(refusal)
@@ -3448,8 +3481,8 @@ def parser():
     rstart.add_argument("--brief-file", required=True)
     rstart.add_argument("--head")
     rstart.add_argument("--stage")
-    rstart.add_argument("--model", default="gpt-6-astra")
-    rstart.add_argument("--effort", default="high")
+    rstart.add_argument("--model")
+    rstart.add_argument("--effort", choices=EFFORTS)
     for name in ("wait", "stop"):
         action = actions.add_parser(name, parents=[with_repo, with_json])
         action.add_argument("id")
@@ -3463,10 +3496,9 @@ def parser():
     attempt.add_argument("number", type=issue_number, metavar="N")
     attempt.add_argument("stage", choices=STAGES)
     attempt.add_argument("result", choices=("pass", "fail"))
-    attempt.add_argument("--tier", choices=TIERS, help="the tier this attempt ran at (default: the stage's route)")
+    attempt.add_argument("--tier", choices=TIERS + (CODEX_CODER, CODEX_REVIEWER), help="the tier this attempt ran at (default: the stage's route)")
     attempt.add_argument("--effort", choices=EFFORTS,
-                         help="the effort this attempt ran at (default: the stage route's effort when it ran at that "
-                              "route's tier, else none)")
+                         help="the effort this attempt ran at (default: stage effort for Codex or the routed Claude tier)")
 
     stage = sub.add_parser("stage", parents=[with_repo, with_json],
                            help="record a stage's result as attempt does, then print the work loop's next step")
@@ -3475,10 +3507,9 @@ def parser():
     stage.add_argument("result", choices=("pass", "fail"))
     stage.add_argument("--breaker-required", action="store_true",
                        help="the high-risk change affects a hook decision or a data-destructive operation")
-    stage.add_argument("--tier", choices=TIERS, help="the tier this attempt ran at (default: the stage's route)")
+    stage.add_argument("--tier", choices=TIERS + (CODEX_CODER, CODEX_REVIEWER), help="the tier this attempt ran at (default: the stage's route)")
     stage.add_argument("--effort", choices=EFFORTS,
-                       help="the effort this attempt ran at (default: the stage route's effort when it ran at that "
-                            "route's tier, else none)")
+                       help="the effort this attempt ran at (default: stage effort for Codex or the routed Claude tier)")
 
     cost_ = sub.add_parser("cost", parents=[with_repo],
                            help="a ticket's tokens and model time per stage and model, with its rounds; "
