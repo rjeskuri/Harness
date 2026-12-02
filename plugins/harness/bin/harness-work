@@ -2302,7 +2302,6 @@ def cmd_role(repo, args):
         if args.ticket is not None:
             env["HARNESS_TICKET"] = str(args.ticket)
         extra = codex.mcp_disables(cwd, env)
-        codex.check_role_shell(args.model, args.effort, cwd, extra, env)
         rid = roles.new_role_id(args.ticket, args.role)
         folder = Path(runs_dir()) / rid
         record = dict(id=rid, ticket=args.ticket, role=args.role, stage=args.stage, driver="codex",

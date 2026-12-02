@@ -55,53 +55,14 @@ def mcp_disables(cwd, env):
     return args
 
 
-def role_flags(model, effort, sandbox, cwd, extra):
+def exec_argv(model, effort, sandbox, cwd, output, extra=()):
     if sandbox != "read-only":
         raise Problem("only read-only Codex roles are supported")
     args = ["-C", str(cwd), "-m", model, "-c", "model_reasoning_effort=" + json.dumps(effort),
             "-s", sandbox, "-c", 'web_search="disabled"', "-c", "agents.enabled=false", *CHATGPT, *EXTENSIONS_OFF]
     for feature in ("multi_agent", "multi_agent_v2", "unified_exec", "unified_exec_tty"):
         args.extend(["--disable", feature])
-    return args + list(extra)
-
-
-def exec_argv(model, effort, sandbox, cwd, output, extra=()):
-    flags = role_flags(model, effort, sandbox, cwd, extra)
-    return exec_prefix(codex_exe()) + ["--json", *flags, "--ignore-rules", "-o", str(output), "-"]
-
-
-def check_role_shell(model, effort, cwd, extra, env):
-    flags = role_flags(model, effort, "read-only", cwd, extra)
-    probe = subprocess.run([codex_exe(), "--no-daemon", "-a", "never", *flags, "debug", "prompt-input", "PROBE"],
-                           cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
-    if probe.returncode:
-        raise Problem("cannot verify Codex role tools: " + probe.stderr.strip())
-    rows = json.loads(probe.stdout)
-    tools = [tool for row in rows if row.get("type") == "additional_tools" for tool in row["tools"]]
-    one_shot, interactive = False, False
-    while tools:
-        tool = tools.pop()
-        kind, name = tool.get("type"), tool.get("name")
-        if kind == "namespace":
-            tools.extend(tool["tools"])
-        elif name == "write_stdin":
-            interactive = True
-        elif name == "exec_command":
-            properties = tool.get("parameters", {}).get("properties", {})
-            one_shot |= "timeout_ms" in properties
-            interactive |= bool({"yield_time_ms", "tty", "session_id"}.intersection(properties))
-        elif kind == "custom" and name == "exec":
-            description = tool.get("description", "")
-            interactive |= bool(re.search(r"declare const tools:\s*\{\s*write_stdin\(", description))
-            shell = re.search(r"declare const tools:\s*\{\s*exec_command\(args:\s*\{(.*?)\}\):"
-                              r"\s*Promise<(.*?)>;\s*\};", description, re.S)
-            if shell:
-                one_shot |= bool(re.search(r"\btimeout_ms\??:", shell[1]))
-                interactive |= bool(re.search(r"\b(?:yield_time_ms|tty|session_id)\??:", shell[0]))
-    if not one_shot or interactive:
-        raise Problem("Codex roles require a one-shot shell without write_stdin; "
-                      "set [features] unified_exec = false in managed requirements.toml "
-                      "and use a model profile that supports one-shot shell commands")
+    return exec_prefix(codex_exe()) + ["--json", *args, *extra, "--ignore-rules", "-o", str(output), "-"]
 
 
 def read_events(log):

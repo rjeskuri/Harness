@@ -17,26 +17,10 @@ import json, os, subprocess, sys, time
 from pathlib import Path
 args = sys.argv[1:]
 if "debug" in args:
-    surface = os.environ.get("SURFACE", "direct")
-    declaration = "declare const tools: { exec_command(args: { timeout_ms?: number; }): Promise<{}>; };"
-    direct = {"type":"function", "name":"exec_command", "parameters":{"properties":{"timeout_ms":{}}}}
-    if surface == "nested-stdin":
-        declaration += "declare const tools: { write_stdin(args: {}): Promise<{}>; };"
-    if surface == "nested-session":
-        declaration = declaration.replace("Promise<{}>", "Promise<{ session_id?: number; }>")
-    if surface == "interactive":
-        direct["parameters"]["properties"] = {"yield_time_ms": {}}
-    nested = {"type":"custom", "name":"exec", "description":declaration}
-    tools = [direct] if surface in ("direct","interactive","direct-stdin") else [nested]
-    if surface == "direct-stdin":
-        tools.append({"type":"function","name":"write_stdin"})
-    if surface == "absent":
-        tools = []
-    if surface == "error":
-        sys.exit(1)
-    print(json.dumps([{"type":"additional_tools","tools":[{"type":"namespace","name":"functions","tools":tools}]},
-                      {"type":"message","content":"write_stdin exec_command"}]))
-    Path(os.environ["CALLS"]).with_suffix(".probe").write_text(json.dumps([args, os.getcwd()]))
+    Path(os.environ["CALLS"]).with_suffix(".probe").touch()
+    tools = [{"type":"function", "name":"exec_command", "parameters":{"properties":{"yield_time_ms":{}}}},
+             {"type":"function", "name":"write_stdin"}]
+    print(json.dumps([{"type":"additional_tools", "tools":tools}]))
     sys.exit(0)
 if "mcp" in args:
     if not all(x in args for x in ("hooks", "apps", "plugins")):
@@ -104,14 +88,11 @@ class WorkRoles(CopiedProject, WorkTest):
         self.assertEqual(argv[-1], "-")
         self.assertNotIn("--trust", argv)
         self.assertNotIn("--dangerously-bypass-hook-trust", argv)
-        probe, probe_cwd = json.loads(self.calls.with_suffix(".probe").read_text())
-        self.assertEqual(probe_cwd, cwd)
         for value in ('model_provider="openai"', 'forced_login_method="chatgpt"',
                       'openai_base_url="https://chatgpt.com/backend-api/codex"',
                       'chatgpt_base_url="https://chatgpt.com/backend-api/"', 'model_reasoning_effort="high"', 'web_search="disabled"', "agents.enabled=false",
                       "apps", "plugins", "hooks", "unified_exec_tty", "unified_exec"):
             self.assertIn(value, argv)
-            self.assertIn(value, probe)
         self.assertTrue(any("mcp_servers" in v and "probe" in v and "enabled=false" in v for v in argv))
         self.assertIn("generated from agents/reviewer.md", prompt)
         self.assertTrue(prompt.endswith(Path(self.brief).read_text()))
@@ -153,16 +134,14 @@ class WorkRoles(CopiedProject, WorkTest):
         self.assertEqual(self.wait(run, 1)["outcome"], "stopped")
         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-    def test_effective_one_shot_shell_required(self):
-        for surface in ("direct-stdin", "nested-stdin", "nested-session", "interactive", "absent", "error"):
-            with self.subTest(surface=surface):
-                self.environment["SURFACE"] = surface
-                p = self.work("role", "start", "planner", "--brief-file", self.brief, env=self.environment)
-                self.assertOneLineError(p)
-                self.assertFalse(self.calls.exists())
-                self.assertFalse(list((Path(self.cache_path()).parents[1] / "roles").glob("*.json")))
-        self.environment["SURFACE"] = "nested"
-        self.assertEqual(self.wait(self.start())["outcome"], "ok")
+    def test_read_only_roles_start_with_stock_interactive_shell(self):
+        for role, options in (("reviewer", ("--ticket", "12")), ("planner", ())):
+            with self.subTest(role=role):
+                record = self.wait(self.start(role, *options))
+                self.assertEqual(record["outcome"], "ok")
+                argv = json.loads(self.calls.read_text().splitlines()[-1])[0]
+                self.assertEqual(argv[argv.index("-s") + 1], "read-only")
+                self.assertFalse(self.calls.with_suffix(".probe").exists())
 
     def test_completion_ends_remaining_group_members(self):
         self.environment["MODE"] = "orphan"

@@ -124,7 +124,7 @@ harness-work role stop ID
 
 Ignored files copied into a ticket worktree by `.worktreeinclude` are readable by the reviewer. The main project’s sensitive-data settings also apply to the linked checkout.
 
-Start first verifies that the selected model exposes a one-shot shell and has interactive stdin closed. On stock Codex 0.172.0, `write_stdin` stays available and start refuses. A managed `requirements.toml` with `unified_exec = false` under `[features]` and a model profile that permits one-shot commands are required. The launcher uses the OpenAI ChatGPT endpoints and requires a ChatGPT login.
+On stock Codex 0.172.0, reviewer and planner shell commands run with `-s read-only`. Polling a running command with `write_stdin` stays within that sandbox.
 
 Each start prints its ID, PID, log and output paths, role, model and effort. Both roles use a fresh ChatGPT-authenticated Codex process in the read-only sandbox and default to `gpt-6-astra` at `high`. Set `--model` or `--effort` to override them, and `--stage` to label the record. Use `--repo PATH` to select the project from elsewhere. Wait exits 0 with the output path for a successful run, 8 when the timeout expires, or 1 with the failure. With `--json` it prints the record. Wait defaults to 540 seconds. Stop signals the whole process group and allows ten seconds for it to exit.
 
