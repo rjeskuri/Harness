@@ -158,10 +158,10 @@ sys.exit(0 if json.loads(reply).get('ready') else 1)
         write(str(Path(self.linked) / ".claude/settings.json"), json.dumps({"env": {
             "APP_REGION": "project", "GH_TOKEN": "project-secret"}}))
         write(str(Path(self.linked) / ".claude/settings.local.json"), json.dumps({"env": {
-            "APP_REGION": "local", "ANTHROPIC_AUTH_TOKEN": "local-secret"}}))
+            "APP_REGION": "local", "HARNESS_SECRET_PROBE": "flag", "ANTHROPIC_AUTH_TOKEN": "local-secret"}}))
         env = codex.role_settings_env({"APP_REGION": "inherited", "GITHUB_TOKEN": "old-secret"},
                                       self.home, self.linked)
-        self.assertEqual(env, {"APP_REGION": "local", "APP_PORT": "3000"})
+        self.assertEqual(env, {"APP_REGION": "local", "APP_PORT": "3000", "HARNESS_SECRET_PROBE": "flag"})
 
     def test_settings_env_laid_in(self):
         self.environment.update(CLAUDE_VERIFY_CMD="inherited", HARNESS_TEST_CMD="inherited")
