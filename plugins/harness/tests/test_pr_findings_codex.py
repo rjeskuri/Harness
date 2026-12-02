@@ -77,7 +77,7 @@ class CodexFindings(PostTest):
 
     def test_review_run_records_primary_provenance(self):
         self.open_pr(34, review_id=101)
-        rid = self.role([BLOCKER], effort="medium")
+        rid = self.role("Findings:\n" + json.dumps([BLOCKER]) + "\n\nVERDICT: needs changes.\n", effort="medium")
         receipt = Path(self.reviews_dir(), f"gpt-34-{self.head()}.json")
         receipt.parent.mkdir(parents=True, exist_ok=True)
         receipt.write_text('{"posted": false, "unresolved": []}', encoding="utf-8")
@@ -113,6 +113,7 @@ class CodexFindings(PostTest):
             ("stopped", [], {"outcome": "stopped", "exit": None, "error": "role stopped"}),
             ("still running, partial output", [], {"outcome": None, "ended_at": None, "exit": None}),
             ("different role", [], {"role": "planner"}),
+            ("finished Sol reviewer", [], {"model": "gpt-6.2-sol"}),
             ("different ticket", [], {"ticket": 18}),
             ("different head", [], {"head": self.merge_base}),
             ("different driver", [], {"driver": "claude"}),
@@ -122,6 +123,7 @@ class CodexFindings(PostTest):
             ("empty output", "", {}),
             ("only whitespace", "  \n", {}),
             ("verdict only", "VERDICT: no findings.\n", {}),
+            ("array mentioned in error message", "Review failed before it could return [].\n", {}),
             ("invalid JSON", '[{"path":\nVERDICT: done.\n', {}),
             ("verdict object", '{"verdict":"pass"}', {}),
             ("singleton finding without array", json.dumps(BLOCKER), {}),
@@ -180,7 +182,7 @@ class CodexFindings(PostTest):
 
     def test_ready_accepts_astra_reviewed_head(self):
         self.open_pr(34)
-        self.record(self.role([]))
+        self.record(self.role("Findings:\n```json\n[]\n```\n\nVERDICT: approved.\n"))
         post, = self.posts()
         payload = json.loads(post["stdin"])
         self.assertEqual(payload["body"].splitlines()[0], counts_line(MODEL + " via Codex", []))

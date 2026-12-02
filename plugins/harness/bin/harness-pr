@@ -145,7 +145,8 @@ try:
     from harness_lib.owner_comments import answer_rounds, fetch as fetch_owner_comments
     from harness_lib.reviews import (add_rulings, add_ticket, dismissed as round_dismissed, finding_key, latest_round,
                                      load_rounds, load_rulings, load_tickets, reviews_dir, save_round, text_sha256)
-    from harness_lib import drivers, roles
+    from harness_lib.drivers import resolve_driver
+    from harness_lib.roles import load_role
     from harness_lib.gpt import gpt_status, UNAVAILABLE
     from harness_lib.settings import setting, settings_env
 except Exception as exc:  # no state key can be guessed without the lib: one line, exit 1
@@ -486,12 +487,13 @@ def load_findings(path, *, require_array=False):
         data = json.loads(text)
     except ValueError:
         data = None
-        start = text.find("[")
         # A role must actually deliver an array before its verdict. An incidental
         # "[]" inside an error message is not a completed review.
-        if start >= 0 and (not require_array or text[:start].strip().lower() in ("", "```", "```json")):
+        prefix, bracket, rest = text.partition("[")
+        fence = prefix.strip().lower().removeprefix("findings:").strip()
+        if bracket and (not require_array or fence in ("", "```", "```json")):
             try:
-                data, _ = json.JSONDecoder().raw_decode(text[start:])
+                data, _ = json.JSONDecoder().raw_decode(bracket + rest)
             except ValueError:
                 data = None
         if data is None and not require_array:
@@ -537,7 +539,7 @@ def load_findings(path, *, require_array=False):
 
 def role_findings(repo, args):
     run_id = args.review_run
-    record = roles.load_role(repo.key, run_id)
+    record = load_role(repo.key, run_id)
     if (not isinstance(record, dict) or record.get("id") != run_id or record.get("driver") != "codex"
             or record.get("role") != "reviewer" or record.get("ticket") != args.number
             or record.get("head") != args.head or record.get("outcome") != "ok"
@@ -1441,7 +1443,7 @@ def record_findings(args, repo=None, fallback=None, fallback_pr=None):
     if not args.review and not args.gpt_check and not args.gpt_triage and args.review_run is None:
         raise Problem("findings needs --review F, --review-run ID or --latest")
     repo = repo or open_repo(args.worktree)
-    if (args.gpt_check or args.gpt_triage) and drivers.resolve_driver(repo.main)["driver"] == "codex":
+    if (args.gpt_check or args.gpt_triage) and resolve_driver(repo.main)["driver"] == "codex":
         raise Problem("Sol check and triage are unavailable under the Codex driver; submit the primary reviewer run")
     rulings = ruling_lines(read_text(args.rulings, "rulings file")) if args.rulings else []
     primary = None
