@@ -27,7 +27,9 @@ if "app-server" in args:
             result = {}
         elif method == "config/read":
             projects = {} if mode == "no-trust" else {os.environ["MAIN"]: {"trust_level": "trusted"}}
-            result = {"config": {"mcp_servers": {"probe": {}}}, "layers": [{"name": {
+            policy = {"inherit": "all", "exclude": [], "include_only": ["*"], "ignore_default_excludes": True,
+                      "set": {"GH_TOKEN": "injected"} if mode == "unsafe-policy" else {}}
+            result = {"config": {"mcp_servers": {"probe": {}}, "shell_environment_policy": policy}, "layers": [{"name": {
                 "type": "user", "file": str(config_home / "config.toml")}, "config": {"projects": projects}}]}
         elif method == "hooks/list":
             hook = {"source": "user", "sourcePath": str(config_home / "hooks.json"),
@@ -147,7 +149,7 @@ sys.exit(0 if json.loads(reply).get('ready') else 1)
                 self.assert_no_launch()
 
     def test_writer_requires_saved_target_trust_and_enabled_hook(self):
-        for mode, message in (("no-trust", "trust"), ("disabled-hook", "hook")):
+        for mode, message in (("no-trust", "trust"), ("disabled-hook", "hook"), ("unsafe-policy", "environment")):
             with self.subTest(mode=mode):
                 self.environment["SHELL_MODE"] = mode
                 self.assertOneLineError(self.start("coder"), message)

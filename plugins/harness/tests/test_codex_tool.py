@@ -166,6 +166,8 @@ class CodexTool(unittest.TestCase):
         self.assertEqual((receipt["role"], receipt["cwd"]), ("test-author", str(linked)))
         self.assertIn("gpt-6-astra", receipt["args"])
         self.assertIn('model_reasoning_effort="xhigh"', receipt["args"])
+        self.assertIn('project_doc_fallback_filenames=["CLAUDE.md"]', receipt["args"])
+        self.assertIn('shell_environment_policy.inherit="all"', receipt["args"])
         self.assertEqual(receipt["args"][receipt["args"].index("-s") + 1], "read-only")
         (self.bin / "mode").write_text("omit-patch")
         refused = self.run_tool(*args)
