@@ -105,7 +105,22 @@ def supervise(key, role_id, argv):
             save_role(key, record)
             return
     exit_code = child.wait()
+    # Keep the group leader alive until a process outside its group has killed any
+    # remaining descendants. Its PID therefore cannot be reused during finalization.
+    subprocess.run([sys.executable, "-I", __file__, "--finish", key, role_id, str(exit_code)],
+                   start_new_session=True, stdin=subprocess.DEVNULL, check=True)
+
+
+def finish(key, role_id, exit_code):
+    record = load_role(key, role_id)
+    log = record["log"]
     with _locked(log):
+        record = load_role(key, role_id)
+        if record["outcome"] or not _alive(record):
+            return
+        _signal_group(record["pid"], signal.SIGKILL)
+        while _alive(record):
+            time.sleep(0.01)
         events = read_events(log)
         error = events["error"]
         if events["usage_limit"]:
@@ -181,4 +196,7 @@ def stop_role(key, role_id):
 
 
 if __name__ == "__main__":
-    supervise(sys.argv[1], sys.argv[2], sys.argv[3:])
+    if sys.argv[1] == "--finish":
+        finish(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+    else:
+        supervise(sys.argv[1], sys.argv[2], sys.argv[3:])

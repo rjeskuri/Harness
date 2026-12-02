@@ -2265,6 +2265,15 @@ def routing_of(repo):
     return routing
 
 
+def clean_role_head(cwd, expected):
+    if git_ok(cwd, "status", "--porcelain", "--untracked-files=all").strip():
+        raise Problem(f"dirty worktree: {cwd}")
+    head = git_ok(cwd, "rev-parse", "HEAD").strip()
+    if expected and head != expected:
+        raise Problem(f"HEAD is {head}, expected {expected}")
+    return head
+
+
 def cmd_role(repo, args):
     if args.action == "start":
         if args.role not in ("reviewer", "planner"):
@@ -2282,11 +2291,7 @@ def cmd_role(repo, args):
         refusal = drivers.codex_refusal(repo.main)
         if refusal:
             raise Problem(refusal)
-        if git_ok(cwd, "status", "--porcelain", "--untracked-files=all").strip():
-            raise Problem(f"dirty worktree: {cwd}")
-        head = git_ok(cwd, "rev-parse", "HEAD").strip()
-        if args.head and head != args.head:
-            raise Problem(f"HEAD is {head}, expected {args.head}")
+        head = clean_role_head(cwd, args.head)
         brief = Path(args.brief_file).read_bytes()
         plugin = Path(HERE).parent
         prompt = render_role(plugin, args.role) + "\n\n" + brief.decode("utf-8")
@@ -2297,6 +2302,7 @@ def cmd_role(repo, args):
         if args.ticket is not None:
             env["HARNESS_TICKET"] = str(args.ticket)
         extra = codex.mcp_disables(cwd, env)
+        codex.check_role_shell(args.model, args.effort, cwd, extra, env)
         rid = roles.new_role_id(args.ticket, args.role)
         folder = Path(runs_dir()) / rid
         record = dict(id=rid, ticket=args.ticket, role=args.role, stage=args.stage, driver="codex",
@@ -2305,6 +2311,10 @@ def cmd_role(repo, args):
                       brief_sha256=hashlib.sha256(brief).hexdigest(), started_at=iso(now()),
                       ended_at=None, exit=None, outcome=None, error=None)
         argv = codex.exec_argv(args.model, args.effort, "read-only", cwd, record["output"], extra)
+        refusal = drivers.codex_refusal(repo.main)
+        if refusal:
+            raise Problem(refusal)
+        clean_role_head(cwd, head)
         roles.launch(repo.key, record, argv, env, prompt)
         print(json.dumps({key: record[key] for key in ("id", "role", "model", "effort", "pid", "log", "output")}))
         return

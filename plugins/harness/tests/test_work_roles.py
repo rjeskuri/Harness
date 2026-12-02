@@ -16,13 +16,39 @@ FAKE = """
 import json, os, subprocess, sys, time
 from pathlib import Path
 args = sys.argv[1:]
+if "debug" in args:
+    surface = os.environ.get("SURFACE", "direct")
+    declaration = "declare const tools: { exec_command(args: { timeout_ms?: number; }): Promise<{}>; };"
+    direct = {"type":"function", "name":"exec_command", "parameters":{"properties":{"timeout_ms":{}}}}
+    if surface == "nested-stdin":
+        declaration += "declare const tools: { write_stdin(args: {}): Promise<{}>; };"
+    if surface == "nested-session":
+        declaration = declaration.replace("Promise<{}>", "Promise<{ session_id?: number; }>")
+    if surface == "interactive":
+        direct["parameters"]["properties"] = {"yield_time_ms": {}}
+    nested = {"type":"custom", "name":"exec", "description":declaration}
+    tools = [direct] if surface in ("direct","interactive","direct-stdin") else [nested]
+    if surface == "direct-stdin":
+        tools.append({"type":"function","name":"write_stdin"})
+    if surface == "absent":
+        tools = []
+    if surface == "error":
+        sys.exit(1)
+    print(json.dumps([{"type":"additional_tools","tools":[{"type":"namespace","name":"functions","tools":tools}]},
+                      {"type":"message","content":"write_stdin exec_command"}]))
+    Path(os.environ["CALLS"]).with_suffix(".probe").write_text(json.dumps([args, os.getcwd()]))
+    sys.exit(0)
 if "mcp" in args:
     if not all(x in args for x in ("hooks", "apps", "plugins")):
         sys.exit("MCP discovery must disable extensions")
+    if os.environ.get("MCP_CHANGE") == "commit":
+        subprocess.run(["git","-c","commit.gpgsign=false","commit","-q","--allow-empty","-m","moved"], check=True)
+    elif os.environ.get("MCP_CHANGE") == "dirty":
+        Path("changed-during-discovery").touch()
     print(json.dumps([{"name":"probe","enabled":True}]))
     sys.exit(0)
 mode = os.environ.get("MODE", "ok")
-if mode == "sleep":
+if mode in ("sleep", "orphan"):
     lease = Path(os.environ["CALLS"]).with_suffix(".child")
     r, w = os.pipe()
     child = subprocess.Popen([sys.executable, "-c",
@@ -78,9 +104,14 @@ class WorkRoles(CopiedProject, WorkTest):
         self.assertEqual(argv[-1], "-")
         self.assertNotIn("--trust", argv)
         self.assertNotIn("--dangerously-bypass-hook-trust", argv)
-        for value in ('model_reasoning_effort="high"', 'web_search="disabled"', "agents.enabled=false",
+        probe, probe_cwd = json.loads(self.calls.with_suffix(".probe").read_text())
+        self.assertEqual(probe_cwd, cwd)
+        for value in ('model_provider="openai"', 'forced_login_method="chatgpt"',
+                      'openai_base_url="https://chatgpt.com/backend-api/codex"',
+                      'chatgpt_base_url="https://chatgpt.com/backend-api/"', 'model_reasoning_effort="high"', 'web_search="disabled"', "agents.enabled=false",
                       "apps", "plugins", "hooks", "unified_exec_tty", "unified_exec"):
             self.assertIn(value, argv)
+            self.assertIn(value, probe)
         self.assertTrue(any("mcp_servers" in v and "probe" in v and "enabled=false" in v for v in argv))
         self.assertIn("generated from agents/reviewer.md", prompt)
         self.assertTrue(prompt.endswith(Path(self.brief).read_text()))
@@ -121,6 +152,36 @@ class WorkRoles(CopiedProject, WorkTest):
         self.ok("role", "stop", run["id"], env=self.environment)
         self.assertEqual(self.wait(run, 1)["outcome"], "stopped")
         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_effective_one_shot_shell_required(self):
+        for surface in ("direct-stdin", "nested-stdin", "nested-session", "interactive", "absent", "error"):
+            with self.subTest(surface=surface):
+                self.environment["SURFACE"] = surface
+                p = self.work("role", "start", "planner", "--brief-file", self.brief, env=self.environment)
+                self.assertOneLineError(p)
+                self.assertFalse(self.calls.exists())
+                self.assertFalse(list((Path(self.cache_path()).parents[1] / "roles").glob("*.json")))
+        self.environment["SURFACE"] = "nested"
+        self.assertEqual(self.wait(self.start())["outcome"], "ok")
+
+    def test_completion_ends_remaining_group_members(self):
+        self.environment["MODE"] = "orphan"
+        run = self.start()
+        self.assertEqual(self.wait(run)["outcome"], "ok")
+        self.ok("role", "stop", run["id"], env=self.environment)
+        with self.calls.with_suffix(".child").open() as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_checkout_changes_during_discovery(self):
+        for change in ("commit", "dirty"):
+            with self.subTest(change=change):
+                self.environment["MCP_CHANGE"] = change
+                head = self.git(self.linked, "rev-parse", "HEAD")
+                p = self.work("role", "start", "reviewer", "--ticket", "12", "--head", head,
+                              "--brief-file", self.brief, env=self.environment)
+                self.assertOneLineError(p)
+                self.assertFalse(self.calls.exists())
+                self.assertFalse(list((Path(self.cache_path()).parents[1] / "roles").glob("*.json")))
 
     def test_refusals_launch_nothing(self):
         def refused(role, *args):
