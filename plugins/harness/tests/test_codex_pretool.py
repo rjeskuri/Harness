@@ -4,62 +4,12 @@ from __future__ import annotations
 import hashlib
 import json
 import shlex
-import subprocess
-import sys
 
-from guards_support import (
-    BRANCH, HOOKS, GuardTestCase, content_hash, setUpModule, tearDownModule,
-)
+from codex_support import CodexTestCase, add, patch
+from guards_support import BRANCH, content_hash, setUpModule, tearDownModule
 
 
-def patch(*operations):
-    return "\n".join(("*** Begin Patch", *operations, "*** End Patch"))
-
-
-def add(path):
-    return f"*** Add File: {path}\n+hello"
-
-
-class CodexPretoolTests(GuardTestCase):
-    def setUp(self):
-        super().setUp()
-        self.repo = self.make_repo()
-        self.ticket = self.worktree(self.repo)
-
-    def invoke(self, stdin, role=None, env_role=None):
-        args = ["--role", role] if role is not None else []
-        env = dict(self.env)
-        if env_role is not None:
-            env["HARNESS_ROLE"] = env_role
-        script = HOOKS / "codex_pretool.py"
-        if self._ran_a_hook_process:
-            return self.run_in_process(script, stdin, args=args, env=env)
-        self._ran_a_hook_process = True
-        return subprocess.run(
-            [sys.executable, str(script), *args], input=stdin, text=True,
-            capture_output=True, env=env, cwd=self.tmp, timeout=45,
-        )
-
-    def judge(self, command, *, tool="apply_patch", cwd=None, workdir=None, **roles):
-        inputs = {"command": command}
-        if workdir is not None:
-            inputs["workdir"] = str(workdir)
-        event = self.payload(tool, inputs, cwd or self.repo)
-        event.update(permission_mode="bypassPermissions", model="codex", turn_id="turn-1")
-        result = self.invoke(json.dumps(event), **roles)
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
-        if result.stdout == "":
-            return None
-        reason = self.decision(result)
-        self.assertIsInstance(reason, str)
-        return reason
-
-    def denied(self, reason, hook, path=None):
-        self.assertIsNotNone(reason)
-        self.assertIn(hook, reason)
-        if path is not None:
-            self.assertIn(str(path), reason)
-
+class CodexPretoolTests(CodexTestCase):
     def test_shell_write_on_main_denied(self):
         self.denied(self.judge("touch hello", tool="Bash"), "branch_guard")
 
