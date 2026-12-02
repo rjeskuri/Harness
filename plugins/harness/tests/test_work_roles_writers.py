@@ -127,6 +127,9 @@ sys.exit(0 if json.loads(reply).get('ready') else 1)
         self.assert_no_launch()
 
     def test_writer_launch_flags_and_env(self):
+        cache = self.read_json(self.cache_path())
+        cache["labels"] = ["risk:high"]
+        write(self.cache_path(), json.dumps(cache))
         record, (argv, _, cwd, env, _) = self.run_role("coder")
         self.assertEqual((cwd, record["sandbox"], env["HARNESS_ROLE"]), (self.linked, "full", "coder"))
         self.assertIn("--dangerously-bypass-approvals-and-sandbox", argv)
@@ -135,6 +138,13 @@ sys.exit(0 if json.loads(reply).get('ready') else 1)
         self.assertNotIn("--dangerously-bypass-hook-trust", argv)
         self.assertNotIn("hooks", [v for k, v in zip(argv, argv[1:]) if k == "--disable"])
         flags = json.loads(Path(str(self.receipt) + ".tools").read_text())
+        readiness = json.loads(self.receipt.read_text())
+        self.assertEqual((record["model"], record["effort"]), ("gpt-6.2-sol", "xhigh"))
+        self.assertEqual(readiness[readiness.index("--model") + 1], record["model"])
+        self.assertEqual(readiness[readiness.index("--effort") + 1], record["effort"])
+        for command in (flags, argv):
+            self.assertEqual(command[command.index("-m") + 1], record["model"])
+            self.assertIn('model_reasoning_effort="xhigh"', command)
         self.assertIn("--dangerously-bypass-approvals-and-sandbox", flags)
         for arg in ("agents.enabled=false", "mcp_servers.probe.enabled=false"):
             self.assertIn(arg, flags)

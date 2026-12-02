@@ -765,6 +765,8 @@ class CostCommand(CostBase):
             (607, ("sonnet", {"effort": None}), stage_counts(2, 2, retry=1, escalate=1)),
             (608, ("fable", {}), stage_counts(2, 2, retry=1, escalate=1)),     # pre-#239: no effort key
             (609, ("opus", {}), stage_counts(2, 2, retry=1, escalate=1)),
+            (610, ("gpt-6-astra", {"effort": "high"}), stage_counts(2, 2, retry=1, escalate=1)),
+            (611, ("gpt-6.2-sol", {"effort": "xhigh"}), stage_counts(2, 2, retry=1, park=1)),
         ]
         for n, (tier, effort), counts in cases:
             with self.subTest(ticket=n, tier=tier, effort=effort):
