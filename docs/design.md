@@ -408,6 +408,22 @@ Every Agent call the work skill makes carries the description `#N <stage>`, whic
 
 ## Hooks
 
+### Codex driver: enforcement
+
+`hooks/codex_pretool.py` accepts a Codex PreToolUse event on stdin. The launcher binds `--role ROLE`, or supplies `HARNESS_ROLE`. The adapter sets `agent_type` to `harness:<role>` for test-author, coder, test-breaker, reviewer, planner and researcher. With neither setting it omits the field for the main session. An unknown role refuses every tool. It carries across `session_id`, `transcript_path` and `permission_mode` and resolves an optional `tool_input.workdir` against the event's `cwd`.
+
+| Codex input | Guard calls |
+| --- | --- |
+| `Bash`, `tool_input.command` | One Bash event to readonly_bash, branch_guard, tests_first, backup_gate and land_owner, in that priority order |
+| `apply_patch`, `tool_input.command` | Add produces Write. Update, Move to and Delete produce Edit. Send each affected absolute path to branch_guard and tests_first, including both ends of a move |
+| Bash invoking `apply_patch` | Judge the Bash command and the literal patch supplied as a heredoc or argument in the command's working directory |
+
+An unreadable patch or a patch with no paths refuses the whole call. Otherwise the adapter runs the registered guards as Python subprocesses side by side, within the timeouts from `hooks.json`. A deny from any guard refuses the whole call. The reason identifies the guard and, for file events, the path. Bash judgments come first, followed by file judgments in guard order and then patch order. Timeouts, startup failures and replies without a deny supply no decision. An adapter error writes a diagnostic to stderr and exits 0. The adapter only emits deny or stays silent.
+
+These guards cover shell and patch calls. Hosted tools and `write_stdin` do not pass through them, and Codex `ask` lets a call proceed. The driver must disable web search, apps and configured MCP servers and close native spawn with `agents.enabled=false`. A per-run unified-exec flag still leaves `write_stdin` usable. Keeping a shell without interactive stdin requires a verified one-shot profile. For a writable launch, project hooks require trusted project configuration and an observed denial in the #559 check and #560 canary. [Codex driver evidence](research/codex-driver.md)
+
+### Claude hook registrations
+
 `hooks.json` wires: Notification to `notify.py`; SessionStart (`startup|resume|clear|compact|fork`) to `session_brief.py`; PreToolUse `Bash` to `readonly_bash.py`, `branch_guard.py`, `tests_first.py`, `backup_gate.py`, `land_owner.py` and, last, `readonly_allow.py`; PreToolUse `Edit|Write|NotebookEdit` to `branch_guard.py` and `tests_first.py`; PostToolUse `Edit|Write|NotebookEdit|Bash` to `after_edit.py`; Stop to `verify_on_stop.py`. Timeouts 10 s for the guards and readonly_allow, 30 s for backup_gate and land_owner. Claude Code combines the hooks' answers by decision, not by order (`deny` > `defer` > `ask` > `allow`, docs/research/hook-permission-decisions.md), so backup_gate's `allow` after a backed-up `rm` and readonly_allow's `allow` of a read never pre-empt a deny from the guards. A hook killed at its timeout prints nothing, so the call goes through; tests_first therefore keeps one deadline, 8.5 s from its start (interpreter start and imports take the rest), and gives every git call the lesser of 3 s and what is left, and the red proof all that is left. Out of time, it denies wherever a denial was pending or the record could not be checked (the check-ignore of a Bash write, the proof, the file list of a wholesale rewrite, and on a guarded branch the main checkout's lookup, `main_checkout(..., raise_timeout=True)`: `Could not find this worktree's main checkout in time (git was too slow), so the tests-first rules were not checked; the edit is refused, not judged. Retry it.`); only the lookup that names the branch (its first git call) fails open, since without it the branch is unknown (#285).
 
 **branch_guard.py** (PreToolUse `Edit|Write|NotebookEdit|Bash`). Fail open. Exempt when `HARNESS_ALLOW_MAIN` is `1` (environment or project settings).
