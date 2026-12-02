@@ -217,7 +217,6 @@ import json
 import math
 import fcntl
 import glob
-import hashlib
 from pathlib import Path
 import os
 import plistlib
@@ -2292,9 +2291,9 @@ def cmd_role(repo, args):
         if refusal:
             raise Problem(refusal)
         head = clean_role_head(cwd, args.head)
-        brief = Path(args.brief_file).read_bytes()
+        brief = Path(args.brief_file).read_bytes().decode("utf-8")
         plugin = Path(HERE).parent
-        prompt = render_role(plugin, args.role) + "\n\n" + brief.decode("utf-8")
+        prompt = render_role(plugin, args.role) + "\n\n" + brief
         env = codex.codex_env(child_env(repo))
         env.update(HARNESS_ROLE=args.role, HARNESS_DRIVER="codex", HARNESS_SESSION_PROJECT=repo.main,
                    PATH=os.pathsep.join([HERE, str(plugin / "shim"), env.get("PATH", "")]))
@@ -2307,7 +2306,7 @@ def cmd_role(repo, args):
         record = dict(id=rid, ticket=args.ticket, role=args.role, stage=args.stage, driver="codex",
                       model=args.model, effort=args.effort, sandbox="read-only", head=head, cwd=cwd,
                       log=str(folder / "events.jsonl"), output=str(folder / "output.txt"),
-                      brief_sha256=hashlib.sha256(brief).hexdigest(), started_at=iso(now()),
+                      brief_sha256=reviews.text_sha256(brief), started_at=iso(now()),
                       ended_at=None, exit=None, outcome=None, error=None)
         argv = codex.exec_argv(args.model, args.effort, "read-only", cwd, record["output"], extra)
         refusal = drivers.codex_refusal(repo.main)

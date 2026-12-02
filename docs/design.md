@@ -515,7 +515,7 @@ harness-work role stop ID
 
 A reviewer runs in the ticket’s cached linked worktree. A planner runs in the main checkout. Both require a clean tree, a matching requested HEAD and the project’s Codex data opt-in when sensitivity settings apply. Start rechecks project consent, HEAD and cleanliness after MCP discovery.
 
-The launcher sends the rendered role and brief on stdin and binds the role and project in the environment. Both roles use `-s read-only` on stock Codex 0.172.0. Shell sessions accessed through `write_stdin` use the same read-only sandbox. The launcher disables web search, hooks, apps, plugins, configured MCP servers and native agents, and passes the unified-exec and TTY disable flags. Discovery and execution use the built-in OpenAI provider, ChatGPT login and ChatGPT service URLs.
+The launcher sends the rendered role and brief on stdin and binds the role and project in the environment. The role record’s `brief_sha256` covers the exact UTF-8 bytes of the brief file, including its original line endings. Both roles use `-s read-only` on stock Codex 0.172.0. Shell sessions accessed through `write_stdin` use the same read-only sandbox. The launcher disables web search, hooks, apps, plugins, configured MCP servers and native agents, and passes the unified-exec and TTY disable flags. Discovery and execution use the built-in OpenAI provider, ChatGPT login and ChatGPT service URLs.
 
 A separate finalizer ends remaining process-group members before publishing completion. Wait returns 8 while running. It records `ok` for exit 0 with nonempty output, `usage-limit` for a provider quota error and `failed` for other failures. Stop sends SIGTERM to the group and escalates to SIGKILL after ten seconds.
 
