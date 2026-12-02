@@ -106,11 +106,41 @@ def patch_files(text: str, cwd: str):
             yield "Write" if operation == "Add" else "Edit", absolute
 
 
-class ShellDenied(ValueError):
-    """A shell part requires a Codex-specific denial."""
+class CodexDenied(ValueError):
+    """The tool call requires a Codex-specific denial."""
 
 
-def check_shell_parts(command: str, cwd: str):
+def path_spellings(path):
+    """Keep the directory entry and its referent when a protected path is a symlink."""
+    from tests_first import folded
+
+    entry = Path(path)
+    return {Path(folded(path)), Path(folded(entry.parent)) / entry.name.casefold()}
+
+
+def protected_paths():
+    config = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    files = set()
+    for name in ("hooks.json", "config.toml", "requirements.toml"):
+        files.update(path_spellings(config / name))
+    trees = path_spellings("/etc/codex")
+    for marker in (Path.home() / ".agents/skills").glob("*/.harness-generated"):
+        if marker.is_file():
+            trees.update(path_spellings(marker.parent))
+    return files, trees
+
+
+def check_write(path, protected):
+    if path is None:
+        return
+    files, trees = protected
+    for target in path_spellings(path):
+        if (target in files or target in trees or trees.intersection(target.parents)
+                or any(target in entry.parents for entry in files | trees)):
+            raise CodexDenied(f"Refused write to {path}: Codex guard configuration and Harness-generated skills are protected.")
+
+
+def check_shell_parts(command: str, cwd: str, role, protected):
     """Reject Codex-restricted shell parts and yield paths from inline patches."""
     import branch_guard
     from land_owner import landing
@@ -118,10 +148,21 @@ def check_shell_parts(command: str, cwd: str):
     state = {"cwd": cwd}
     unknown_dir = False
     for part, name, args in branch_guard.walk(state, command):
+        if role and (name in ("codex", "claude") or
+                     (name == "harness-work" and args[:1] in (["role"], ["dispatch"]))):
+            raise CodexDenied(f"The {role} role cannot launch another agent or role through {name}.")
+        if name == "codex" and args not in (["--help"], ["--version"], ["login", "status"]):
+            raise CodexDenied("A Codex session cannot start another Codex process with these arguments.")
+        for _, path, _, _ in branch_guard.writes(part, name, args, state["cwd"]):
+            check_write(path, protected)
+        if name == "git":
+            where, sub, rest = branch_guard.git_split(args, state["cwd"])
+            for word in branch_guard.git_paths(sub, rest, where):
+                check_write(branch_guard.absolute(word, where), protected)
         if name == "harness-codex" and args[:1] == ["probe"]:
-            raise ShellDenied("Harness guard hooks are active.")
+            raise CodexDenied("Harness guard hooks are active.")
         if name == "gh" and args[:1] != ["api"] and landing(branch_guard, name, args):
-            raise ShellDenied("Raw gh pr merge skips the Harness landing gates. Use harness-pr land.")
+            raise CodexDenied("Raw gh pr merge skips the Harness landing gates. Use harness-pr land.")
         if name in ("cd", "pushd", "popd"):
             # The shared walker removes quotes and expands directory variables.
             # Never treat its guess for a dynamic directory as a patch's target.
@@ -156,6 +197,8 @@ def check_shell_parts(command: str, cwd: str):
 
 def guard_events(data: dict, role: str | None):
     tool = data["tool_name"]
+    if tool == "collaborationspawn_agent":
+        raise CodexDenied("Native agent spawning is disabled. Harness runs launcher-bound roles.")
     if tool not in ("Bash", "apply_patch"):
         return [], []
     inputs = data.get("tool_input")
@@ -173,16 +216,17 @@ def guard_events(data: dict, role: str | None):
     base.update(cwd=cwd, hook_event_name="PreToolUse", agent_id=f"codex-{role or 'main'}")
     if role:
         base["agent_type"] = "harness:" + role
+    protected = protected_paths()
     bash = []
     if tool == "Bash":
         bash.append(dict(base, tool_name="Bash", tool_input={"command": command}))
-        paths = check_shell_parts(command, cwd)
+        paths = check_shell_parts(command, cwd, role, protected)
     else:
         paths = patch_files(command, cwd)
-    files = [
-        dict(base, tool_name=kind, tool_input={"file_path": path})
-        for kind, path in dict.fromkeys(paths)
-    ]
+    files = []
+    for kind, path in dict.fromkeys(paths):
+        check_write(path, protected)
+        files.append(dict(base, tool_name=kind, tool_input={"file_path": path}))
     return bash, files
 
 
@@ -272,7 +316,7 @@ def main() -> None:
         raise ValueError("expected a PreToolUse event with a tool_name")
     try:
         bash, files = guard_events(data, role)
-    except ShellDenied as exc:
+    except CodexDenied as exc:
         return deny(str(exc))
     except InvalidPatch as exc:
         return deny(f"Cannot judge apply_patch paths: {exc}")
