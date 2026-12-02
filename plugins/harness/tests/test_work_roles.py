@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 from unittest.mock import patch
 
-from work_roles_support import CREDS, PLUGIN, RoleFixture
+from work_roles_support import CREDS, FAKE as FAKE, PLUGIN, RoleFixture
 from work_support import setUpModule, tearDownModule, write
 
 
