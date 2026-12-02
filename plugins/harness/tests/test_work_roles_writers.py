@@ -35,6 +35,7 @@ if "app-server" in args:
                     "handlerType": "command", "eventName": "preToolUse", "async": False, "timeoutSec": 40}
             result = {"data": [{"cwd": cwd, "hooks": [hook]}]}
         elif method == "configRequirements/read":
+            assert req.get("params") is None
             result = {"requirements": None if mode == "unmanaged" else
                       {"featureRequirements": {"unified_exec": False}}}
         else:
