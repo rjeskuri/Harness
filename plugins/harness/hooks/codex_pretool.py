@@ -106,12 +106,22 @@ def patch_files(text: str, cwd: str):
             yield "Write" if operation == "Add" else "Edit", absolute
 
 
-def shell_patches(command: str, cwd: str):
-    from branch_guard import walk
+class ShellDenied(ValueError):
+    """A shell part requires a Codex-specific denial."""
+
+
+def check_shell_parts(command: str, cwd: str):
+    """Reject Codex-restricted shell parts and yield paths from inline patches."""
+    import branch_guard
+    from land_owner import landing
 
     state = {"cwd": cwd}
     unknown_dir = False
-    for part, name, args in walk(state, command):
+    for part, name, args in branch_guard.walk(state, command):
+        if name == "harness-codex" and args[:1] == ["probe"]:
+            raise ShellDenied("Harness guard hooks are active.")
+        if name == "gh" and args[:1] != ["api"] and landing(branch_guard, name, args):
+            raise ShellDenied("Raw gh pr merge skips the Harness landing gates. Use harness-pr land.")
         if name in ("cd", "pushd", "popd"):
             # The shared walker removes quotes and expands directory variables.
             # Never treat its guess for a dynamic directory as a patch's target.
@@ -160,13 +170,13 @@ def guard_events(data: dict, role: str | None):
         for k in ("session_id", "transcript_path", "permission_mode")
         if k in data
     }
-    base.update(cwd=cwd, hook_event_name="PreToolUse")
+    base.update(cwd=cwd, hook_event_name="PreToolUse", agent_id=f"codex-{role or 'main'}")
     if role:
         base["agent_type"] = "harness:" + role
     bash = []
     if tool == "Bash":
         bash.append(dict(base, tool_name="Bash", tool_input={"command": command}))
-        paths = shell_patches(command, cwd)
+        paths = check_shell_parts(command, cwd)
     else:
         paths = patch_files(command, cwd)
     files = [
@@ -218,11 +228,17 @@ async def judge(job) -> str | None:
                 pass
             await proc.wait()
     decision = reply.get("hookSpecificOutput") if isinstance(reply, dict) else None
-    if not isinstance(decision, dict) or decision.get("permissionDecision") != "deny":
+    if not isinstance(decision, dict):
+        return None
+    kind = decision.get("permissionDecision")
+    if kind not in ("deny", "ask"):
         return None
     path = event["tool_input"].get("file_path")
     where = f" ({path})" if path else ""
-    return f"{name}{where}: {decision.get('permissionDecisionReason') or 'denied'}"
+    reason = decision.get("permissionDecisionReason") or kind
+    if kind == "ask":
+        reason = f"Codex cannot ask for approval. {reason}"
+    return f"{name}{where}: {reason}"
 
 
 async def check_guards(jobs) -> None:
@@ -256,6 +272,8 @@ def main() -> None:
         raise ValueError("expected a PreToolUse event with a tool_name")
     try:
         bash, files = guard_events(data, role)
+    except ShellDenied as exc:
+        return deny(str(exc))
     except InvalidPatch as exc:
         return deny(f"Cannot judge apply_patch paths: {exc}")
     if bash or files:
