@@ -178,11 +178,14 @@ sys.exit(0 if json.loads(reply).get('ready') else 1)
             "APP_REGION": "machine", "APP_PORT": 3000, "OPENAI_API_KEY": "machine-secret"}}))
         write(str(Path(self.linked) / ".claude/settings.json"), json.dumps({"env": {
             "APP_REGION": "project", "GH_TOKEN": "project-secret", "VENDOR_API_KEY": "project-key",
-            "AWS_ACCESS_KEY_ID": "fixture-id"}}))
+            "AWS_ACCESS_KEY_ID": "fixture-id", "NPM_TOKEN": "npm", "PROJECT_PASSWORD": "pw",
+            "SERVICE_PASSWD": "pw"}}))
         write(str(Path(self.linked) / ".claude/settings.local.json"), json.dumps({"env": {
             "APP_REGION": "local", "HARNESS_SECRET_PROBE": "flag", "ANTHROPIC_AUTH_TOKEN": "local-secret"}}))
         env = codex.role_settings_env({"APP_REGION": "inherited", "GITHUB_TOKEN": "old-secret",
-                                       "SERVICE_AUTH_TOKEN": "inherited", "AWS_SECRET_ACCESS_KEY": "fixture-secret"},
+                                       "SERVICE_AUTH_TOKEN": "inherited", "AWS_SECRET_ACCESS_KEY": "fixture-secret",
+                                       "NODE_AUTH_TOKEN": "node", "API_KEY": "api", "TOKEN": "token",
+                                       "PASSWORD": "pw", "PASSWD": "pw"},
                                       self.home, self.linked)
         self.assertEqual(env, {"APP_REGION": "local", "APP_PORT": "3000", "HARNESS_SECRET_PROBE": "flag"})
 
