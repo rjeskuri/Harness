@@ -122,7 +122,7 @@ def shell_patches(command: str, cwd: str):
                 or re.search(r"[~$`*?\[{}]", args[0])
             ):
                 unknown_dir = True
-        if name != "apply_patch":
+        if name not in ("apply_patch", "applypatch"):
             continue
         sources = args + part.heredocs
         if len(sources) != 1 or part.inputs or state["cwd"] is None or unknown_dir:

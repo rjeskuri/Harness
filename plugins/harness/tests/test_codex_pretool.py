@@ -120,6 +120,14 @@ class CodexPretoolTests(GuardTestCase):
             with self.subTest(cmd=cmd):
                 self.denied(self.judge(cmd, tool="Bash", cwd=self.ticket), "tests_first", self.ticket / "src/new.py")
 
+    def test_shell_applypatch_alias_checks_test_file_update(self):
+        path = "tests/test_app.py"
+        text = patch(f"*** Update File: {path}", "@@", "-    pass", "+    assert True")
+        command = f"applypatch <<'PATCH'\n{text}\nPATCH"
+        self.denied(self.judge(command, tool="Bash", cwd=self.ticket, role="coder"),
+                    "tests_first", self.ticket / path)
+        self.assertIsNone(self.judge(command, tool="Bash", cwd=self.ticket, role="test-author"))
+
     def test_workdir_resolves_relative_paths(self):
         cwd = self.repo
         workdir = "../wt/tests"
