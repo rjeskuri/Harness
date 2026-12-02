@@ -189,6 +189,30 @@ class CodexTool(unittest.TestCase):
         self.config.write_text(f'[projects."{self.repo}"]\ntrust_level = "trusted"\n')
         self.assertTrue(self.check(True, repo=worktree)["trust"]["ok"])
 
+    def test_check_requires_trusted_user_hook_before_exec(self):
+        self.install()
+        self.write_stamp()
+        for mode in ("untrusted", "modified", "project-only"):
+            with self.subTest(mode=mode):
+                (self.bin / "mode").write_text(mode)
+                items = self.check(False)
+                self.assertTrue(items["hooks"]["ok"])
+                self.assertFalse(items["runtime"]["ok"])
+                self.assertFalse((self.bin / "exec-started").exists())
+
+    def test_fixture_is_independent_of_caller_git_environment(self):
+        self.install()
+        self.write_stamp()
+        unrelated = self.root / "unrelated"
+        unrelated.mkdir()
+        subprocess.run(["git", "init", "-qb", "feature"], cwd=unrelated,
+                       env=self.env, check=True, capture_output=True)
+        self.env.update(GIT_DIR=str(unrelated / ".git"), GIT_WORK_TREE=str(unrelated))
+        self.assertTrue(self.check(True)["adapter"]["ok"])
+        result = subprocess.run(["git", "symbolic-ref", "--short", "HEAD"], cwd=unrelated,
+                                env=self.env, check=True, capture_output=True, text=True)
+        self.assertEqual(result.stdout.strip(), "feature")
+
     def test_runtime_requires_both_denials_and_absent_markers(self):
         self.install()
         self.write_stamp()
@@ -245,6 +269,23 @@ if "app-server" in args:
             assert Path(request["params"]["cwd"]).is_absolute()
             layer = {"name": {"type": "user", "file": str(config_file)}, "config": {"projects": projects}}
             result = {"config": {"mcp_servers": {"fixture": {"command": "example"}}}, "layers": [layer]}
+        elif method == "hooks/list":
+            cwd, = request["params"]["cwds"]
+            assert Path(cwd).is_absolute()
+            hooks_file = config_file.with_name("hooks.json")
+            groups = json.loads(hooks_file.read_text())["hooks"].get("PreToolUse", [])
+            registrations = []
+            for group in groups:
+                for hook in group["hooks"]:
+                    registrations.append({
+                        "source": "project" if mode == "project-only" else "user",
+                        "sourcePath": str(Path(cwd) / ".codex/hooks.json" if mode == "project-only" else hooks_file),
+                        "trustStatus": mode if mode in ("modified", "untrusted") else "trusted",
+                        "enabled": True, "eventName": "preToolUse", "handlerType": hook["type"],
+                        "timeoutSec": hook["timeout"], "async": False, "matcher": group.get("matcher"),
+                        "command": hook["command"],
+                    })
+            result = {"data": [{"cwd": cwd, "hooks": registrations, "warnings": [], "errors": []}]}
         else:
             sys.exit("unexpected RPC " + method)
         print(json.dumps({"id": request["id"], "result": result}), flush=True)
