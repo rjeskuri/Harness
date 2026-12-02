@@ -165,3 +165,10 @@ def codex_next_route(model, effort):
     if model in (CODEX_CODER, CODEX_REVIEWER) and effort in (None, "low", "medium", "high"):
         return model, LABEL_EFFORT
     return None
+
+
+def next_attempt_route(tier, effort, driver):
+    """Select the escalation ladder for a live or recorded attempt."""
+    if driver == "codex" or tier in (CODEX_CODER, CODEX_REVIEWER):
+        return codex_next_route(tier, effort)
+    return next_route(tier, effort)

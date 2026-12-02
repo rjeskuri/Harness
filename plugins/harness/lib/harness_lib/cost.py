@@ -22,7 +22,7 @@ import statistics
 
 from harness_lib import transcripts
 from harness_lib.cli import table
-from harness_lib.routing import next_route
+from harness_lib.routing import next_attempt_route
 from harness_lib.settings import glob_match
 from harness_lib.text import parse_iso
 
@@ -259,7 +259,7 @@ def attempt_action(stage, result, failures):
     """What `harness-work attempt` answers for a stage's attempt, `failures` being that stage's run of
     consecutive fails ending with it: done on a pass, then retry, escalate, park (fix: retry, then park, never
     an escalation; breaker: done on every fail, #375, its one round's gaps going to the coder as requirements).
-    The tier of an escalation is the caller's (routing.next_route), and when nothing is above the attempt's tier
+    The tier of an escalation is the caller's (routing.next_attempt_route), and when nothing is above the attempt's tier
     and effort the caller answers park instead. Park replaced needs-input as the final answer in #387."""
     if result == "pass" or stage == "breaker":
         return "done"
@@ -287,8 +287,9 @@ def rounds(attempts):
         counts["fails"] += failed
         run[stage] = run.get(stage, 0) + 1 if failed else 0
         action = attempt_action(stage, entry.get("result"), run[stage])
-        if action == "escalate" and "effort" in entry and next_route(entry.get("tier"), entry.get("effort")) is None:
-            action = "park"             # #239 records carry effort: nothing above opus xhigh or a named fable
+        if (action == "escalate" and "effort" in entry
+                and next_attempt_route(entry.get("tier"), entry["effort"], entry.get("driver")) is None):
+            action = "park"
         key = ROUND_KEYS.get(action)
         if key:
             counts[key] += 1

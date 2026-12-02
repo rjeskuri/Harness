@@ -418,6 +418,8 @@ When `resolve_driver` selects Codex, `harness-board tier` adds `"driver": "codex
 
 Codex attempt entries record `driver` alongside `tier`, `effort`, `stage`, `result` and `at`. Attempts from either driver contribute to the same stage's consecutive failure count, including older entries without a driver field. The second failure escalates the current Codex model to xhigh if its prior effort was lower. A second failure already at xhigh or max parks, as does a third failure. Fix retries once and then parks. A breaker failure completes its single round.
 
+`harness-work cost` and the land Resolution count retries, escalations and parks using the driver, model and effort of each recorded attempt. A Sol or Astra model identifies the Codex ladder when the driver field is absent. Switching drivers before landing preserves those counts.
+
 ### Codex driver: enforcement
 
 `hooks/codex_pretool.py` accepts a Codex PreToolUse event on stdin. The launcher binds `--role ROLE`, or supplies `HARNESS_ROLE`. The adapter sets `agent_type` to `harness:<role>` for test-author, coder, test-breaker, reviewer, planner and researcher. With neither setting it omits the agent type for the main session. Every guard event receives an adapter-assigned `agent_id`, either `codex-main` or `codex-<role>`. This makes land_owner deny a manual-land PR even when a transcript contains an owner landing command. The owner lands it from a terminal with `harness-pr land P`. An unknown role refuses every tool. It carries across `session_id`, `transcript_path` and `permission_mode` and resolves an optional `tool_input.workdir` against the event's `cwd`.
