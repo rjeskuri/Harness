@@ -2616,9 +2616,10 @@ def writer_head(cwd, expected):
 
 def writer_flags(repo, plugin, cwd, model, effort, env, sandbox="workspace-write"):
     """The checks of a writable launch in `cwd`, read with its exact flags: the scrubbed shell environment, saved
-    main-clone trust, the guard hook enabled and trusted. A writer role (workspace-write, #594) also needs the
-    effective sandbox. The orchestrator (full, #567) has none, and its interactive write_stdin shell, which the hooks
-    do not see, is a gap the owner accepted (#601): it runs harness tools and edits no code.
+    main-clone trust, the guard hook enabled and trusted (`plugin`'s own adapter, or the main checkout's when the
+    guards match, #600). A writer role (workspace-write, #594) also needs the effective sandbox. The orchestrator
+    (full, #567) has none, and its interactive write_stdin shell, which the hooks do not see, is a gap the owner
+    accepted (#601): it runs harness tools and edits no code.
     Returns the flags that close each configured MCP server."""
     target = Path(cwd)
     flags = codex.role_flags(model, effort, sandbox, cwd)
@@ -2628,10 +2629,13 @@ def writer_flags(repo, plugin, cwd, model, effort, env, sandbox="workspace-write
         codex.check_writer_sandbox(config)
     home = Path(env.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
     hook_file = home / "hooks.json"
-    command = shlex.join(["python3", str((plugin / "hooks/codex_pretool.py").resolve())])
+    commands = [shlex.join(["python3", str((plugin / "hooks/codex_pretool.py").resolve())])]
+    main_command, differs = codex_config.main_adapter(plugin.resolve())
+    if main_command and not differs:
+        commands.append(main_command)
     if not codex_config.trusts_clone(config, repo.main, target, hook_file):
         raise Problem("saved owner trust for the main clone and target worktree is required")
-    if not codex_config.registered(hooks, target, hook_file, command):
+    if not any(codex_config.registered(hooks, target, hook_file, command) for command in commands):
         raise Problem("installed user guard hook must be enabled and trusted in the target worktree")
     return codex_config.mcp_flags(config)
 
