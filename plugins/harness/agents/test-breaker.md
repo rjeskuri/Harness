@@ -15,6 +15,7 @@ The scratch worktree path (work only there; it is a disposable copy of the branc
 3. Write the smallest cheat that could pass them, in the scratch copy: a constant, or special-casing the fixture inputs. Spend at most about ten tool calls. A cheat that needs real logic is not a cheat; stop there.
 4. Run the test command on the test files.
 5. Leave the scratch as it is; the orchestrator removes it.
+6. Work lean: send independent reads and greps together in one turn, read a large file by range, keep command output short (`-q`, `| tail -n 40`), and run only the ticket's test files (step 4), never the full suite. Once that run answers, report and stop: no re-verification loops.
 
 ## Report
 - First line: `cheat passed` (only for a constant or a fixture-special-casing cheat that passes) or `cheat failed`.

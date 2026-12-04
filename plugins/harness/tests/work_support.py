@@ -638,6 +638,53 @@ class Keys(dict):
         return f"<no {key}>"
 
 
+# =========================================================================== dispatch: the launch argv (#603)
+EASEL_OFF = {"enabledPlugins": {"cc-plugin-easel@builtin": False}}     # the bg `--settings` value
+
+
+def _json_or_text(text):
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def parsed_argv(argv):
+    """A logged launch argv with its JSON values parsed (#603): the value after `--settings` becomes the object it
+    holds, and the single token `--mcp-config=<json>` becomes "--mcp-config=" then its object, so a pin compares
+    values, never JSON spelling. A value that is not JSON stays the text it is."""
+    out = []
+    for i, arg in enumerate(argv):
+        if i and argv[i - 1] == "--settings":
+            out.append(_json_or_text(arg))
+        elif arg.startswith("--mcp-config="):
+            out += ["--mcp-config=", _json_or_text(arg[len("--mcp-config="):])]
+        else:
+            out.append(arg)
+    return out
+
+
+def bg_launch(name, prompt, model, effort=None, mcp=None, chrome=False, easel=False):
+    """#603's `claude --bg` argv as parsed_argv gives it: the code route's model, its effort when set, the strict MCP
+    config with only the kept servers `mcp` ({name: definition}), Chrome off unless `chrome`, the easel plugin off
+    unless `easel`, the prompt last."""
+    argv = ["--bg", "-n", name, "--permission-mode", "auto", "--model", model]
+    argv += ["--effort", effort] if effort else []
+    argv += ["--strict-mcp-config"]
+    argv += [] if chrome else ["--no-chrome"]
+    argv += [] if easel else ["--settings", EASEL_OFF]
+    return argv + ["--mcp-config=", {"mcpServers": dict(mcp or {})}, prompt]
+
+
+def headless_launch(prompt, key_cmd, model, effort=None, mcp=None):
+    """#603's `claude -p` argv as parsed_argv gives it: the apiKeyHelper settings as before, then the code route's
+    model, its effort when set and the strict MCP config with only the kept servers `mcp`."""
+    argv = ["-p", prompt, "--permission-mode", "auto", "--output-format", "json", "--settings",
+            {"apiKeyHelper": key_cmd}, "--model", model]
+    argv += ["--effort", effort] if effort else []
+    return argv + ["--strict-mcp-config", "--mcp-config=", {"mcpServers": dict(mcp or {})}]
+
+
 
 IN_PROGRESS = ("task", "status:in-progress", "size:S", "risk:low")
 
