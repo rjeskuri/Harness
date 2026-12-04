@@ -28,7 +28,7 @@ from harness_lib.text import harness_home, one_line, read_json, write_json
 
 ADAPTER = PLUGIN / "hooks" / "codex_pretool.py"
 ENTRY = {"type": "command", "command": shlex.join(["python3", str(ADAPTER)]), "timeout": 40}
-PIN = "0.172.0"
+PIN = "0.174.0"   # the CLI whose facts docs/research/codex-driver.md verified (#602)
 # Repository discovery variables a calling Git hook may export; every repository is named explicitly.
 GIT_DISCOVERY = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
                  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -184,8 +184,10 @@ def self_test(scratch, commands, env):
 
 def router_denial(stderr, reason, command):
     """The Codex router's stderr record of a hook denying exactly this command, or None. A denied
-    call leaves no JSONL item; the router logs one line per denial (a patch command spans lines)."""
-    message = f"ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason}. Command: {command}"
+    call leaves no JSONL item; the router logs one line per denial (a patch command spans lines).
+    0.174.0 trims the reason's trailing periods before adding its own (hook_runtime.rs)."""
+    message = ("ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: "
+               f"{reason.rstrip('.')}. Command: {command}")
     found = re.search(r"^(?:\S+ )?" + re.escape(message) + r"$", stderr, re.MULTILINE)
     return found[0] if found else None
 
@@ -231,7 +233,8 @@ def check(repo, as_json, *, role_target=None, role="coder", model="gpt-6.2-sol",
     binary = codex_binary()
     item("codex", binary, binary or "executable unavailable")
     version = codex_version(binary)
-    item("version", version == PIN, version or "could not read Codex version")
+    item("version", version == PIN, version if version == PIN else
+         f"{version or 'could not read Codex version'}; expected {PIN}: npm install -g @openai/codex@{PIN}")
     reason = codex_login(binary) if binary else "executable unavailable"
     item("login", reason is None, reason or "Codex logged in")
     path = hooks_path()
