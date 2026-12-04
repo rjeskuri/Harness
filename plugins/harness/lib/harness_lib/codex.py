@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 
+import datetime as dt
 import json
 import os
 import re
 import subprocess
 
 from harness_lib.cli import Problem
+from harness_lib.text import parse_iso
 
 
 def exec_prefix(executable="codex"):
@@ -92,3 +94,22 @@ def read_events(log):
                 elif not result["usage_limit"]:
                     result["error"] = message
     return result
+
+
+def usage_reset(text, ended):
+    """Resolve the pinned CLI's local retry time in the timezone of its process."""
+    precise = parse_iso(text)
+    if precise is not None:
+        return precise
+    local = ended.astimezone()
+    if text:
+        normalized = re.sub(r"(\d)(?:st|nd|rd|th),", r"\1,", text)
+        for fmt in ("%b %d, %Y %I:%M %p", "%I:%M %p", "%I %p"):
+            try:
+                when = dt.datetime.strptime(normalized, fmt)
+            except ValueError:
+                continue
+            if fmt.startswith("%I"):
+                when = dt.datetime.combine(local.date(), when.time())
+            return when.astimezone(dt.timezone.utc)
+    return ended + dt.timedelta(hours=5)

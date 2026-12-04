@@ -18,8 +18,8 @@ Usage:
     harness-work runs [--sweep] [--sweep-ticket N] [--all]
     harness-work waves [--all] [--refresh]
     harness-work wave drop ID N
-    harness-work budget [status | exhaust api|cloud|subscription --reason TEXT [--hours 24]
-                         | reset api|cloud|subscription]
+    harness-work budget [status | exhaust api|cloud|subscription|codex --reason TEXT [--hours 24]
+                         | reset api|cloud|subscription|codex]
     harness-work budget calls [--hours 24] [--json]
     harness-work budget clear-gh-cache [--json]
     harness-work worktrees [--stale DAYS]
@@ -211,7 +211,7 @@ empty, else the real clock; an unreadable value is one line, exit 1, before any 
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import datetime as dt
 import json
 import math
@@ -265,7 +265,7 @@ STAGES = ("tests", "breaker", "code", "review", "fix", "ci")
 TIERS = ("sonnet", "opus", "fable")
 DEFAULT_TIER = "opus"
 VENUES = ("headless", "bg")
-BUDGETS = ("api", "cloud", "subscription")
+BUDGETS = ("api", "cloud", "subscription", "codex")
 DISPATCH_MAX = 10             # dispatch --max: live runs of this repository
 ALL_PROJECTS_MAX = 8          # dispatch --all-projects --max: live runs across every project (#164)
 AUTODISPATCH = "HARNESS_AUTODISPATCH"   # "1" in a project's committed settings opts it into --all-projects
@@ -833,9 +833,66 @@ def exhausted_until(entry, at=None):
     return until if until is not None and until > (at or now()) else None
 
 
-def exhaust(budgets, name, reason, hours):
-    budgets[name] = {"exhausted_until": iso(now() + dt.timedelta(hours=hours)), "reason": one_line(reason)}
+@contextmanager
+def budget_lock():
+    # The JSON inode is replaced on every write. Serialize on a stable sibling.
+    path = Path(budgets_path())
+    with ExitStack() as stack:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lock = stack.enter_context(path.with_suffix(".lock").open("a"))
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError as err:
+            raise Problem(f"cannot write {path}: {err.strerror or err}") from None
+        yield
+
+
+def set_budget(name, until, reason):
+    with budget_lock():
+        budgets = load_budgets()
+        budgets[name] = {"exhausted_until": iso(until) if until else None, "reason": one_line(reason)}
+        write_json(budgets_path(), budgets)
+        return budgets
+
+
+def exhaust(name, reason, hours):
+    return set_budget(name, now() + dt.timedelta(hours=hours), reason)
+
+
+def extend_budget(budgets, name, until, reason):
+    """Under budget_lock, keep the longest live hold and its reason."""
+    current = exhausted_until(budgets[name])
+    if until <= now() or (current and current >= until):
+        return False
+    budgets[name] = {"exhausted_until": iso(until), "reason": reason}
     write_json(budgets_path(), budgets)
+    return True
+
+
+def codex_hold():
+    until = exhausted_until(load_budgets()["codex"])
+    if until:
+        raise Problem(f"the codex budget is exhausted until {iso(until)}; "
+                      "nothing started. Use `harness-work budget reset codex` after the limit resets")
+
+
+def mark_role_budget(key, record):
+    # Finalized role records are immutable except for this acknowledgement. A
+    # repeated wait after an explicit budget reset must not replay the same refusal.
+    with budget_lock():
+        record = roles.load_role(key, record["id"])
+        if not record.get("budget_marked"):
+            until = parse_iso(record.get("codex_reset"))
+            if until is None:  # Includes role records finalized before this field existed.
+                at = parse_iso(record["ended_at"])
+                reset = codex.read_events(record["log"])["reset"] if os.path.isfile(record["log"]) else None
+                until = codex.usage_reset(reset, at)
+            ticket = record.get("ticket")
+            context = f"#{ticket}" if ticket is not None else "project"
+            extend_budget(load_budgets(), "codex", until, f"Codex usage limit ({context} {record['role']})")
+            record["budget_marked"] = True
+            roles.save_role(key, record)
+        return record
 
 
 def budget_line(name, entry):
@@ -1100,12 +1157,10 @@ def note_usage_limit(record):
     marked = record.get("usage_limit") if isinstance(record.get("usage_limit"), dict) else {}
     if until is None or until <= now() or marked.get("at") == seen:
         return False
-    budgets = load_budgets()
-    current = exhausted_until(budgets["subscription"])
-    if current is None or current < until:
-        reason = f"usage limit: {refusal_text(entry)} (#{record.get('ticket')}, session {record.get('bg_id')})"
-        budgets["subscription"] = {"exhausted_until": iso(until), "reason": reason[:REASON_MAX]}
-        write_json(budgets_path(), budgets)
+    reason = f"usage limit: {refusal_text(entry)} (#{record.get('ticket')}, session {record.get('bg_id')})"
+    with budget_lock():
+        changed = extend_budget(load_budgets(), "subscription", until, reason[:REASON_MAX])
+    if changed:
         warn(f"#{record.get('ticket')}: session {record.get('bg_id')} hit the subscription usage limit; the "
              f"subscription budget is exhausted until {iso(until)}")
     record["usage_limit"] = {"at": seen, "until": iso(until)}
@@ -1267,7 +1322,7 @@ def sweep(records, agents, as_json=False, dry_run=False):
                 record["ready_pr"] = early["ready_pr"]
         record["outcome"] = outcome
         if outcome in ("billing", "auth") and not is_bg(record):
-            exhaust(load_budgets(), "api", f"{outcome}: {reason}", EXHAUST_HOURS)
+            exhaust("api", f"{outcome}: {reason}", EXHAUST_HOURS)
         if not (dry_run and stop):
             save_run(record)
 
@@ -1751,7 +1806,7 @@ def launch_cloud(repo, ticket, prompt):
             why = f"claude --cloud started no session: {last or 'no output'}"
         billing = matched_line(lines, CLOUD_BILLING_RE)
         if billing:
-            exhaust(load_budgets(), "cloud", f"billing: {billing}", EXHAUST_HOURS)
+            exhaust("cloud", f"billing: {billing}", EXHAUST_HOURS)
             why += f"; the cloud budget is marked exhausted for {EXHAUST_HOURS:g} h"
         failed(record, why)
     record.update(cloud_id=found.group(1), url=found.group(0))
@@ -2302,6 +2357,7 @@ def clean_role_head(cwd, expected):
 
 def cmd_role(repo, args):
     if args.action == "start":
+        codex_hold()
         if args.role not in ("reviewer", "planner"):
             raise Problem(f"unsupported read-only role: {args.role}")
         cwd = repo.main
@@ -2345,7 +2401,9 @@ def cmd_role(repo, args):
         if refusal:
             raise Problem(refusal)
         clean_role_head(cwd, head)
-        roles.launch(repo.key, record, argv, env, prompt)
+        with budget_lock():
+            codex_hold()
+            roles.launch(repo.key, record, argv, env, prompt)
         print(json.dumps({key: record[key] for key in ("id", "role", "model", "effort", "pid", "log", "output")}))
         return
     if args.action == "stop":
@@ -2355,6 +2413,8 @@ def cmd_role(repo, args):
     if not math.isfinite(args.timeout) or args.timeout < 0:
         raise Problem("--timeout must be a finite nonnegative number of seconds")
     record = roles.wait_role(repo.key, args.id, args.timeout)
+    if record["outcome"] == "usage-limit":
+        record = mark_role_budget(repo.key, record)
     if args.json:
         print(json.dumps(record))
     if record["outcome"] == "ok":
@@ -3042,20 +3102,19 @@ def cmd_budget(args):
     if args.action == "clear-gh-cache":
         cmd_budget_clear_gh_cache(args)
         return
-    budgets = load_budgets()
     action = args.action or "status"
     if action == "exhaust":
         if not args.hours > 0:
             raise Problem("--hours must be more than 0")
         if not args.reason.strip():
             raise Problem("--reason is empty")
-        exhaust(budgets, args.name, args.reason, args.hours)
+        budgets = exhaust(args.name, args.reason, args.hours)
         names = [args.name]
     elif action == "reset":
-        budgets[args.name] = {"exhausted_until": None, "reason": ""}
-        write_json(budgets_path(), budgets)
+        budgets = set_budget(args.name, None, "")
         names = [args.name]
     else:
+        budgets = load_budgets()
         names = list(BUDGETS) + sorted(k for k in budgets if k not in BUDGETS and isinstance(budgets[k], dict))
     data = {name: {"exhausted_until": budgets[name].get("exhausted_until"),
                    "reason": budgets[name].get("reason") or "",
@@ -3577,7 +3636,7 @@ def parser():
     drop.add_argument("id", metavar="ID")
     drop.add_argument("number", type=issue_number, metavar="N")
 
-    budget = sub.add_parser("budget", parents=[with_json], help="the api, cloud and subscription budgets")
+    budget = sub.add_parser("budget", parents=[with_json], help="the api, cloud, subscription and codex budgets")
     budget_sub = budget.add_subparsers(dest="action", metavar="{status,exhaust,reset,calls,clear-gh-cache}")
     budget_sub.add_parser("status", parents=[nested_json], help="each budget's state (the default)")
     ex = budget_sub.add_parser("exhaust", parents=[nested_json], help="mark a budget exhausted")
