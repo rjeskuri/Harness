@@ -1,0 +1,5 @@
+Under Codex this binding replaces the skill's Claude-specific mechanics (AskUserQuestion, Explore and planner agents); where the skill text below says otherwise, this binding wins.
+
+- **Interview** (step 2): ask in the chat instead of AskUserQuestion. Put a few questions in your message and end the turn; the user's reply answers them, and the next turn goes on from there.
+- **Read** (step 1) the code yourself: there is no Explore agent.
+- **Decompose** (step 3): the planner is a Codex role. Write what the skill hands `harness:planner` (the request, the answers, Astra's advice when it ran, the code pointers) to a brief file, run `harness-work role start planner --brief-file <file>` in the project, whose main checkout must be clean (start picks `gpt-6-astra` at xhigh itself), then `harness-work role wait <id>` in the foreground until it exits 0 (8: still running, wait again; 1: report its error and stop), and read the planner's JSON from the output file it prints. Step 4 creates the issues from it as written.

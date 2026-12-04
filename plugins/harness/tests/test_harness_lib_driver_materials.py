@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,6 +13,31 @@ from pathlib import Path
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "lib"))
 from harness_lib import driver_materials as materials
+
+BINDINGS = PLUGIN / "codex" / "bindings"
+SPAN = r"`([^`\n]+)`"
+# The commands each skill binding must name for the Codex loop (#570): the work loop probes Codex, runs each role
+# through `harness-work role`, and publishes a Codex review with `harness-pr findings`; the planner is a role; a
+# manual-land PR is landed by the owner with `harness-pr land` from a terminal.
+REQUIRED_COMMANDS = {
+    "skill-work.md": {
+        ("harness-codex", "probe"),
+        ("harness-work", "role", "start"),
+        ("harness-work", "role", "wait"),
+        ("harness-pr", "findings"),
+    },
+    "skill-plan.md": {("harness-work", "role", "start")},
+    "skill-land.md": {("harness-pr", "land")},
+}
+
+
+def binding_commands(text):
+    """Each `harness-<tool> [sub [sub [sub]]]` a binding's code spans name: the tool, then its leading lowercase words."""
+    found = set()
+    for span in re.findall(SPAN, text):
+        for match in re.finditer(r"(?<![\w/-])(harness-[a-z]+)((?: [a-z][a-z-]*)*)", span):
+            found.add((match[1], *match[2].split()[:3]))
+    return found
 
 
 class DriverMaterialsTests(unittest.TestCase):
@@ -112,3 +139,53 @@ class DriverMaterialsTests(unittest.TestCase):
         for role in ("coder", "../../outside"):
             with self.assertRaises(materials.MaterialError):
                 materials.render_role(root, role)
+
+    def test_work_plan_land_render_with_bindings(self):
+        # Dispatch's Codex orchestrator reads render_skill(plugin, "work") on stdin (work_support.assertPrompt), so the
+        # work binding here is also the one the dispatched orchestrator follows.
+        common = (BINDINGS / "common.md").read_text(encoding="utf-8").strip()
+        bindings = {}
+        for name in ("work", "plan", "land"):
+            path = BINDINGS / f"skill-{name}.md"
+            self.assertTrue(path.is_file(), f"missing {path.relative_to(PLUGIN)}")
+            bindings[name] = path.read_text(encoding="utf-8").strip()
+            self.assertTrue(bindings[name])
+        for name, binding in bindings.items():
+            with self.subTest(skill=name):
+                source = (PLUGIN / f"skills/{name}/SKILL.md").read_text(encoding="utf-8")
+                title = re.search(r"^# [^\r\n]+", source, re.MULTILINE)[0]
+                rendered = materials.render_skill(PLUGIN, name)
+                self.assertIn(f"{title}\n\n{binding}\n\n{common}", rendered)
+                for other, text in bindings.items():
+                    if other != name:
+                        self.assertNotIn(text, rendered)
+
+    def test_binding_commands_exist(self):
+        by_file = {
+            path.name: binding_commands(path.read_text(encoding="utf-8"))
+            for path in sorted(BINDINGS.glob("*.md"))
+        }
+        for name, required in REQUIRED_COMMANDS.items():
+            with self.subTest(binding=name):
+                self.assertIn(name, by_file)
+                named = {c[: len(r)] for c in by_file[name] for r in required}
+                self.assertLessEqual(required, named, f"{name} names {sorted(by_file[name])}")
+        work = by_file.get("skill-work.md") and (BINDINGS / "skill-work.md").read_text(encoding="utf-8")
+        self.assertTrue(
+            any(
+                span.startswith("harness-pr findings") and "--review-run" in span
+                for span in re.findall(SPAN, work or "")
+            ),
+            "the work binding publishes the review with `harness-pr findings ... --review-run`",
+        )
+        for tool, *words in sorted(set().union(*by_file.values())):
+            with self.subTest(command=" ".join([tool, *words])):
+                exe = PLUGIN / "bin" / tool
+                self.assertTrue(exe.is_file(), f"no {tool} in bin")
+                done = subprocess.run(
+                    [str(exe), *words, "--help"],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(done.returncode, 0, done.stderr[-500:])
