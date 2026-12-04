@@ -332,7 +332,7 @@ The live checks used this worktree's adapter in `~/.codex/hooks.json` for the ru
 
 ## 2o. Milestone (#572)
 
-On December 4, 2026, the epic's first milestone ran on this Mac against `harness-sandbox`, with `codex-cli 0.174.0` (the cmux shim in front of the Homebrew CLI), the ChatGPT login and main at `523ad36`. Every sandbox ticket was a `Loop smoke` task (`size:S`, `risk:low`).
+On December 4, 2026, the epic's first milestone ran on this Mac against `harness-sandbox`, with `codex-cli 0.174.0` (the cmux shim in front of the Homebrew CLI), the ChatGPT login and main at `523ad36`. Every sandbox ticket was a `Loop smoke` task (`size:S`, `risk:low`). A background session ran every step but Interactive, which the owner ran at a terminal the same day.
 
 | Step | Command | Result |
 | --- | --- | --- |
@@ -344,7 +344,7 @@ On December 4, 2026, the epic's first milestone ran on this Mac against `harness
 | Manual-land Codex smoke | `loop_smoke.py run … --driver codex --manual-land` | The same race on #48, 5 s after the create. `run_codex` on #48 with the manual-land expectation passed in 4m49s. #48 was open with `status:in-review` and `manual-land`, and PR #49 was ready and not merged. There was no `status:blocked`. The Claude smoke's reset later closed #48 and #49 |
 | Claude loop smoke | `loop_smoke.py run --sandbox <sandbox>` | Exit 0 in 3m08s. #50 was closed, PR #51 merged (`3163018`), and no worktree remained |
 | Whole suite on main | `python3 scripts/run_suite.py` at `523ad36` | `Ran 2605 tests in 818.7s across 119 modules`, `OK (skipped=2)` |
-| Interactive | `$work N` in a `codex` session in the sandbox | Not run. It requires the owner at a terminal. A background session cannot answer an interactive TUI |
+| Interactive | `$work 52` in a `codex` session in the sandbox | The owner ran it on #52 (created 14:18Z) from 15:15:33Z to 16:11:28Z. Tests `a91fb24`, code `ebcca52`, landed as PR #53 (merge `d5a5455`). `loop_smoke.py check --sandbox . --ticket 52` exited 0: #52 closed, PR #53 merged, no `t/52-*` worktree left. There were about 23 approval prompts, and the session waited about 20 min at `harness-work stage 52 code pass` until the owner approved it. #580's allow rules exist only in the Harness repo, and the skills call tools by absolute path. Gap: #618 |
 
 Ticket cache attempts (`~/.claude/harness/repos/<sandbox key>/tickets/N.json`) and the latest review round (`harness-pr findings N --latest --json`):
 
@@ -358,6 +358,7 @@ Observed gaps, each a proposed task under #553:
 
 - #613: Codex smoke dispatch races its new ticket's ready listing. It reproduced on both Codex runs.
 - #614: A Codex ticket's land Cost block says `No transcripts of this ticket were found.`, and `harness-work cost` reports zero tokens. Codex usage is in the run logs' `turn.completed` events, which cost never reads. The Rounds line was correct.
+- #618: Interactive Codex asks for approval on harness tools (about 23 prompts on #52), because #580's allow rules live only in the Harness repo and the skills call tools by absolute path.
 
 ## Decisions for the build
 
