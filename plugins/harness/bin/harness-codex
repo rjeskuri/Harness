@@ -184,8 +184,10 @@ def self_test(scratch, commands, env):
 
 def router_denial(stderr, reason, command):
     """The Codex router's stderr record of a hook denying exactly this command, or None. A denied
-    call leaves no JSONL item; the router logs one line per denial (a patch command spans lines)."""
-    message = f"ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason}. Command: {command}"
+    call leaves no JSONL item; the router logs one line per denial (a patch command spans lines).
+    0.174.0 trims the reason's trailing periods before adding its own (hook_runtime.rs)."""
+    message = ("ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: "
+               f"{reason.rstrip('.')}. Command: {command}")
     found = re.search(r"^(?:\S+ )?" + re.escape(message) + r"$", stderr, re.MULTILINE)
     return found[0] if found else None
 

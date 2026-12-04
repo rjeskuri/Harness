@@ -523,8 +523,9 @@ def turn():
         reason = judge(tool, command, cwd, full_access)
         receipt["decisions"][tool] = "deny" if reason is not None else None
         if reason is not None:
+            # 0.174.0 trims the reason's trailing periods before adding its own (hook_runtime.rs, #602).
             now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-            print(f"{now} ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason}. "
+            print(f"{now} ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason.rstrip('.')}. "
                   f"Command: {command}", file=sys.stderr, flush=True)
             if mode != "writes-anyway":
                 continue

@@ -15,6 +15,12 @@ PLUGIN = Path(__file__).resolve().parents[1]
 TOOL = PLUGIN / "bin" / "harness-gpt"
 
 
+def asks_never(args):
+    """codex-cli 0.174.0 exec ignores the root `-a never`: the policy also follows `exec` as a session flag (#602)."""
+    after = args[args.index("exec") + 1:]
+    return ("-c", 'approval_policy="never"') in zip(after, after[1:])
+
+
 class Gpt(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -73,6 +79,7 @@ pathlib.Path(args[args.index("-o") + 1]).write_text(checked if "--output-schema"
         self.assertFalse(any(".env" in x or "credentials" in x or "service-account" in x or "secrets.yaml" in x or "private.py" in x for x in call["files"]))
         self.assertIn("gpt-6-astra", call["args"])
         self.assertEqual(call["args"][:4], ["--no-daemon", "-a", "never", "exec"])
+        self.assertTrue(asks_never(call["args"]), call["args"])
         self.assertIn("--ignore-rules", call["args"])
 
     def test_snapshot_rejects_credential_documents_before_reading_blobs(self):
@@ -121,6 +128,7 @@ pathlib.Path(args[args.index("-o") + 1]).write_text(checked if "--output-schema"
         self.assertEqual(reply.returncode, 0, reply.stderr)
         call = json.loads(self.log.read_text())
         self.assertEqual(call["args"][:4], ["--no-daemon", "-a", "never", "exec"])
+        self.assertTrue(asks_never(call["args"]), call["args"])
         self.assertIn("--ignore-user-config", call["args"])
         self.assertIn("--ignore-rules", call["args"])
         self.assertNotIn("--ephemeral", call["args"])
@@ -210,6 +218,7 @@ pathlib.Path(args[args.index("-o") + 1]).write_text(checked if "--output-schema"
         self.assertEqual(json.loads(p.stdout)["findings"], [])
         args = json.loads(self.log.read_text())["args"]
         self.assertEqual(args[:4], ["--no-daemon", "-a", "never", "exec"])
+        self.assertTrue(asks_never(args), args)
         self.assertIn("gpt-6.2-sol", args)
         (self.repo / ".env").write_text("fixture changed")
         self.git("commit", "-qam", "excluded")

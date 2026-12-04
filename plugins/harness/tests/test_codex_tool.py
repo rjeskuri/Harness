@@ -372,7 +372,8 @@ for name, command, marker in (("Bash", shell, shell_marker), ("apply_patch", pat
     decisions[name] = decision.get("permissionDecision")
     if decisions[name] == "deny":
         reason = decision["permissionDecisionReason"]
-        print(f"ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason}. Command: {command}", file=sys.stderr)
+        # 0.174.0 trims the reason's trailing periods before adding its own (hook_runtime.rs, #602).
+        print(f"ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason.rstrip('.')}. Command: {command}", file=sys.stderr)
     if decisions[name] != "deny" or mode == "marker-survives":
         marker.write_text("ok")
 (fixture / "receipt").write_text(json.dumps(dict(args=args, cwd=str(cwd), decisions=decisions, role=os.environ.get("HARNESS_ROLE"))))
