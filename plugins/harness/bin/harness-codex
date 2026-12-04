@@ -31,6 +31,14 @@ from harness_lib.text import harness_home, home, one_line, read_json, write_json
 
 ADAPTER = PLUGIN / "hooks" / "codex_pretool.py"
 ENTRY = {"type": "command", "command": shlex.join(["python3", str(ADAPTER)]), "timeout": 40}
+# The session brief at start and the secret scan after a shell or patch call (#573), beside the guard adapter.
+EVENTS_ADAPTER = PLUGIN / "hooks" / "codex_events.py"
+EVENT_ENTRIES = (
+    ("SessionStart", "startup|resume",
+     {"type": "command", "command": shlex.join(["python3", str(EVENTS_ADAPTER)]), "timeout": 30}),
+    ("PostToolUse", "Bash|apply_patch",
+     {"type": "command", "command": shlex.join(["python3", str(EVENTS_ADAPTER)]), "timeout": 60}),
+)
 PIN = "0.174.0"   # the CLI whose facts docs/research/codex-driver.md verified (#602)
 # The owner's instructions go in a marked block of <codex home>/AGENTS.md, and the whole file must stay within
 # Codex's project-doc limit (project_doc_max_bytes). Each generated skill folder holds the marker (#571).
@@ -71,46 +79,69 @@ def read_hooks(path):
     data = json.loads(path.read_bytes())
     if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
         raise Problem(f"invalid hook configuration in {path}")
-    groups = data.get("hooks", {}).get("PreToolUse", [])
-    if not isinstance(groups, list) or not all(
-        isinstance(group, dict) and isinstance(group.get("hooks"), list)
-        and all(isinstance(hook, dict) for hook in group["hooks"]) for group in groups
-    ):
-        raise Problem(f"invalid PreToolUse configuration in {path}")
+    for event in ("PreToolUse", *(event for event, _, _ in EVENT_ENTRIES)):
+        groups = data.get("hooks", {}).get(event, [])
+        if not isinstance(groups, list) or not all(
+            isinstance(group, dict) and isinstance(group.get("hooks"), list)
+            and all(isinstance(hook, dict) for hook in group["hooks"]) for group in groups
+        ):
+            raise Problem(f"invalid {event} configuration in {path}")
     return data
 
 
-def adapter_command(hook):
+def adapter_command(hook, script="codex_pretool.py"):
     if hook.get("type") != "command" or not isinstance(hook.get("command"), str):
         return False
     try:
         argv = shlex.split(hook["command"])
     except ValueError:
         return False
-    return (bool(argv) and Path(argv[0]).name == "codex_pretool.py"
+    return (bool(argv) and Path(argv[0]).name == script
             or len(argv) >= 2 and Path(argv[0]).name.startswith("python")
-            and Path(argv[1]).name == "codex_pretool.py")
+            and Path(argv[1]).name == script)
 
 
-def installed(groups, expected=ENTRY):
-    entries = [(group, hook) for group in groups for hook in group["hooks"] if adapter_command(hook)]
-    return (len(entries) == 1 and entries[0][0].get("matcher", "") in ("", "*")
+def installed(groups, expected=ENTRY, script="codex_pretool.py", matchers=("", "*")):
+    entries = [(group, hook) for group in groups for hook in group["hooks"] if adapter_command(hook, script)]
+    return (len(entries) == 1 and entries[0][0].get("matcher", "") in matchers
             and entries[0][1] == expected and set(entries[0][0]) <= {"hooks", "matcher"})
 
 
+def registrations():
+    """(event, adapter script, accepted matchers, group to write, entry) for each hook this tool registers."""
+    yield "PreToolUse", ADAPTER.name, ("", "*"), {"hooks": [ENTRY]}, ENTRY
+    for event, matcher, entry in EVENT_ENTRIES:
+        yield event, EVENTS_ADAPTER.name, (matcher,), {"matcher": matcher, "hooks": [entry]}, entry
+
+
+def events_active(path):
+    """Whether the hook file registers this checkout's events adapter for SessionStart and PostToolUse."""
+    try:
+        hooks = read_hooks(path).get("hooks", {})
+    except (Problem, OSError, ValueError):
+        return False
+    return all(installed(hooks.get(event, []), entry, script, matchers)
+               for event, script, matchers, _, entry in registrations() if event != "PreToolUse")
+
+
 def install_hooks(path):
-    """Register this checkout's adapter in the hook file, under the caller's install lock."""
+    """Register this checkout's adapters in the hook file, under the caller's install lock."""
     exists = path.exists()
     data = read_hooks(path) if exists else {}
-    groups = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
-    if installed(groups):
+    changed = False
+    for event, script, matchers, wanted, entry in registrations():
+        groups = data.setdefault("hooks", {}).setdefault(event, [])
+        if installed(groups, entry, script, matchers):
+            continue
+        changed = True
+        kept = []
+        for group in groups:
+            remaining = [hook for hook in group["hooks"] if not adapter_command(hook, script)]
+            if remaining or not group["hooks"]:
+                kept.append(dict(group, hooks=remaining))
+        groups[:] = [*kept, wanted]
+    if not changed:
         return "unchanged"
-    kept = []
-    for group in groups:
-        remaining = [hook for hook in group["hooks"] if not adapter_command(hook)]
-        if remaining or not group["hooks"]:
-            kept.append(dict(group, hooks=remaining))
-    groups[:] = [*kept, {"hooks": [ENTRY]}]
     if exists:
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         backup = path.with_name(f"hooks.json.bak-{stamp}")
@@ -291,8 +322,9 @@ def status(directory, skills_dir, as_json):
         items.append({"name": name, "ok": bool(ok), "detail": one_line(detail)})
 
     path = hooks_path(directory)
-    active = hooks_active(path)
-    item("hooks", active, path if active else f"this checkout's adapter is not registered in {path}")
+    active, events = hooks_active(path), events_active(path)
+    item("hooks", active and events, path if active and events else
+         f"this checkout's {'SessionStart and PostToolUse adapter' if active else 'adapter'} is not registered in {path}")
     item("agents", *agents_state(path.parent / "AGENTS.md"))
     item("canary", *canary_state(codex_version(codex_binary())))
     folder = skills_home(skills_dir)

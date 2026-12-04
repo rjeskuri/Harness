@@ -79,7 +79,11 @@ class CodexTool(unittest.TestCase):
         self.hooks.write_text(json.dumps(before))
         self.install()
         hooks = json.loads(self.hooks.read_text())["hooks"]
-        self.assertEqual(hooks["SessionStart"], [other])
+        self.assertIn(other, hooks["SessionStart"])
+        added, = [entry for entry in hooks["SessionStart"] if entry != other]
+        self.assertEqual(added["matcher"], "startup|resume")
+        self.assertEqual([shlex.split(hook["command"]) for hook in added["hooks"]],
+                         [["python3", str(self.plugin / "hooks/codex_events.py")]])
         self.assertIn(other, hooks["PreToolUse"])
         entries = [entry for entry in hooks["PreToolUse"] if entry != other]
         self.assertEqual(len(entries), 1)

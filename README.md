@@ -86,6 +86,7 @@ The main session runs Opus 5.5 at high effort. `harness-board tier N` picks the 
 | tests first | before edits | On a `t/N-` branch, refuses source edits until a current red run exists; the test-author edits tests only, the coder and breaker never edit tests |
 | read-only guard | before Bash | Keeps planner, reviewer and researcher from changing files |
 | Codex PreToolUse adapter (`codex_pretool.py`) | Codex Bash and apply_patch | Runs the existing guards on the shell command and each patch path. A denial refuses the whole call. Hosted tools and interactive stdin need separate launch controls |
+| Codex events adapter (`codex_events.py`) | Codex session start and resume; after Bash and apply_patch | Gives a Codex session the session brief, and runs the secret scan on the shell call's changed files and each patch path |
 
 Hooks run outside the sandbox with your permissions. Point `CLAUDE_VERIFY_CMD` and `HARNESS_TEST_CMD` only at commands you trust.
 
