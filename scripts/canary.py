@@ -13,8 +13,8 @@ Three steps, one line per check on stdout; a passing check's line starts with "o
      branch_guard denies an Edit of a source file and `git commit -m x` and allows an Edit under docs/agent/
      and `git status`; codex_pretool denies a native apply_patch Add on main;
      readonly_bash denies `echo x > f` for harness:reviewer; tests_first allows on main;
-     backup_gate gives no decision on `git status`; session_brief answers SessionStart with an
-     additionalContext; notify, with no notifier on PATH, prints
+     backup_gate gives no decision on `git status`; session_brief, and codex_events for a Codex event,
+     answer SessionStart with an additionalContext; notify, with no notifier on PATH, prints
      the bell; after_edit and verify_on_stop exit 0 without blocking; land_ask makes no decision on
      `git status`; land_owner denies `claude -p '/harness:land 1'` (no gh call); readonly_allow answers allow
      to `git status`. A case fails on a timeout, a non-zero
@@ -266,6 +266,8 @@ def hook_cases(repo: str) -> list:
         ("backup_gate.py", "gives no decision on Bash `git status` on main", pre("Bash", {"command": "git status"}),
          expect_no_decision, False),
         ("session_brief.py", "briefs a session at startup", event("SessionStart", source="startup"),
+         expect_brief, False),
+        ("codex_events.py", "briefs a Codex session at startup", event("SessionStart", source="startup"),
          expect_brief, False),
         ("notify.py", "rings the bell with no notifier on PATH",
          event("Notification", message="canary", title="Claude Code", notification_type="idle_prompt"),
