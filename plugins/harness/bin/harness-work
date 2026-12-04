@@ -121,6 +121,16 @@ Each ticket gets `codex exec` (codex.exec_argv, full access after the full-acces
 gpt-6.2-sol at high) in its worktree under a detached sh that is the record's pid and appends codex's exit code to the
 log; stdin is the rendered work skill, `Arguments: N` and the draft-PR paragraph. Its record adds driver codex and
 model; the dry run's first line names `driver codex`.
+Fallback (#574): with HARNESS_DRIVER_FALLBACK=codex (read as HARNESS_DRIVER is; blank is unset, another value one
+warning and no fallback), a dispatch under the Claude driver without --venue or --api whose subscription budget is,
+after the sweep, held by a verified usage-limit refusal (its live until is the `usage_limit.until` of a run record,
+open or ended) runs as under the Codex driver: its codex budget, readiness check and ops skip, one `harness-work:`
+line naming the hold, each record adding "driver_from": "fallback", --json `driver_from` and the dry run's `driver
+codex (fallback)`. A hold set by hand, an auth or billing failure, a crash or an older refusal never falls back; a
+ticket with a live (or unknown-liveness) run is skipped as ever; the hold itself stays, and once it is over new
+launches are bg again. A fallback session gets HARNESS_DRIVER_FROM=fallback beside HARNESS_DRIVER=codex; a dispatch
+in it takes the driver from the project's and machine's settings, not that HARNESS_DRIVER, and its launches drop
+both (child_env) unless they fall back again. --all-projects still holds.
 --all-projects (#164): one sweep of every run and the subscription hold, then each project of the registry
 (harness_lib/registry.py) in its order: one whose .claude/settings.json committed at origin/main sets
 HARNESS_AUTODISPATCH to 1 (a string or a number; never the working tree, settings.local.json or this environment)
@@ -468,8 +478,12 @@ def child_env(repo=None):
     """The environment for a launched session: ours, without the dispatching session's identity and without
     credentials that would bill instead of the apiKeyHelper (headless) or the subscription login (bg). When `repo`
     is another project's than the session's (other_project), PROJECT_ENV comes from `repo`'s settings alone, a name
-    they do not set left out."""
+    they do not set left out. In a fallback Codex session (#574) its HARNESS_DRIVER and the mark are the launch's,
+    not the owner's, and stay out: a Codex launch sets its own."""
     env = {k: v for k, v in os.environ.items() if k not in SESSION_ENV and k not in CREDENTIAL_ENV}
+    if drivers.fallback_session():
+        env.pop("HARNESS_DRIVER", None)
+        env.pop(drivers.FALLBACK_MARK, None)
     if repo is not None and other_project(repo.main):
         file_env = settings_env(repo.main)
         for name in PROJECT_ENV:
@@ -953,6 +967,19 @@ def subscription_hold():
         raise Problem(f"the subscription budget is exhausted until {iso(until)}" + (f" ({reason})" if reason else "")
                       + "; nothing started. bg dispatch waits for that time, or `harness-work budget reset "
                         "subscription` once the limit has reset")
+
+
+def usage_limit_hold(records):
+    """The subscription budget's live until when a verified usage-limit refusal set it (#574): the `usage_limit.until`
+    note_usage_limit kept on one of `records`, open or ended. None without a hold, or for a hold set by hand (`budget
+    exhaust subscription`), by an older refusal or by anything else; the budget's reason never counts."""
+    until = exhausted_until(load_budgets()["subscription"])
+    if until is not None:
+        for record in records:
+            mark = record.get("usage_limit")
+            if isinstance(mark, dict) and parse_iso(mark.get("until")) == until:
+                return until
+    return None
 
 
 # --------------------------------------------------------------- runs
@@ -1784,7 +1811,8 @@ def launch_codex(repo, ticket, record, note):
     CODEX_WRAPPER sh (the record's pid, its process group's leader), the log taking its output and the wrapper's exit
     line, `-o <id>.final`. Its stdin is the rendered work skill, `Arguments: N` and the
     draft-PR `note`; its environment is a role's (codex.role_settings_env, credentials scrubbed) with
-    HARNESS_DRIVER=codex, no role and the plugin's bin and shim first on PATH."""
+    HARNESS_DRIVER=codex, no role and the plugin's bin and shim first on PATH; a fallback launch (#574) adds
+    HARNESS_DRIVER_FROM=fallback, so the session's own dispatches decide the driver from the owner's settings."""
     plugin = Path(HERE).parent
     cwd, model, effort = ticket["worktree"], CODEX_CODER, CODEX_EFFORT
     env = codex.role_settings_env(child_env(repo), Path.home(), cwd)
@@ -1792,6 +1820,9 @@ def launch_codex(repo, ticket, record, note):
                PATH=os.pathsep.join([HERE, str(plugin / "shim"), env.get("PATH", "")]))
     env.pop("HARNESS_ROLE", None)
     env.pop("HARNESS_TICKET", None)
+    env.pop(drivers.FALLBACK_MARK, None)
+    if record.get("driver_from") == "fallback":
+        env[drivers.FALLBACK_MARK] = "fallback"
     try:
         prompt = render_skill(plugin, "work") + f"\n\nArguments: {ticket['number']}" + note + "\n"
         extra = writer_flags(repo, plugin, cwd, model, effort, env, "full")
@@ -2907,7 +2938,7 @@ def dispatch_lock():
 def cmd_dispatch(repo, args):
     if args.max < 1:
         raise Problem("--max must be at least 1")
-    choice = drivers.resolve_driver(repo.main)
+    choice = drivers.resolve_driver(repo.main, owner=True)     # a fallback session's own dispatch re-decides (#574)
     if choice["problem"]:
         raise Problem(choice["problem"])
     if choice["driver"] == "codex":  # one Codex session per ticket, in its own venue (#567)
@@ -2920,6 +2951,15 @@ def cmd_dispatch(repo, args):
     records = load_runs()
     to_sweep = records if args.sweep_ticket is None else ticket_records(records, repo, args.sweep_ticket)
     sweep(to_sweep, agents, wants_json(args), dry_run=args.dry_run)
+    if choice["driver"] == "claude" and args.venue is None:     # after the sweep, which can be what holds it
+        until = usage_limit_hold(records)
+        fallback = drivers.resolve_fallback(repo.main) if until else None
+        if fallback and fallback["problem"]:
+            warn(f"{fallback['problem']}; no fallback to Codex")
+        elif fallback and fallback["fallback"] == "codex":
+            warn(f"the subscription budget is exhausted until {iso(until)} by a usage limit; "
+                 f"HARNESS_DRIVER_FALLBACK=codex: this dispatch launches under Codex")
+            args.venue, args.driver_from = "codex", "fallback"
     dispatch_budget(args.venue)
     data, failed_any = dispatch_repo(repo, args, routing, records, agents)
     if args.json:
@@ -2941,11 +2981,11 @@ def dispatch_budget(venue):
         subscription_hold()         # after the sweep too, which can be what exhausts it
 
 
-def reserve_run(repo, n, venue, limit, shared, observed, inactive):
+def reserve_run(repo, n, venue, limit, shared, observed, inactive, driver_from=None):
     """Recheck durable records against the swept plan, then admit one ticket under the machine lock.
     The sweep has classified existing records. A new unended record holds its slot without another driver query;
     an unended record of either driver keeps the ticket, and so does a live role run of it (role_block, #568), which
-    takes no slot."""
+    takes no slot. A Codex record of the fallback (#574) keeps `driver_from`; its recheck is the codex budget's."""
     with dispatch_lock():
         dispatch_budget(venue)
         live = []
@@ -2974,6 +3014,8 @@ def reserve_run(repo, n, venue, limit, shared, observed, inactive):
                   "ended_at": None, "exit": None, "outcome": None, "dispatch_pid": os.getpid()}
         if venue == "codex":
             record["driver"] = "codex"
+            if driver_from:
+                record["driver_from"] = driver_from
         save_run(record)
         return record, None
 
@@ -3058,10 +3100,14 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
     extra = {"wave": None} if wave_tier else {}     # without HARNESS_WAVE_REVIEW the output is as before #180
     if after is not None:
         extra["after"] = after
+    driver_from = args.driver_from if venue == "codex" else None
     if venue == "codex":
         extra["driver"] = "codex"
+    if driver_from:
+        extra["driver_from"] = driver_from
     if args.dry_run:
-        shown = ("driver codex, " if venue == "codex" else "") + f"venue {venue}, "
+        shown = (f"driver codex{' (fallback)' if driver_from else ''}, " if venue == "codex" else "")
+        shown += f"venue {venue}, "
         shown += f"effort {effort}, " if effort else ""
         lines = [f"Dry run: {shown}{live_count} live, {max(0, slots)} of {args.max} slots free."]
         lines += [after_text(after)] if after is not None else []
@@ -3112,7 +3158,8 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
             break
         n = row["number"]
         try:
-            record, reason = reserve_run(repo, n, venue, args.max, shared is not None, observed, inactive)
+            record, reason = reserve_run(repo, n, venue, args.max, shared is not None, observed, inactive,
+                                         driver_from)
         except Problem as err:
             if not pending:
                 raise
@@ -3179,7 +3226,7 @@ def autodispatch_repo(project):
     repo = Repo(project.path)
     if setting_from(AUTODISPATCH, committed_env(repo.main)) != "1":
         return None, f"not opted in ({AUTODISPATCH} is not 1 in .claude/settings.json at origin/main)"
-    choice = drivers.resolve_driver(repo.main)
+    choice = drivers.resolve_driver(repo.main, owner=True)
     if choice["problem"]:
         raise Problem(choice["problem"])
     if choice["driver"] == "codex":
@@ -4066,8 +4113,10 @@ def parser():
                           help=f"live runs at most (default {DISPATCH_MAX}; with --all-projects {ALL_PROJECTS_MAX}, "
                                f"counted across every project)")
     dispatch.add_argument("--venue", choices=VENUES,
-                          help="default: bg (the subscription; held while the subscription budget is exhausted); "
+                          help="default: bg (the subscription; held while the subscription budget is exhausted, or "
+                               "with HARNESS_DRIVER_FALLBACK=codex launched under Codex while a usage limit holds it); "
                                "headless bills the API key and is refused while the api budget is exhausted")
+    dispatch.set_defaults(driver_from=None)     # "fallback" once cmd_dispatch falls back to Codex (#574)
     dispatch.add_argument("--api", action="store_true",
                           help="alias for --venue headless: runs headless, billed to the API key")
     dispatch.add_argument("--dry-run", action="store_true", help="print the plan; start and launch nothing")
