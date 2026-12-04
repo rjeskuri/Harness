@@ -356,7 +356,7 @@ def run_canary(binary, version):
         # Codex must report; a guard that does not deny here fails before any turn.
         reasons = self_test(repo, CANARY_CALLS, env)
         config, _ = read_config(binary, repo, env, shell_only=True)
-        # The writer's full-access launch (codex.exec_argv), kept out of the owner's Codex home:
+        # The orchestrator's full-access launch (codex.exec_argv, #567), kept out of the owner's Codex home:
         # --ephemeral, and per-invocation hook trust instead of exec --trust, which saves project trust.
         argv = [binary, "--no-daemon", "exec", "--json",
                 *role_flags(CANARY_MODEL, CANARY_EFFORT, "full", repo,

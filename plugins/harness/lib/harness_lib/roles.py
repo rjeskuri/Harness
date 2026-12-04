@@ -198,6 +198,19 @@ def stop_role(key, role_id):
     return _refresh(key, role_id, stop=True)
 
 
+def settle(key, role_id, step):
+    """`step(record)` on the run under its lock; the fields it returns (None for none) are saved before the lock
+    goes, so a step that records its own result runs once however many waits race."""
+    record = load_role(key, role_id)
+    with _locked(record["log"]):
+        record = load_role(key, role_id)
+        fields = step(record)
+        if fields:
+            record.update(fields)
+            save_role(key, record)
+        return record
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--finish":
         finish(sys.argv[2], sys.argv[3], int(sys.argv[4]))

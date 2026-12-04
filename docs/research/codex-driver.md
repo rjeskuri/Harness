@@ -261,7 +261,7 @@ The turn the tool runs, in a fresh main checkout with one commit, with the promp
 
 ```sh
 codex --no-daemon exec --json -C "$repo" -m gpt-6.2-sol -c 'model_reasoning_effort="low"' \
-  --dangerously-bypass-approvals-and-sandbox <the writer's other role_flags> \
+  --dangerously-bypass-approvals-and-sandbox <the other full-access role_flags> \
   --ephemeral --dangerously-bypass-hook-trust -c 'mcp_servers.<name>.enabled=false' … --ignore-rules -
 ```
 
@@ -285,12 +285,29 @@ Both reasons equal the adapter's direct answers in the same repository. Neither 
 
 A probe earlier that day (same CLI, Sol at low effort, full access, an inline PreToolUse hook that denied every call) showed that a hook-denied call leaves no JSONL item. Its stream was `thread.started`, two `item.completed` items of type `error` warning that `--dangerously-bypass-hook-trust` is enabled, `turn.started`, `agent_message` items and `turn.completed`, exit 0. The only per-call evidence is the router's stderr record, one per denial, a patch command spanning lines. The canary therefore reads denials from stderr, counts a JSONL `command_execution` or `file_change` item for a canary call as a call that ran, and does not treat `error` items as a failure.
 
+## 2m. Workspace-write sandbox for writers (D probe, #594)
+
+Measured on December 4, 2026 with codex-cli 0.172.0, `gpt-6.2-sol` and `-s workspace-write`, in a linked worktree under `$HOME`. Each result was checked on disk.
+
+| Target | Result |
+|---|---|
+| Writes inside the worktree, `$TMPDIR` and `/tmp` | Allowed |
+| Writes to the main checkout, `$HOME` and `~/.claude/harness` | Denied |
+| Network (`curl` to a named host) | Denied: the host could not be resolved |
+| An interactive `sh` session fed through stdin writing to `$HOME` | Denied with EPERM |
+| `git commit` in the worktree | Failed: `index.lock` in `<main>/.git/worktrees/<name>` was "Operation not permitted" |
+| The same commit with `sandbox_workspace_write.writable_roots=["<main>/.git"]` | Still failed on that gitdir, although the rest of `.git` became writable |
+
+The sandbox applies to child shells, so it closes the `write_stdin` gap the guard hooks cannot see (2e). Everything under `/tmp` is writable in this mode, which is why the probe repository had to live under `$HOME`. A writable `.git` was ruled out because it would let a writer rewrite any branch, hook or config.
+
+The app server's `config/read` reports `sandbox_mode: null` under the top-level `-s workspace-write` flag. `-c sandbox_mode="workspace-write"` and `-c sandbox_workspace_write.<key>=...` session overrides do show in the returned `config`. Harness therefore passes both forms at launch and checks the effective values that `config/read` returns for those exact flags.
+
 ## Decisions for the build
 
 - Pin `codex-cli 0.172.0`. Launch every writable run with `exec --trust` or a verified persisted trust entry for the main clone. A per-process project trust override failed both host controls. For reviewed hook definitions, the measured headless invocation used `--dangerously-bypass-hook-trust` alongside project trust (2a).
 - #559's check and #560's canary must refuse a writable launch unless a probe denial actually happens. Exercise shell and native patch writes. Check the expected hook record, denial reason and filesystem postcondition. A successful model turn alone also occurred with the hook absent. A denial is the router's stderr record, since a denied call leaves no JSONL item (2l). The canary trusts the user hook per invocation with `--dangerously-bypass-hook-trust` and never runs `exec --trust`, which saves project trust in the owner's config (2c).
 - Match the canonical hook names `Bash` and `apply_patch` and read `tool_input.command`. Inspect Add, Update, Move-to and Delete paths, including both paths in a move. A shell-invoked patch arrives as Bash. Guard native spawn by the exact name `collaborationspawn_agent`. Its encrypted message cannot establish a role.
-- Set `web_search="disabled"`, pass `--disable apps`, set `mcp_servers.<name>.enabled=false` for each configured server and set `agents.enabled=false` for native spawn. Verify the effective tools for the launch. A per-run `--disable unified_exec` still exposed interactive stdin. A writer requiring shell access without resumable sessions needs a verified managed one-shot configuration.
+- Set `web_search="disabled"`, pass `--disable apps`, set `mcp_servers.<name>.enabled=false` for each configured server and set `agents.enabled=false` for native spawn. Verify the effective tools for the launch. A per-run `--disable unified_exec` still exposed interactive stdin. Writers therefore run in the workspace-write sandbox (2m), which confines interactive shells too, so no managed one-shot configuration is needed. Harness commits a writer's changes from outside the sandbox when the role finishes.
 - Bind the role through launcher-set `HARNESS_ROLE` and scrub inherited secrets before starting Codex. Use the model/effort pairs verified in 2g. Detect limits from the error and failed-turn messages in 2h and retain available reset information.
 - Track each detached role until it finishes or Harness stops it. Its parent `codex exec` can exit while the role is still running.
 - For the initial install, use a Codex-specific adapter hook and separately installed, uniquely named role skills. The current Claude marketplace also registers its Claude hook declarations. A dedicated Codex manifest with explicit hook and skill paths is a verified packaging alternative. Enable the writer only once its required tool restrictions and command lifetime have been verified for the launch profile.

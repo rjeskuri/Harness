@@ -1,112 +1,23 @@
-"""Codex role settings, preflight refusal and detached breaker scratch (#563)."""
+"""Codex writer roles: the workspace-write sandbox, readiness and refusal, detached breaker scratch (#563, #594)."""
 import json
 from pathlib import Path
-import shutil
-import shlex
-import subprocess
 import sys
 
-from test_work_roles import CREDS, FAKE
-from work_support import CopiedProject, HERE, WorkTest, executable, setUpModule, tearDownModule, write
+from work_roles_support import CREDS, PLUGIN, WriterFixture
+from work_support import setUpModule, tearDownModule, write
 
 
-WRITER_FAKE = """
-import json, os, sys
-from pathlib import Path
-args = sys.argv[1:]
-mode = os.environ.get("SHELL_MODE", "one-shot")
-if "app-server" in args:
-    cwd = os.getcwd()
-    config_home = Path(os.environ["CODEX_HOME"])
-    for line in sys.stdin:
-        req = json.loads(line)
-        method = req["method"]
-        if method == "initialized":
-            continue
-        if method == "initialize":
-            result = {}
-        elif method == "config/read":
-            projects = {} if mode == "no-trust" else {os.environ["MAIN"]: {"trust_level": "trusted"}}
-            policy = {"inherit": "all", "exclude": [], "include_only": ["*"], "ignore_default_excludes": True,
-                      "set": {"GH_TOKEN": "injected"} if mode == "unsafe-policy" else {}}
-            result = {"config": {"mcp_servers": {"probe": {}}, "shell_environment_policy": policy}, "layers": [{"name": {
-                "type": "user", "file": str(config_home / "config.toml")}, "config": {"projects": projects}}]}
-        elif method == "hooks/list":
-            hook = {"source": "user", "sourcePath": str(config_home / "hooks.json"),
-                    "command": os.environ["ENTRY"], "enabled": mode != "disabled-hook", "trustStatus": "trusted",
-                    "handlerType": "command", "eventName": "preToolUse", "async": False, "timeoutSec": 40}
-            result = {"data": [{"cwd": cwd, "hooks": [hook]}]}
-        elif method == "configRequirements/read":
-            assert req.get("params") is None
-            result = {"requirements": None if mode == "unmanaged" else
-                      {"featureRequirements": {"unified_exec": False}}}
-        else:
-            sys.exit(3)
-        print(json.dumps({"id": req["id"], "result": result}), flush=True)
-    sys.exit(0)
-if "debug" in args and mode != "interactive":
-    props = {"timeout_ms": {}}
-    tools = [] if mode == "absent" else [{"type": "function", "name": "exec_command",
-                                          "parameters": {"properties": props}}]
-    Path(os.environ["CHECKED"] + ".tools").write_text(json.dumps(args))
-    print(json.dumps([{"type": "additional_tools", "tools": tools}]))
-    sys.exit(0)
-""" + FAKE
+BYPASS = "--dangerously-bypass-approvals-and-sandbox"
 
 
-class WriterRoles(CopiedProject, WorkTest):
-    def setUp(self):
-        super().setUp()
-        self.linked = str(Path(self.tmp) / "linked")
-        self.git(self.repo, "worktree", "add", "-qb", "t/12-role", self.linked)
-        write(self.cache_path(), json.dumps({"worktree": self.linked, "branch": "t/12-role"}))
-        self.brief = write(str(Path(self.tmp) / "brief"), "inspect change\n")
-        self.calls = Path(self.tmp) / "calls"
-        self.receipt = Path(self.tmp) / "checked"
-        self.reply = Path(self.tmp) / "reply.json"
-        self.reply.write_text(json.dumps({"ready": True, "items": [{"name": "hooks", "ok": True, "detail": "ok"}]}))
-        plugin = Path(HERE).parent
-        fixture = Path(self.tmp) / "plugin"
-        (fixture / "bin").mkdir(parents=True)
-        for folder in ("agents", "codex"):
-            shutil.copytree(plugin / folder, fixture / folder)
-        for folder in ("lib", "shim", "hooks"):
-            (fixture / folder).symlink_to(plugin / folder)
-        self.tool = fixture / "bin/harness-work"
-        shutil.copy2(plugin / "bin/harness-work", self.tool)
-        executable(str(fixture / "bin/harness-codex"), f"#!{sys.executable} -IS\n" + """
-import json, os, sys, subprocess
-from pathlib import Path
-if os.environ.get('SWITCH_BRANCH'):
-    subprocess.run(['git','-C',os.environ['SWITCH_BRANCH'],'switch','-qc','t/12-other'], check=True)
-Path(os.environ['CHECKED']).write_text(json.dumps(sys.argv[1:]))
-reply = Path(os.environ['REPLY']).read_text()
-print(reply)
-sys.exit(0 if json.loads(reply).get('ready') else 1)
-""")
-        fake = executable(str(Path(self.tmp) / "codex"), f"#!{sys.executable} -IS\n" + WRITER_FAKE)
-        self.environment = self.env(HARNESS_CODEX=fake, CALLS=str(self.calls),
-                                    REPLY=str(self.reply), CHECKED=str(self.receipt),
-                                    MAIN=self.repo, CODEX_HOME=str(Path(self.home) / ".codex"),
-                                    ENTRY=shlex.join(["python3", str((fixture / "hooks/codex_pretool.py").resolve())]))
-
-    def invoke(self, *args):
-        return subprocess.run([sys.executable, str(self.tool), "role", *args], cwd=self.repo,
-                              env=self.environment, capture_output=True, text=True, timeout=30)
-
-    def start(self, role, *extra):
-        return self.invoke("start", role, "--ticket", "12", "--brief-file", self.brief, "--json", *extra)
-
-    def run_role(self, role, *extra):
-        start = self.start(role, *extra)
-        self.assertEqual(start.returncode, 0, start.stderr)
-        end = self.invoke("wait", json.loads(start.stdout)["id"], "--timeout", "5", "--json")
-        self.assertEqual(end.returncode, 0, end.stdout + end.stderr)
-        return json.loads(end.stdout), json.loads(self.calls.read_text().splitlines()[-1])
-
-    def assert_no_launch(self):
-        self.assertFalse(self.calls.exists())
-        self.assertFalse(list((Path(self.cache_path()).parents[1] / "roles").glob("*.json")))
+class WriterRoles(WriterFixture):
+    def assert_workspace_write(self, argv):
+        """Codex's own workspace-write sandbox, network off and no extra writable roots, guard hooks on."""
+        self.assertEqual(argv[argv.index("-s") + 1], "workspace-write")
+        self.assertNotIn(BYPASS, argv)
+        self.assertNotIn("hooks", [v for k, v in zip(argv, argv[1:]) if k == "--disable"])
+        self.assertFalse([a for a in argv if "network_access" in a and "true" in a.lower()])
+        self.assertFalse([a for a in argv if "writable_roots" in a and a.partition("=")[2].strip() != "[]"])
 
     def test_check_not_ready_refuses(self):
         self.reply.write_text(json.dumps({"ready": False, "items": [
@@ -131,31 +42,50 @@ sys.exit(0 if json.loads(reply).get('ready') else 1)
         cache["labels"] = ["risk:high"]
         write(self.cache_path(), json.dumps(cache))
         record, (argv, _, cwd, env, _) = self.run_role("coder")
-        self.assertEqual((cwd, record["sandbox"], env["HARNESS_ROLE"]), (self.linked, "full", "coder"))
-        self.assertIn("--dangerously-bypass-approvals-and-sandbox", argv)
+        self.assertEqual((cwd, record["sandbox"], env["HARNESS_ROLE"]), (self.linked, "workspace-write", "coder"))
+        self.assert_workspace_write(argv)
         self.assertFalse(set(CREDS).intersection(env))
         self.assertNotIn("--trust", argv)
         self.assertNotIn("--dangerously-bypass-hook-trust", argv)
-        self.assertNotIn("hooks", [v for k, v in zip(argv, argv[1:]) if k == "--disable"])
-        flags = json.loads(Path(str(self.receipt) + ".tools").read_text())
         readiness = json.loads(self.receipt.read_text())
         self.assertEqual((record["model"], record["effort"]), ("gpt-6.2-sol", "xhigh"))
         self.assertEqual(readiness[readiness.index("--model") + 1], record["model"])
         self.assertEqual(readiness[readiness.index("--effort") + 1], record["effort"])
-        for command in (flags, argv):
-            self.assertEqual(command[command.index("-m") + 1], record["model"])
-            self.assertIn('model_reasoning_effort="xhigh"', command)
-        self.assertIn("--dangerously-bypass-approvals-and-sandbox", flags)
+        self.assertEqual(argv[argv.index("-m") + 1], record["model"])
+        self.assertIn('model_reasoning_effort="xhigh"', argv)
         for arg in ("agents.enabled=false", "mcp_servers.probe.enabled=false"):
-            self.assertIn(arg, flags)
             self.assertIn(arg, argv)
 
-    def test_managed_requirement_and_effective_one_shot_both_required(self):
-        for mode in ("unmanaged", "interactive", "absent"):
+    def test_every_writer_launches_in_workspace_write(self):
+        scratch = self.make_scratch()
+        for role, extra, where in (("test-author", (), self.linked),
+                                   ("test-breaker", ("--scratch", str(scratch)), str(scratch))):
+            with self.subTest(role=role):
+                record, (argv, _, cwd, env, _) = self.run_role(role, *extra)
+                self.assertEqual((cwd, record["sandbox"], env["HARNESS_ROLE"]), (where, "workspace-write", role))
+                self.assert_workspace_write(argv)
+
+    def test_writer_launches_without_managed_policy_or_one_shot_shell(self):
+        # No /etc/codex/requirements.toml (no managed requirements) and the stock interactive shell: with trust
+        # and the guard hook in place a writer launches.
+        for mode in ("unmanaged", "interactive"):
             with self.subTest(mode=mode):
                 self.environment["SHELL_MODE"] = mode
-                result = self.start("test-author")
-                self.assertOneLineError(result, "one-shot")
+                record, (argv, _, _, _, _) = self.run_role("test-author")
+                self.assertEqual(record["outcome"], "ok")
+                self.assert_workspace_write(argv)
+
+    def test_writer_sandbox_refusals(self):
+        extra_root = str(Path(self.tmp) / "extra")
+        for forced, needles in (({"sandbox_mode": "danger-full-access"}, ("sandbox", "workspace-write")),
+                                ({"sandbox_mode": "read-only"}, ("sandbox", "workspace-write")),
+                                ({"sandbox_workspace_write": {"network_access": True}}, ("sandbox", "network")),
+                                ({"sandbox_workspace_write": {"writable_roots": [extra_root]}}, ("sandbox", "writable"))):
+            with self.subTest(forced=forced):
+                self.environment["SANDBOX"] = json.dumps(forced)
+                result = self.start("coder")
+                self.assertOneLineError(result)
+                self.assertTrue(any(n in result.stderr.lower() for n in needles), result.stderr)
                 self.assert_no_launch()
 
     def test_writer_requires_saved_target_trust_and_enabled_hook(self):
@@ -165,6 +95,17 @@ sys.exit(0 if json.loads(reply).get('ready') else 1)
                 self.assertOneLineError(self.start("coder"), message)
                 self.assert_no_launch()
 
+    def test_role_flags_keep_full_for_the_orchestrator(self):
+        sys.path.insert(0, str(PLUGIN / "lib"))
+        try:
+            from harness_lib import codex
+        finally:
+            sys.path.pop(0)
+        self.assert_workspace_write(codex.role_flags("gpt-6.2-sol", "high", "workspace-write", self.linked))
+        full = codex.role_flags("gpt-6.2-sol", "high", "full", self.linked)
+        self.assertIn(BYPASS, full)
+        self.assertNotIn("-s", full)
+
     def test_breaker_rejects_missing_and_non_scratch_paths(self):
         for extra in ([], ["--scratch", self.repo], ["--scratch", self.linked]):
             with self.subTest(extra=extra):
@@ -172,14 +113,12 @@ sys.exit(0 if json.loads(reply).get('ready') else 1)
                 self.assert_no_launch()
 
     def test_breaker_needs_and_uses_scratch(self):
-        scratch = Path(self.cache_path()).parents[1] / "scratch/t-12-role"
-        scratch.parent.mkdir()
-        self.git(self.repo, "worktree", "add", "-q", "--detach", str(scratch), "HEAD")
+        scratch = self.make_scratch()
         record, (_, _, cwd, _, _) = self.run_role("test-breaker", "--scratch", str(scratch))
         self.assertEqual((record["cwd"], cwd), (str(scratch), str(scratch)))
 
     def test_merged_role_settings_include_app_variables_and_remove_auth(self):
-        sys.path.insert(0, str(Path(HERE).parent / "lib"))
+        sys.path.insert(0, str(PLUGIN / "lib"))
         try:
             from harness_lib import codex
         finally:
