@@ -13,6 +13,20 @@ FAKE = """
 import json, os, subprocess, sys, time
 from pathlib import Path
 args = sys.argv[1:]
+if "app-server" in args:
+    for line in sys.stdin:
+        request = json.loads(line)
+        if request["method"] == "initialized":
+            continue
+        if request["method"] == "initialize":
+            result = {}
+        elif request["method"] == "config/read":
+            policy = {"inherit": "all", "include_only": ["*"], "exclude": [], "ignore_default_excludes": True}
+            result = {"config": {"shell_environment_policy": policy}, "layers": []}
+        else:
+            sys.exit("unexpected RPC")
+        print(json.dumps({"id": request["id"], "result": result}), flush=True)
+    sys.exit(0)
 if "debug" in args:
     Path(os.environ["CALLS"]).with_suffix(".probe").touch()
     tools = [{"type":"function", "name":"exec_command", "parameters":{"properties":{"yield_time_ms":{}}}},

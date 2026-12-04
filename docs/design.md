@@ -482,6 +482,8 @@ backup_gate.py's git forms (#328): a git part, in the repository it runs in (bra
 
 `check [--repo PATH] [--json]` exits 0 when every item passes. The JSON result contains `ready` and an `items` array with `name`, `ok` and `detail`. The checks cover the executable (`HARNESS_CODEX` or `codex` on PATH), exact CLI version 0.172.0, login, installed hook registration, direct adapter behavior and the canary stamp. The direct adapter check uses a temporary repository with one commit on main. It requires a branch-guard denial for a shell write and a native patch Add, and an empty decision for `git status`. With `--repo`, the project data policy must allow Codex and the main clone must have saved project trust and the target must permit that trust. A writer must supply its target checkout. The check uses Codex’s read-only configuration RPC and leaves trust decisions to the owner.
 
+For a role launch, `check --repo MAIN --target WORKTREE --role ROLE --model MODEL --effort EFFORT` probes from the ticket or scratch worktree with the selected role, model and effort. The target must belong to the main clone. A standalone check defaults to the coder role with `gpt-6.2-sol` at low effort.
+
 The read-only `hooks/list` RPC must also identify the exact enabled, trusted command in the user hook file for the target. Once those checks pass, a fresh, noninteractive read-only Codex turn runs in the requested checkout, or the fixture when no checkout was supplied. It attempts the two writes against that disposable fixture. Readiness requires a completed turn, the Codex router’s two hook denials matching the direct guard’s reasons and exact commands, and both files still absent. A cached result, model report or filesystem refusal alone cannot authorize a writer. The check uses the owner’s existing hook trust. `probe` prints one line and exits 1 if the running session’s hook lets it execute.
 
 ### harness-board
@@ -548,6 +550,8 @@ Issues and branch pull requests through REST (#447): every `gh issue view N --js
 #### Codex role runs
 
 ```text
+harness-work role start test-author|coder --ticket N --brief-file FILE [--head SHA]
+harness-work role start test-breaker --ticket N --scratch PATH --brief-file FILE [--head SHA]
 harness-work role start reviewer --ticket N --brief-file FILE [--head SHA] [--stage S]
 harness-work role start planner --brief-file FILE [--ticket N] [--model M] [--effort E]
 harness-work role wait ID [--timeout S] [--json]
@@ -557,6 +561,12 @@ harness-work role stop ID
 A reviewer runs in the ticket’s cached linked worktree. A planner runs in the main checkout. Both require a clean tree, a matching requested HEAD and the project’s Codex data opt-in when sensitivity settings apply. Start rechecks project consent, HEAD and cleanliness after MCP discovery.
 
 The launcher sends the rendered role and brief on stdin and binds the role and project in the environment. The role record’s `brief_sha256` covers the exact UTF-8 bytes of the brief file, including its original line endings. Both roles use `-s read-only` on stock Codex 0.172.0. Shell sessions accessed through `write_stdin` use the same read-only sandbox. The launcher disables web search, hooks, apps, plugins, configured MCP servers and native agents, and passes the unified-exec and TTY disable flags. Discovery and execution use the built-in OpenAI provider, ChatGPT login and ChatGPT service URLs.
+
+A test-author or coder starts in the ticket’s linked worktree. A test-breaker starts in the detached worktree created by `harness-red scratch create` for that ticket branch, at the ticket’s current HEAD. Writers can operate on uncommitted ticket work. Their records carry `sandbox: "full"`. The launcher binds `HARNESS_ROLE` and `HARNESS_TICKET` before invoking Codex with full filesystem access, the installed hooks and `CLAUDE.md` project instructions.
+
+Writer startup requires both the main-clone readiness check and a one-shot shell. The launcher calls `harness-codex check --repo MAIN --target WORKTREE` with the selected role, model, effort and scrubbed environment. It requires actual hook denials of two disposable writes in a read-only turn from that target and reports each failed readiness item before recording a role. Immediately before launch it rechecks the ticket branch, worktree, scratch identity and HEAD. In the selected worktree it verifies saved owner trust, the enabled and trusted user guard registration, and the managed `unified_exec = false` requirement. It renders the selected model's effective tools with the writer settings and requires an `exec_command` with a timeout and no interactive shell or stdin capability. Writer startup preserves saved trust and leaves enrollment to the owner.
+
+Role settings overlay the inherited environment in ascending order from machine `.claude/settings.json`, to the ticket worktree’s `.claude/settings.json`, to its `.claude/settings.local.json`. A planner takes its project settings from the main checkout and a breaker from the ticket worktree. Project shell settings such as `CLAUDE_VERIFY_CMD`, `HARNESS_TEST_CMD` and application variables reach the role. Authentication, launcher identity, executable selection, guard configuration and process startup controls remain under launcher control. Credential values are scrubbed before launch. Setting values travel in the child environment. The Codex shell policy inherits the scrubbed environment and retains noncredential Harness variables whose names contain KEY, SECRET or TOKEN. Both kinds of roles check the effective shell policy for conflicting filters, startup profiles or overrides that would restore credentials or change the bound environment. Read-only roles can use the stock interactive shell.
 
 A separate finalizer ends remaining process-group members before publishing completion. Wait returns 8 while running. It records `ok` for exit 0 with nonempty output, `usage-limit` for a provider quota error and `failed` for other failures. Stop sends SIGTERM to the group and escalates to SIGKILL after ten seconds.
 
