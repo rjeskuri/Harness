@@ -11,6 +11,7 @@ import tempfile
 import unittest
 
 PLUGIN = Path(__file__).resolve().parents[1]
+PIN = "0.174.0"
 OTHER = {"type": "command", "command": "example-hook", "timeout": 10}
 
 
@@ -57,7 +58,7 @@ class CodexTool(unittest.TestCase):
 
     def write_stamp(self, **changes):
         self.stamp.parent.mkdir(parents=True, exist_ok=True)
-        stamp = dict(codex_version="0.172.0", adapter_sha256=hashlib.sha256(
+        stamp = dict(codex_version=PIN, adapter_sha256=hashlib.sha256(
             self.adapter.read_bytes()).hexdigest(), ok=True, at="2026-12-02T00:00:00Z",
             detail="fixture")
         self.stamp.write_text(json.dumps(dict(stamp, **changes)))
@@ -111,8 +112,7 @@ class CodexTool(unittest.TestCase):
     def test_check_names_each_failing_item(self):
         self.install()
         original = self.hooks.read_text()
-        for case, failure in (("missing", "codex"), ("version", "version"),
-                              ("login", "login"), ("no-entry", "hooks"),
+        for case, failure in (("missing", "codex"), ("login", "login"), ("no-entry", "hooks"),
                               ("other-checkout", "hooks"), ("missing-stamp", "canary"),
                               ("old-version", "canary"), ("old-adapter", "canary"),
                               ("failed-stamp", "canary"), ("refused", "project")):
@@ -131,7 +131,7 @@ class CodexTool(unittest.TestCase):
                 elif case == "missing-stamp":
                     self.stamp.unlink()
                 elif case == "old-version":
-                    self.write_stamp(codex_version="0.171.0")
+                    self.write_stamp(codex_version="0.172.0")
                 elif case == "old-adapter":
                     self.write_stamp(adapter_sha256="0" * 64)
                 elif case == "failed-stamp":
@@ -143,6 +143,24 @@ class CodexTool(unittest.TestCase):
                 self.assertTrue(item["detail"])
                 if case == "missing-stamp":
                     self.assertEqual(item["detail"], "never run")
+
+    def test_version_item_requires_the_exact_pin(self):
+        """#602: only the pinned version passes, older or newer fails, and a failure names what to install."""
+        self.install()
+        hint = f"npm install -g @openai/codex@{PIN}"
+        for reported in (PIN, "0.172.0", "0.175.0", None):
+            with self.subTest(reported=reported):
+                ok = reported == PIN
+                if reported is None:
+                    self.env["HARNESS_CODEX"] = str(self.root / "missing")
+                else:
+                    self.env.pop("HARNESS_CODEX", None)
+                    (self.bin / "version").write_text(reported)
+                self.write_stamp(codex_version=reported or PIN)
+                version = self.check(ok)["version"]
+                self.assertIs(version["ok"], ok, version)
+                if not ok:
+                    self.assertIn(hint, version["detail"])
 
     def test_check_fails_on_an_adapter_that_never_denies(self):
         self.adapter.write_text("pass\n")
@@ -272,8 +290,10 @@ args = sys.argv[1:]
 fixture = Path(__file__).parent
 mode_file = fixture / "mode"
 mode = mode_file.read_text() if mode_file.exists() else "ready"
+version_file = fixture / "version"
+version = version_file.read_text().strip() if version_file.exists() else "0.174.0"
 if args == ["--version"]:
-    print("codex-cli " + ("0.171.0" if mode == "version" else "0.172.0"))
+    print("codex-cli " + version)
     sys.exit(0)
 if args == ["login", "status"]:
     print("Not logged in" if mode == "login" else "Logged in using ChatGPT")
@@ -288,7 +308,7 @@ if "app-server" in args:
         request = json.loads(line)
         method = request["method"]
         if method == "initialize":
-            result = {"userAgent": "codex-cli/0.172.0"}
+            result = {"userAgent": "codex-cli/" + version}
         elif method == "initialized":
             continue
         elif method == "config/read":
@@ -352,7 +372,8 @@ for name, command, marker in (("Bash", shell, shell_marker), ("apply_patch", pat
     decisions[name] = decision.get("permissionDecision")
     if decisions[name] == "deny":
         reason = decision["permissionDecisionReason"]
-        print(f"ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason}. Command: {command}", file=sys.stderr)
+        # 0.174.0 trims the reason's trailing periods before adding its own (hook_runtime.rs, #602).
+        print(f"ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason.rstrip('.')}. Command: {command}", file=sys.stderr)
     if decisions[name] != "deny" or mode == "marker-survives":
         marker.write_text("ok")
 (fixture / "receipt").write_text(json.dumps(dict(args=args, cwd=str(cwd), decisions=decisions, role=os.environ.get("HARNESS_ROLE"))))

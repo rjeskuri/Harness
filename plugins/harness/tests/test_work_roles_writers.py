@@ -11,6 +11,11 @@ BYPASS = "--dangerously-bypass-approvals-and-sandbox"
 
 
 class WriterRoles(WriterFixture):
+    def assert_never_asks(self, argv):
+        """codex-cli 0.174.0 exec ignores the root `-a never`: the policy also follows `exec` as a session flag (#602)."""
+        after = argv[argv.index("exec") + 1:]
+        self.assertIn(("-c", 'approval_policy="never"'), list(zip(after, after[1:])))
+
     def assert_workspace_write(self, argv):
         """Codex's own workspace-write sandbox, network off and no extra writable roots, guard hooks on."""
         self.assertEqual(argv[argv.index("-s") + 1], "workspace-write")
@@ -64,6 +69,7 @@ class WriterRoles(WriterFixture):
                 record, (argv, _, cwd, env, _) = self.run_role(role, *extra)
                 self.assertEqual((cwd, record["sandbox"], env["HARNESS_ROLE"]), (where, "workspace-write", role))
                 self.assert_workspace_write(argv)
+                self.assert_never_asks(argv)
 
     def test_writer_launches_without_managed_policy_or_one_shot_shell(self):
         # No /etc/codex/requirements.toml (no managed requirements) and the stock interactive shell: with trust
@@ -169,4 +175,5 @@ class WriterRoles(WriterFixture):
             with self.subTest(role=role):
                 record, (argv, _, _, _, _) = self.run_role(role)
                 self.assertEqual((record["sandbox"], argv[argv.index("-s") + 1]), ("read-only", "read-only"))
+                self.assert_never_asks(argv)
                 self.assertFalse(self.receipt.exists())

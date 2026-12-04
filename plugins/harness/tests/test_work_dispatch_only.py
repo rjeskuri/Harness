@@ -278,8 +278,7 @@ class DispatchOnly(RowsInProcess, CopiedProject, WorkTest):
         self.assertRegex(p.stdout, r"(?m)^#7 bg on t/7-\S+ \(id only7\)$")
         self.assertNotRegex(p.stdout, r"#5\b|#9\b")
         [call] = self.claude_calls()
-        self.assertEqual(call["argv"], ["--bg", "-n", "proj #7 Seven", "--permission-mode", "auto",
-                                        "/harness:work 7"])
+        self.assertEqual(parsed_argv(call["argv"]), bg_launch("proj #7 Seven", "/harness:work 7", "sonnet"))
         [record] = self.run_records()
         self.assertEqual((record["ticket"], record["venue"], record["bg_id"], record["ended_at"]),
                          (7, "bg", "only7", None))
@@ -432,8 +431,8 @@ class DispatchResume(RowsInProcess, CopiedProject, WorkTest):
                 self.assertRegex(p.stdout, rf"(?m)^#{n} bg on t/{n}-\S+ \(id {bg_id}\)$")
                 self.assertNotIn(self.SKIP, p.stdout + p.stderr)
                 [call] = self.claude_calls()
-                self.assertEqual(call["argv"], ["--bg", "-n", f"proj #{n} Resumed {n}", "--permission-mode", "auto",
-                                                f"/harness:work {n}"])
+                self.assertEqual(parsed_argv(call["argv"]),
+                                 bg_launch(f"proj #{n} Resumed {n}", f"/harness:work {n}", "sonnet"))
                 [record] = self.run_records()
                 self.assertEqual((record["ticket"], record["venue"], record["bg_id"], record["ended_at"],
                                   record["outcome"]), (n, "bg", bg_id, None, None))

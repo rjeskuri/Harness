@@ -226,7 +226,7 @@ def failed_runs(projects, since, now):
     """Runs whose outcome is billing, auth, error or early and that ended at or after `since`, newest first."""
     out = []
     for name in sorted(glob.glob(os.path.join(glob.escape(harness_home("runs")), "*.json"))):
-        record = read_json(name)
+        record = None if name.endswith(".mcp.json") else read_json(name)    # a launch's MCP config (#603)
         if not isinstance(record, dict) or record.get("outcome") not in FAILED:
             continue
         ended = parse_iso_seconds(record.get("ended_at"))

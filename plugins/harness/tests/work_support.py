@@ -70,6 +70,10 @@ import json, os, sys, time
 argv = sys.argv[1:]
 log = os.environ.get("FAKECLAUDE_LOG")
 entry = {{"argv": argv, "cwd": os.getcwd(), "env": dict(os.environ)}}
+for arg in argv:                # #603: the MCP config file as it stood when the session started
+    if arg.startswith("--mcp-config=") and os.path.isfile(arg[len("--mcp-config="):]):
+        with open(arg[len("--mcp-config="):], encoding="utf-8") as fh:
+            entry["mcp_config"] = fh.read()
 if "--cloud" in argv:
     import subprocess
     entry["tty"] = os.isatty(1)
@@ -167,9 +171,13 @@ sys.exit(2)
 
 # #567: a stand-in for codex-cli under the Codex driver's dispatch, written after a `#!<python> -IS` line. Its folder
 # holds fakecodex.json {"main": the main checkout, "entry": the guard hook's command, "scenario": the fake gh's
-# scenario, "modes": {ticket: mode}}; it appends one line per `exec` to codex.log there. The probes a writable launch
-# may make answer ready: app-server (the main clone trusted, the guard hook registered and trusted, one MCP server
-# `probe`, the one-shot shell requirement), `debug prompt-input` (a one-shot exec_command) and `mcp list` (`probe`).
+# scenario, "modes": {ticket: mode}, and the probe answers CodexDispatchFixture.set_probes sets}; it appends one line
+# per `exec` to codex.log there. By default the probes a writable launch may make answer ready: app-server (the main
+# clone trusted, the guard hook registered and trusted, one MCP server `probe`, the managed unified_exec = false
+# requirement), `debug prompt-input` (a one-shot exec_command) and `mcp list` (`probe`). #601: `trusted` false (no
+# saved trust for the main clone), `hook` false (no guard hook registered), `managed` false (no requirements.toml:
+# configRequirements/read answers none) and `shell` "interactive" (codex-cli's stock shell: exec_command without
+# timeout_ms, and write_stdin) each turn one answer off.
 # `exec` is the orchestrator: it reads its prompt on stdin, logs {argv, stdin, cwd, env, pid, pgid, sid, child}, and,
 # like FAKE_CLAUDE's post_started, adds a "Started on" comment to the scenario's issue named by the prompt's
 # `Arguments: N` line (the session's own `harness-work start`); then its JSONL events go to stdout as `codex exec
@@ -204,20 +212,28 @@ if "app-server" in args:
                       "set": {}}
             result = {"config": {"mcp_servers": {"probe": {}}, "shell_environment_policy": policy},
                       "layers": [{"name": {"type": "user", "file": str(codex_home / "config.toml")},
-                                  "config": {"projects": {CONFIG["main"]: {"trust_level": "trusted"}}}}]}
+                                  "config": {"projects": {CONFIG["main"]: {"trust_level": "trusted"}}
+                                             if CONFIG.get("trusted", True) else {}}}]}
         elif method == "hooks/list":
             hook = {"source": "user", "sourcePath": str((codex_home / "hooks.json").resolve()),
                     "command": CONFIG["entry"], "enabled": True, "trustStatus": "trusted", "handlerType": "command",
                     "eventName": "preToolUse", "async": False, "timeoutSec": 40}
-            result = {"data": [{"cwd": os.getcwd(), "hooks": [hook]}]}
+            result = {"data": [{"cwd": os.getcwd(), "hooks": [hook] if CONFIG.get("hook", True) else []}]}
         elif method == "configRequirements/read":
-            result = {"requirements": {"featureRequirements": {"unified_exec": False}}}
+            managed = {"featureRequirements": {"unified_exec": False}}
+            result = {"requirements": managed if CONFIG.get("managed", True) else None}
         else:
             sys.exit(3)
         print(json.dumps({"id": req["id"], "result": result}), flush=True)
     sys.exit(0)
 if "debug" in args:
-    tools = [{"type": "function", "name": "exec_command", "parameters": {"properties": {"timeout_ms": {}}}}]
+    if CONFIG.get("shell", "one-shot") == "interactive":
+        tools = [{"type": "function", "name": "exec_command",
+                  "parameters": {"properties": {"cmd": {}, "yield_time_ms": {}, "tty": {}}}},
+                 {"type": "function", "name": "write_stdin",
+                  "parameters": {"properties": {"session_id": {}, "chars": {}}}}]
+    else:
+        tools = [{"type": "function", "name": "exec_command", "parameters": {"properties": {"timeout_ms": {}}}}]
     print(json.dumps([{"type": "additional_tools", "tools": tools}]))
     sys.exit(0)
 if "mcp" in args:
@@ -549,7 +565,8 @@ class WorkTest(unittest.TestCase):
         folder = self.runs_dir()
         if not os.path.isdir(folder):
             return []
-        return [self.read_json(os.path.join(folder, n)) for n in sorted(os.listdir(folder)) if n.endswith(".json")]
+        return [self.read_json(os.path.join(folder, n)) for n in sorted(os.listdir(folder))
+                if n.endswith(".json") and not n.endswith(".mcp.json")]       # #603: a launch's MCP config file
 
     def budgets_path(self):
         return os.path.join(self.home, ".claude", "harness", "budgets.json")
@@ -624,6 +641,87 @@ class Keys(dict):
 
     def __missing__(self, key):
         return f"<no {key}>"
+
+
+# =========================================================================== dispatch: the launch argv (#603)
+EASEL_OFF = {"enabledPlugins": {"cc-plugin-easel@builtin": False}}     # the bg `--settings` value
+
+
+def _json_or_text(text):
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def mcp_config_file(path, argv):
+    """What a launch's `--mcp-config=<path>` file holds (#603 review: no server definition, with its env or headers
+    secrets, on a command line): the JSON object in the file, when `path` is an absolute `<runs dir>/<id>.mcp.json`
+    beside the run record `<id>.json` (its own id, its log in the same folder, its ticket the one the launch's
+    `/harness:work N` prompt names) and the file's mode is 0600. Otherwise a marker naming what is wrong, so a pin
+    comparing it fails: inline JSON in the token is such a marker, never the object it spells."""
+    if not os.path.isabs(path) or not path.endswith(".mcp.json"):
+        return f"<--mcp-config= is not an absolute <run id>.mcp.json path: {path}>"
+    folder, name = os.path.split(path)
+    rid = name[:-len(".mcp.json")]
+    try:
+        with open(os.path.join(folder, rid + ".json"), encoding="utf-8") as fh:
+            record = json.load(fh)
+    except (OSError, ValueError):
+        return f"<no run record {rid}.json beside {path}>"
+    log = record.get("log") if isinstance(record, dict) else None
+    if not isinstance(log, str) or record.get("id") != rid or \
+            os.path.realpath(os.path.dirname(log)) != os.path.realpath(folder):
+        return f"<{path} is not beside its own run record: {record}>"
+    found = re.search(r"/harness:work (\d+)", " ".join(argv))
+    if found and str(record.get("ticket")) != found.group(1):
+        return f"<{path} belongs to ticket {record.get('ticket')}, the launch to {found.group(1)}>"
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as err:
+        return f"<{path} is not a JSON file: {err}>"
+    if mode != 0o600:
+        return f"<{path} has mode {oct(mode)}, not 0o600>"
+    return data
+
+
+def parsed_argv(argv):
+    """A logged launch argv with its JSON values parsed (#603): the value after `--settings` becomes the object it
+    holds, and the single token `--mcp-config=<path>` becomes "--mcp-config=" then the object its file holds
+    (mcp_config_file: beside the launch's run record, mode 0600), so a pin compares values, never JSON spelling.
+    A `--settings` value that is not JSON stays the text it is."""
+    out = []
+    for i, arg in enumerate(argv):
+        if i and argv[i - 1] == "--settings":
+            out.append(_json_or_text(arg))
+        elif arg.startswith("--mcp-config="):
+            out += ["--mcp-config=", mcp_config_file(arg[len("--mcp-config="):], argv)]
+        else:
+            out.append(arg)
+    return out
+
+
+def bg_launch(name, prompt, model, effort=None, mcp=None, chrome=False, easel=False):
+    """#603's `claude --bg` argv as parsed_argv gives it: the code route's model, its effort when set, the strict MCP
+    config with only the kept servers `mcp` ({name: definition}, in the run's <id>.mcp.json), Chrome off unless
+    `chrome`, the easel plugin off unless `easel`, the prompt last."""
+    argv = ["--bg", "-n", name, "--permission-mode", "auto", "--model", model]
+    argv += ["--effort", effort] if effort else []
+    argv += ["--strict-mcp-config"]
+    argv += [] if chrome else ["--no-chrome"]
+    argv += [] if easel else ["--settings", EASEL_OFF]
+    return argv + ["--mcp-config=", {"mcpServers": dict(mcp or {})}, prompt]
+
+
+def headless_launch(prompt, key_cmd, model, effort=None, mcp=None):
+    """#603's `claude -p` argv as parsed_argv gives it: the apiKeyHelper settings as before, then the code route's
+    model, its effort when set and the strict MCP config with only the kept servers `mcp`."""
+    argv = ["-p", prompt, "--permission-mode", "auto", "--output-format", "json", "--settings",
+            {"apiKeyHelper": key_cmd}, "--model", model]
+    argv += ["--effort", effort] if effort else []
+    return argv + ["--strict-mcp-config", "--mcp-config=", {"mcpServers": dict(mcp or {})}]
 
 
 
@@ -1226,6 +1324,12 @@ class CodexDispatchFixture(CopiedProject, WorkTest):
 
     def set_ready(self, reply):
         write(str(self.fake_dir / "check.json"), json.dumps(reply))
+
+    def set_probes(self, **answers):
+        """What FAKE_CODEX's probes answer from now on: trusted, hook and managed (each True by default) and shell
+        ("one-shot" by default, or "interactive")."""
+        self.config.update(answers)
+        write(str(self.fake_dir / "fakecodex.json"), json.dumps(self.config))
 
     def lines_of(self, name):
         return [json.loads(line) for line in read_text(str(self.fake_dir / name)).splitlines() if line.strip()]

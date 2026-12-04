@@ -168,7 +168,7 @@ class Dispatch(RowsInProcess, CopiedProject, WorkTest):
         self.assertEqual(argv[:7], ["-p", "/harness:work 12", "--permission-mode", "auto", "--output-format", "json",
                                     "--settings"])
         self.assertEqual(json.loads(argv[7]), {"apiKeyHelper": f"cat {keyfile}"})
-        self.assertEqual(len(argv), 8)
+        self.assertEqual(parsed_argv(argv), headless_launch("/harness:work 12", f"cat {keyfile}", "sonnet"))
         self.assertEqual(os.path.realpath(call["cwd"]), wt)
         self.assertNotIn(SECRET, json.dumps(call))          # neither argv nor the environment carries the key
         self.assertNotIn("CLAUDECODE", call["env"])
@@ -201,7 +201,8 @@ class Dispatch(RowsInProcess, CopiedProject, WorkTest):
         p = self.ok("dispatch", env=self.env(**CREDENTIALS))
         self.assertIn(f"#12 bg on {BRANCH} (id abc123)", p.stdout)
         [call] = self.claude_calls()
-        self.assertEqual(call["argv"], ["--bg", "-n", "proj #12 Add the board tool", "--permission-mode", "auto", "/harness:work 12"])
+        self.assertEqual(parsed_argv(call["argv"]),
+                         bg_launch("proj #12 Add the board tool", "/harness:work 12", "sonnet"))
         for name in CREDENTIALS:                               # the subscription login bills, not an exported key
             self.assertNotIn(name, call["env"])
         self.assertEqual(os.path.realpath(call["cwd"]), self.worktree_path())
@@ -459,8 +460,8 @@ class Dispatch(RowsInProcess, CopiedProject, WorkTest):
                 self.assertNotIn("budget reset", p.stdout + p.stderr)
 
                 [call] = self.claude_calls()                   # one session, on the subscription login
-                self.assertEqual(call["argv"], ["--bg", "-n", f"proj #{n} {title}", "--permission-mode", "auto",
-                                                f"/harness:work {n}"])
+                self.assertEqual(parsed_argv(call["argv"]), bg_launch(f"proj #{n} {title}", f"/harness:work {n}",
+                                                                      "sonnet"))
                 self.assertNotIn(key_cmd, json.dumps(call["argv"]))
                 self.assertNotIn(SECRET, json.dumps(call))
                 for name, value in CREDENTIALS.items():          # no exported key or token bills instead
@@ -535,8 +536,8 @@ class Dispatch(RowsInProcess, CopiedProject, WorkTest):
         self.assertEqual(sorted(calls), [12, 15, 16])
         for n, call in calls.items():
             with self.subTest(ticket=n):
-                self.assertEqual(call["argv"], ["--bg", "-n", f"proj #{n} {titles[n]}", "--permission-mode", "auto",
-                                                f"/harness:work {n}"])
+                self.assertEqual(parsed_argv(call["argv"]), bg_launch(f"proj #{n} {titles[n]}", f"/harness:work {n}",
+                                                                      "sonnet"))
                 for name in CREDENTIALS:
                     self.assertNotIn(name, call["env"])
         fresh = [r for r in self.run_records() if not r.get("ended_at")]
@@ -566,7 +567,7 @@ class Dispatch(RowsInProcess, CopiedProject, WorkTest):
                 self.assertEqual(call["argv"][:7], ["-p", f"/harness:work {n}", "--permission-mode", "auto",
                                                     "--output-format", "json", "--settings"])
                 self.assertEqual(json.loads(call["argv"][7]), {"apiKeyHelper": key_cmd})
-                self.assertEqual(len(call["argv"]), 8)
+                self.assertEqual(parsed_argv(call["argv"]), headless_launch(f"/harness:work {n}", key_cmd, "sonnet"))
                 self.assertEqual(os.path.realpath(call["cwd"]), self.worktree_path(record["branch"]))
                 self.assertNotIn(SECRET, json.dumps(call))
                 for name in CREDENTIALS:
@@ -805,14 +806,15 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
     CLAUDE_EFFORT neither decides the flag nor reaches the child. Without the setting nothing changes. WorkTest.env
     drops every CLAUDE* and HARNESS_* variable of the real environment, so these tests set their own."""
 
-    BG_TODAY = ["--bg", "-n", "proj #12 Add the board tool", "--permission-mode", "auto", "/harness:work 12"]
+    # #603: every launch names the code route's model (sonnet for these size:S risk:low tasks); argv as parsed_argv
+    BG_TODAY = bg_launch("proj #12 Add the board tool", "/harness:work 12", "sonnet")
 
     def configure(self, **env):
         """The main checkout's settings.json with the given env keys (HARNESS_CODE_EFFORT=...)."""
         write(os.path.join(self.repo, ".claude", "settings.json"), json.dumps({"env": env}))
 
-    def bg_with_effort(self, name, effort, prompt):
-        return ["--bg", "-n", name, "--permission-mode", "auto", "--effort", effort, prompt]
+    def bg_with_effort(self, name, effort, prompt, model="sonnet"):
+        return bg_launch(name, prompt, model, effort)
 
     def warnings(self, p):
         return [ln for ln in p.stderr.splitlines() if ln.startswith("harness-work:")]
@@ -844,8 +846,8 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         self.assertIn(f"#12 bg on {BRANCH} (id abc123)", p.stdout)
         self.assertEqual(self.warnings(p), [])
         [call] = self.claude_calls()
-        self.assertEqual(call["argv"], ["--bg", "-n", "proj #12 Add the board tool", "--permission-mode", "auto",
-                                        "--effort", "xhigh", "/harness:work 12"])
+        self.assertEqual(parsed_argv(call["argv"]),
+                         bg_launch("proj #12 Add the board tool", "/harness:work 12", "sonnet", "xhigh"))
         self.assertEqual(os.path.realpath(call["cwd"]), self.worktree_path())
         [record] = self.run_records()
         self.assertEqual((record["venue"], record["bg_id"], record["effort"]), ("bg", "abc123", "xhigh"))
@@ -857,7 +859,7 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         self.scenario(issues=[issue(12), issue(13, title="Second"), issue(14, title="Third")],
                       ready=[ready_row(12), ready_row(13, "Second")])
         self.ok("dispatch", "--max", "2")
-        calls = {c["argv"][c["argv"].index("-n") + 1]: c["argv"] for c in self.claude_calls()}
+        calls = {c["argv"][c["argv"].index("-n") + 1]: parsed_argv(c["argv"]) for c in self.claude_calls()}
         self.assertEqual(calls, {
             "proj #12 Add the board tool": self.bg_with_effort("proj #12 Add the board tool", "low",
                                                                "/harness:work 12"),
@@ -869,7 +871,7 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         self.scenario(issues=[issue(12), issue(13, title="Second"), issue(14, title="Third")],
                       ready=[ready_row(14, "Third")])
         self.ok("dispatch", env=self.env(FAKECLAUDE_AGENTS=agents))
-        newest = self.claude_calls()[-1]["argv"]
+        newest = parsed_argv(self.claude_calls()[-1]["argv"])
         self.assertEqual(newest, self.bg_with_effort("proj #14 Third", "max", "/harness:work 14"))
 
     def test_every_valid_level_is_passed_as_given(self):
@@ -882,8 +884,8 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
                 self.scenario(issues=[issue()], ready=[ready_row(12)])
                 self.ok("dispatch")
                 [call] = self.claude_calls()
-                self.assertEqual(call["argv"], self.bg_with_effort("proj #12 Add the board tool", level,
-                                                                   "/harness:work 12"))
+                self.assertEqual(parsed_argv(call["argv"]),
+                                 self.bg_with_effort("proj #12 Add the board tool", level, "/harness:work 12"))
                 self.assertEqual(self.run_records()[0]["effort"], level)
 
     def test_headless_launch_passes_the_configured_effort(self):
@@ -893,11 +895,10 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         env = self.env(HARNESS_API_KEY_CMD=f"cat {keyfile}")
         self.ok("dispatch", "--venue", "headless", env=env)
         argv = self.headless_call()["argv"]
-        self.assertEqual(len(argv), 10, argv)
         self.assertEqual(argv[:7], ["-p", "/harness:work 12", "--permission-mode", "auto", "--output-format", "json",
                                     "--settings"])
         self.assertEqual(json.loads(argv[7]), {"apiKeyHelper": f"cat {keyfile}"})
-        self.assertEqual(argv[8:], ["--effort", "xhigh"])
+        self.assertEqual(parsed_argv(argv), headless_launch("/harness:work 12", f"cat {keyfile}", "sonnet", "xhigh"))
         [record] = self.run_records()
         self.assertEqual((record["venue"], record["effort"]), ("headless", "xhigh"))
         self.assertNotIn(SECRET, json.dumps(self.claude_calls()))
@@ -916,17 +917,21 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
                 p = self.ok("dispatch")
                 self.assertEqual(self.warnings(p), [])
                 [call] = self.claude_calls()
-                self.assertEqual(call["argv"], self.BG_TODAY)
+                model = (env or {}).get("HARNESS_CODE_TIER", "sonnet")     # #603: the tier setting names the model
+                self.assertEqual(parsed_argv(call["argv"]),
+                                 bg_launch("proj #12 Add the board tool", "/harness:work 12", model))
                 [record] = self.run_records()
                 self.assertNotIn("effort", record)
+                self.assertEqual(record["model"], model)
                 self.assertEqual(sorted(record), sorted(["id", "ticket", "repo", "worktree", "branch", "venue", "log",
-                                                         "started_at", "ended_at", "exit", "outcome", "bg_id"]))
+                                                         "started_at", "ended_at", "exit", "outcome", "bg_id",
+                                                         "model"]))
         with self.subTest("headless"):
             self.setUp()
             self.scenario(issues=[issue()], ready=[ready_row(12)])
             self.ok("dispatch", "--venue", "headless")
             argv = self.headless_call()["argv"]
-            self.assertEqual(len(argv), 8, argv)
+            self.assertEqual(parsed_argv(argv), headless_launch("/harness:work 12", DEFAULT_KEY_CMD, "sonnet"))
             self.assertNotIn("--effort", argv)
             [record] = self.run_records()
             self.assertNotIn("effort", record)
@@ -994,7 +999,8 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         self.scenario(issues=[issue()], ready=[ready_row(12)])
         self.ok("dispatch", env=self.env(CLAUDE_EFFORT="max"))
         [call] = self.claude_calls()
-        self.assertEqual(call["argv"], self.bg_with_effort("proj #12 Add the board tool", "xhigh", "/harness:work 12"))
+        self.assertEqual(parsed_argv(call["argv"]),
+                         self.bg_with_effort("proj #12 Add the board tool", "xhigh", "/harness:work 12"))
         self.assertNotIn("CLAUDE_EFFORT", call["env"])
         self.assertNotIn("max", call["argv"])
 
@@ -1003,7 +1009,8 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         self.scenario(issues=[issue()], ready=[ready_row(12)])
         self.ok("dispatch", "--venue", "headless", env=self.env(CLAUDE_EFFORT="max"))
         call = self.headless_call()
-        self.assertEqual(call["argv"][8:], ["--effort", "low"])
+        self.assertEqual(parsed_argv(call["argv"]),
+                         headless_launch("/harness:work 12", DEFAULT_KEY_CMD, "sonnet", "low"))
         self.assertNotIn("CLAUDE_EFFORT", call["env"])
         self.settle()
 
@@ -1011,7 +1018,7 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         self.scenario(issues=[issue()], ready=[ready_row(12)])
         self.ok("dispatch", env=self.env(CLAUDE_EFFORT="max"))
         [call] = self.claude_calls()
-        self.assertEqual(call["argv"], self.BG_TODAY)
+        self.assertEqual(parsed_argv(call["argv"]), self.BG_TODAY)
         self.assertNotIn("--effort", call["argv"])
         self.assertNotIn("CLAUDE_EFFORT", call["env"])
         [record] = self.run_records()
@@ -1026,7 +1033,7 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
                 p = self.ok("dispatch", env=self.env(CLAUDE_EFFORT="max"))
                 self.assertEqual(self.warnings(p), [self.effort_problem(bad)], p.stderr)
                 [call] = self.claude_calls()
-                self.assertEqual(call["argv"], self.BG_TODAY)
+                self.assertEqual(parsed_argv(call["argv"]), self.BG_TODAY)
                 self.assertNotIn("--effort", call["argv"])
                 [record] = self.run_records()
                 self.assertNotIn("effort", record)
@@ -1041,11 +1048,10 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         self.assertEqual(p.stderr.count("HARNESS_CODE_EFFORT"), 1, p.stderr)
         self.assertIn("#12 bg on", p.stdout)
         self.assertIn("#13 bg on", p.stdout)
-        calls = {c["argv"][c["argv"].index("-n") + 1]: c["argv"] for c in self.claude_calls()}
+        calls = {c["argv"][c["argv"].index("-n") + 1]: parsed_argv(c["argv"]) for c in self.claude_calls()}
         self.assertEqual(calls, {
-            "proj #12 Add the board tool": ["--bg", "-n", "proj #12 Add the board tool", "--permission-mode", "auto",
-                                            "/harness:work 12"],
-            "proj #13 Second": ["--bg", "-n", "proj #13 Second", "--permission-mode", "auto", "/harness:work 13"]})
+            "proj #12 Add the board tool": bg_launch("proj #12 Add the board tool", "/harness:work 12", "sonnet"),
+            "proj #13 Second": bg_launch("proj #13 Second", "/harness:work 13", "sonnet")})
         self.assertTrue(all("effort" not in r for r in self.run_records()))
 
     def test_an_invalid_effort_is_warned_about_on_paths_that_launch_nothing(self):
@@ -1101,7 +1107,8 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         self.assertEqual(self.warnings(p), [])
         self.assertEqual(p.stderr.strip(), "")
         [call] = self.claude_calls()
-        self.assertEqual(call["argv"], self.bg_with_effort("proj #12 Add the board tool", "medium", "/harness:work 12"))
+        self.assertEqual(parsed_argv(call["argv"]),
+                         self.bg_with_effort("proj #12 Add the board tool", "medium", "/harness:work 12"))
 
     def test_the_setting_is_read_from_the_main_checkout_whatever_the_cwd(self):
         # The setting lives only in the main checkout's settings.json. Dispatch run from a subdirectory of it, and
@@ -1121,8 +1128,8 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
                 p = self.dispatch_from(cwd)
                 self.assertEqual(self.warnings(p), [])
                 [call] = self.claude_calls()
-                self.assertEqual(call["argv"], self.bg_with_effort("proj #12 Add the board tool", "xhigh",
-                                                                   "/harness:work 12"))
+                self.assertEqual(parsed_argv(call["argv"]),
+                                 self.bg_with_effort("proj #12 Add the board tool", "xhigh", "/harness:work 12"))
                 self.assertEqual(self.run_records()[0]["effort"], "xhigh")
 
     def test_the_setting_is_found_from_a_subdirectory_for_headless_and_dry_run(self):
@@ -1132,7 +1139,8 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         p = self.dispatch_from(sub, "--dry-run", "--max", "3")
         self.assertEqual(p.stdout.splitlines()[0], "Dry run: venue bg, effort medium, 0 live, 3 of 3 slots free.")
         self.dispatch_from(sub, "--venue", "headless")
-        self.assertEqual(self.headless_call()["argv"][8:], ["--effort", "medium"])
+        self.assertEqual(parsed_argv(self.headless_call()["argv"]),
+                         headless_launch("/harness:work 12", DEFAULT_KEY_CMD, "sonnet", "medium"))
         self.settle()
 
     def test_the_environment_beats_the_file_when_not_blank(self):
@@ -1148,8 +1156,8 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
                 p = self.ok("dispatch", env=self.env(HARNESS_CODE_EFFORT=in_env))
                 self.assertEqual(self.warnings(p), [])
                 [call] = self.claude_calls()
-                self.assertEqual(call["argv"], self.bg_with_effort("proj #12 Add the board tool", want,
-                                                                   "/harness:work 12"))
+                self.assertEqual(parsed_argv(call["argv"]),
+                                 self.bg_with_effort("proj #12 Add the board tool", want, "/harness:work 12"))
                 self.assertEqual(self.run_records()[0]["effort"], want)
 
     def test_a_blank_environment_value_falls_back_to_the_file(self):
@@ -1161,8 +1169,8 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
                 p = self.ok("dispatch", env=self.env(HARNESS_CODE_EFFORT=blank))
                 self.assertEqual(self.warnings(p), [])
                 [call] = self.claude_calls()
-                self.assertEqual(call["argv"], self.bg_with_effort("proj #12 Add the board tool", "high",
-                                                                   "/harness:work 12"))
+                self.assertEqual(parsed_argv(call["argv"]),
+                                 self.bg_with_effort("proj #12 Add the board tool", "high", "/harness:work 12"))
 
     def test_an_invalid_environment_value_is_warned_about_and_not_rescued_by_the_file(self):
         self.configure(HARNESS_CODE_EFFORT="high")
@@ -1170,7 +1178,7 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         p = self.ok("dispatch", env=self.env(HARNESS_CODE_EFFORT="turbo"))
         self.assertEqual(self.warnings(p), [self.effort_problem("turbo")], p.stderr)
         [call] = self.claude_calls()
-        self.assertEqual(call["argv"], self.BG_TODAY)
+        self.assertEqual(parsed_argv(call["argv"]), self.BG_TODAY)
         self.assertNotIn("effort", self.run_records()[0])
 
     def test_settings_local_json_is_never_read(self):
@@ -1182,7 +1190,7 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         p = self.ok("dispatch")
         self.assertEqual(self.warnings(p), [])
         [call] = self.claude_calls()
-        self.assertEqual(call["argv"], self.BG_TODAY)
+        self.assertEqual(parsed_argv(call["argv"]), self.BG_TODAY)
         self.assertNotIn("effort", self.run_records()[0])
 
         self.setUp()                                             # nor does it override settings.json
@@ -1192,7 +1200,8 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         self.scenario(issues=[issue()], ready=[ready_row(12)])
         self.ok("dispatch")
         [call] = self.claude_calls()
-        self.assertEqual(call["argv"], self.bg_with_effort("proj #12 Add the board tool", "low", "/harness:work 12"))
+        self.assertEqual(parsed_argv(call["argv"]),
+                         self.bg_with_effort("proj #12 Add the board tool", "low", "/harness:work 12"))
 
     def test_another_invalid_routing_key_is_its_own_warning_and_leaves_the_effort_alone(self):
         self.configure(HARNESS_CODE_EFFORT="xhigh", HARNESS_CODE_TIER="bogus")
@@ -1202,7 +1211,8 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
                          ["harness-work: HARNESS_CODE_TIER='bogus' is not one of sonnet, opus, fable; ignored"],
                          p.stderr)
         [call] = self.claude_calls()
-        self.assertEqual(call["argv"], self.bg_with_effort("proj #12 Add the board tool", "xhigh", "/harness:work 12"))
+        self.assertEqual(parsed_argv(call["argv"]),             # an ignored tier: the labels' model, sonnet
+                         self.bg_with_effort("proj #12 Add the board tool", "xhigh", "/harness:work 12"))
         self.assertEqual(self.run_records()[0]["effort"], "xhigh")
 
         self.setUp()                                             # three invalid keys: three warnings, routing order
@@ -1214,7 +1224,7 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
             self.effort_problem("turbo"),
             "harness-work: HARNESS_REVIEW_TIER='gold' is not one of sonnet, opus, fable; ignored"], p.stderr)
         [call] = self.claude_calls()
-        self.assertEqual(call["argv"], self.BG_TODAY)
+        self.assertEqual(parsed_argv(call["argv"]), self.BG_TODAY)
 
     def test_a_redispatched_ticket_gets_the_effort_too(self):
         # #12 is in progress and its last run ended in an error; #13 is fresh from the board.
@@ -1229,7 +1239,7 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
 
         p = self.ok("dispatch", "--max", "3", env=self.env(FAKECLAUDE_BG_ID="redo57"))
         self.assertRegex(p.stdout, r"(?m)^#12 bg on t/12-\S+ \(id redo57\)$")
-        calls = {c["argv"][c["argv"].index("-n") + 1]: c["argv"] for c in self.claude_calls()}
+        calls = {c["argv"][c["argv"].index("-n") + 1]: parsed_argv(c["argv"]) for c in self.claude_calls()}
         self.assertEqual(calls["proj #12 Add the board tool"],
                          self.bg_with_effort("proj #12 Add the board tool", "xhigh", "/harness:work 12"))
         self.assertEqual(calls["proj #13 Fresh"], self.bg_with_effort("proj #13 Fresh", "xhigh", "/harness:work 13"))
@@ -1243,7 +1253,7 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         self.scenario(issues=[issue(12, labels=IN_PROGRESS)])
         self.ok("dispatch", "--venue", "headless")
         argv = self.headless_call()["argv"]
-        self.assertEqual((argv[:2], argv[8:]), (["-p", "/harness:work 12"], ["--effort", "high"]))
+        self.assertEqual(parsed_argv(argv), headless_launch("/harness:work 12", DEFAULT_KEY_CMD, "sonnet", "high"))
         self.settle()
 
 
@@ -1266,8 +1276,8 @@ class DispatchRouteEffort(RowsInProcess, CopiedProject, WorkTest):
     def name(n, title):
         return f"proj #{n} {title}"
 
-    def bg_today(self, n, title):
-        return ["--bg", "-n", self.name(n, title), "--permission-mode", "auto", f"/harness:work {n}"]
+    def bg_today(self, n, title, model):
+        return bg_launch(self.name(n, title), f"/harness:work {n}", model)
 
     def test_each_ticket_launches_at_its_routes_effort(self):
         # One dispatch, four tickets: the route's effort per ticket (xhigh for size:L or risk:high, else no flag).
@@ -1277,17 +1287,17 @@ class DispatchRouteEffort(RowsInProcess, CopiedProject, WorkTest):
                       ready=[ready_row(n, t, labels=self.labels_for(s, r, k)) for n, t, k, s, r in tickets])
         p = self.ok("dispatch", "--max", "4")
         self.assertNotIn("harness-work:", p.stderr)
-        calls = {c["argv"][c["argv"].index("-n") + 1]: c["argv"] for c in self.claude_calls()}
+        calls = {c["argv"][c["argv"].index("-n") + 1]: parsed_argv(c["argv"]) for c in self.claude_calls()}
         records = {r["ticket"]: r for r in self.run_records()}
         for n, title, kind, size, risk in tickets:
-            effort = route_of(kind, size, risk)[1]
+            model, effort = route_of(kind, size, risk)
             with self.subTest(ticket=n, size=size, risk=risk):
                 if effort:
                     self.assertEqual(calls[self.name(n, title)],
-                                     self.bg_with_effort(self.name(n, title), effort, f"/harness:work {n}"))
+                                     self.bg_with_effort(self.name(n, title), effort, f"/harness:work {n}", model))
                     self.assertEqual(records[n]["effort"], effort)
                 else:
-                    self.assertEqual(calls[self.name(n, title)], self.bg_today(n, title))
+                    self.assertEqual(calls[self.name(n, title)], self.bg_today(n, title, model))
                     self.assertNotIn("effort", records[n])
 
     def test_a_size_l_ticket_launches_bg_with_effort_xhigh(self):
@@ -1295,7 +1305,8 @@ class DispatchRouteEffort(RowsInProcess, CopiedProject, WorkTest):
         self.scenario(issues=[issue(labels=large)], ready=[ready_row(12, labels=large)])
         data = self.ok_json("dispatch", "--json")
         [call] = self.claude_calls()
-        self.assertEqual(call["argv"], self.bg_with_effort("proj #12 Add the board tool", "xhigh", "/harness:work 12"))
+        self.assertEqual(parsed_argv(call["argv"]),
+                         self.bg_with_effort("proj #12 Add the board tool", "xhigh", "/harness:work 12", "opus"))
         [record] = self.run_records()
         self.assertEqual(record["effort"], "xhigh")
         [launched] = data["launched"]
@@ -1307,9 +1318,8 @@ class DispatchRouteEffort(RowsInProcess, CopiedProject, WorkTest):
         self.scenario(issues=[issue(labels=risky)], ready=[ready_row(12, labels=risky)])
         self.ok("dispatch", "--venue", "headless", env=self.env(HARNESS_API_KEY_CMD=f"cat {keyfile}"))
         argv = self.headless_call()["argv"]
-        self.assertEqual(len(argv), 10, argv)
         self.assertEqual(argv[:2], ["-p", "/harness:work 12"])
-        self.assertEqual(argv[8:], ["--effort", "xhigh"])
+        self.assertEqual(parsed_argv(argv), headless_launch("/harness:work 12", f"cat {keyfile}", "opus", "xhigh"))
         [record] = self.run_records()
         self.assertEqual((record["venue"], record["effort"]), ("headless", "xhigh"))
         self.settle()
@@ -1329,16 +1339,17 @@ class DispatchRouteEffort(RowsInProcess, CopiedProject, WorkTest):
                 elif where == "environment":
                     env = self.env(HARNESS_CODE_EFFORT=level)
                 self.ok("dispatch", "--max", "2", env=env)
-                calls = {c["argv"][c["argv"].index("-n") + 1]: c["argv"] for c in self.claude_calls()}
+                calls = {c["argv"][c["argv"].index("-n") + 1]: parsed_argv(c["argv"]) for c in self.claude_calls()}
                 records = {r["ticket"]: r for r in self.run_records()}
                 for n, title, size, risk in tickets:
+                    model = route_of("task", size, risk)[0]
                     want = level or route_of("task", size, risk)[1]
                     if want:
                         self.assertEqual(calls[self.name(n, title)],
-                                         self.bg_with_effort(self.name(n, title), want, f"/harness:work {n}"))
+                                         self.bg_with_effort(self.name(n, title), want, f"/harness:work {n}", model))
                         self.assertEqual(records[n]["effort"], want)
                     else:
-                        self.assertEqual(calls[self.name(n, title)], self.bg_today(n, title))
+                        self.assertEqual(calls[self.name(n, title)], self.bg_today(n, title, model))
                         self.assertNotIn("effort", records[n])
 
     def test_a_tier_override_replaces_the_labels_effort(self):
@@ -1353,12 +1364,12 @@ class DispatchRouteEffort(RowsInProcess, CopiedProject, WorkTest):
                 self.scenario(issues=[issue(labels=large)], ready=[ready_row(12, labels=large)])
                 self.ok("dispatch")
                 [call] = self.claude_calls()
-                if tier:
-                    self.assertEqual(call["argv"], self.bg_today(12, TITLE))
+                if tier:                                            # #603: the override's tier is the model
+                    self.assertEqual(parsed_argv(call["argv"]), self.bg_today(12, TITLE, tier))
                     self.assertNotIn("effort", self.run_records()[0])
                 else:
-                    self.assertEqual(call["argv"], self.bg_with_effort(self.name(12, TITLE), "xhigh",
-                                                                       "/harness:work 12"))
+                    self.assertEqual(parsed_argv(call["argv"]),       # size:L risk:high: opus at xhigh
+                                     self.bg_with_effort(self.name(12, TITLE), "xhigh", "/harness:work 12", "opus"))
                     self.assertEqual(self.run_records()[0]["effort"], "xhigh")
 
     def test_a_redispatched_size_l_ticket_gets_xhigh(self):
@@ -1369,7 +1380,8 @@ class DispatchRouteEffort(RowsInProcess, CopiedProject, WorkTest):
         p = self.ok("dispatch", env=self.env(FAKECLAUDE_BG_ID="redo58"))
         self.assertRegex(p.stdout, r"(?m)^#12 bg on t/12-\S+ \(id redo58\)$")
         [call] = self.claude_calls()
-        self.assertEqual(call["argv"], self.bg_with_effort("proj #12 Add the board tool", "xhigh", "/harness:work 12"))
+        self.assertEqual(parsed_argv(call["argv"]),
+                         self.bg_with_effort("proj #12 Add the board tool", "xhigh", "/harness:work 12", "opus"))
         again = next(r for r in self.run_records() if r.get("bg_id") == "redo58")
         self.assertEqual(again["effort"], "xhigh")
 

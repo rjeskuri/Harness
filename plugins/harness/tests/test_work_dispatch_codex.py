@@ -1,5 +1,5 @@
 """harness-work dispatch under the Codex driver (#567): one detached `codex exec` orchestrator per ticket, its run
-record, its refusals and the sweep that closes it.
+record, its refusals and the sweep that closes it; since #601 without the managed one-shot shell policy.
 
 The fixture (work_support.CodexDispatchFixture) copies harness-work into a plugin folder of its own beside a fake
 `harness-codex check` (the readiness its check.json gives) and runs work_support.FAKE_CODEX as HARNESS_CODEX, so
@@ -19,9 +19,15 @@ SOL = CODEX_SOL                     # the orchestrator's model, at high effort, 
 SECRETS = {"OPENAI_API_KEY": "sk-openai-fake-1", "CODEX_API_KEY": "codex-fake-2", "ANTHROPIC_API_KEY": "sk-ant-fake-3",
            "GH_TOKEN": "ghp-fake-4", "GITHUB_TOKEN": "ghs-fake-5", "CLAUDE_CODE_OAUTH_TOKEN": "oauth-fake-6"}
 READY = CODEX_READY
-NOT_READY = {"ready": False, "items": [{"name": "hooks", "ok": True, "detail": "installed and trusted"},
-                                       {"name": "canary", "ok": False, "detail": "never run"}]}
 OPS_LABELS = ("ops", "status:ready", "size:S", "risk:low", "needs-local")
+BYPASS = "--dangerously-bypass-approvals-and-sandbox"
+
+
+def not_ready(name):
+    """harness-codex check's reply with only the item `name` (trust, hooks or canary) failing."""
+    details = {"trust": "saved main-clone trust required", "hooks": "install the adapter", "canary": "never run"}
+    return {"ready": False, "items": [{"name": n, "ok": n != name, "detail": d if n == name else "ok"}
+                                      for n, d in details.items()]}
 
 
 class CodexDispatch(CodexDispatchFixture):
@@ -99,24 +105,64 @@ class CodexDispatch(CodexDispatchFixture):
         [line] = [ln for ln in self.ok("runs").stdout.splitlines() if "#12" in ln]
         self.assertIn("codex", line)
 
+    def test_launches_without_managed_policy_or_one_shot_shell(self):
+        # #601: no /etc/codex/requirements.toml (configRequirements/read answers none) and codex-cli's stock
+        # interactive shell (exec_command without timeout_ms, and write_stdin). With trust, the guard hook and the
+        # canary in place the orchestrator launches, its per-run hardening kept.
+        self.scenario(issues=[issue()], ready=[ready_row(12)])
+        self.set_probes(managed=False, shell="interactive")
+        p = self.dispatch("--only", "12")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        [call] = self.exec_calls()
+        self.assertPrompt(call, 12)
+        argv = call["argv"]
+        self.assertIn(BYPASS, argv)
+        disabled = {v for k, v in zip(argv, argv[1:]) if k == "--disable"}
+        for feature in ("unified_exec", "unified_exec_tty", "apps", "plugins", "multi_agent", "multi_agent_v2"):
+            self.assertIn(feature, disabled)
+        self.assertNotIn("hooks", disabled)                              # the guard hooks stay on
+        settings = {v for k, v in zip(argv, argv[1:]) if k == "-c"}
+        for setting in ('web_search="disabled"', "agents.enabled=false", "mcp_servers.probe.enabled=false"):
+            self.assertIn(setting, settings)
+        [record] = self.run_records()
+        self.assertEqual((record["ticket"], record.get("driver"), record["ended_at"]), (12, "codex", None))
+
     # ----------------------------------------------------------- refusals
     def test_check_not_ready_launches_nothing(self):
+        # Each item harness-codex check reports failing (trust, hooks, canary) refuses before anything starts,
+        # naming the item.
         self.scenario(issues=[issue()], ready=[ready_row(12)])
-        self.set_ready(NOT_READY)
-        p = self.dispatch("--only", "12")
-        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertIn("canary", p.stderr)                                # the item that is not ready
+        for name in ("trust", "hooks", "canary"):
+            with self.subTest(item=name):
+                self.set_ready(not_ready(name))
+                p = self.dispatch("--only", "12")
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn(name, p.stderr)                            # the item that is not ready
+                self.assertNothingStarted()
         self.assertTrue(self.check_calls(), "harness-codex check was never asked")
         args = self.check_calls()[0]
         self.assertEqual(args[0], "check")
         self.assertIn("--json", args)
         self.assertEqual(os.path.realpath(args[args.index("--repo") + 1]), os.path.realpath(self.repo))
-        self.assertNothingStarted()
 
         self.set_ready(READY)                                            # ready: the same dispatch launches
         p = self.dispatch("--only", "12")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(len(self.exec_calls()), 1)
+
+    def test_worktree_trust_and_hook_refuse_without_managed_policy(self):
+        # #601: with no managed policy and the stock interactive shell, missing saved trust or a missing guard hook
+        # in the ticket's worktree still refuses the orchestrator, naming the item: no codex exec, no live run.
+        self.scenario(issues=[issue(), issue(13, title="Second")], ready=[ready_row(12), ready_row(13, "Second")])
+        for n, missing, named in ((12, "trusted", "trust"), (13, "hook", "hook")):
+            with self.subTest(missing=missing):
+                self.set_probes(**dict({"managed": False, "shell": "interactive", "trusted": True, "hook": True},
+                                       **{missing: False}))
+                p = self.dispatch("--only", str(n))
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn(named, p.stderr.lower())
+                self.assertEqual(self.exec_calls(), [])
+                self.assertFalse([r for r in self.run_records() if not r.get("ended_at")], self.run_records())
 
     def test_codex_hold_stops_and_subscription_hold_does_not(self):
         self.scenario(issues=[issue()], ready=[ready_row(12)])
