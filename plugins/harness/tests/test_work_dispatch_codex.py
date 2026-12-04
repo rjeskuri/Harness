@@ -1,145 +1,30 @@
 """harness-work dispatch under the Codex driver (#567): one detached `codex exec` orchestrator per ticket, its run
 record, its refusals and the sweep that closes it.
 
-Each test copies harness-work into a plugin folder of its own beside a fake `harness-codex check` (the readiness its
-check.json gives) and runs work_support.FAKE_CODEX as HARNESS_CODEX, so nothing reaches the real Codex CLI, the
-network or ~/.codex. A dispatch that may launch is always a process of its own: the orchestrator it leaves behind must
-not be a child of this one.
+The fixture (work_support.CodexDispatchFixture) copies harness-work into a plugin folder of its own beside a fake
+`harness-codex check` (the readiness its check.json gives) and runs work_support.FAKE_CODEX as HARNESS_CODEX, so
+nothing reaches the real Codex CLI, the network or ~/.codex. A dispatch that may launch is always a process of its own:
+the orchestrator it leaves behind must not be a child of this one.
 
 Run: python3 -m unittest discover -s plugins/harness/tests -p "test_work_dispatch_codex.py" -v
 """
 
 from __future__ import annotations
 
-import shlex
-import signal
 import unittest
-from pathlib import Path
-from unittest.mock import patch
 
 from work_support import *  # noqa: F401,F403
 
-PLUGIN = Path(HERE).parent
-SOL = "gpt-6.2-sol"                 # the orchestrator's model, at high effort, whatever the ticket's labels
+SOL = CODEX_SOL                     # the orchestrator's model, at high effort, whatever the ticket's labels
 SECRETS = {"OPENAI_API_KEY": "sk-openai-fake-1", "CODEX_API_KEY": "codex-fake-2", "ANTHROPIC_API_KEY": "sk-ant-fake-3",
            "GH_TOKEN": "ghp-fake-4", "GITHUB_TOKEN": "ghs-fake-5", "CLAUDE_CODE_OAUTH_TOKEN": "oauth-fake-6"}
-READY = {"ready": True, "items": [{"name": "hooks", "ok": True, "detail": "installed and trusted"},
-                                  {"name": "canary", "ok": True, "detail": "current"}]}
+READY = CODEX_READY
 NOT_READY = {"ready": False, "items": [{"name": "hooks", "ok": True, "detail": "installed and trusted"},
                                        {"name": "canary", "ok": False, "detail": "never run"}]}
 OPS_LABELS = ("ops", "status:ready", "size:S", "risk:low", "needs-local")
-ARGUMENTS_RE = r"(?m)^Arguments: {}\s*$"
-RENDERED = {}
 
 
-def work_skill(root):
-    """The work skill as harness_lib.driver_materials renders it for Codex from the plugin at `root`."""
-    if root not in RENDERED:
-        with patch.object(sys, "path", [str(PLUGIN / "lib"), *sys.path]):
-            from harness_lib.driver_materials import render_skill
-        RENDERED[root] = render_skill(root, "work")
-    return RENDERED[root]
-
-
-class CodexDispatch(CopiedProject, WorkTest):
-    ran_a_process = False
-
-    def setUp(self):
-        super().setUp()
-        self.fake_dir = Path(self.mk("fakecodex"))
-        self.plugin = Path(self.tmp) / "plugin"
-        (self.plugin / "bin").mkdir(parents=True)
-        for folder in ("agents", "codex", "skills"):        # copied: rendered material must stay under the root
-            shutil.copytree(PLUGIN / folder, self.plugin / folder)
-        for folder in ("lib", "shim", "hooks"):
-            (self.plugin / folder).symlink_to(PLUGIN / folder)
-        self.tool = str(self.plugin / "bin" / "harness-work")
-        shutil.copy2(PLUGIN / "bin" / "harness-work", self.tool)
-        (self.plugin / "bin" / "harness-board").symlink_to(PLUGIN / "bin" / "harness-board")
-        executable(str(self.plugin / "bin" / "harness-codex"),
-                   f"#!{sys.executable} -IS\nSTATE = {str(self.fake_dir)!r}\n" + FAKE_CODEX_CHECK)
-        self.codex = executable(str(self.fake_dir / "codex"), f"#!{sys.executable} -IS\n" + FAKE_CODEX)
-        self.config = {"main": os.path.realpath(self.repo), "scenario": self.scenario_path, "modes": {},
-                       "entry": shlex.join(["python3", str((self.plugin / "hooks" / "codex_pretool.py").resolve())])}
-        self.set_modes({})
-        self.set_ready(READY)
-        self.addCleanup(self.kill_fakes)
-
-    # ----------------------------------------------------------- the fakes
-    def set_modes(self, modes):
-        self.config["modes"] = {str(n): mode for n, mode in modes.items()}
-        write(str(self.fake_dir / "fakecodex.json"), json.dumps(self.config))
-
-    def set_ready(self, reply):
-        write(str(self.fake_dir / "check.json"), json.dumps(reply))
-
-    def lines_of(self, name):
-        return [json.loads(line) for line in read_text(str(self.fake_dir / name)).splitlines() if line.strip()]
-
-    def exec_calls(self):
-        """Each `codex exec` the fake saw, in order: {argv, stdin, cwd, env, pid, pgid, sid, child}."""
-        return self.lines_of("codex.log")
-
-    def check_calls(self):
-        """The argv of each `harness-codex` call."""
-        return self.lines_of("check.log")
-
-    def kill_fakes(self):
-        """Whatever a failed test left running: each fake's process group, never this one's, and its child."""
-        for call in self.exec_calls():
-            if call.get("pgid") and call["pgid"] != os.getpgid(0):
-                try:
-                    os.killpg(call["pgid"], signal.SIGKILL)
-                except OSError:
-                    pass
-            if call.get("child") and call["child"] != os.getpid():
-                try:
-                    os.kill(call["child"], signal.SIGKILL)
-                except OSError:
-                    pass
-
-    # ----------------------------------------------------------- running harness-work
-    def codex_env(self, **extra):
-        return self.env(HARNESS_DRIVER="codex", HARNESS_CODEX=self.codex,
-                        CODEX_HOME=os.path.join(self.home, ".codex"), **extra)
-
-    def work(self, *args, env=None, cwd=None):
-        """The copied harness-work: its first run, and every dispatch that may launch, a process of its own; the
-        rest in this process."""
-        launching = tuple(args[:1]) == ("dispatch",) and "--dry-run" not in args
-        if launching or not self.ran_a_process:
-            self.ran_a_process = True
-            p = subprocess.run([sys.executable, self.tool, *args], cwd=cwd or self.repo, env=env or self.env(),
-                               capture_output=True, text=True, timeout=120)
-        else:
-            p = run_in_process(self.tool, args=args, cwd=cwd or self.repo, env=env or self.env())
-        self.assertNotIn("Traceback", p.stderr)
-        return p
-
-    def dispatch(self, *flags, env=None):
-        return self.work("dispatch", *flags, env=env or self.codex_env())
-
-    # ----------------------------------------------------------- what happened
-    def started_tickets(self):
-        """Tickets whose start comment or status edit reached the board."""
-        return {int(argv[2]) for argv in self.gh_calls() if argv[:2] in (["issue", "edit"], ["issue", "comment"])}
-
-    def assertNothingStarted(self):
-        self.assertEqual(self.exec_calls(), [])
-        self.assertEqual(self.run_records(), [])
-        self.assertFalse(os.path.exists(os.path.join(self.repo, ".claude", "worktrees")))
-        self.assertEqual(self.started_tickets(), set())
-        self.assertEqual(self.claude_calls(), [])
-
-    def assertPrompt(self, call, n):
-        """The orchestrator's stdin: the rendered work skill, then its `Arguments: N` line. Returns what follows the
-        skill."""
-        rendered = work_skill(self.plugin)
-        self.assertTrue(call["stdin"].startswith(rendered), call["stdin"][:300])
-        rest = call["stdin"][len(rendered):]
-        self.assertRegex(rest, ARGUMENTS_RE.format(n))
-        return rest
-
+class CodexDispatch(CodexDispatchFixture):
     # ----------------------------------------------------------- the launch
     def test_dispatch_only_launches_orchestrator(self):
         self.scenario(issues=[issue(), issue(13, title="Second")], ready=[ready_row(12), ready_row(13, "Second")])
