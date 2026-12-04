@@ -14,8 +14,10 @@ from harness_lib.text import parse_iso
 
 
 def exec_prefix(executable="codex"):
-    """Global CLI flags go before exec. Each caller supplies the permissions for its role."""
-    return [executable, "--no-daemon", "-a", "never", "exec"]
+    """Global CLI flags go before exec. Each caller supplies the permissions for its role. The root `-a` never reaches
+    exec, and codex-cli 0.174.0 exec no longer defaults to never itself, so the policy also goes in as a session flag
+    (research 2n)."""
+    return [executable, "--no-daemon", "-a", "never", "exec", "-c", 'approval_policy="never"']
 
 
 def codex_exe():

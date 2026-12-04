@@ -99,7 +99,7 @@ class RoleFixture(CopiedProject, WorkTest):
 
 
 # The writers' fake Codex: an app-server for the readiness RPCs, then FAKE. config/read reports the sandbox as
-# codex-cli 0.172.0 does: a `-c sandbox_...` session flag shows in the effective config, `-s` does not, and
+# codex-cli 0.174.0 does: a `-c sandbox_...` session flag shows in the effective config, `-s` does not, and
 # SANDBOX (JSON) stands for a layer above the session flags that has the last word. An exec writes EDITS (JSON,
 # path -> text) under its cwd before FAKE writes FINAL as the final message.
 WRITER_FAKE = """
