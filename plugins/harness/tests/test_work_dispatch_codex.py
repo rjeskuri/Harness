@@ -289,6 +289,61 @@ class CodexDispatch(CodexDispatchFixture):
         self.assertLess(again.index("Arguments: 12"), again.index("draft PR #41"))
         self.assertEqual(os.path.realpath(calls[1]["cwd"]), self.worktree_path())
 
+    # ----------------------------------------------------------- a worktree plugin (#600)
+    def worktree_plugins(self):
+        """The fixture's plugin committed in a repository of its own, its guard folders real files; self.tool and
+        self.plugin become those of a linked worktree. Returns (the main checkout's plugin, a sibling worktree's)."""
+        harness = Path(self.mk("harness"))
+        main = harness / "plugins" / "harness"
+        skip = shutil.ignore_patterns("__pycache__")
+        for folder in ("agents", "bin", "codex", "hooks", "lib", "shim", "skills"):
+            shutil.copytree(PLUGIN_DIR / folder, main / folder, ignore=skip)
+        shutil.copy2(self.plugin / "bin" / "harness-codex", main / "bin" / "harness-codex")     # the fake check
+        write(str(harness / ".gitignore"), "__pycache__/\n")
+        self.git(str(harness), "init", "-q", "-b", "main")
+        self.git(str(harness), "add", "-A")
+        self.git(str(harness), "commit", "-q", "-m", "plugin")
+        trees = []
+        for name in ("ticket", "sibling"):
+            tree = Path(self.tmp) / f"harness-{name}"
+            self.git(str(harness), "worktree", "add", "-q", "-b", name, str(tree))
+            trees.append(tree / "plugins" / "harness")
+        self.plugin, sibling = trees
+        self.tool = str(self.plugin / "bin" / "harness-work")
+        return main, sibling
+
+    def register_adapter(self, plugin):
+        """`plugin`'s adapter as the user hook, in hooks.json and in what the fake Codex lists."""
+        self.config["entry"] = shlex.join(["python3", str(plugin / "hooks" / "codex_pretool.py")])
+        self.set_modes({})
+        hook = {"type": "command", "command": self.config["entry"], "timeout": 40}
+        write(os.path.join(self.home, ".codex", "hooks.json"),
+              json.dumps({"hooks": {"PreToolUse": [{"hooks": [hook]}]}}))
+
+    def test_worktree_plugin_dispatches_on_the_main_adapter(self):
+        # #600: the launch's own hook check accepts main's registered adapter for a worktree plugin whose guard
+        # matches it, and still refuses another path or a changed guard (the readiness reply here says ready).
+        numbers = (12, 13, 14)
+        self.scenario(issues=[issue(n, title=f"Ticket {n}") for n in numbers],
+                      ready=[ready_row(n, f"Ticket {n}") for n in numbers])
+        main, sibling = self.worktree_plugins()
+        self.register_adapter(main)
+        p = self.dispatch("--only", "12")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        [call] = self.exec_calls()
+        self.assertPrompt(call, 12)
+
+        guard = self.plugin / "lib" / "harness_lib" / "shellwalk.py"
+        original = guard.read_bytes()
+        for n, case in ((13, "changed guard"), (14, "sibling adapter")):
+            with self.subTest(case=case):
+                guard.write_bytes(original + b"\n" if case == "changed guard" else original)
+                self.register_adapter(sibling if case == "sibling adapter" else main)
+                p = self.dispatch("--only", str(n))
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn("hook", p.stderr.lower())
+                self.assertEqual(len(self.exec_calls()), 1, p.stdout + p.stderr)
+
     def test_dry_run_header(self):
         self.scenario(issues=[issue()], ready=[ready_row(12)])
         p = self.ok("dispatch", "--dry-run", env=self.codex_env())
