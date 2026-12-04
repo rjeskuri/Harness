@@ -14,6 +14,7 @@ from work_support import (
     RowsInProcess,
     WorkTest,
     issue,
+    parsed_argv,
     ready_row,
     setUpModule,
     tearDownModule,
@@ -88,7 +89,8 @@ class Driver(RowsInProcess, CopiedProject, WorkTest):
             p = self.ok("dispatch", env=self.env(**extra))
             [record] = self.run_records()
             self.assertNotIn("driver", record)
-            results.append((p.stdout, p.stderr, self.claude_calls()[0]["argv"]))
+            # #603: --mcp-config=<runs dir>/<run id>.mcp.json differs per run; compare what its file holds
+            results.append((p.stdout, p.stderr, parsed_argv(self.claude_calls()[0]["argv"])))
             if not extra:
                 self.setUp()
         self.assertEqual(results[0], results[1])

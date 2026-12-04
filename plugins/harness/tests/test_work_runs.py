@@ -460,8 +460,8 @@ class RedispatchCap(WorkTest):
         self.assertEqual(sorted(c["argv"][-1] for c in calls), sorted(f"/harness:work {n}" for n in failing))
         for call in calls:
             n = int(call["argv"][-1].split()[-1])
-            self.assertEqual(call["argv"], ["--bg", "-n", f"proj #{n} {titles[n]}", "--permission-mode", "auto",
-                                            f"/harness:work {n}"])
+            self.assertEqual(parsed_argv(call["argv"]), bg_launch(f"proj #{n} {titles[n]}", f"/harness:work {n}",
+                                                                  "sonnet"))
             for name in CREDENTIALS:
                 self.assertNotIn(name, call["env"])
         fresh = [r for r in self.run_records() if not r.get("ended_at")]

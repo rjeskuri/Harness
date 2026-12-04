@@ -33,7 +33,7 @@ Usage:
 State, under ~/.claude/harness: repos/<repo-key>/tickets/<N>.json (the ticket cache that `harness-board show`
 writes; start adds branch, worktree and started_at, attempt adds to attempts), repos/<repo-key>/cost/<N>.json (the
 record `cost` writes), repos/<repo-key>/waves/<id>.json (a wave, harness_lib/waves.py), runs/<repo-key>-<N>-<stamp>.json
-and .log (one dispatched run), budgets.json
+and .log (one dispatched run; a Claude launch's MCP config is its .mcp.json, never read as a record), budgets.json
 ({"api"|"cloud"|"subscription": {"exhausted_until", "reason"}}), backups/<id>/ (a snapshot, read by backup list and
 restore), dispatch/launchd.log (the LaunchAgent's output).
 
@@ -92,16 +92,28 @@ the dispatching session's identity nor ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN o
 session is another project's (harness_lib.settings.other_project), CLAUDE_VERIFY_CMD and HARNESS_TEST_CMD are this
 repository's from its .claude settings, left out where they set none (#299). bg, the
 default whatever the budgets say, runs on the subscription: `claude --bg -n "<repo> #N <title>" --permission-mode
-auto "/harness:work N"`.
+auto --model T [--effort E] --strict-mcp-config --no-chrome --settings '{"enabledPlugins":{"cc-plugin-easel@builtin":
+false}}' --mcp-config=<path> "/harness:work N"`.
 headless, only with --venue headless or its alias --api (--api with --venue bg is an error): `claude -p
-"/harness:work N"` billed to the API key through {"apiKeyHelper": HARNESS_API_KEY_CMD} (the key itself never
-reaches a command line or the environment). headless while the api budget is exhausted (judged after the sweep,
-which can be what exhausts it) is refused, --dry-run too: nothing starts, the exit is non-zero and the message
+"/harness:work N" --permission-mode auto --output-format json --settings <json> --model T [--effort E]
+--strict-mcp-config --mcp-config=<path>` billed to the API key through {"apiKeyHelper": HARNESS_API_KEY_CMD} (the key
+itself never reaches a command line or the environment). headless while the api budget is exhausted (judged after the
+sweep, which can be what exhausts it) is refused, --dry-run too: nothing starts, the exit is non-zero and the message
 names the time and `harness-work budget reset api`. bg while the subscription budget is exhausted (also judged after
 the sweep) is held the same way, --only, --after and --dry-run too: one line naming the subscription budget and its
 reset time, exit 1; headless is not held by it.
 An ops ticket never runs headless (it needs this Mac's connectors and credentials): a headless dispatch skips it with
 a reason naming ops (printed as `skip #N: ...`, and in "skipped"); bg launches it in the main checkout (no worktree).
+Model and MCP servers (#603): T is the ticket's code route tier (sonnet for a size:S risk:low non-bug, opus otherwise;
+HARNESS_CODE_TIER replaces it), written to the record as `model`. The MCP flags close the session to the servers
+HARNESS_DISPATCH_MCP names (comma-separated; read like the routing settings), each defined by the first of the Claude
+config file's ($CLAUDE_CONFIG_DIR/.claude.json, else ~/.claude.json) projects[<main>].mcpServers, <main>/.mcp.json and
+its top-level mcpServers; a name found nowhere is one `harness-work:` warning per command and the launch goes ahead.
+`claude-in-chrome` keeps Chrome (no --no-chrome) and `easel` the easel plugin (no --settings); neither is looked up.
+The kept servers' {"mcpServers": {...}} (empty for none) go to runs/<id>.mcp.json, mode 0600 from creation, written
+before claude starts and left for the session's life, so no definition (nor its env or headers secrets) is on a command
+line; --mcp-config=<path> (absolute) is one token (the flag is variadic and would take the prompt). An ops ticket gets
+--model and none of the MCP flags: it needs the account's connectors. docs/research/dispatch-mcp.md has the evidence.
 Under the Codex driver (HARNESS_DRIVER=codex, #567) every launch is venue codex: --api and --venue are refused; the
 codex budget holds as the subscription budget holds bg (neither api nor subscription holds it); an ops ticket is
 skipped; before anything starts, `harness-codex check --json --repo <main>` must answer ready (not under --dry-run).
@@ -127,9 +139,9 @@ launchctl is HARNESS_LAUNCHCTL when set.
 Effort: dispatch reads the routing settings once per command through harness_lib.routing.load_routing (environment,
 else the main checkout's .claude/settings.json) and launches each session, redispatched ones too, at its ticket's
 code route effort: HARNESS_CODE_EFFORT when set, else xhigh for a size:L or risk:high ticket (unless HARNESS_CODE_TIER
-replaces the labels), as `--effort <level>` (bg: before the prompt; headless: last), writing `effort` to the run
-record. With no effort: no flag, no key. An invalid value is one `harness-work:` warning on stderr per command (a dry
-run and an empty board too) and is ignored. The dispatcher's own CLAUDE_EFFORT is never inherited. --dry-run's first line names the
+replaces the labels), as `--effort <level>` right after --model, writing `effort` to the run record. With no
+effort: no flag, no key. An invalid value is one `harness-work:` warning on stderr per command (a dry run and an empty
+board too) and is ignored. The dispatcher's own CLAUDE_EFFORT is never inherited. --dry-run's first line names the
 effort when set (`Dry run: venue bg, effort xhigh, ...`); every --json result has a top-level `effort` (null when unset).
 Waves (#180): with HARNESS_WAVE_REVIEW set (load_routing's wave_tier), the tickets one dispatch launched that are in no
 unreviewed wave become one new wave (waves.create_wave, at that tier and effort xhigh), printed as `wave <id>: #12, #13
@@ -304,6 +316,8 @@ TOOL_TIMEOUT = 300            # a harness-board call
 SETUP_TIMEOUT = 1500          # uv sync, npm ci
 START_WAIT = 60.0             # seconds dispatch waits after a launch for the session's "Started on" comment (#367)
 LAUNCH_TIMEOUT = 120         # claude --bg returns once the session is handed to the supervisor
+EASEL_OFF = {"enabledPlugins": {"cc-plugin-easel@builtin": False}}     # a bg session's --settings (#603)
+DISPATCH_MCP_FLAGS = ("claude-in-chrome", "easel")     # kept by HARNESS_DISPATCH_MCP name through a flag, not a config
 AGENTS_TIMEOUT = 30
 STOP_TIMEOUT = 30             # claude stop <id> of a finished ticket's session
 GH_TIMEOUT = 60
@@ -949,7 +963,8 @@ def runs_dir():
 def load_runs(ticket=None):
     folder = runs_dir()
     try:
-        names = sorted(n for n in os.listdir(folder) if n.endswith(".json") and not n.startswith("."))
+        names = sorted(n for n in os.listdir(folder) if n.endswith(".json") and not n.startswith(".")
+                       and not n.endswith(".mcp.json"))        # a launch's MCP config file (#603), not a record
     except OSError:
         return []
     records = []
@@ -1645,13 +1660,73 @@ def ticket_records(records, repo, ticket):
 
 
 # --------------------------------------------------------------- launching
-def launch(repo, ticket, record, effort=None):
-    """Launch a reserved ticket. Use the launch time for pid identity after potentially slow worktree setup."""
+def claude_config_file():
+    """Claude Code's config file, which holds the user and local MCP servers: $CLAUDE_CONFIG_DIR/.claude.json when
+    that is set, else ~/.claude.json."""
+    folder = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+    return os.path.join(folder or os.path.expanduser("~"), ".claude.json")
+
+
+def mcp_servers(data):
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    return servers if isinstance(servers, dict) else {}
+
+
+def dispatch_mcp(repo):
+    """The MCP part of a dispatched Claude session (#603): {servers, chrome, easel}. HARNESS_DISPATCH_MCP (read like
+    the routing settings) names the servers kept, comma-separated; each definition is the first found in the Claude
+    config file's projects[<main>].mcpServers, <main>/.mcp.json, then its top-level mcpServers. claude-in-chrome and
+    easel are kept by name and looked up nowhere. A name found nowhere is one warning; the launch goes ahead."""
+    names = []
+    for name in (setting("HARNESS_DISPATCH_MCP", settings_env(repo.main, ("settings.json",))) or "").split(","):
+        name = name.strip()
+        if name and name not in names:
+            names.append(name)
+    config = read_json(claude_config_file())
+    projects = config.get("projects") if isinstance(config, dict) else None
+    local = projects.get(repo.main) if isinstance(projects, dict) else None
+    sources = [mcp_servers(local), mcp_servers(read_json(os.path.join(repo.main, ".mcp.json"))), mcp_servers(config)]
+    servers, missing = {}, []
+    for name in names:
+        if name in DISPATCH_MCP_FLAGS:
+            continue
+        found = next((source[name] for source in sources if name in source), None)
+        if found is None:
+            missing.append(name)
+        else:
+            servers[name] = found
+    if missing:
+        warn(f"HARNESS_DISPATCH_MCP: no MCP config defines {', '.join(missing)} ({claude_config_file()}, "
+             f"<main>/.mcp.json); launching without")
+    return {"servers": servers, "chrome": "claude-in-chrome" in names, "easel": "easel" in names}
+
+
+def mcp_argv(mcp, bg, rid):
+    """The flags that close a session's MCP servers to the kept ones (#603); a bg session also drops Chrome and the
+    easel plugin unless kept. The kept servers go to runs/<rid>.mcp.json, never the command line, where `ps` would
+    show their env and headers secrets: write_json's mkstemp file is 0600 from creation and the rename keeps that.
+    The file stays for the session's life. One `--mcp-config=<path>` token: the flag is variadic and would take the
+    prompt."""
+    path = os.path.join(runs_dir(), f"{rid}.mcp.json")
+    write_json(path, {"mcpServers": mcp["servers"]})
+    argv = ["--strict-mcp-config"]
+    if bg and not mcp["chrome"]:
+        argv.append("--no-chrome")
+    if bg and not mcp["easel"]:
+        argv += ["--settings", json.dumps(EASEL_OFF)]
+    return argv + ["--mcp-config=" + path]
+
+
+def launch(repo, ticket, record, effort=None, model=None, mcp=None):
+    """Launch a reserved ticket. Use the launch time for pid identity after potentially slow worktree setup. A Claude
+    launch (bg, headless) gets `model` and `mcp` (dispatch_mcp); an ops ticket keeps the account's MCP servers."""
     n = ticket["number"]
     venue, log = record["venue"], record["log"]
     record.update(worktree=ticket["worktree"], branch=ticket["branch"], started_at=iso(now()))
     if effort:
         record["effort"] = effort
+    if model:
+        record["model"] = model
     save_run(record)
     note = ""
     cwd = ticket["worktree"] or repo.main      # an ops ticket has no worktree: its session runs in the main checkout
@@ -1665,9 +1740,10 @@ def launch(repo, ticket, record, effort=None):
     elif venue == "headless":
         settings = json.dumps({"apiKeyHelper": api_key_cmd()})
         argv = [claude_exe(), "-p", prompt, "--permission-mode", "auto", "--output-format", "json",
-                "--settings", settings]
+                "--settings", settings, "--model", model]
         if effort:
             argv += ["--effort", effort]
+        argv += mcp_argv(mcp, False, record["id"])
         try:
             with open(log, "ab") as out:
                 proc = subprocess.Popen(argv, cwd=cwd, start_new_session=True, stdout=out,
@@ -1677,9 +1753,11 @@ def launch(repo, ticket, record, effort=None):
         record["pid"] = proc.pid
     else:
         name = f"{repo.name} #{n} {ticket.get('title') or ''}".strip()
-        argv = [claude_exe(), "--bg", "-n", name, "--permission-mode", "auto"]
+        argv = [claude_exe(), "--bg", "-n", name, "--permission-mode", "auto", "--model", model]
         if effort:
             argv += ["--effort", effort]
+        if ticket["type"] != "ops":         # an ops ticket needs the account's connectors
+            argv += mcp_argv(mcp, True, record["id"])
         argv.append(prompt)
         try:
             done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, errors="replace",
@@ -3019,6 +3097,7 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
             raise Problem(f"Codex not ready: {', '.join(unready)}; nothing started")
     elif shutil.which(claude_exe()) is None:
         raise Problem(f"claude not found ({claude_exe()}); nothing started")
+    mcp = None if venue == "codex" else dispatch_mcp(repo)     # once per command: one warning for a missing server
     # launch every planned session first, then wait for all of them together (#367): the wait stays near
     # HARNESS_START_WAIT instead of that long for each launch in turn
     outcomes, pending = [], []
@@ -3054,7 +3133,10 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
                 before = None if ticket["previous_status"] == "in-review" else started_comments(repo, n)
             except Problem:
                 before = None
-            launch(repo, ticket, record, effort if venue == "codex" else route["effort"])
+            if venue == "codex":
+                launch(repo, ticket, record, effort)
+            else:
+                launch(repo, ticket, record, route["effort"], route["tier"], mcp)
         except Problem as err:
             if not record.get("ended_at"):
                 end_failed(record, str(err))
