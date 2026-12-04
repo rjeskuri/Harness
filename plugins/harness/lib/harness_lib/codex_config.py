@@ -42,11 +42,6 @@ async def _read(binary, cwd, env, flags, shell_only):
         if shell_only:
             return config, None
         hooks = await request("hooks/list", {"cwds": [str(cwd)]}, 3)
-        if flags:
-            result = await request("configRequirements/read", None, 4)
-            requirements = result.get("requirements") or {}
-            if (requirements.get("featureRequirements") or {}).get("unified_exec") is not False:
-                raise Problem("Codex writers require managed one-shot shell policy: unified_exec = false")
         return config, hooks
     finally:
         if child.returncode is None:

@@ -83,6 +83,21 @@ def check_shell_environment(config, env):
         raise Problem("effective Codex shell environment policy must preserve the scrubbed role environment")
 
 
+def check_writer_sandbox(config):
+    """The effective sandbox of a writer launch: workspace-write, network off, no extra writable roots."""
+    effective = config["config"]
+    mode = effective.get("sandbox_mode")
+    if mode != "workspace-write":
+        raise Problem(f"effective Codex writer sandbox must be workspace-write, not {mode or 'unset'}")
+    table = effective.get("sandbox_workspace_write")
+    if not isinstance(table, dict):
+        raise Problem("cannot read the effective Codex workspace-write sandbox settings")
+    if table.get("network_access") not in (None, False):
+        raise Problem("effective Codex writer sandbox must keep network access off")
+    if table.get("writable_roots"):
+        raise Problem("effective Codex writer sandbox must not add writable roots")
+
+
 # These extensions can run host commands independently of the model's shell sandbox.
 EXTENSIONS_OFF = ["--disable", "hooks", "--disable", "apps", "--disable", "plugins"]
 
@@ -111,11 +126,23 @@ def mcp_disables(cwd, env):
     return args
 
 
+# The writers' sandbox. config/read does not report `-s`, so the same settings go in as `-c` session flags, which it
+# does report: what the writer check reads is what launches. Network off, no root beyond the worktree.
+WORKSPACE_WRITE = ["-s", "workspace-write", "-c", 'sandbox_mode="workspace-write"',
+                   "-c", "sandbox_workspace_write.network_access=false",
+                   "-c", "sandbox_workspace_write.writable_roots=[]"]
+
+
 def role_flags(model, effort, sandbox, cwd, extra=(), *, guard_probe=False):
-    if sandbox not in ("read-only", "full"):
+    if sandbox == "full":
+        access = ["--dangerously-bypass-approvals-and-sandbox"]
+    elif sandbox == "workspace-write":
+        access = WORKSPACE_WRITE
+    elif sandbox == "read-only":
+        access = ["-s", sandbox]
+    else:
         raise Problem(f"unsupported Codex role sandbox: {sandbox}")
-    access = (["--dangerously-bypass-approvals-and-sandbox"] if sandbox == "full" else ["-s", sandbox])
-    guarded = sandbox == "full" or guard_probe
+    guarded = sandbox != "read-only" or guard_probe
     extensions = ["--disable", "apps", "--disable", "plugins"] if guarded else EXTENSIONS_OFF
     args = ["-C", str(cwd), "-m", model, "-c", "model_reasoning_effort=" + json.dumps(effort),
             *access, "-c", 'web_search="disabled"', "-c", "agents.enabled=false", *CHATGPT, *extensions,
@@ -132,40 +159,6 @@ def role_flags(model, effort, sandbox, cwd, extra=(), *, guard_probe=False):
 def exec_argv(model, effort, sandbox, cwd, output, extra=()):
     prefix = [codex_exe(), "--no-daemon", "exec"] if sandbox == "full" else exec_prefix(codex_exe())
     return prefix + ["--json", *role_flags(model, effort, sandbox, cwd, extra), "--ignore-rules", "-o", str(output), "-"]
-
-
-def check_role_shell(flags, cwd, env):
-    probe = subprocess.run([codex_exe(), "--no-daemon", *flags, "debug", "prompt-input", "PROBE"],
-                           cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
-    if probe.returncode:
-        raise Problem("cannot verify Codex role tools: " + probe.stderr.strip())
-    rows = json.loads(probe.stdout)
-    tools = [tool for row in rows if row.get("type") == "additional_tools" for tool in row["tools"]]
-    one_shot, interactive = False, False
-    while tools:
-        tool = tools.pop()
-        kind, name = tool.get("type"), tool.get("name")
-        if kind == "namespace":
-            tools.extend(tool["tools"])
-        elif name == "write_stdin":
-            interactive = True
-        elif name == "exec_command":
-            properties = tool.get("parameters", {}).get("properties", {})
-            one_shot |= "timeout_ms" in properties
-            interactive |= "timeout_ms" not in properties
-            interactive |= bool({"yield_time_ms", "tty", "session_id"}.intersection(properties))
-        elif kind == "custom" and name == "exec":
-            description = tool.get("description", "")
-            interactive |= bool(re.search(r"\bwrite_stdin\s*\(", description))
-            shell = re.search(r"declare const tools:\s*\{\s*exec_command\(args:\s*\{(.*?)\}\):"
-                              r"\s*Promise<(.*?)>;\s*\};", description, re.S)
-            if shell:
-                one_shot |= bool(re.search(r"\btimeout_ms\??:", shell[1]))
-                interactive |= bool(re.search(r"\b(?:yield_time_ms|tty|session_id)\??:", shell[0]))
-    if not one_shot or interactive:
-        raise Problem("Codex writers require a one-shot shell without write_stdin; "
-                      "set [features] unified_exec = false in managed requirements.toml "
-                      "and use a model profile that supports one-shot shell commands")
 
 
 def read_events(log):

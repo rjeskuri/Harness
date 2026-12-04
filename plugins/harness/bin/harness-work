@@ -245,10 +245,10 @@ try:
                                      codex_review_route)
     from harness_lib.routing import EFFORTS, cached_code_route, code_route, load_routing, next_attempt_route, review_route
     from harness_lib.settings import DEFAULT_SOURCE_EXEMPT, DEFAULT_TEST_PATTERNS, patterns, setting, settings_env
-    from harness_lib.settings import committed_env, other_project, project_setting, setting_from
+    from harness_lib.settings import TEST_CONFIG, committed_env, glob_match, other_project, project_setting, setting_from
     from harness_lib.registry import load_registry
     from harness_lib.cli import Parser, Problem, emit, issue_number, run_main, table
-    from harness_lib import backups, codex, codex_config, cost, drivers, reviews, roles, timeline, waves
+    from harness_lib import backups, codex, codex_config, cost, drivers, redproof, reviews, roles, timeline, waves
     from harness_lib.driver_materials import render_role
     from harness_lib.text import age_text as ago_text
     from harness_lib.text import first_line, harness_home, last_line, one_line, parse_iso, parse_iso_seconds
@@ -2396,9 +2396,10 @@ def writer_head(cwd, expected):
 
 def writer_flags(repo, plugin, cwd, model, effort, env):
     target = Path(cwd)
-    flags = codex.role_flags(model, effort, "full", cwd)
+    flags = codex.role_flags(model, effort, "workspace-write", cwd)
     config, hooks = codex_config.read_config(codex.codex_exe(), target, env, flags=flags)
     codex.check_shell_environment(config, env)
+    codex.check_writer_sandbox(config)
     home = Path(env.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
     hook_file = home / "hooks.json"
     command = shlex.join(["python3", str((plugin / "hooks/codex_pretool.py").resolve())])
@@ -2406,9 +2407,130 @@ def writer_flags(repo, plugin, cwd, model, effort, env):
         raise Problem("saved owner trust for the main clone and target worktree is required")
     if not codex_config.registered(hooks, target, hook_file, command):
         raise Problem("installed user guard hook must be enabled and trusted in the target worktree")
-    extra = codex_config.mcp_flags(config)
-    codex.check_role_shell([*flags, *extra], cwd, env)
-    return extra
+    return codex_config.mcp_flags(config)
+
+
+COMMITTING_ROLES = ("test-author", "coder")   # the breaker's scratch is never committed
+# Variables that would point git at another repository, index or object store than the one host_git names.
+GIT_LOCATION =("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE")
+
+
+def writer_git_link(cwd, git_dir):
+    """Refuse unless <cwd>/.git is still the regular file that points git at `git_dir`."""
+    link = os.path.join(cwd, ".git")
+    named = None
+    if not os.path.islink(link) and os.path.isfile(link):
+        try:
+            with open(link, encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, ValueError):
+            text = ""
+        if text.startswith("gitdir: "):
+            named = text[len("gitdir: "):].strip()
+    if not named or os.path.realpath(os.path.join(cwd, named)) != git_dir:
+        raise Problem(f"{link} no longer points at {git_dir}")
+
+
+def writer_git_dir(repo, cwd):
+    """The linked worktree's git dir, found from the main checkout's side, which the sandbox cannot write: the
+    <common>/worktrees/<name> whose gitdir file names <cwd>/.git. Its .git file must point there too."""
+    common = os.path.join(repo.main, git_ok(repo.main, "rev-parse", "--git-common-dir").strip())
+    admin = os.path.join(common, "worktrees")
+    target = os.path.realpath(os.path.join(cwd, ".git"))
+    for name in sorted(os.listdir(admin)) if os.path.isdir(admin) else []:
+        try:
+            with open(os.path.join(admin, name, "gitdir"), encoding="utf-8") as fh:
+                named = fh.read().strip()
+        except (OSError, ValueError):
+            continue
+        if named and os.path.realpath(os.path.join(admin, name, named)) == target:
+            git_dir = os.path.realpath(os.path.join(admin, name))
+            writer_git_link(cwd, git_dir)
+            return git_dir
+    raise Problem(f"cannot find the git directory of {cwd} in {admin}")
+
+
+def host_git(record, *args, input=None):
+    """git on a writer's worktree from outside its sandbox: bound to the git dir recorded at start, never the
+    worktree's .git file, and running no hook or fsmonitor the worktree could have rewritten."""
+    env = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    done = run(["git", "--git-dir=" + record["git_dir"], "--work-tree=" + record["cwd"],
+                "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args],
+               cwd=record["cwd"], input=input, env=env)
+    if done.returncode:
+        raise Problem(f"git {' '.join(args[:2])} failed: {last_line(done.stderr) or f'exit {done.returncode}'}")
+    return done.stdout
+
+
+def writer_changes(record):
+    """Every path that differs from HEAD in the writer's worktree, staged or not, and its untracked files."""
+    status = host_git(record, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
+    return sorted({entry[3:] for entry in status.split("\0") if len(entry) > 3})
+
+
+def same_as_red(cwd, rel, red):
+    """`rel` in the worktree is the file, byte for byte, that the red record proved red."""
+    path = os.path.join(cwd, rel)
+    if rel not in red or os.path.islink(path) or not os.path.isfile(path):
+        return False
+    with open(path, "rb") as fh:
+        return fh.read() == red[rel]
+
+
+def split_violations(repo, record, paths):
+    """The changed `paths` on the wrong side of the tests-first split for the run's role. A test file is one
+    HARNESS_TEST_PATTERNS (the environment, then the main checkout's settings.json, as harness-red and tests_first
+    read it) matches, or test configuration (settings.TEST_CONFIG), which the coder may change on a no-tests ticket.
+    The test-author commits test files only; the coder none that differs from the red record's red-time bytes."""
+    tests = patterns(setting("HARNESS_TEST_PATTERNS", settings_env(repo.main, ("settings.json",)))
+                     or DEFAULT_TEST_PATTERNS)
+
+    def test_file(path, config=True):
+        return any(glob_match(p, path) for p in tests) or (config and any(glob_match(p, path) for p in TEST_CONFIG))
+
+    if record["role"] == "test-author":
+        return [p for p in paths if not test_file(p)]
+    config = "no-tests" not in ticket_marks(read_cache(repo, record["ticket"]) or {})
+    red_path = harness_home("repos", repo.key, "red", record["branch"].replace("/", "-") + ".json")
+    red = read_json(red_path)
+    red = (redproof.load_red_files(red_path, red) if isinstance(red, dict) else None) or {}
+    return [p for p in paths if test_file(p, config) and not same_as_red(record["cwd"], p, red)]
+
+
+def writer_commit(repo, record):
+    """For an ok sandboxed test-author or coder run not yet settled, the fields that settle it: its worktree's
+    changes committed on its ticket branch from outside the sandbox (`commit`: the new HEAD, or None for no
+    changes), or outcome error with nothing committed and the worktree as the run left it."""
+    if (record["outcome"] != "ok" or record["role"] not in COMMITTING_ROLES
+            or record.get("sandbox") != "workspace-write" or "commit" in record):
+        return None
+    try:
+        writer_git_link(record["cwd"], record["git_dir"])
+        branch = host_git(record, "symbolic-ref", "--short", "HEAD").strip()
+        if branch != record["branch"]:
+            raise Problem(f"the worktree is on {branch}, not {record['branch']}")
+        head = host_git(record, "rev-parse", "HEAD").strip()
+        if head != record["head"]:
+            raise Problem(f"HEAD moved from {record['head']} to {head}")
+        paths = writer_changes(record)
+        offending = split_violations(repo, record, paths)
+        if offending:
+            rule = ("commits test files only" if record["role"] == "test-author"
+                    else "commits no test file that differs from the red record")
+            raise Problem(f"a Codex {record['role']} {rule}: {', '.join(offending)}")
+        if not paths:
+            return {"commit": None}
+        with open(record["output"], encoding="utf-8", errors="replace") as fh:
+            subject = first_line(fh.read()) or f"Codex {record['role']} changes"
+        host_git(record, "--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul",
+                 input="\0".join(paths))
+        host_git(record, "commit", "--no-verify", "-q", "-F", "-",
+                 input=f"{subject}\n\nRole: {record['role']} (Codex {record['model']})\n")
+        return {"commit": host_git(record, "rev-parse", "HEAD").strip()}
+    except (Problem, OSError) as err:
+        return {"commit": None, "outcome": "error", "error": one_line(f"nothing committed: {err}")}
 
 
 def role_target(repo, args, cache):
@@ -2459,7 +2581,7 @@ def cmd_role(repo, args):
         env.pop("HARNESS_TICKET", None)
         if args.ticket is not None:
             env["HARNESS_TICKET"] = str(args.ticket)
-        sandbox = "full" if writer else "read-only"
+        sandbox = "workspace-write" if writer else "read-only"
         route = codex_ticket_route(cache, "review" if args.role == "reviewer" else args.role)
         model = args.model or route["tier"]
         effort = args.effort or route["effort"]
@@ -2485,6 +2607,9 @@ def cmd_role(repo, args):
         if writer and role_target(repo, args, ticket_cache(repo, args.ticket)) != (settings_tree, cwd, branch):
             raise Problem("ticket worktree changed while checking writer readiness")
         check_head(cwd, head)
+        if args.role in COMMITTING_ROLES:
+            # role wait commits with these, never with what the sandboxed run could leave in the worktree.
+            record.update(branch=branch, git_dir=writer_git_dir(repo, cwd))
         with budget_lock():
             codex_hold()
             roles.launch(repo.key, record, argv, env, prompt)
@@ -2499,6 +2624,8 @@ def cmd_role(repo, args):
     record = roles.wait_role(repo.key, args.id, args.timeout)
     if record["outcome"] == "usage-limit":
         record = mark_role_budget(repo.key, record)
+    elif record["outcome"] == "ok" and record["role"] in COMMITTING_ROLES:
+        record = roles.settle(repo.key, record["id"], lambda found: writer_commit(repo, found))
     if args.json:
         print(json.dumps(record))
     if record["outcome"] == "ok":
