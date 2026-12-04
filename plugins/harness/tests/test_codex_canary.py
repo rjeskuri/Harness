@@ -39,11 +39,31 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def restore_imports(folders):
+    """A cleanup that leaves sys.modules as it is now: run_in_process imports harness_lib (and the tool's
+    sibling modules) from the temporary copy, which is gone once the test ends, and a later test module in
+    the same process (harness-red run) must import the checkout's own again."""
+    saved = {name: module for name, module in sys.modules.items()
+             if name == "harness_lib" or name.startswith("harness_lib.")}
+    prefixes = tuple(os.path.join(folder, "") for folder in folders)
+
+    def restore():
+        for name, module in list(sys.modules.items()):
+            path = getattr(module, "__file__", None)
+            if (name == "harness_lib" or name.startswith("harness_lib.")
+                    or (isinstance(path, str) and os.path.abspath(path).startswith(prefixes))):
+                del sys.modules[name]
+        sys.modules.update(saved)
+
+    return restore
+
+
 class CodexCanary(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
+        self.addCleanup(restore_imports({temporary.name, str(self.root)}))
         self.plugin = self.root / "checkout with spaces/plugins/harness"
         for folder in ("bin", "hooks", "lib"):
             shutil.copytree(PLUGIN / folder, self.plugin / folder, ignore=shutil.ignore_patterns("__pycache__"))
