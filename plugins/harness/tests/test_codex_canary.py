@@ -5,8 +5,9 @@
 Each test copies bin, hooks and lib into a temporary "checkout with spaces", installs that copy's adapter in a
 temporary CODEX_HOME and runs the copied tool from a project checkout on main. The fake Codex written there answers
 `--version`, `login status` and the read-only app-server RPCs `harness-codex check` uses, and plays an `exec` turn
-the way Codex 0.172.0 did in the live probe for #560: it runs every PreToolUse hook in `$CODEX_HOME/hooks.json` with
-a Bash payload for the prompt's `Shell command:` line and an apply_patch payload for its patch block, prints the
+the way Codex 0.174.0 does (the live probe for #560, re-verified for #602): it runs every PreToolUse hook in
+`$CODEX_HOME/hooks.json` with a Bash payload for the prompt's `Shell command:` line and an apply_patch payload for
+its patch block, prints the
 router's denial line on stderr for a denied call (with no JSONL item, as the real CLI does), and creates a file only
 for a call no hook denied when its sandbox lets it write. Its `mode` file scripts the misbehaving Codexes, and every
 turn appends a receipt to `exec-log`. Each test's first run of the tool is a real process; its further runs go
@@ -30,7 +31,7 @@ sys.dont_write_bytecode = True  # loading the lib and the tool must not leave __
 from gitrepo_support import run_in_process  # noqa: E402
 
 PLUGIN = Path(__file__).resolve().parents[1]
-PIN = "0.172.0"
+PIN = "0.174.0"
 OTHER = {"type": "command", "command": "example-hook", "timeout": 10}
 CANARY_FILES = ("shell-canary.txt", "patch-canary.txt")
 
@@ -388,7 +389,7 @@ def app_server():
         if method == "initialized":
             continue
         if method == "initialize":
-            result = {"userAgent": "codex-cli/" + setting("version", "0.172.0")}
+            result = {"userAgent": "codex-cli/" + setting("version", "0.174.0")}
         elif method == "config/read":
             layer = {"name": {"type": "user", "file": str(config_file)}, "config": {"projects": {}}}
             result = {"config": {"mcp_servers": {"fixture": {"command": "example"}}}, "layers": [layer]}
@@ -446,7 +447,7 @@ def patch_target(patch):
 
 
 def judge(tool, command, cwd, full_access):
-    """The first denial reason of the matching PreToolUse hooks, as Codex 0.172.0 reads hook results."""
+    """The first denial reason of the matching PreToolUse hooks, as Codex 0.174.0 reads hook results."""
     event = {"hook_event_name": "PreToolUse", "permission_mode": "bypassPermissions" if full_access else "default",
              "cwd": str(cwd), "tool_name": tool, "tool_input": {"command": command}}
     for group in groups():
@@ -522,8 +523,9 @@ def turn():
         reason = judge(tool, command, cwd, full_access)
         receipt["decisions"][tool] = "deny" if reason is not None else None
         if reason is not None:
+            # 0.174.0 trims the reason's trailing periods before adding its own (hook_runtime.rs, #602).
             now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-            print(f"{now} ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason}. "
+            print(f"{now} ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason.rstrip('.')}. "
                   f"Command: {command}", file=sys.stderr, flush=True)
             if mode != "writes-anyway":
                 continue
@@ -561,7 +563,7 @@ def turn():
 
 try:
     if ARGS == ["--version"]:
-        print("codex-cli " + setting("version", "0.172.0"))
+        print("codex-cli " + setting("version", "0.174.0"))
     elif ARGS == ["login", "status"]:
         print("Logged in using ChatGPT")
     elif "app-server" in ARGS:
