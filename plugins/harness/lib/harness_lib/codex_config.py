@@ -8,7 +8,7 @@ from pathlib import Path
 from harness_lib.cli import Problem
 
 
-async def _read(binary, cwd, env, flags, shell_only, one_shot):
+async def _read(binary, cwd, env, flags, shell_only):
     child = await asyncio.create_subprocess_exec(
         binary, "--no-daemon", "--disable", "apps", "--disable", "plugins", *flags,
         "app-server", "--listen", "stdio://", cwd=cwd, env=env,
@@ -42,11 +42,6 @@ async def _read(binary, cwd, env, flags, shell_only, one_shot):
         if shell_only:
             return config, None
         hooks = await request("hooks/list", {"cwds": [str(cwd)]}, 3)
-        if one_shot:
-            result = await request("configRequirements/read", None, 4)
-            requirements = result.get("requirements") or {}
-            if (requirements.get("featureRequirements") or {}).get("unified_exec") is not False:
-                raise Problem("a full-access Codex launch requires managed one-shot shell policy: unified_exec = false")
         return config, hooks
     finally:
         if child.returncode is None:
@@ -57,10 +52,9 @@ async def _read(binary, cwd, env, flags, shell_only, one_shot):
         await child.communicate()
 
 
-def read_config(binary, cwd, env, *, flags=(), shell_only=False, one_shot=False):
-    """`one_shot`: also require the managed unified_exec = false policy (a full-access launch, #567)."""
+def read_config(binary, cwd, env, *, flags=(), shell_only=False):
     try:
-        return asyncio.run(asyncio.wait_for(_read(binary, cwd, env, flags, shell_only, one_shot), timeout=10))
+        return asyncio.run(asyncio.wait_for(_read(binary, cwd, env, flags, shell_only), timeout=10))
     except (OSError, ValueError, asyncio.TimeoutError) as err:
         raise Problem("cannot read effective Codex configuration") from err
 
