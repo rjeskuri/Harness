@@ -83,9 +83,9 @@ start prints no ops key.
 
 dispatch: sweeps the runs, then starts and launches each ready ticket (and each in-progress ticket whose last
 run ended without a ready pull request, a draft counting as none, until 3 runs of it ended in the last 7 days,
-a billing or auth run not counting) that has no live run, up to --max minus the live runs. --only N[,N...] plans just
-the named tickets through the same path; a named ticket that is not such a ticket, or has a live run, is skipped
-with its reason (printed, and in "skipped"). When the branch has an
+a billing, auth or usage-limit run not counting) that has no live run, up to --max minus the live runs.
+--only N[,N...] plans just the named tickets through the same path; a named ticket that is not such a ticket, or has
+a live run, is skipped with its reason (printed, and in "skipped"). When the branch has an
 open draft PR, the prompt and the start comment name it and say the worktree may hold uncommitted work from the
 previous run. Launched sessions get neither
 the dispatching session's identity nor ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN or CLAUDE_CODE_OAUTH_TOKEN; when the
@@ -102,6 +102,13 @@ the sweep) is held the same way, --only, --after and --dry-run too: one line nam
 reset time, exit 1; headless is not held by it.
 An ops ticket never runs headless (it needs this Mac's connectors and credentials): a headless dispatch skips it with
 a reason naming ops (printed as `skip #N: ...`, and in "skipped"); bg launches it in the main checkout (no worktree).
+Under the Codex driver (HARNESS_DRIVER=codex, #567) every launch is venue codex: --api and --venue are refused; the
+codex budget holds as the subscription budget holds bg (neither api nor subscription holds it); an ops ticket is
+skipped; before anything starts, `harness-codex check --json --repo <main>` must answer ready (not under --dry-run).
+Each ticket gets `codex exec` (codex.exec_argv, full access after the full-access checks, its MCP servers closed,
+gpt-6.2-sol at high) in its worktree under a detached sh that is the record's pid and appends codex's exit code to the
+log; stdin is the rendered work skill, `Arguments: N` and the draft-PR paragraph. Its record adds driver codex and
+model; the dry run's first line names `driver codex`.
 --all-projects (#164): one sweep of every run and the subscription hold, then each project of the registry
 (harness_lib/registry.py) in its order: one whose .claude/settings.json committed at origin/main sets
 HARNESS_AUTODISPATCH to 1 (a string or a number; never the working tree, settings.local.json or this environment)
@@ -147,7 +154,9 @@ runs --sweep: closes the records of runs that ended and classifies each (ok, err
 with no ready pull request of its branch in any state (none, or only drafts) ended early: outcome `early`, shown as
 `ended early (draft PR #N)` naming the open draft, else `ended early (no PR)`, even when the run has an exit code.
 A bg failed or stopped run is never early. When gh cannot tell, or the record names no repository, it stays `ok`
-with a warning. One command asks gh once per ticket and branch.
+with a warning. One command asks gh once per ticket and branch. A Codex run is closed once its pid exits, from its
+log: Codex's usage-limit refusal is `usage-limit` (marks the codex budget; not counted toward the redispatch cap), a
+completed turn with exit 0 `ok` (then judged early as above), anything else `error`.
 Every unended bg run's session transcript (~/.claude/jobs/<bg_id>/state.json's linkScanPath, else
 ~/.claude/projects/*/<bg_id>*.jsonl) is read for a usage-limit refusal: its last main-thread assistant entry with
 isApiErrorMessage and apiError usage_limit_reached, no later user entry with usageLimitNote "release". It marks the
@@ -231,6 +240,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 from urllib.parse import quote
@@ -249,7 +259,7 @@ try:
     from harness_lib.registry import load_registry
     from harness_lib.cli import Parser, Problem, emit, issue_number, run_main, table
     from harness_lib import backups, codex, codex_config, cost, drivers, redproof, reviews, roles, timeline, waves
-    from harness_lib.driver_materials import render_role
+    from harness_lib.driver_materials import render_role, render_skill
     from harness_lib.text import age_text as ago_text
     from harness_lib.text import first_line, harness_home, last_line, one_line, parse_iso, parse_iso_seconds
     from harness_lib.text import read_json
@@ -281,7 +291,7 @@ SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")   # a bg_id that can name a file
 RECENT = dt.timedelta(hours=24)
 REDISPATCH_WINDOW = dt.timedelta(days=7)   # an ended run older than this is not picked up again
 REDISPATCH_MAX = 3            # ended runs of a ticket within the window after which dispatch skips it
-UNCOUNTED = ("billing", "auth")   # outcomes of runs that do not count toward REDISPATCH_MAX: the budget's fault
+UNCOUNTED = ("billing", "auth", "usage-limit")   # outcomes not counted toward REDISPATCH_MAX: the budget's fault
 EXHAUST_HOURS = 24.0
 CALLS_HOURS = 24.0            # budget calls: the default window
 CALLS_TOP = 15                # budget calls: rows of the text COMMAND table
@@ -349,6 +359,11 @@ CREDENTIAL_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUT
 # A project's own commands: a session launched for another repository than the dispatching session's takes them from
 # that repository's settings, never from the dispatching session's environment (#299).
 PROJECT_ENV = ("CLAUDE_VERIFY_CMD", "HARNESS_TEST_CMD")
+# The Codex driver's dispatched session (#567): its effort whatever the ticket's route, and the sh wrapper that leads
+# its process group (the run's pid), waits for codex and appends codex's exit code to the log as one JSON line.
+CODEX_EFFORT = "high"
+CODEX_EXIT = "harness.exit"
+CODEX_WRAPPER = '"$@"; printf \'\\n{"type": "' + CODEX_EXIT + '", "exit": %d}\\n\' "$?"'
 
 
 def warn(text):
@@ -895,6 +910,17 @@ def mark_role_budget(key, record):
         return record
 
 
+def mark_codex_limit(record, reset):
+    """The sweep's usage-limit close of a dispatched Codex run (#567): the codex budget exhausted until the reset its
+    refusal names, else five hours after the run ended (codex.usage_reset); a later exhaustion is kept."""
+    n = record.get("ticket")
+    until = codex.usage_reset(reset, parse_iso(record["ended_at"]))
+    with budget_lock():
+        changed = extend_budget(load_budgets(), "codex", until, f"Codex usage limit (#{n} dispatch)")
+    if changed:
+        warn(f"#{n}: its Codex run hit the usage limit; the codex budget is exhausted until {iso(until)}")
+
+
 def budget_line(name, entry):
     until = exhausted_until(entry)
     if until is None:
@@ -1040,6 +1066,10 @@ def state_ended(state):
 
 def is_cloud(record):
     return record.get("venue") == "cloud"
+
+
+def is_codex(record):
+    return record.get("driver") == "codex"
 
 
 def run_live(record, agents):
@@ -1234,6 +1264,31 @@ def classify(lines):
     return "error", None
 
 
+def classify_codex(record):
+    """(outcome, the refusal's reset text) of a finished Codex run (#567) from its log, setting its `exit` from the
+    wrapper's last CODEX_EXIT line (None without one: the wrapper was killed). Codex's usage-limit refusal is
+    `usage-limit`; a completed turn with exit 0 is `ok`; anything else, a completed turn that exits non-zero too, is
+    `error`."""
+    lines = tail_lines(record.get("log"))
+    record["exit"] = None
+    for line in reversed(lines):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == CODEX_EXIT:
+            code = event.get("exit")
+            record["exit"] = code if isinstance(code, int) and not isinstance(code, bool) else None
+            break
+    try:
+        events = codex.read_events(record.get("log"))
+    except (OSError, TypeError):
+        return "error", None
+    if events["usage_limit"]:
+        return "usage-limit", events["reset"]
+    return ("ok" if events["completed"] and record["exit"] == 0 else "error"), None
+
+
 def mtime_iso(path):
     try:
         return iso(dt.datetime.fromtimestamp(os.path.getmtime(path), dt.timezone.utc))
@@ -1265,7 +1320,8 @@ def sweep(records, agents, as_json=False, dry_run=False):
     a working one keeps its record open. The session this sweep runs in (own_session_ids, #491: the land's
     `dispatch --after N` runs inside ticket N's session) is never stopped: its record stays open for a later sweep.
     Every unended bg record's transcript is read for a usage-limit refusal, which marks the subscription budget (note_usage_limit): a limited
-    session stays `blocked`, a live state."""
+    session stays `blocked`, a live state. A Codex run (#567) is closed as a headless one once its pid has exited,
+    classify_codex judging its log; `usage-limit` marks the codex budget (mark_codex_limit)."""
     repos, logins = {}, {}
     for record in records:
         if record.get("ended_at") or reserved(record):
@@ -1306,11 +1362,16 @@ def sweep(records, agents, as_json=False, dry_run=False):
             if isinstance(code, int) and not isinstance(code, bool):
                 record["exit"] = code               # only when the listing gives one; headless runs keep null
             reason = None
-        else:
+        else:                               # headless, or a Codex run (#567): never stopped, closed once it exited
             if pid_alive(record.get("pid"), parse_iso(record.get("started_at"))):
                 continue
             record["ended_at"] = mtime_iso(record.get("log"))
-            outcome, reason = classify(log_tail(record.get("log")))
+            if is_codex(record):
+                outcome, reason = classify_codex(record)
+                if outcome == "usage-limit":
+                    mark_codex_limit(record, reason)
+            else:
+                outcome, reason = classify(log_tail(record.get("log")))
         # a bg `done` (or `blocked` stopped before the land) is judged like a headless `ok`; failed, stopped and the
         # rest never become early, nor does a run whose ticket is finished or could not be read (warned already)
         early = ended_early(record, repos) if outcome == "ok" and finished is False else None
@@ -1512,7 +1573,15 @@ def stop_bg(record):
 
 def stop_session(record, as_json):
     """Stop the bg session of a finished ticket (its conversation is kept): `stopped session <id>` on stdout (stderr
-    under --json, which keeps stdout whole), or one warning when it fails."""
+    under --json, which keeps stdout whole), or one warning when it fails. A Codex run (#567) has no session to stop:
+    its process group gets SIGTERM (stop_launched)."""
+    if is_codex(record):
+        what = stop_launched(record)
+        if what.startswith("could not"):
+            warn(f"#{record.get('ticket')}: {what}")
+        else:
+            print(what, file=sys.stderr if as_json else sys.stdout, flush=True)
+        return
     bg_id = str(record.get("bg_id"))
     why = stop_bg(record)
     if why is not None:
@@ -1568,13 +1637,16 @@ def launch(repo, ticket, record, effort=None):
     if effort:
         record["effort"] = effort
     save_run(record)
-    prompt = f"/harness:work {n}"
+    note = ""
     cwd = ticket["worktree"] or repo.main      # an ops ticket has no worktree: its session runs in the main checkout
     if ticket.get("draft_pr"):
-        prompt += (f"\n\nThe previous run ended early: draft PR #{ticket['draft_pr']} is open and the worktree may "
-                   f"hold uncommitted work from that run. Read `git status` and the PR's review comments before "
-                   f"deciding what to do.")
-    if venue == "headless":
+        note = (f"\n\nThe previous run ended early: draft PR #{ticket['draft_pr']} is open and the worktree may "
+                f"hold uncommitted work from that run. Read `git status` and the PR's review comments before "
+                f"deciding what to do.")
+    prompt = f"/harness:work {n}" + note
+    if venue == "codex":
+        launch_codex(repo, ticket, record, note)
+    elif venue == "headless":
         settings = json.dumps({"apiKeyHelper": api_key_cmd()})
         argv = [claude_exe(), "-p", prompt, "--permission-mode", "auto", "--output-format", "json",
                 "--settings", settings]
@@ -1610,6 +1682,38 @@ def launch(repo, ticket, record, effort=None):
         record["bg_id"] = m.group(1)
     save_run(record)
     return record
+
+
+def launch_codex(repo, ticket, record, note):
+    """The Codex driver's session for a started ticket (#567): `codex exec` with full access, writer_flags' full-access
+    trust, guard and managed one-shot shell checks and its MCP servers closed, CODEX_CODER at CODEX_EFFORT, in the
+    worktree, detached under the CODEX_WRAPPER sh (the record's pid, its process group's leader), the log taking its
+    output and the wrapper's exit line, `-o <id>.final`. Its stdin is the rendered work skill, `Arguments: N` and the
+    draft-PR `note`; its environment is a role's (codex.role_settings_env, credentials scrubbed) with
+    HARNESS_DRIVER=codex, no role and the plugin's bin and shim first on PATH."""
+    plugin = Path(HERE).parent
+    cwd, model, effort = ticket["worktree"], CODEX_CODER, CODEX_EFFORT
+    env = codex.role_settings_env(child_env(repo), Path.home(), cwd)
+    env.update(HARNESS_DRIVER="codex", HARNESS_SESSION_PROJECT=repo.main,
+               PATH=os.pathsep.join([HERE, str(plugin / "shim"), env.get("PATH", "")]))
+    env.pop("HARNESS_ROLE", None)
+    env.pop("HARNESS_TICKET", None)
+    try:
+        prompt = render_skill(plugin, "work") + f"\n\nArguments: {ticket['number']}" + note + "\n"
+        extra = writer_flags(repo, plugin, cwd, model, effort, env, "full")
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as err:
+        raise Problem(f"cannot prepare the Codex launch: {err}") from None
+    record.update(model=model, effort=effort)
+    argv = codex.exec_argv(model, effort, "full", cwd, os.path.join(runs_dir(), f"{record['id']}.final"), extra)
+    try:
+        with tempfile.TemporaryFile() as stdin, open(record["log"], "ab") as out:
+            stdin.write(prompt.encode("utf-8"))
+            stdin.seek(0)
+            proc = subprocess.Popen(["/bin/sh", "-c", CODEX_WRAPPER, "sh", *argv], cwd=cwd, start_new_session=True,
+                                    stdin=stdin, stdout=out, stderr=subprocess.STDOUT, env=env)
+    except OSError as err:
+        return failed(record, f"cannot launch {argv[0]}: {err.strerror or err}")
+    record["pid"] = proc.pid
 
 
 def started_comments(repo, n):
@@ -2358,10 +2462,11 @@ def clean_role_head(cwd, expected):
 WRITER_ROLES = ("test-author", "coder", "test-breaker")
 
 
-def writer_preflight(repo, cwd, role, model, effort, env):
+def codex_unready(repo, env, *more):
+    """What `harness-codex check --json --repo <main> [more]` (beside this tool) says is not ready, as `name: detail`
+    texts; [] when it is ready. Problem when its reply cannot be read."""
     checker = str(Path(HERE) / "harness-codex")
-    result = run([checker, "check", "--json", "--repo", repo.main, "--target", cwd, "--role", role,
-                  "--model", model, "--effort", effort], cwd=repo.main, env=env, timeout=180)
+    result = run([checker, "check", "--json", "--repo", repo.main, *more], cwd=repo.main, env=env, timeout=180)
     try:
         reply = json.loads(result.stdout)
         items = reply["items"]
@@ -2371,7 +2476,14 @@ def writer_preflight(repo, cwd, role, model, effort, env):
     except (ValueError, KeyError, TypeError):
         raise Problem("could not read harness-codex check readiness") from None
     if result.returncode or failures or reply.get("ready") is not True:
-        raise Problem("Codex writer not ready: " + (", ".join(failures) or "readiness check failed"))
+        return failures or ["readiness check failed"]
+    return []
+
+
+def writer_preflight(repo, cwd, role, model, effort, env):
+    failures = codex_unready(repo, env, "--target", cwd, "--role", role, "--model", model, "--effort", effort)
+    if failures:
+        raise Problem("Codex writer not ready: " + ", ".join(failures))
 
 
 def writer_scratch(repo, ticket_tree, number, scratch):
@@ -2394,12 +2506,17 @@ def writer_head(cwd, expected):
     return head
 
 
-def writer_flags(repo, plugin, cwd, model, effort, env):
-    target = Path(cwd)
-    flags = codex.role_flags(model, effort, "workspace-write", cwd)
-    config, hooks = codex_config.read_config(codex.codex_exe(), target, env, flags=flags)
+def writer_flags(repo, plugin, cwd, model, effort, env, sandbox="workspace-write"):
+    """The checks of a writable launch in `cwd`, read with its exact flags: the scrubbed shell environment, saved
+    main-clone trust, the guard hook enabled and trusted. A writer role (workspace-write, #594) also needs the
+    effective sandbox; the orchestrator (full, #567), with no sandbox behind its hooks, the managed one-shot shell.
+    Returns the flags that close each configured MCP server."""
+    target, full = Path(cwd), sandbox == "full"
+    flags = codex.role_flags(model, effort, sandbox, cwd)
+    config, hooks = codex_config.read_config(codex.codex_exe(), target, env, flags=flags, one_shot=full)
     codex.check_shell_environment(config, env)
-    codex.check_writer_sandbox(config)
+    if not full:
+        codex.check_writer_sandbox(config)
     home = Path(env.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
     hook_file = home / "hooks.json"
     command = shlex.join(["python3", str((plugin / "hooks/codex_pretool.py").resolve())])
@@ -2407,7 +2524,10 @@ def writer_flags(repo, plugin, cwd, model, effort, env):
         raise Problem("saved owner trust for the main clone and target worktree is required")
     if not codex_config.registered(hooks, target, hook_file, command):
         raise Problem("installed user guard hook must be enabled and trusted in the target worktree")
-    return codex_config.mcp_flags(config)
+    extra = codex_config.mcp_flags(config)
+    if full:
+        codex.check_role_shell([*flags, *extra], cwd, env)
+    return extra
 
 
 COMMITTING_ROLES = ("test-author", "coder")   # the breaker's scratch is never committed
@@ -2680,8 +2800,11 @@ def cmd_dispatch(repo, args):
     choice = drivers.resolve_driver(repo.main)
     if choice["problem"]:
         raise Problem(choice["problem"])
-    if choice["driver"] == "codex":
-        raise Problem("the Codex launcher is not built yet; nothing started")
+    if choice["driver"] == "codex":  # one Codex session per ticket, in its own venue (#567)
+        if args.api or args.venue:
+            raise Problem(f"dispatch: {'--api' if args.api else '--venue'} is for Claude sessions and cannot go with "
+                          f"the Codex driver (HARNESS_DRIVER=codex); nothing started")
+        args.venue = "codex"
     routing = routing_of(repo)       # once per dispatch, whatever the run does next
     agents = Agents()
     records = load_runs()
@@ -2696,6 +2819,9 @@ def cmd_dispatch(repo, args):
 
 
 def dispatch_budget(venue):
+    if venue == "codex":            # the Codex driver's own budget; Claude's api and subscription holds never apply
+        codex_hold()
+        return
     api_until = exhausted_until(load_budgets()["api"])    # after the sweep, which can be what exhausts it
     if venue == "headless" and api_until:
         raise Problem(f"the api budget is exhausted until {iso(api_until)}; nothing started. Dispatch "
@@ -2731,6 +2857,8 @@ def reserve_run(repo, n, venue, limit, shared, observed, inactive):
         record = {"id": rid, "ticket": n, "repo": repo.main, "worktree": None, "branch": None,
                   "venue": venue, "log": os.path.join(runs_dir(), f"{rid}.log"), "started_at": iso(started),
                   "ended_at": None, "exit": None, "outcome": None, "dispatch_pid": os.getpid()}
+        if venue == "codex":
+            record["driver"] = "codex"
         save_run(record)
         return record, None
 
@@ -2739,9 +2867,9 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
     """One repository's dispatch after the sweep and the budget checks: plan, start and launch, printing its text
     lines (none under --json). (the --json result, whether a launch failed). `shared` is --all-projects' (live run IDs
     across every project, earlier admissions in this call) in place of this repository's live runs and --max minus them."""
-    effort = routing["code_effort"]
-    mine = [r for r in records if of_repo(r, repo)]
     venue = args.venue or "bg"
+    effort = CODEX_EFFORT if venue == "codex" else routing["code_effort"]
+    mine = [r for r in records if of_repo(r, repo)]
     active = {r["id"] for r in mine if run_live(r, agents)} if shared is None else shared[0]
     live = {}
     for r in mine:
@@ -2788,6 +2916,10 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
                                                                f"credentials, never headless; dispatch it bg or run "
                                                                f"/harness:work {row['number']} here"})
             skipped.append(kept_local[-1])
+        elif venue == "codex" and is_ops(repo, row):
+            kept_local.append({"number": row["number"], "why": f"an ops ticket; ops tickets need Claude's connectors, "
+                                                               f"so run /harness:work {row['number']} in Claude"})
+            skipped.append(kept_local[-1])
         elif len(plan) < slots or not args.dry_run:
             plan.append(row)
         else:
@@ -2805,9 +2937,12 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
     extra = {"wave": None} if wave_tier else {}     # without HARNESS_WAVE_REVIEW the output is as before #180
     if after is not None:
         extra["after"] = after
+    if venue == "codex":
+        extra["driver"] = "codex"
     if args.dry_run:
-        shown = f"effort {effort}, " if effort else ""
-        lines = [f"Dry run: venue {venue}, {shown}{live_count} live, {max(0, slots)} of {args.max} slots free."]
+        shown = ("driver codex, " if venue == "codex" else "") + f"venue {venue}, "
+        shown += f"effort {effort}, " if effort else ""
+        lines = [f"Dry run: {shown}{live_count} live, {max(0, slots)} of {args.max} slots free."]
         lines += [after_text(after)] if after is not None else []
         lines += [f"would start {describe(row)} and launch {venue}" for row in plan]
         group = [row["number"] for row in plan if open_wave(repo, row["number"]) is None] if wave_tier else []
@@ -2838,7 +2973,11 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
                     "Nothing to launch: " + "; ".join([f"#{s['number']} has a {s['why']}" for s in skipped
                                                        if s not in capped and s["why"].startswith("live run")]
                                                       + [f"#{s['number']} is {s['why']}" for s in kept_local]) + ".")
-    if shutil.which(claude_exe()) is None:
+    if venue == "codex":            # before any reservation or start: this Mac ready for a full-access Codex session
+        unready = codex_unready(repo, codex.codex_env(child_env(repo)))
+        if unready:
+            raise Problem(f"Codex not ready: {', '.join(unready)}; nothing started")
+    elif shutil.which(claude_exe()) is None:
         raise Problem(f"claude not found ({claude_exe()}); nothing started")
     # launch every planned session first, then wait for all of them together (#367): the wait stays near
     # HARNESS_START_WAIT instead of that long for each launch in turn
@@ -2875,7 +3014,7 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
                 before = None if ticket["previous_status"] == "in-review" else started_comments(repo, n)
             except Problem:
                 before = None
-            launch(repo, ticket, record, route["effort"])
+            launch(repo, ticket, record, effort if venue == "codex" else route["effort"])
         except Problem as err:
             if not record.get("ended_at"):
                 end_failed(record, str(err))
@@ -2895,7 +3034,8 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
             continue
         launched.append(record)
         if not args.json:
-            where = f"pid {record['pid']}, log {record['log']}" if venue == "headless" else f"id {record['bg_id']}"
+            where = (f"pid {record['pid']}, log {record['log']}" if venue in ("headless", "codex")
+                     else f"id {record['bg_id']}")
             print(f"#{n} {venue} on {record['branch'] or 'the main checkout (ops)'} ({where})", flush=True)
     if wave_tier and launched:
         extra["wave"] = group_wave(repo, launched, wave_tier, routing["wave_effort"], args.json)
