@@ -394,11 +394,13 @@ class BriefV2Tests(unittest.TestCase):
                     "reason": "credit balance",
                 },
                 "cloud": {"exhausted_until": earlier.isoformat(), "reason": "old"},
+                "codex": {"exhausted_until": later.isoformat(), "reason": "usage limit"},
             }
         )
         self.assertEqual(
             self.lines(self.repo)[1:],
-            [f"Budget: api exhausted until {later.isoformat()} (credit balance)"],
+            [f"Budget: api exhausted until {later.isoformat()} (credit balance)",
+             f"Budget: codex exhausted until {later.isoformat()} (usage limit)"],
         )
         self.budgets(
             {

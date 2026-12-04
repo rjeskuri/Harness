@@ -899,5 +899,24 @@ class Module(RoutingCase):
         self.assertIn("from __future__ import annotations", text)
 
 
+class CodexRoutes(RoutingCase):
+    def test_code_review_and_planner_routes_table(self):
+        sol, astra = "gpt-6.2-sol", "gpt-6-astra"
+        for size, risk, code, review in (("S", "low", "high", "high"), ("L", "low", "xhigh", "high"),
+                                          ("M", "high", "xhigh", "xhigh"), (None, None, "high", "high")):
+            for result, model, effort in (
+                (self.routing.codex_code_route("bug", size, risk), sol, code),
+                (self.routing.codex_review_route(risk), astra, review),
+                (self.routing.codex_planner_route(), astra, "xhigh"),
+            ):
+                self.assertEqual(result, {"tier": model, "effort": effort, "from": "labels", "labels_tier": model})
+
+    def test_codex_next_route(self):
+        for model in ("gpt-6.2-sol", "gpt-6-astra"):
+            self.assertEqual(self.routing.codex_next_route(model, "high"), (model, "xhigh"))
+            for effort in ("xhigh", "max"):
+                self.assertIsNone(self.routing.codex_next_route(model, effort))
+
+
 if __name__ == "__main__":
     unittest.main()
