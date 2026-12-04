@@ -128,11 +128,29 @@ On stock Codex 0.174.0, reviewer and planner shell commands run with `-s read-on
 
 Each start prints its ID, PID, log and output paths, role, model and effort. Both roles use a fresh ChatGPT-authenticated Codex process in the read-only sandbox and default to `gpt-6-astra` at `high`. Set `--model` or `--effort` to override them, and `--stage` to label the record. Use `--repo PATH` to select the project from elsewhere. Wait exits 0 with the output path for a successful run, 8 when the timeout expires, or 1 with the failure. With `--json` it prints the record. Wait defaults to 540 seconds. Stop signals the whole process group and allows ten seconds for it to exit.
 
-Claude is the default. Selecting Codex currently stops single-project dispatch before it starts work. The hourly tick skips projects set to Codex.
+Claude is the default. Selecting Codex makes single-project dispatch start one Codex session per ticket (see [Running on Codex](#running-on-codex)). The hourly tick skips projects set to Codex.
 
 Before using Codex to write code, run `harness-codex install` from the Harness installation you intend to use. In Codex, review and trust that hook. From the project checkout, run `harness-codex check --repo .`. It checks the saved trust for the main clone and requires both a current canary and a fresh denial of two disposable writes. The output names each failed check. A `never run` canary means the full-access canary has yet to record a result.
 
 The owner controls trust for each clone. See [Codex terminal approvals](#codex-terminal-approvals) for the saved project setting. To check the current session directly, ask Codex to run `harness-codex probe`. An active guard denies the tool call. If the command itself runs, it prints a diagnostic and exits 1.
+
+## Running on Codex
+
+Claude stays the default; Codex is something you opt into, per project or per session.
+
+1. **Install.** `sh scripts/install.sh --codex` runs the usual Claude steps, then `harness-codex install` (you can also run that on its own, from `plugins/harness/bin`). It registers the guard hook in `~/.codex/hooks.json`. It writes each skill Codex can run (work, plan, land, standup, handoff, worklog, invoice, learn, new-project, repo-review) to `~/.agents/skills/harness-<name>/` with a `.harness-generated` marker. It also puts your `user/CLAUDE.md` and the Codex binding in a marked block of `~/.codex/AGENTS.md`. Your own skills and the rest of AGENTS.md are kept: a folder without the marker is never touched. An AGENTS.md that would grow past Codex's 32 KiB limit is refused, and nothing is installed. Run the install again after a pull that changes a skill or your CLAUDE.md. `harness-codex status` names each stale item and exits 1 until all are current.
+2. **Put the tools on PATH.** A Claude session and a dispatched Codex session put `plugins/harness/bin` on PATH themselves; an interactive `codex` session has only your shell's PATH, so `$work`'s first `harness-board` call fails without it. Add `export PATH="$HOME/Projects/Harness/plugins/harness/bin:$PATH"` to `~/.zprofile` (Codex runs each command in a `zsh -lc` login shell, which reads it) and open a new terminal. `harness-codex install` and `status` print a warning with this line for the checkout they run from while `harness-board` on their PATH is missing or another checkout's; run them from a plain terminal, since a Claude session's PATH already holds the plugin's tools.
+3. **Trust the hook.** Start an interactive `codex` session, open `/hooks`, review the `codex_pretool.py` entry and trust it. Codex does not run an untrusted hook.
+4. **Prove it.** `harness-codex canary` runs one full-access Codex turn whose shell write and patch the guard must deny, and records the result. From the project checkout, `harness-codex check --repo .` then checks everything a writable launch needs. Run the canary again after a Codex upgrade or a change to the adapter; `status` and `check` both show when it is stale.
+5. **Switch.** For dispatch, set `HARNESS_DRIVER=codex` (see [Selecting the dispatch driver](#selecting-the-dispatch-driver)); unset it to go back to Claude. Interactively, start `codex` in the project and type `$work 12`, `$plan <request>`, `$land 12` or `$standup`, where Claude Code takes `/harness:work 12`.
+
+What differs on Codex:
+
+- **Reviews:** a fresh Astra reviewer run publishes each review; there is no Sol check or triage.
+- **manual-land:** Codex stops a `manual-land` ticket at ready and never lands it. Land it yourself from a terminal with `harness-pr land P --catch-up`; `$land` names that command.
+- **Not available:** the cloud venue, `--api` and `--venue` (refused), and `ops` tickets, which need Claude's connectors (dispatch skips them). The hourly tick skips Codex projects.
+
+The guardrail is narrower than Claude's. The guard judges shell commands and native patches before they run. Hosted tools, input typed into an already running command (`write_stdin`) and writes inside programs whose targets it cannot read sit outside it. See [Codex shell and patch guards](#codex-shell-and-patch-guards).
 
 ## Hourly dispatch
 

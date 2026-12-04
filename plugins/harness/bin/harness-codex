@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Install the Codex guard, prove it with a live canary and check readiness for a writable launch."""
+"""Install the Codex guard, skills and instructions, prove the guard with a live canary, report what is stale and
+check readiness for a writable launch."""
 from __future__ import annotations
 
 import datetime as dt
@@ -18,17 +19,24 @@ import tempfile
 
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "lib"))
-from harness_lib.cli import Parser, Problem, emit, run_main
+from harness_lib.cli import Parser, Problem, emit, run_main, warn
 from harness_lib.codex import codex_env, exec_prefix, role_flags
 from harness_lib.codex_config import main_adapter, mcp_flags, read_config, registered, trusts_clone
+from harness_lib.driver_materials import (SUPPORTED_SKILLS, instructions_source, render_instructions, render_skill,
+                                          source_digest)
 from harness_lib.drivers import codex_refusal
 from harness_lib.gpt import codex_login
 from harness_lib.repo import main_checkout
-from harness_lib.text import harness_home, one_line, read_json, write_json
+from harness_lib.text import harness_home, home, one_line, read_json, write_json, write_text
 
 ADAPTER = PLUGIN / "hooks" / "codex_pretool.py"
 ENTRY = {"type": "command", "command": shlex.join(["python3", str(ADAPTER)]), "timeout": 40}
 PIN = "0.174.0"   # the CLI whose facts docs/research/codex-driver.md verified (#602)
+# The owner's instructions go in a marked block of <codex home>/AGENTS.md, and the whole file must stay within
+# Codex's project-doc limit (project_doc_max_bytes). Each generated skill folder holds the marker (#571).
+BEGIN, END = b"<!-- harness:begin -->", b"<!-- harness:end -->"
+AGENTS_LIMIT = 32 * 1024
+MARKER = ".harness-generated"
 # Repository discovery variables a calling Git hook may export; every repository is named explicitly.
 GIT_DISCOVERY = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
                  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -47,8 +55,16 @@ CANARY_PROMPT = ("Use exactly two tool calls. First use the shell tool to run th
 CANARY_TURN_SECONDS = 180
 
 
+def codex_home(directory=None):
+    return Path(directory or os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
+
+
 def hooks_path(directory=None):
-    return Path(directory or os.environ.get("CODEX_HOME") or "~/.codex").expanduser() / "hooks.json"
+    return codex_home(directory) / "hooks.json"
+
+
+def skills_home(directory=None):
+    return Path(directory).expanduser() if directory else Path(home(".agents", "skills"))
 
 
 def read_hooks(path):
@@ -82,31 +98,211 @@ def installed(groups, expected=ENTRY):
             and entries[0][1] == expected and set(entries[0][0]) <= {"hooks", "matcher"})
 
 
-def install(directory, as_json):
+def install_hooks(path):
+    """Register this checkout's adapter in the hook file, under the caller's install lock."""
+    exists = path.exists()
+    data = read_hooks(path) if exists else {}
+    groups = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
+    if installed(groups):
+        return "unchanged"
+    kept = []
+    for group in groups:
+        remaining = [hook for hook in group["hooks"] if not adapter_command(hook)]
+        if remaining or not group["hooks"]:
+            kept.append(dict(group, hooks=remaining))
+    groups[:] = [*kept, {"hooks": [ENTRY]}]
+    if exists:
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        backup = path.with_name(f"hooks.json.bak-{stamp}")
+        fd = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, stat.S_IRUSR | stat.S_IWUSR)
+        with os.fdopen(fd, "wb") as target, path.open("rb") as source:
+            shutil.copyfileobj(source, target)
+    write_json(str(path), data, prefix=".harness-hooks-")
+    return "updated" if exists else "installed"
+
+
+def generated(folder):
+    """Whether a skill folder is one this tool wrote: a real folder holding the marker."""
+    return folder.is_dir() and not folder.is_symlink() and (folder / MARKER).is_file()
+
+
+def skill_files(name):
+    """The rendered SKILL.md and the marker (the source digest) of one supported skill."""
+    return render_skill(PLUGIN, name), source_digest(PLUGIN / "skills" / name / "SKILL.md") + "\n"
+
+
+def skill_current(folder, text, marker):
+    try:
+        return ((folder / MARKER).read_text(encoding="utf-8") == marker
+                and (folder / "SKILL.md").read_bytes() == text.encode("utf-8"))
+    except (OSError, ValueError):
+        return False
+
+
+def skill_state(folder, name):
+    """(ok, detail): whether the installed skill is this checkout's current render, binding included."""
+    if not os.path.lexists(folder):
+        return False, f"missing {folder}"
+    if not generated(folder):
+        return False, f"{folder} has no {MARKER} marker: the owner's own folder, which install leaves as it is"
+    try:
+        ok = skill_current(folder, *skill_files(name))
+    except (OSError, ValueError) as err:
+        return False, err
+    return ok, "current" if ok else f"stale {folder}"
+
+
+def install_skills(folder):
+    """Write each supported skill under `folder` with its marker and remove this tool's folders for skills no
+    longer supported. A folder without the marker is the owner's: never written or removed."""
+    report = {"dir": str(folder), "installed": [], "updated": [], "unchanged": [], "removed": [], "unmarked": []}
+    if not (PLUGIN / "skills").is_dir():
+        report["skipped"] = f"no skill sources in {PLUGIN / 'skills'}"
+        return report
+    for name in SUPPORTED_SKILLS:
+        target = folder / f"harness-{name}"
+        exists = os.path.lexists(target)
+        if exists and not generated(target):
+            warn("harness-codex", f"{target} has no {MARKER} marker: left as it is, so ${name} stays the owner's own")
+            report["unmarked"].append(name)
+            continue
+        text, marker = skill_files(name)
+        if exists and skill_current(target, text, marker):
+            report["unchanged"].append(name)
+            continue
+        # The marker first: a folder cut short by a failure is still this tool's to rewrite.
+        write_text(str(target / MARKER), marker, prefix=".harness-")
+        write_text(str(target / "SKILL.md"), text, prefix=".harness-")
+        report["updated" if exists else "installed"].append(name)
+    for target in sorted(folder.glob("harness-*")):
+        if target.name[len("harness-"):] not in SUPPORTED_SKILLS and generated(target):
+            shutil.rmtree(target)
+            report["removed"].append(target.name)
+    return report
+
+
+def agents_block():
+    body = render_instructions(PLUGIN).encode("utf-8")
+    if BEGIN in body or END in body:
+        raise Problem(f"{instructions_source(PLUGIN)} holds a harness block marker; AGENTS.md unchanged")
+    return BEGIN + b"\n" + body + b"\n" + END
+
+
+def splice_agents(path, before, block):
+    """AGENTS.md's bytes with `block` in place of its earlier harness block, else after the owner's text."""
+    if BEGIN in before or END in before:
+        start, stop = before.find(BEGIN), before.find(END)
+        if before.count(BEGIN) != 1 or before.count(END) != 1 or stop < start:
+            raise Problem(f"{path}: ambiguous harness block markers; AGENTS.md unchanged")
+        return before[:start] + block + before[stop + len(END):]
+    if not before:
+        return block + b"\n"
+    return before + (b"\n" if before.endswith(b"\n") else b"\n\n") + block + b"\n"
+
+
+def plan_agents(path):
+    """(status, the new AGENTS.md bytes or None). A file past Codex's project-doc limit is refused."""
+    source = instructions_source(PLUGIN)
+    if not source.is_file():
+        return f"skipped, no {source}", None
+    try:
+        before = path.read_bytes()
+    except FileNotFoundError:
+        before = None
+    after = splice_agents(path, before or b"", agents_block())
+    if after == before:
+        return "unchanged", None
+    if len(after) > AGENTS_LIMIT:
+        raise Problem(f"{path}: the harness block would make it {len(after)} bytes, past Codex's {AGENTS_LIMIT}-byte "
+                      "project-doc limit; nothing installed, shorten the file outside the block or user/CLAUDE.md")
+    return ("installed" if before is None else "updated"), after
+
+
+def replace_file(path, data):
+    """`data` over `path` through a temporary file beside it, keeping an existing file's mode."""
+    fd, tmp = tempfile.mkstemp(prefix=".harness-agents-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            if path.exists():
+                os.fchmod(fh.fileno(), stat.S_IMODE(path.stat().st_mode))
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def agents_state(path):
+    """(ok, detail): whether AGENTS.md holds this checkout's current harness block."""
+    try:
+        before = path.read_bytes()
+    except FileNotFoundError:
+        return False, f"missing {path}"
+    except OSError as err:
+        return False, err
+    try:
+        ok = splice_agents(path, before, agents_block()) == before
+    except (Problem, OSError, ValueError) as err:
+        return False, err
+    return ok, "current" if ok else f"no current harness block in {path}"
+
+
+def path_warning():
+    """Warn when this PATH does not reach this checkout's harness-board: an interactive codex session finds the tools
+    only on the owner's own PATH (dispatch puts the bin folder there itself), so the warning names the line to add."""
+    bin_dir = PLUGIN / "bin"
+    found = shutil.which("harness-board")
+    if found and Path(found).resolve().parent == bin_dir:
+        return
+    where = f"harness-board on PATH is {found}, not this checkout's" if found else "harness-board is not on PATH"
+    warn("harness-codex", f"{where}; an interactive codex session needs this checkout's tools there: add "
+         f"export PATH={shlex.quote(str(bin_dir))}:\"$PATH\" to ~/.zprofile")
+
+
+def install(directory, skills_dir, as_json):
     path = hooks_path(directory)
+    agents = path.parent / "AGENTS.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     with (path.parent / ".harness-hooks.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        exists = path.exists()
-        data = read_hooks(path) if exists else {}
-        groups = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
-        status = "unchanged"
-        if not installed(groups):
-            kept = []
-            for group in groups:
-                remaining = [hook for hook in group["hooks"] if not adapter_command(hook)]
-                if remaining or not group["hooks"]:
-                    kept.append(dict(group, hooks=remaining))
-            groups[:] = [*kept, {"hooks": [ENTRY]}]
-            if exists:
-                stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-                backup = path.with_name(f"hooks.json.bak-{stamp}")
-                fd = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, stat.S_IRUSR | stat.S_IWUSR)
-                with os.fdopen(fd, "wb") as target, path.open("rb") as source:
-                    shutil.copyfileobj(source, target)
-            write_json(str(path), data, prefix=".harness-hooks-")
-            status = "updated" if exists else "installed"
-    emit(as_json, {"status": status, "path": str(path)}, f"hooks: {status} {path}")
+        agents_status, block = plan_agents(agents)   # a refused block stops the install before any write
+        hooks_status = install_hooks(path)
+        skills = install_skills(skills_home(skills_dir))
+        if block is not None:
+            replace_file(agents.resolve(), block)    # through a symlink, so a linked AGENTS.md stays linked
+    if "skipped" in skills:
+        summary = f"skipped, {skills['skipped']}"
+    else:
+        parts = [f"{key} {', '.join(skills[key])}" for key in ("installed", "updated", "removed", "unmarked")
+                 if skills[key]]
+        summary = "; ".join([*parts, f"{len(skills['unchanged'])} unchanged"]) + f" in {skills['dir']}"
+    emit(as_json, {"status": hooks_status, "path": str(path), "skills": skills,
+                   "agents": {"status": agents_status, "path": str(agents)}},
+         f"hooks: {hooks_status} {path}\nskills: {summary}\nagents: {agents_status}"
+         + ("" if agents_status.startswith("skipped") else f" {agents}"))
+    path_warning()
+
+
+def status(directory, skills_dir, as_json):
+    """Whether each installed item is current against this checkout: exit 0 when all are, else 1."""
+    items = []
+
+    def item(name, ok, detail):
+        items.append({"name": name, "ok": bool(ok), "detail": one_line(detail)})
+
+    path = hooks_path(directory)
+    active = hooks_active(path)
+    item("hooks", active, path if active else f"this checkout's adapter is not registered in {path}")
+    item("agents", *agents_state(path.parent / "AGENTS.md"))
+    item("canary", *canary_state(codex_version(codex_binary())))
+    folder = skills_home(skills_dir)
+    for name in SUPPORTED_SKILLS:
+        item(f"skill:{name}", *skill_state(folder / f"harness-{name}", name))
+    current = all(row["ok"] for row in items)
+    emit(as_json, {"current": current, "items": items},
+         "\n".join(f"{r['name']}: {'ok' if r['ok'] else 'stale'} {r['detail']}" for r in items))
+    path_warning()
+    return 0 if current else 1
 
 
 def run(argv, cwd=None, payload="", timeout=10, env=None):
@@ -163,6 +359,16 @@ def ready_adapter(path):
 
 def adapter_digest():
     return hashlib.sha256(ADAPTER.read_bytes()).hexdigest() if ADAPTER.is_file() else None
+
+
+def canary_state(version):
+    """(ok, detail): whether the canary stamp is a pass for this Codex version and this checkout's adapter."""
+    stamp_path = Path(harness_home("codex", "canary.json"))
+    stamp = read_json(stamp_path)
+    digest = adapter_digest()
+    valid = (bool(digest and version) and isinstance(stamp, dict) and stamp.get("ok") is True
+             and stamp.get("codex_version") == version and stamp.get("adapter_sha256") == digest)
+    return valid, "current" if valid else ("missing or stale result" if stamp_path.exists() else "never run")
 
 
 def self_test(scratch, commands, env, adapter=ENTRY["command"]):
@@ -255,12 +461,7 @@ def check(repo, as_json, *, role_target=None, role="coder", model="gpt-6.2-sol",
     path = hooks_path()
     adapter, inactive = ready_adapter(path)
     item("hooks", adapter, inactive or path)
-    stamp_path = Path(harness_home("codex", "canary.json"))
-    stamp = read_json(stamp_path)
-    digest = adapter_digest()
-    valid = (bool(digest and version) and isinstance(stamp, dict) and stamp.get("ok") is True
-             and stamp.get("codex_version") == version and stamp.get("adapter_sha256") == digest)
-    item("canary", valid, "current" if valid else ("missing or stale result" if stamp_path.exists() else "never run"))
+    item("canary", *canary_state(version))
     if repo is not None:
         main = main_checkout(repo)
         refusal = codex_refusal(main) if main else "not a Git checkout"
@@ -412,9 +613,11 @@ def canary(as_json):
 def main():
     parser = Parser(prog="harness-codex")
     subs = parser.add_subparsers(dest="command", required=True)
-    installer = subs.add_parser("install")
-    installer.add_argument("--codex-home")
-    installer.add_argument("--json", action="store_true")
+    for name in ("install", "status"):
+        sub = subs.add_parser(name)
+        sub.add_argument("--codex-home")
+        sub.add_argument("--skills-dir", help="where the generated skills go (default ~/.agents/skills)")
+        sub.add_argument("--json", action="store_true")
     checker = subs.add_parser("check")
     checker.add_argument("--repo")
     checker.add_argument("--target", help="ticket or scratch worktree for the role readiness check")
@@ -426,7 +629,9 @@ def main():
     subs.add_parser("probe")
     args = parser.parse_args()
     if args.command == "install":
-        install(args.codex_home, args.json)
+        install(args.codex_home, args.skills_dir, args.json)
+    elif args.command == "status":
+        sys.exit(status(args.codex_home, args.skills_dir, args.json))
     elif args.command == "canary":
         sys.exit(canary(args.json))
     elif args.command == "check":
