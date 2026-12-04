@@ -1072,10 +1072,23 @@ def is_codex(record):
     return record.get("driver") == "codex"
 
 
+def pid_unknown(record):
+    """Whether an unended Codex run past its reservation has no pid to check (#568): its dispatcher died between the
+    launch and the save, so nothing can tell whether its orchestrator still runs. It counts as live and the sweep
+    leaves it open. Not a reservation that never reached its launch (launch saves the worktree before the Popen; a
+    Codex ticket always has one), nor a Claude record without a pid."""
+    pid = record.get("pid")
+    has_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+    return is_codex(record) and not has_pid and bool(record.get("worktree"))
+
+
 def run_live(record, agents):
+    """Whether a run record still holds its ticket and a dispatch slot, whatever its driver: reserved, in the cloud,
+    a bg session `claude agents` lists live (or cannot list), a Codex run whose pid cannot be checked (pid_unknown),
+    else its pid alive."""
     if record.get("ended_at"):
         return False
-    if reserved(record) or is_cloud(record):
+    if reserved(record) or is_cloud(record) or pid_unknown(record):
         return True
     if is_bg(record):
         listing = agents.get()
@@ -1321,7 +1334,8 @@ def sweep(records, agents, as_json=False, dry_run=False):
     `dispatch --after N` runs inside ticket N's session) is never stopped: its record stays open for a later sweep.
     Every unended bg record's transcript is read for a usage-limit refusal, which marks the subscription budget (note_usage_limit): a limited
     session stays `blocked`, a live state. A Codex run (#567) is closed as a headless one once its pid has exited,
-    classify_codex judging its log; `usage-limit` marks the codex budget (mark_codex_limit)."""
+    classify_codex judging its log; `usage-limit` marks the codex budget (mark_codex_limit). One whose pid cannot be
+    checked (pid_unknown, #568) stays open."""
     repos, logins = {}, {}
     for record in records:
         if record.get("ended_at") or reserved(record):
@@ -1363,7 +1377,7 @@ def sweep(records, agents, as_json=False, dry_run=False):
                 record["exit"] = code               # only when the listing gives one; headless runs keep null
             reason = None
         else:                               # headless, or a Codex run (#567): never stopped, closed once it exited
-            if pid_alive(record.get("pid"), parse_iso(record.get("started_at"))):
+            if pid_unknown(record) or pid_alive(record.get("pid"), parse_iso(record.get("started_at"))):
                 continue
             record["ended_at"] = mtime_iso(record.get("log"))
             if is_codex(record):
@@ -1611,6 +1625,8 @@ def run_state(record, agents):
         if entry and not state_ended(entry.get("state")):
             return entry.get("state") or "live"
         return "unknown" if listing is None else "ended (run --sweep)"
+    if pid_unknown(record):
+        return "unknown (no pid)"
     alive = pid_alive(record.get("pid"), parse_iso(record.get("started_at")))
     return f"alive (pid {record.get('pid')})" if alive else "exited (run --sweep)"
 
@@ -2024,11 +2040,11 @@ def ask_before_landing(repo, n, branch):
 
 def redispatch_candidates(repo, records, live, *, capped_only=False, only=None):
     """Tickets whose last run ended (within the window) before the work did: in progress without a ready pull request
-    (without_pr), or in review before the land of its ready one (before_landing, #422). Dispatched again, unless
-    REDISPATCH_MAX runs of the ticket ended within the window, billing and auth runs not counting (the budget's
-    failure, not the ticket's). (candidates, skipped, the id of the record each skipped ticket's cap rests on: its
-    latest started). `capped_only` skips the gh check for tickets under the cap, whose answer the caller would
-    discard. `only` (a set of ticket numbers) considers just those tickets."""
+    (without_pr), or in review before the land of its ready one (before_landing, #422). Dispatched again, by either
+    driver, unless REDISPATCH_MAX runs of the ticket of both drivers ended within the window, UNCOUNTED (billing, auth
+    and usage-limit) runs not counting (the budget's failure, not the ticket's). (candidates, skipped, the id of the
+    record each skipped ticket's cap rests on: its latest started). `capped_only` skips the gh check for tickets under
+    the cap, whose answer the caller would discard. `only` (a set of ticket numbers) considers just those tickets."""
     cutoff = now() - REDISPATCH_WINDOW
     latest, ended_runs = {}, {}
     for record in records:
@@ -2080,6 +2096,20 @@ def live_runs(records, agents):
         if isinstance(record.get("ticket"), int) and run_live(record, agents):
             live.setdefault(record["ticket"], record)
     return live
+
+
+def role_block(repo, n):
+    """Why a new orchestrator for ticket n must wait for its role runs (#568), or None: a role run of this repository
+    (roles.roles_of) without `ended_at` whose pid is still the process it started. Role runs take no dispatch slot.
+    Role records that cannot be read block too: a writer may still run beside them."""
+    try:
+        records = roles.roles_of(repo.key, n)
+    except (Problem, OSError, KeyError, TypeError, ValueError) as err:
+        return f"role runs that cannot be read ({one_line(str(err))})"
+    for record in records:
+        if not record.get("ended_at") and pid_alive(record.get("pid"), parse_iso(record.get("started_at"))):
+            return f"live role run {record.get('id')}"
+    return None
 
 
 # --------------------------------------------------------------- commands
@@ -2698,7 +2728,9 @@ def dispatch_budget(venue):
 
 def reserve_run(repo, n, venue, limit, shared, observed, inactive):
     """Recheck durable records against the swept plan, then admit one ticket under the machine lock.
-    The sweep has classified existing records. A new unended record holds its slot without another driver query."""
+    The sweep has classified existing records. A new unended record holds its slot without another driver query;
+    an unended record of either driver keeps the ticket, and so does a live role run of it (role_block, #568), which
+    takes no slot."""
     with dispatch_lock():
         dispatch_budget(venue)
         live = []
@@ -2714,6 +2746,9 @@ def reserve_run(repo, n, venue, limit, shared, observed, inactive):
                     return None, f"run {record['id']} ended since planning"
             if not record.get("ended_at") and (shared or mine):
                 live.append(record)
+        why = role_block(repo, n)       # a role started since planning still blocks
+        if why:
+            return None, why
         count = len(live) if shared else len({record.get("ticket") for record in live})
         if count >= limit:
             return None, f"over --max {limit}"
@@ -2773,6 +2808,7 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
                         "not ready, and not in progress with an ended run to redispatch, nor in review with one that "
                         "ended before the land"})
     kept_local = []                 # ops tickets a headless dispatch leaves out: they need this Mac's connectors
+    held = []                       # tickets a live role run keeps from a new orchestrator (#568), no slot taken
     for row in candidates:
         if row["number"] in live:
             skipped.append({"number": row["number"], "why": f"live run {live[row['number']]['id']}"})
@@ -2785,10 +2821,15 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
             kept_local.append({"number": row["number"], "why": f"an ops ticket; ops tickets need Claude's connectors, "
                                                                f"so run /harness:work {row['number']} in Claude"})
             skipped.append(kept_local[-1])
-        elif len(plan) < slots or not args.dry_run:
-            plan.append(row)
         else:
-            skipped.append({"number": row["number"], "why": f"over --max {args.max}"})
+            why = role_block(repo, row["number"])
+            if why:
+                held.append({"number": row["number"], "why": why})
+                skipped.append(held[-1])
+            elif len(plan) < slots or not args.dry_run:
+                plan.append(row)
+            else:
+                skipped.append({"number": row["number"], "why": f"over --max {args.max}"})
 
     def describe(row):
         detail = f"tier {row['tier']}" if row.get("tier") else f"again after {row.get('again')}"
@@ -2837,7 +2878,8 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
                          **extra),
                     "Nothing to launch: " + "; ".join([f"#{s['number']} has a {s['why']}" for s in skipped
                                                        if s not in capped and s["why"].startswith("live run")]
-                                                      + [f"#{s['number']} is {s['why']}" for s in kept_local]) + ".")
+                                                      + [f"#{s['number']} is {s['why']}" for s in kept_local]
+                                                      + [f"#{s['number']} waits for {s['why']}" for s in held]) + ".")
     if venue == "codex":            # before any reservation or start: this Mac ready for a full-access Codex session
         unready = codex_unready(repo, codex.codex_env(child_env(repo)))
         if unready:
