@@ -162,6 +162,141 @@ if "-p" in argv:
 sys.exit(2)
 """
 
+# #567: a stand-in for codex-cli under the Codex driver's dispatch, written after a `#!<python> -IS` line. Its folder
+# holds fakecodex.json {"main": the main checkout, "entry": the guard hook's command, "scenario": the fake gh's
+# scenario, "modes": {ticket: mode}}; it appends one line per `exec` to codex.log there. The probes a writable launch
+# may make answer ready: app-server (the main clone trusted, the guard hook registered and trusted, one MCP server
+# `probe`, the one-shot shell requirement), `debug prompt-input` (a one-shot exec_command) and `mcp list` (`probe`).
+# `exec` is the orchestrator: it reads its prompt on stdin, logs {argv, stdin, cwd, env, pid, pgid, sid, child}, and,
+# like FAKE_CLAUDE's post_started, adds a "Started on" comment to the scenario's issue named by the prompt's
+# `Arguments: N` line (the session's own `harness-work start`); then its JSONL events go to stdout as `codex exec
+# --json` prints them, per its ticket's mode: ok (a completed turn, the -o file written, exit 0), crash (a completed
+# turn, exit 1), usage-limit (Codex's usage-limit refusal, exit 1), error (a failed turn, exit 1), no-start (no "Started
+# on"; it sleeps beside a child process of its own group, as a launch that hangs before it starts).
+FAKE_CODEX = r'''
+import datetime, fcntl, json, os, re, subprocess, sys, time
+from pathlib import Path
+HERE = Path(__file__).resolve().parent
+CONFIG = json.loads((HERE / "fakecodex.json").read_text(encoding="utf-8"))
+args = sys.argv[1:]
+codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
+def locked():
+    lock = open(str(HERE / "fakecodex.lock"), "a")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    return lock
+
+
+if "app-server" in args:
+    for line in sys.stdin:
+        req = json.loads(line)
+        if "id" not in req:
+            continue
+        method = req.get("method")
+        if method == "initialize":
+            result = {}
+        elif method == "config/read":
+            policy = {"inherit": "all", "exclude": [], "include_only": ["*"], "ignore_default_excludes": True,
+                      "set": {}}
+            result = {"config": {"mcp_servers": {"probe": {}}, "shell_environment_policy": policy},
+                      "layers": [{"name": {"type": "user", "file": str(codex_home / "config.toml")},
+                                  "config": {"projects": {CONFIG["main"]: {"trust_level": "trusted"}}}}]}
+        elif method == "hooks/list":
+            hook = {"source": "user", "sourcePath": str((codex_home / "hooks.json").resolve()),
+                    "command": CONFIG["entry"], "enabled": True, "trustStatus": "trusted", "handlerType": "command",
+                    "eventName": "preToolUse", "async": False, "timeoutSec": 40}
+            result = {"data": [{"cwd": os.getcwd(), "hooks": [hook]}]}
+        elif method == "configRequirements/read":
+            result = {"requirements": {"featureRequirements": {"unified_exec": False}}}
+        else:
+            sys.exit(3)
+        print(json.dumps({"id": req["id"], "result": result}), flush=True)
+    sys.exit(0)
+if "debug" in args:
+    tools = [{"type": "function", "name": "exec_command", "parameters": {"properties": {"timeout_ms": {}}}}]
+    print(json.dumps([{"type": "additional_tools", "tools": tools}]))
+    sys.exit(0)
+if "mcp" in args:
+    print(json.dumps([{"name": "probe", "enabled": True}]))
+    sys.exit(0)
+if "exec" not in args:
+    sys.exit(2)
+
+
+def post_started(number):
+    branch = os.path.basename(os.getcwd()).replace("-", "/", 1)
+    when = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=2)
+    comment = {"author": {"login": "rjeskuri"}, "createdAt": when.strftime("%Y-%m-%dT%H:%M:%SZ"),
+               "url": "https://github.com/o/r/issues/" + number + "#issuecomment-started",
+               "body": "Started on " + branch + " (fakehost, codex)\n\n<!-- harness -->"}
+    path = CONFIG["scenario"]
+    with locked():
+        with open(path, encoding="utf-8") as fh:
+            scenario = json.load(fh)
+        for call in scenario.get("calls", []):
+            target = None
+            if call.get("match") == ["issue", "view", number] and isinstance(call.get("stdout_json"), dict):
+                target = call["stdout_json"]
+            elif str(call.get("issue")) == number and isinstance(call.get("data"), dict):
+                target = call["data"]
+            if target is not None:
+                target.setdefault("comments", []).append(comment)
+        with open(path + ".codex", "w", encoding="utf-8") as fh:
+            json.dump(scenario, fh)
+        os.replace(path + ".codex", path)
+
+
+def event(**fields):
+    print(json.dumps(fields), flush=True)
+
+
+prompt = sys.stdin.read()
+found = re.search(r"^Arguments: (\d+)\s*$", prompt, re.M)
+number = found.group(1) if found else None
+mode = (CONFIG.get("modes") or {}).get(str(number), "ok")
+entry = {"argv": args, "stdin": prompt, "cwd": os.getcwd(), "env": dict(os.environ), "pid": os.getpid(),
+         "pgid": os.getpgid(0), "sid": os.getsid(0), "child": None}
+if mode == "no-start":
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    entry["child"] = child.pid
+with locked():
+    with open(str(HERE / "codex.log"), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+if number and mode != "no-start":
+    post_started(number)
+event(type="thread.started", thread_id="fake-thread-" + str(number))
+event(type="turn.started")
+if mode == "no-start":
+    time.sleep(30)
+    sys.exit(0)
+if mode in ("ok", "crash"):
+    event(type="item.completed", item={"id": "item_0", "type": "agent_message", "text": "PR #7 ready"})
+    event(type="turn.completed", usage={"input_tokens": 1200, "cached_input_tokens": 0, "output_tokens": 80})
+    if "-o" in args:
+        Path(args[args.index("-o") + 1]).write_text("PR #7 ready\n", encoding="utf-8")
+    sys.exit(0 if mode == "ok" else 1)
+message = ("You've hit your usage limit. Try again later." if mode == "usage-limit"
+           else "stream disconnected before completion: error sending request")
+event(type="error", message=message)
+event(type="turn.failed", error={"message": message})
+sys.exit(1)
+'''
+
+# #567: `harness-codex check` beside a copied harness-work, written after a `#!<python> -IS` line and a line
+# `STATE = "<folder>"`: it appends its argv to check.log there and prints check.json from there (the
+# {"ready", "items"} reply), exit 0 when that says ready, else 1.
+FAKE_CODEX_CHECK = r'''
+import json, os, sys
+with open(os.path.join(STATE, "check.log"), "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\n")
+with open(os.path.join(STATE, "check.json"), encoding="utf-8") as fh:
+    reply = fh.read()
+print(reply)
+sys.exit(0 if json.loads(reply).get("ready") is True else 1)
+'''
+
 
 # #69: a harness-board that runs the real one and adds stderr chatter that is not a harness-board warning, before
 # and after; its exit code is the real one's. With NOISY_WARN set, a `show` also ends with a warning line of its own,

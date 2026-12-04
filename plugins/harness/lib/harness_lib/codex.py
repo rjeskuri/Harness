@@ -169,8 +169,9 @@ def check_role_shell(flags, cwd, env):
 
 
 def read_events(log):
-    """Mixed stdout/stderr JSONL. Only provider error events can signal a usage limit."""
-    result = dict(thread_id=None, final=None, usage_limit=False, reset=None, error=None)
+    """Mixed stdout/stderr JSONL. Only provider error events can signal a usage limit. `completed`: the last turn
+    event was turn.completed."""
+    result = dict(thread_id=None, final=None, usage_limit=False, reset=None, error=None, completed=False)
     with open(log, encoding="utf-8", errors="replace") as lines:
         for line in lines:
             try:
@@ -182,6 +183,8 @@ def read_events(log):
             kind = event.get("type")
             if kind == "thread.started":
                 result["thread_id"] = event.get("thread_id")
+            if kind in ("turn.completed", "turn.failed"):
+                result["completed"] = kind == "turn.completed"
             item = event.get("item")
             if kind == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
                 result["final"] = item.get("text")
