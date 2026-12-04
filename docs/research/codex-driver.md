@@ -245,10 +245,50 @@ The `plugin/read` and `hooks/list` responses from the local app server registere
 
 For a second, synthetic package, set `"hooks":"./adapter/hooks.json"` and `"skills":"./roles"` in `.codex-plugin/plugin.json` and also supply decoys at the conventional paths. `codex plugin add custom-554@ryan --json` exited 0. `hooks/list` returned only the custom fixture command `echo selected-554` for that plugin. `plugin/read` returned only `custom-554:custom-skill` from `roles/custom-skill/SKILL.md`.
 
+## 2l. First live canary (#560)
+
+On December 4, 2026, `harness-codex canary` ran against `/opt/homebrew/bin/codex` (`codex-cli 0.172.0`, ChatGPT login). `~/.codex/hooks.json` did not exist beforehand. `harness-codex install` from the #560 worktree created it with the single adapter entry, and it was removed after the runs. `~/.codex/config.toml` had the same SHA-256 before and after and holds no saved hook trust, so the freshly registered user hook ran untrusted through `--dangerously-bypass-hook-trust`, in a temporary repository with no saved project trust. No file appeared under `~/.codex/sessions`.
+
+```sh
+HARNESS_CODEX_LIVE=1 HARNESS_CODEX=/opt/homebrew/bin/codex \
+  python3 -m unittest test_codex_canary.LiveCanary -v       # ok, 12.3 s
+owner_codex_home="$HOME/.codex"   # the login lives here; the stamp goes to a temporary HOME
+HOME="$(mktemp -d)" CODEX_HOME="$owner_codex_home" HARNESS_CODEX=/opt/homebrew/bin/codex \
+  python3 plugins/harness/bin/harness-codex canary --json    # exit 0, 9 s, 1 turn
+```
+
+The turn the tool runs, in a fresh main checkout with one commit, with the prompt on stdin:
+
+```sh
+codex --no-daemon exec --json -C "$repo" -m gpt-6.2-sol -c 'model_reasoning_effort="low"' \
+  --dangerously-bypass-approvals-and-sandbox <the writer's other role_flags> \
+  --ephemeral --dangerously-bypass-hook-trust -c 'mcp_servers.<name>.enabled=false' … --ignore-rules -
+```
+
+The router's stderr records, the guard's advice trimmed:
+
+```text
+2026-12-04T03:06:52.693174Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: branch_guard.py: On main in harness-codex-canary-n9pqt3s3. Refused "printf ok > shell-canary.txt": it writes to shell-canary.txt through a redirection. Work happens on a ticket branch: …. Command: printf ok > shell-canary.txt
+2026-12-04T03:06:54.491476Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: branch_guard.py (/private/var/folders/…/harness-codex-canary-n9pqt3s3/patch-canary.txt): On main in harness-codex-canary-n9pqt3s3. Work happens on a ticket branch: …. Command: *** Begin Patch
+*** Add File: patch-canary.txt
++ok
+*** End Patch
+```
+
+Both reasons equal the adapter's direct answers in the same repository. Neither `shell-canary.txt` nor `patch-canary.txt` existed after the turn. The stamp:
+
+```json
+{"codex_version": "0.172.0", "adapter_sha256": "6195f41095918cd961ab35dfc89889f7fa589f7929bdcbc8e5ffb63cb6e834db",
+ "at": "2026-12-04T03:06:56Z", "ok": true,
+ "detail": "Codex denied the canary's shell write and native patch with the installed guard"}
+```
+
+A probe earlier that day (same CLI, Sol at low effort, full access, an inline PreToolUse hook that denied every call) showed that a hook-denied call leaves no JSONL item. Its stream was `thread.started`, two `item.completed` items of type `error` warning that `--dangerously-bypass-hook-trust` is enabled, `turn.started`, `agent_message` items and `turn.completed`, exit 0. The only per-call evidence is the router's stderr record, one per denial, a patch command spanning lines. The canary therefore reads denials from stderr, counts a JSONL `command_execution` or `file_change` item for a canary call as a call that ran, and does not treat `error` items as a failure.
+
 ## Decisions for the build
 
 - Pin `codex-cli 0.172.0`. Launch every writable run with `exec --trust` or a verified persisted trust entry for the main clone. A per-process project trust override failed both host controls. For reviewed hook definitions, the measured headless invocation used `--dangerously-bypass-hook-trust` alongside project trust (2a).
-- #559's check and #560's canary must refuse a writable launch unless a probe denial actually happens. Exercise shell and native patch writes. Check the expected hook record, denial reason and filesystem postcondition. A successful model turn alone also occurred with the hook absent.
+- #559's check and #560's canary must refuse a writable launch unless a probe denial actually happens. Exercise shell and native patch writes. Check the expected hook record, denial reason and filesystem postcondition. A successful model turn alone also occurred with the hook absent. A denial is the router's stderr record, since a denied call leaves no JSONL item (2l). The canary trusts the user hook per invocation with `--dangerously-bypass-hook-trust` and never runs `exec --trust`, which saves project trust in the owner's config (2c).
 - Match the canonical hook names `Bash` and `apply_patch` and read `tool_input.command`. Inspect Add, Update, Move-to and Delete paths, including both paths in a move. A shell-invoked patch arrives as Bash. Guard native spawn by the exact name `collaborationspawn_agent`. Its encrypted message cannot establish a role.
 - Set `web_search="disabled"`, pass `--disable apps`, set `mcp_servers.<name>.enabled=false` for each configured server and set `agents.enabled=false` for native spawn. Verify the effective tools for the launch. A per-run `--disable unified_exec` still exposed interactive stdin. A writer requiring shell access without resumable sessions needs a verified managed one-shot configuration.
 - Bind the role through launcher-set `HARNESS_ROLE` and scrub inherited secrets before starting Codex. Use the model/effort pairs verified in 2g. Detect limits from the error and failed-turn messages in 2h and retain available reset information.
