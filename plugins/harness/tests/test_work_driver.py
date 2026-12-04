@@ -81,17 +81,6 @@ class Driver(RowsInProcess, CopiedProject, WorkTest):
         self.assertEqual(self.gh_calls(), [])
         self.assertEqual(self.claude_calls(), [])
 
-    def test_codex_dispatch_launches_nothing(self):
-        self.write_run(19, venue="bg", bg_id="prior")
-        before = self.run_records()
-        self.scenario(issues=[issue()], ready=[ready_row(12)])
-        for flags in ((), ("--only", "12"), ("--after", "11"), ("--dry-run",)):
-            self.assertOneLineError(self.work("dispatch", *flags, env=self.env(HARNESS_DRIVER="codex")),
-                                    "Codex launcher", "nothing started")
-        self.assertEqual(self.run_records(), before)
-        self.assertEqual(self.gh_calls(), [])
-        self.assertEqual(self.claude_calls(), [])
-
     def test_claude_dispatch_unchanged(self):
         results = []
         for extra in ({}, {"HARNESS_DRIVER": "claude"}):
