@@ -247,6 +247,18 @@ def agents_state(path):
     return ok, "current" if ok else f"no current harness block in {path}"
 
 
+def path_warning():
+    """Warn when this PATH does not reach this checkout's harness-board: an interactive codex session finds the tools
+    only on the owner's own PATH (dispatch puts the bin folder there itself), so the warning names the line to add."""
+    bin_dir = PLUGIN / "bin"
+    found = shutil.which("harness-board")
+    if found and Path(found).resolve().parent == bin_dir:
+        return
+    where = f"harness-board on PATH is {found}, not this checkout's" if found else "harness-board is not on PATH"
+    warn("harness-codex", f"{where}; an interactive codex session needs this checkout's tools there: add "
+         f"export PATH={shlex.quote(str(bin_dir))}:\"$PATH\" to ~/.zprofile")
+
+
 def install(directory, skills_dir, as_json):
     path = hooks_path(directory)
     agents = path.parent / "AGENTS.md"
@@ -268,6 +280,7 @@ def install(directory, skills_dir, as_json):
                    "agents": {"status": agents_status, "path": str(agents)}},
          f"hooks: {hooks_status} {path}\nskills: {summary}\nagents: {agents_status}"
          + ("" if agents_status.startswith("skipped") else f" {agents}"))
+    path_warning()
 
 
 def status(directory, skills_dir, as_json):
@@ -288,6 +301,7 @@ def status(directory, skills_dir, as_json):
     current = all(row["ok"] for row in items)
     emit(as_json, {"current": current, "items": items},
          "\n".join(f"{r['name']}: {'ok' if r['ok'] else 'stale'} {r['detail']}" for r in items))
+    path_warning()
     return 0 if current else 1
 
 
