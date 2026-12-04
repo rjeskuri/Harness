@@ -373,6 +373,67 @@ class FallbackDispatch(CodexDispatchFixture):
                                  (None, "codex", "fallback"), still)
                 self.assertEqual(self.records_of(14), [still])
 
+    # ----------------------------------------------------------- DoD 2 and 4: a fallback session's own dispatch
+    def test_fallback_session_follow_on_dispatch(self):
+        """The dispatch a fallback Codex session runs itself (its land's or park's `harness-work dispatch --after N
+        --repo <main>`, cwd the main checkout) in the whole environment that session's `codex exec` got (Codex's
+        shell inherits all of it): under the fallback while the verified hold is on, a Claude bg launch after the
+        reset. The owner's own HARNESS_DRIVER=codex stays the manual switch."""
+        numbers = (12, 13, 14, 15)
+        main = os.path.realpath(self.repo)
+
+        def board(*ready):
+            self.scenario(issues=[issue(n, title=f"Ticket {n}") for n in numbers],
+                          ready=[ready_row(n, f"Ticket {n}") for n in ready])
+
+        def follow_on(after, n):
+            """`after`'s session's follow-on dispatch, `n` the one ready ticket; returns (n's record, the new codex
+            execs, the new bg calls)."""
+            board(n)
+            session = dict(self.exec_calls()[-1]["env"])   # the latest fallback session's environment, as is
+            execs, bgs = len(self.exec_calls()), len(self.bg_calls())
+            p = self.work("dispatch", "--json", "--after", str(after), "--repo", main, env=session, cwd=main)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            data = json.loads(p.stdout)
+            self.assertEqual([r["ticket"] for r in data["launched"]], [n], data)
+            [record] = self.records_of(n)
+            return record, self.exec_calls()[execs:], self.bg_calls()[bgs:]
+
+        board(*numbers)
+        until = self.verified_hold()
+        p = self.dispatch("--only", "12", env=self.fallback_env())
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        [record] = self.records_of(12)
+        self.assertFallback(record, 12)
+
+        with self.subTest(case="the hold still on: the session's follow-on is the fallback's"):
+            record, execs, bgs = follow_on(12, 13)
+            self.assertFallback(record, 13)
+            [call] = execs
+            self.assertPrompt(call, 13)
+            self.assertEqual(bgs, [])
+            self.assertEqual(self.budgets()["subscription"]["exhausted_until"], until)
+
+        with self.subTest(case="after the reset: the session's follow-on is Claude's"):
+            self.ok("budget", "reset", "subscription", env=self.fallback_env())
+            self.assertIsNone(exhausted(self.budgets().get("subscription")))
+            record, execs, bgs = follow_on(13, 14)
+            self.assertEqual((record.get("venue"), record.get("driver_from")), ("bg", None), record)
+            self.assertNotEqual(record.get("driver"), "codex", record)
+            self.assertEqual(execs, [], [c["argv"] for c in execs])          # no Codex launch
+            self.assertTrue([c for c in bgs if "/harness:work 14" in c["argv"][-1]], bgs)
+
+        with self.subTest(case="the owner's HARNESS_DRIVER=codex after the reset: the manual switch"):
+            board(15)
+            execs = len(self.exec_calls())
+            p = self.dispatch("--only", "15", env=self.codex_env(HARNESS_DRIVER_FALLBACK="codex"))
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            [call] = self.exec_calls()[execs:]
+            self.assertPrompt(call, 15)
+            [record] = self.records_of(15)
+            self.assertEqual((record.get("driver"), record.get("venue")), ("codex", "codex"), record)
+            self.assertNotEqual(record.get("driver_from"), "fallback", record)
+
 
 if __name__ == "__main__":
     unittest.main()

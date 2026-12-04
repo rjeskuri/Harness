@@ -128,7 +128,9 @@ open or ended) runs as under the Codex driver: its codex budget, readiness check
 line naming the hold, each record adding "driver_from": "fallback", --json `driver_from` and the dry run's `driver
 codex (fallback)`. A hold set by hand, an auth or billing failure, a crash or an older refusal never falls back; a
 ticket with a live (or unknown-liveness) run is skipped as ever; the hold itself stays, and once it is over new
-launches are bg again. --all-projects still holds.
+launches are bg again. A fallback session gets HARNESS_DRIVER_FROM=fallback beside HARNESS_DRIVER=codex; a dispatch
+in it takes the driver from the project's and machine's settings, not that HARNESS_DRIVER, and its launches drop
+both (child_env) unless they fall back again. --all-projects still holds.
 --all-projects (#164): one sweep of every run and the subscription hold, then each project of the registry
 (harness_lib/registry.py) in its order: one whose .claude/settings.json committed at origin/main sets
 HARNESS_AUTODISPATCH to 1 (a string or a number; never the working tree, settings.local.json or this environment)
@@ -476,8 +478,12 @@ def child_env(repo=None):
     """The environment for a launched session: ours, without the dispatching session's identity and without
     credentials that would bill instead of the apiKeyHelper (headless) or the subscription login (bg). When `repo`
     is another project's than the session's (other_project), PROJECT_ENV comes from `repo`'s settings alone, a name
-    they do not set left out."""
+    they do not set left out. In a fallback Codex session (#574) its HARNESS_DRIVER and the mark are the launch's,
+    not the owner's, and stay out: a Codex launch sets its own."""
     env = {k: v for k, v in os.environ.items() if k not in SESSION_ENV and k not in CREDENTIAL_ENV}
+    if drivers.fallback_session():
+        env.pop("HARNESS_DRIVER", None)
+        env.pop(drivers.FALLBACK_MARK, None)
     if repo is not None and other_project(repo.main):
         file_env = settings_env(repo.main)
         for name in PROJECT_ENV:
@@ -1805,7 +1811,8 @@ def launch_codex(repo, ticket, record, note):
     CODEX_WRAPPER sh (the record's pid, its process group's leader), the log taking its output and the wrapper's exit
     line, `-o <id>.final`. Its stdin is the rendered work skill, `Arguments: N` and the
     draft-PR `note`; its environment is a role's (codex.role_settings_env, credentials scrubbed) with
-    HARNESS_DRIVER=codex, no role and the plugin's bin and shim first on PATH."""
+    HARNESS_DRIVER=codex, no role and the plugin's bin and shim first on PATH; a fallback launch (#574) adds
+    HARNESS_DRIVER_FROM=fallback, so the session's own dispatches decide the driver from the owner's settings."""
     plugin = Path(HERE).parent
     cwd, model, effort = ticket["worktree"], CODEX_CODER, CODEX_EFFORT
     env = codex.role_settings_env(child_env(repo), Path.home(), cwd)
@@ -1813,6 +1820,9 @@ def launch_codex(repo, ticket, record, note):
                PATH=os.pathsep.join([HERE, str(plugin / "shim"), env.get("PATH", "")]))
     env.pop("HARNESS_ROLE", None)
     env.pop("HARNESS_TICKET", None)
+    env.pop(drivers.FALLBACK_MARK, None)
+    if record.get("driver_from") == "fallback":
+        env[drivers.FALLBACK_MARK] = "fallback"
     try:
         prompt = render_skill(plugin, "work") + f"\n\nArguments: {ticket['number']}" + note + "\n"
         extra = writer_flags(repo, plugin, cwd, model, effort, env, "full")
@@ -2928,7 +2938,7 @@ def dispatch_lock():
 def cmd_dispatch(repo, args):
     if args.max < 1:
         raise Problem("--max must be at least 1")
-    choice = drivers.resolve_driver(repo.main)
+    choice = drivers.resolve_driver(repo.main, owner=True)     # a fallback session's own dispatch re-decides (#574)
     if choice["problem"]:
         raise Problem(choice["problem"])
     if choice["driver"] == "codex":  # one Codex session per ticket, in its own venue (#567)
@@ -3216,7 +3226,7 @@ def autodispatch_repo(project):
     repo = Repo(project.path)
     if setting_from(AUTODISPATCH, committed_env(repo.main)) != "1":
         return None, f"not opted in ({AUTODISPATCH} is not 1 in .claude/settings.json at origin/main)"
-    choice = drivers.resolve_driver(repo.main)
+    choice = drivers.resolve_driver(repo.main, owner=True)
     if choice["problem"]:
         raise Problem(choice["problem"])
     if choice["driver"] == "codex":
