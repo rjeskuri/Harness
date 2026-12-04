@@ -163,42 +163,6 @@ def exec_argv(model, effort, sandbox, cwd, output, extra=()):
     return prefix + ["--json", *role_flags(model, effort, sandbox, cwd, extra), "--ignore-rules", "-o", str(output), "-"]
 
 
-def check_role_shell(flags, cwd, env):
-    """A full-access launch (the orchestrator, #567) has no sandbox behind its guard hooks: its shell must be one-shot,
-    without write_stdin, which the hooks do not see."""
-    probe = subprocess.run([codex_exe(), "--no-daemon", *flags, "debug", "prompt-input", "PROBE"],
-                           cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
-    if probe.returncode:
-        raise Problem("cannot verify Codex role tools: " + probe.stderr.strip())
-    rows = json.loads(probe.stdout)
-    tools = [tool for row in rows if row.get("type") == "additional_tools" for tool in row["tools"]]
-    one_shot, interactive = False, False
-    while tools:
-        tool = tools.pop()
-        kind, name = tool.get("type"), tool.get("name")
-        if kind == "namespace":
-            tools.extend(tool["tools"])
-        elif name == "write_stdin":
-            interactive = True
-        elif name == "exec_command":
-            properties = tool.get("parameters", {}).get("properties", {})
-            one_shot |= "timeout_ms" in properties
-            interactive |= "timeout_ms" not in properties
-            interactive |= bool({"yield_time_ms", "tty", "session_id"}.intersection(properties))
-        elif kind == "custom" and name == "exec":
-            description = tool.get("description", "")
-            interactive |= bool(re.search(r"\bwrite_stdin\s*\(", description))
-            shell = re.search(r"declare const tools:\s*\{\s*exec_command\(args:\s*\{(.*?)\}\):"
-                              r"\s*Promise<(.*?)>;\s*\};", description, re.S)
-            if shell:
-                one_shot |= bool(re.search(r"\btimeout_ms\??:", shell[1]))
-                interactive |= bool(re.search(r"\b(?:yield_time_ms|tty|session_id)\??:", shell[0]))
-    if not one_shot or interactive:
-        raise Problem("a full-access Codex launch requires a one-shot shell without write_stdin; "
-                      "set [features] unified_exec = false in managed requirements.toml "
-                      "and use a model profile that supports one-shot shell commands")
-
-
 def read_events(log):
     """Mixed stdout/stderr JSONL. Only provider error events can signal a usage limit. `completed`: the last turn
     event was turn.completed."""
