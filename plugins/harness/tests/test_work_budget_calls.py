@@ -855,9 +855,9 @@ class Args(CallsTest):
             self.assertEqual(fh.read(), text)
         self.assertEqual(self.ok("budget").stdout.splitlines(),
                          [f"api: exhausted until {until} (billing)", "cloud: available",
-                          "subscription: available"])
+                          "subscription: available", "codex: available"])
         status = json.loads(self.ok("budget", "status", "--json").stdout)
-        self.assertEqual(set(status), {"api", "cloud", "subscription"})
+        self.assertEqual(set(status), {"api", "cloud", "subscription", "codex"})
 
 
 if __name__ == "__main__":

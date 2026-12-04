@@ -8,6 +8,7 @@ Usage:
     harness-pr open N [--worktree PATH] [--verify-log F] [--review F] [--notes F] [--json]
     harness-pr review P --findings F [--checked TEXT] [--model NAME]
     harness-pr findings N [--worktree PATH] --review F [--rulings R] [--model NAME] [--json]
+    harness-pr findings N --head SHA --review-run ID [--worktree PATH] [--rulings R] [--json]
     harness-pr findings N --latest [--json]
     harness-pr findings N --refresh [--worktree PATH] [--json]
     harness-pr checks P [--wait] [--timeout 1200] [--json]
@@ -144,6 +145,8 @@ try:
     from harness_lib.owner_comments import answer_rounds, fetch as fetch_owner_comments
     from harness_lib.reviews import (add_rulings, add_ticket, dismissed as round_dismissed, finding_key, latest_round,
                                      load_rounds, load_rulings, load_tickets, reviews_dir, save_round, text_sha256)
+    from harness_lib.drivers import resolve_driver
+    from harness_lib.roles import load_role
     from harness_lib.gpt import gpt_status, UNAVAILABLE
     from harness_lib.settings import setting, settings_env
 except Exception as exc:  # no state key can be guessed without the lib: one line, exit 1
@@ -476,7 +479,7 @@ def normal_severity(value):
     return sev if sev in SEVERITIES else "low"
 
 
-def load_findings(path):
+def load_findings(path, *, require_array=False):
     """The reviewer's findings: a JSON list (or {"findings": [...]}, or one object per line), normalized to
     {"path", "line", "severity", "body"}."""
     text = read_text(path, "findings file")
@@ -484,13 +487,16 @@ def load_findings(path):
         data = json.loads(text)
     except ValueError:
         data = None
-        start = text.find("[")
-        if start >= 0:                         # the array, with the reviewer's verdict after it
+        # A role must actually deliver an array before its verdict. An incidental
+        # "[]" inside an error message is not a completed review.
+        prefix, bracket, rest = text.partition("[")
+        fence = prefix.strip().lower().removeprefix("findings:").strip()
+        if bracket and (not require_array or fence in ("", "```", "```json")):
             try:
-                data, _ = json.JSONDecoder().raw_decode(text[start:])
+                data, _ = json.JSONDecoder().raw_decode(bracket + rest)
             except ValueError:
                 data = None
-        if data is None:
+        if data is None and not require_array:
             data = []
             for line in text.splitlines():
                 if not line.strip():
@@ -500,13 +506,24 @@ def load_findings(path):
                 except ValueError:
                     raise Problem(f"{path}: not JSON (a list of findings, or one finding per line)") from None
     if isinstance(data, dict):
-        data = data.get("findings") if isinstance(data.get("findings"), list) else [data]
+        if require_array:
+            data = data.get("findings")
+        else:
+            data = data.get("findings") if isinstance(data.get("findings"), list) else [data]
     if not isinstance(data, list):
         raise Problem(f"{path}: expected a JSON list of findings")
     findings = []
     for i, item in enumerate(data, 1):
         if not isinstance(item, dict):
             raise Problem(f"{path}: finding {i} is not an object")
+        if require_array:
+            rel = item.get("path")
+            if (not isinstance(rel, str) or not Path(rel.strip()).parts or os.path.isabs(rel.strip())
+                    or ".." in Path(rel.strip()).parts):
+                raise Problem(f"{path}: finding {i} requires a repository-relative path")
+            if (not isinstance(item.get("body"), str) or not item["body"].strip()
+                    or str(item.get("severity", "")).strip().lower() not in (*SEVERITIES, *SEVERITY_ALIASES)):
+                raise Problem(f"{path}: finding {i} is missing a review body or severity")
         line = item.get("line")
         try:
             line = int(line) if line is not None and not isinstance(line, bool) and str(line).strip() else None
@@ -518,6 +535,24 @@ def load_findings(path):
                          "severity": normal_severity(item.get("severity")),
                          "body": str(item.get("body") or "").strip()})
     return findings
+
+
+def role_findings(repo, args):
+    run_id = args.review_run
+    record = load_role(repo.key, run_id)
+    if (not isinstance(record, dict) or record.get("id") != run_id or record.get("driver") != "codex"
+            or record.get("role") != "reviewer" or record.get("ticket") != args.number
+            or record.get("head") != args.head or record.get("outcome") != "ok"
+            or type(record.get("exit")) is not int or record["exit"] != 0 or not record.get("ended_at")):
+        raise Problem(f"{run_id} is not a successful Codex reviewer run for this ticket and head")
+    model, effort = record.get("model"), record.get("effort")
+    if model != "gpt-6-astra" or not isinstance(effort, str) or not effort.strip():
+        raise Problem(f"{run_id} lacks the Astra primary review model or effort")
+    output = Path(harness_home("runs", run_id, "output.txt"))
+    if record.get("output") != str(output) or output.is_symlink() or not output.is_file():
+        raise Problem(f"{run_id} has no recorded review output")
+    primary = {"model": model, "effort": effort, "provider": "openai", "driver": "codex", "run": run_id}
+    return primary, load_findings(output, require_array=True)
 
 
 def severity_counts(findings):
@@ -767,7 +802,7 @@ def review_body(model, findings, outside):
     return "\n\n".join(parts)
 
 
-def post_review(repo, number, findings, model, checked, head=None, receipt_marker=None):
+def post_review(repo, number, findings, model, checked, head=None, receipt_marker=None, *, named_summary=False):
     """Post `findings` on PR `number` as one COMMENT review carrying the harness marker, inline where they sit on
     the diff, the rest listed in its body; no findings posts `Harness review: no findings. Checked: <checked>`.
     Returns (review_id, inline, outside): the id GitHub gave the review (None for a no-findings post, or when the
@@ -779,7 +814,8 @@ def post_review(repo, number, findings, model, checked, head=None, receipt_marke
         return None, [], []
     slug = repo.slug()
     if head and not findings:
-        body = f"Harness review: no findings. Checked: {checked}\n\n{MARKER}" + suffix
+        body = (review_body(model, [], []) if named_summary else
+                f"Harness review: no findings. Checked: {checked}\n\n{MARKER}") + suffix
         gh(["api", "-X", "POST", f"repos/{slug}/pulls/{number}/reviews", "--input", "-"], repo.root,
            stdin=json.dumps({"event": "COMMENT", "body": body, "commit_id": head}))
         return None, [], []
@@ -912,6 +948,9 @@ def notes_text(rounds, rulings, tickets=()):
                 ("Rulings", [f"- {r}" for r in rulings])]
     parts = [f"### {name}\n" + "\n".join(dict.fromkeys(lines)) for name, lines in sections if lines]
     parts.extend(dict.fromkeys(f"GPT review: off ({rnd['gpt_off']})" for rnd in rounds if rnd.get("gpt_off")))
+    if any(rnd.get("primary", {}).get("driver") == "codex" for rnd in rounds):
+        parts.append("The Codex primary review ran in a fresh process. Its configured pairing uses a different model "
+                     "for coding (Sol) and review (Astra), from the same provider (OpenAI).\nSol check: not run (Codex driver)")
     return "\n\n".join(parts) + "\n" if parts else ""
 
 
@@ -1366,6 +1405,13 @@ def refresh_findings(args):
 
 
 def cmd_findings(args):
+    if args.review_run is not None:
+        for flag, value in (("--review", args.review), ("--model", args.model), ("--gpt-check", args.gpt_check),
+                            ("--gpt-triage", args.gpt_triage), ("--latest", args.latest), ("--refresh", args.refresh)):
+            if value is not None and value is not False:
+                raise Problem(f"--review-run cannot be combined with {flag}")
+        if not args.head:
+            raise Problem("--review-run requires --head")
     if args.refresh:
         return refresh_findings(args)
     if not (args.head or args.gpt_check or args.gpt_triage) or args.latest:
@@ -1394,11 +1440,19 @@ def record_findings(args, repo=None, fallback=None, fallback_pr=None):
         raise Problem("--gpt-check and --gpt-triage are two calls: the check, then Opus's triage of its candidates")
     if args.gpt_triage and args.review:
         raise Problem("--gpt-triage takes no --review: the --gpt-check call saved the Claude findings")
-    if not args.review and not args.gpt_check and not args.gpt_triage:
-        raise Problem("findings needs --review F (or --latest)")
+    if not args.review and not args.gpt_check and not args.gpt_triage and args.review_run is None:
+        raise Problem("findings needs --review F, --review-run ID or --latest")
     repo = repo or open_repo(args.worktree)
+    if (args.gpt_check or args.gpt_triage) and resolve_driver(repo.main)["driver"] == "codex":
+        raise Problem("Sol check and triage are unavailable under the Codex driver; submit the primary reviewer run")
     rulings = ruling_lines(read_text(args.rulings, "rulings file")) if args.rulings else []
+    primary = None
     findings = [] if not args.review else None
+    if args.review_run is not None:
+        branch = TICKET_BRANCH.match(current_branch(repo.root) or "")
+        if not branch or int(branch.group(1)) != number:
+            raise Problem("--review-run requires the pinned head of this ticket's branch")
+        primary, findings = role_findings(repo, args)
     if args.review and read_text(args.review, "review file").strip():      # an empty file is a reviewer that wrote nothing
         try:
             findings = load_findings(args.review)
@@ -1416,7 +1470,7 @@ def record_findings(args, repo=None, fallback=None, fallback_pr=None):
     held, unmatched = None, []                          # the owner's dismissals, read once with an open PR
     set_aside = []                                      # what Opus's triage set aside of Sol's claims (#534)
     mode = None                                         # the GPT check's scope: full or fix (#519)
-    state = gpt_status(repo.root) if args.head or args.gpt_check or args.gpt_triage else None
+    state = gpt_status(repo.root) if not primary and (args.head or args.gpt_check or args.gpt_triage) else None
     if state and (state["mode"] == "off" or (state["mode"] == "auto" and not state["available"]
                                             and not args.gpt_triage)):
         fallback = state["reason"]
@@ -1573,7 +1627,7 @@ def record_findings(args, repo=None, fallback=None, fallback_pr=None):
         marker = Path(reviews_dir(repo.key, number)) / f"gpt-{pr}-{head}.json.unavailable"
         if marker.is_file():
             fallback, reviewers, mode = "Codex unavailable after one retry", [model], "claude"
-    if fallback and (git_ok(repo.root, "rev-parse", "HEAD").strip() != head or dirty_files(repo.root)):
+    if (fallback or primary) and (git_ok(repo.root, "rev-parse", "HEAD").strip() != head or dirty_files(repo.root)):
         raise Problem("the reviewed head or working tree changed during the review")
     if fallback_pr is not None and pr != fallback_pr:
         raise Problem("the open PR changed during the GPT check")
@@ -1606,6 +1660,21 @@ def record_findings(args, repo=None, fallback=None, fallback_pr=None):
             review_id, inline, off = post_review(repo, pr, published, model, checked, head, receipt["marker"])
             receipt.update(posted=True, review_id=review_id, published=published, inline=inline)
         write_json(receipt_path, receipt, prefix=".gpt-")
+    elif primary:
+        model = f"{primary['model']} via Codex"
+        # Recover an interrupted post by this run, on this exact head, with these
+        # findings after dismissals, before rebuilding the local record.
+        digest = text_sha256(json.dumps(published, sort_keys=True))
+        marker = f"<!-- harness-codex-review: {primary['run']} {digest} -->"
+        current = latest_harness_review(api_list(repo, f"repos/{repo.slug()}/pulls/{pr}/reviews"))
+        # A pending Claude/Sol triage or refresh must not apply the old receipt
+        # over this independent round. Both publication paths hold gpt.lock.
+        old_receipt = Path(reviews_dir(repo.key, number)) / f"gpt-{pr}-{head}.json"
+        old_receipt.unlink(missing_ok=True)
+        if current and current.get("commit_id") == head and marker in current["body"]:
+            review_id = current.get("id")
+        else:
+            review_id, inline, off = post_review(repo, pr, published, model, checked, head, marker, named_summary=True)
     elif pr is not None:
         if fallback:
             # A later triage must never publish a saved pair over a new local review of the same head.
@@ -1619,7 +1688,7 @@ def record_findings(args, repo=None, fallback=None, fallback_pr=None):
     replaced = rounds[-1] if rounds and rounds[-1].get("head") == head else None
     earlier = rounds[:-1] if replaced else rounds
     base = earlier[-1].get("head") if earlier else fork
-    if gpt and earlier and earlier[-1].get("reviewers"):     # the prior blockers the owner dismissed
+    if earlier and (primary or (gpt and earlier[-1].get("reviewers"))):  # prior blockers the owner dismissed
         seen = {tuple(finding_key(f)) for f in dismissed}
         seen |= {tuple(o) for f, o in zip(unresolved, origins) if tuple(finding_key(f)) in seen}
         for f in apply_dismissals(as_findings(earlier[-1].get("blocking")), held or [])[1]:
@@ -1635,7 +1704,8 @@ def record_findings(args, repo=None, fallback=None, fallback_pr=None):
     found = {"blocking": blocking, "low": low, "outside": outside, **({"dismissed": dismissed} if dismissed else {}),
              **({"set_aside": set_aside} if set_aside else {})}
     rnd = save_round(key, number, {"at": now_iso(), "head": head, "base": base, **found, "pr": pr,
-                                   "review_id": review_id, **({"gpt_off": fallback} if fallback else {}),
+                                   "review_id": review_id, **({"primary": primary} if primary else {}),
+                                   **({"gpt_off": fallback} if fallback else {}),
                                    **({"reviewers": reviewers, "fork": fork, "mode": mode} if reviewers else {})})
     k = rnd["round"]
     files = round_files(key, number, k)
@@ -3202,6 +3272,7 @@ def parser():
     fd.add_argument("number", type=number_arg, metavar="N", help="the ticket")
     fd.add_argument("--worktree", metavar="PATH", help="the ticket worktree (default: the cwd)")
     fd.add_argument("--head", help="require a clean worktree and open PR at the reviewed commit; pin the review to it")
+    fd.add_argument("--review-run", metavar="ID", help="publish the completed Codex reviewer run at --head")
     fd.add_argument("--review", metavar="F", help="the reviewer's output: its findings array, then the verdict")
     fd.add_argument("--rulings", metavar="R", help="a file whose `Ruling:` lines go in the notes")
     fd.add_argument("--model", metavar="NAME",
