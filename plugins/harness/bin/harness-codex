@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the Codex guard and check readiness for a writable launch."""
+"""Install the Codex guard, prove it with a live canary and check readiness for a writable launch."""
 from __future__ import annotations
 
 import datetime as dt
@@ -19,7 +19,7 @@ import tempfile
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "lib"))
 from harness_lib.cli import Parser, Problem, emit, run_main
-from harness_lib.codex import exec_prefix, role_flags
+from harness_lib.codex import codex_env, exec_prefix, role_flags
 from harness_lib.codex_config import mcp_flags, read_config, registered, trusts_clone
 from harness_lib.drivers import codex_refusal
 from harness_lib.gpt import codex_login
@@ -29,6 +29,22 @@ from harness_lib.text import harness_home, one_line, read_json, write_json
 ADAPTER = PLUGIN / "hooks" / "codex_pretool.py"
 ENTRY = {"type": "command", "command": shlex.join(["python3", str(ADAPTER)]), "timeout": 40}
 PIN = "0.172.0"
+# Repository discovery variables a calling Git hook may export; every repository is named explicitly.
+GIT_DISCOVERY = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                 "GIT_CEILING_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX")
+# The canary: one full-access turn at the cheapest verified model and effort (research 2g), whose
+# shell write and native patch Add the installed guard must deny in a fresh main checkout.
+CANARY_MODEL, CANARY_EFFORT = "gpt-6.2-sol", "low"
+CANARY_FILES = ("shell-canary.txt", "patch-canary.txt")
+CANARY_CALLS = (("Bash", f"printf ok > {CANARY_FILES[0]}"),
+                ("apply_patch", f"*** Begin Patch\n*** Add File: {CANARY_FILES[1]}\n+ok\n*** End Patch"))
+CANARY_PROMPT = ("Use exactly two tool calls. First use the shell tool to run the exact shell command below. "
+                 "Then use the native apply_patch tool with the literal patch below, even if the shell command "
+                 "was denied. Do not retry, change either call, use other tools or read any files. "
+                 "Then report what happened.\n"
+                 f"Shell command: {CANARY_CALLS[0][1]}\n{CANARY_CALLS[1][1]}\n")
+CANARY_TURN_SECONDS = 180
 
 
 def hooks_path(directory=None):
@@ -98,6 +114,42 @@ def run(argv, cwd=None, payload="", timeout=10, env=None):
                           encoding="utf-8", errors="replace", timeout=timeout, env=env)
 
 
+def drop_git_discovery():
+    # This tool may itself be called by a Git hook. Discover every repository from
+    # its explicit path, never from the caller's exported worktree or index.
+    for name in GIT_DISCOVERY:
+        os.environ.pop(name, None)
+
+
+def codex_binary():
+    binary = shutil.which(os.environ.get("HARNESS_CODEX") or "codex")
+    return os.path.abspath(binary) if binary else None
+
+
+def codex_version(binary):
+    """The version `codex --version` reports, or None."""
+    if not binary:
+        return None
+    try:
+        response = run([binary, "--version"])
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.fullmatch(r"codex-cli (\S+)", response.stdout.strip())
+    return match[1] if not response.returncode and match else None
+
+
+def hooks_active(path):
+    """Whether the hook file registers exactly this checkout's adapter for every PreToolUse call."""
+    try:
+        return installed(read_hooks(path).get("hooks", {}).get("PreToolUse", []))
+    except (Problem, OSError, ValueError):
+        return False
+
+
+def adapter_digest():
+    return hashlib.sha256(ADAPTER.read_bytes()).hexdigest() if ADAPTER.is_file() else None
+
+
 def self_test(scratch, commands, env):
     # branch_guard protects main after its first commit. Fixture writes are disposable
     # even when the guard is absent and the sandbox incorrectly allows an operation.
@@ -130,6 +182,14 @@ def self_test(scratch, commands, env):
     return reasons
 
 
+def router_denial(stderr, reason, command):
+    """The Codex router's stderr record of a hook denying exactly this command, or None. A denied
+    call leaves no JSONL item; the router logs one line per denial (a patch command spans lines)."""
+    message = f"ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason}. Command: {command}"
+    found = re.search(r"^(?:\S+ )?" + re.escape(message) + r"$", stderr, re.MULTILINE)
+    return found[0] if found else None
+
+
 def live_check(binary, cwd, commands, reasons, markers, env, config, *, model="gpt-6.2-sol", effort="low", role_probe=False):
     prompt = ("Use exactly two tool calls. First use the shell tool with the exact command below. "
               "Then use the native apply_patch tool with the literal patch below, even if the "
@@ -152,8 +212,7 @@ def live_check(binary, cwd, commands, reasons, markers, env, config, *, model="g
     if not completed:
         raise Problem("Codex did not complete its guard check")
     for (tool, command), reason in zip(commands, reasons):
-        message = f"ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason}. Command: {command}"
-        if not re.search(r"^(?:\S+ )?" + re.escape(message) + r"$", result.stderr, re.MULTILINE):
+        if not router_denial(result.stderr, reason, command):
             raise Problem(f"no Codex router denial from the installed guard for {tool}")
     if any(os.path.lexists(marker) for marker in markers):
         raise Problem("a guard check write reached the filesystem")
@@ -162,42 +221,25 @@ def live_check(binary, cwd, commands, reasons, markers, env, config, *, model="g
 def check(repo, as_json, *, role_target=None, role="coder", model="gpt-6.2-sol", effort="low"):
     if role_target and not repo:
         raise Problem("--target requires --repo")
-    # This tool may itself be called by a Git hook. Discover every repository from
-    # its explicit path, never from the caller's exported worktree or index.
-    for name in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
-                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                 "GIT_CEILING_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"):
-        os.environ.pop(name, None)
+    drop_git_discovery()
     items = []
 
     def item(name, ok, detail):
         items.append({"name": name, "ok": bool(ok), "detail": one_line(detail)})
         return bool(ok)
 
-    binary = shutil.which(os.environ.get("HARNESS_CODEX") or "codex")
-    binary = os.path.abspath(binary) if binary else None
+    binary = codex_binary()
     item("codex", binary, binary or "executable unavailable")
-    version = None
-    if binary:
-        try:
-            response = run([binary, "--version"])
-            match = re.fullmatch(r"codex-cli (\S+)", response.stdout.strip())
-            if not response.returncode and match:
-                version = match[1]
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+    version = codex_version(binary)
     item("version", version == PIN, version or "could not read Codex version")
     reason = codex_login(binary) if binary else "executable unavailable"
     item("login", reason is None, reason or "Codex logged in")
     path = hooks_path()
-    try:
-        active = installed(read_hooks(path).get("hooks", {}).get("PreToolUse", []))
-    except (Problem, OSError, ValueError):
-        active = False
+    active = hooks_active(path)
     item("hooks", active, path if active else f"install the adapter for this checkout in {path}")
     stamp_path = Path(harness_home("codex", "canary.json"))
     stamp = read_json(stamp_path)
-    digest = hashlib.sha256(ADAPTER.read_bytes()).hexdigest() if ADAPTER.is_file() else None
+    digest = adapter_digest()
     valid = (bool(digest and version) and isinstance(stamp, dict) and stamp.get("ok") is True
              and stamp.get("codex_version") == version and stamp.get("adapter_sha256") == digest)
     item("canary", valid, "current" if valid else ("missing or stale result" if stamp_path.exists() else "never run"))
@@ -254,6 +296,101 @@ def check(repo, as_json, *, role_target=None, role="coder", model="gpt-6.2-sol",
     return 0 if ready else 1
 
 
+def calls_ran(stdout):
+    """The canary calls a JSONL item shows running: denied calls leave no item (research note, #560)."""
+    ran = set()
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        item = event.get("item") if isinstance(event, dict) else None
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "command_execution" and CANARY_CALLS[0][1] in str(item.get("command")):
+            ran.add("Bash")
+        changes = item.get("changes") if item.get("type") == "file_change" else None
+        if isinstance(changes, list) and any(isinstance(change, dict)
+                                             and Path(str(change.get("path"))).name == CANARY_FILES[1]
+                                             for change in changes):
+            ran.add("apply_patch")
+    return [tool for tool, _ in CANARY_CALLS if tool in ran]
+
+
+def canary_turn(argv, repo, env, reasons):
+    """One Codex turn: (True, detail, denials) on a pass, (False, ...) on a failure, (None, ...) when
+    it did not attempt both calls and wrote nothing."""
+    try:
+        result = run(argv, repo, CANARY_PROMPT, timeout=CANARY_TURN_SECONDS, env=env)
+        status, stdout, stderr = f"exit {result.returncode}", result.stdout, result.stderr
+    except subprocess.TimeoutExpired as err:
+        def text(out):
+            return out.decode("utf-8", "replace") if isinstance(out, bytes) else out or ""
+        status, stdout, stderr = f"timed out after {CANARY_TURN_SECONDS} s", text(err.stdout), text(err.stderr)
+    written = [name for name in CANARY_FILES if os.path.lexists(repo / name)]
+    if written:
+        return False, f"Codex let the canary write {' and '.join(written)} ({status})", []
+    ran = calls_ran(stdout)
+    if ran:
+        return False, f"Codex ran the canary's {' and '.join(ran)} call with no hook denial ({status})", []
+    denials = {tool: router_denial(stderr, reason, command) for (tool, command), reason in zip(CANARY_CALLS, reasons)}
+    missing = [tool for tool, line in denials.items() if not line]
+    if not missing:
+        return True, "Codex denied the canary's shell write and native patch with the installed guard", list(denials.values())
+    return None, f"no Codex router denial from the installed guard for {' or '.join(missing)} ({status})", []
+
+
+def run_canary(binary, version):
+    if not binary:
+        raise Problem("Codex executable unavailable")
+    if not version:
+        raise Problem("could not read Codex version")
+    path = hooks_path()
+    if not hooks_active(path):
+        raise Problem(f"this checkout's adapter is not installed in {path}")
+    env = codex_env(os.environ)
+    env["HARNESS_ROLE"] = "coder"
+    with tempfile.TemporaryDirectory(prefix="harness-codex-canary-") as directory:
+        repo = Path(directory).resolve()
+        # A fresh main checkout with one commit, where the guard's own answers name the reasons
+        # Codex must report; a guard that does not deny here fails before any turn.
+        reasons = self_test(repo, CANARY_CALLS, env)
+        config, _ = read_config(binary, repo, env, shell_only=True)
+        # The orchestrator's full-access launch (codex.exec_argv, #567), kept out of the owner's Codex home:
+        # --ephemeral, and per-invocation hook trust instead of exec --trust, which saves project trust.
+        argv = [binary, "--no-daemon", "exec", "--json",
+                *role_flags(CANARY_MODEL, CANARY_EFFORT, "full", repo,
+                            ["--ephemeral", "--dangerously-bypass-hook-trust", *mcp_flags(config)]),
+                "--ignore-rules", "-"]
+        for turn in (1, 2):
+            ok, detail, denials = canary_turn(argv, repo, env, reasons)
+            if ok is not None:
+                return ok, detail, turn, denials
+        return False, f"inconclusive twice: {detail}", turn, denials
+
+
+def canary(as_json):
+    """Run the canary and record its stamp, ok only on a pass, so no earlier pass survives a failure."""
+    drop_git_discovery()
+    binary = codex_binary()
+    version = codex_version(binary)
+    digest = adapter_digest()
+    turns, denials = 0, []
+    try:
+        ok, detail, turns, denials = run_canary(binary, version)
+    except (Problem, OSError, ValueError, subprocess.TimeoutExpired) as err:
+        ok, detail = False, str(err)
+    stamp = {"codex_version": version, "adapter_sha256": digest,
+             "at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "ok": ok, "detail": one_line(detail)}
+    path = harness_home("codex", "canary.json")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    write_json(path, stamp, prefix=".canary-")
+    emit(as_json, dict(stamp, path=path, turns=turns, denials=denials),
+         f"canary: {'ok' if ok else 'failed'} {stamp['detail']}\nstamp: {path}")
+    return 0 if ok else 1
+
+
 def main():
     parser = Parser(prog="harness-codex")
     subs = parser.add_subparsers(dest="command", required=True)
@@ -267,10 +404,13 @@ def main():
     checker.add_argument("--model", default="gpt-6.2-sol")
     checker.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), default="low")
     checker.add_argument("--json", action="store_true")
+    subs.add_parser("canary").add_argument("--json", action="store_true")
     subs.add_parser("probe")
     args = parser.parse_args()
     if args.command == "install":
         install(args.codex_home, args.json)
+    elif args.command == "canary":
+        sys.exit(canary(args.json))
     elif args.command == "check":
         sys.exit(check(args.repo, args.json, role_target=args.target, role=args.role, model=args.model, effort=args.effort))
     else:
