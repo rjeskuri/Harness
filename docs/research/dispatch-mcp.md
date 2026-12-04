@@ -36,7 +36,7 @@ Per server: user, local and project servers, and the claude.ai connectors, are r
 
 - **`--model`**: the assistant messages were `claude-haiku-5-5` and the respawn flags keep `--model haiku`. agent-view docs: "From the shell, pass `--model` with `claude --bg`."
 - **`--strict-mcp-config`, `--mcp-config`, `--no-chrome`, `--settings` (a JSON string)**: confirmed by the probes, all kept in the respawn flags. agent-view docs: "Configuration flags from the original launch carry through to the backgrounded session… `--mcp-config` and `--strict-mcp-config`, `--settings`…"
-- **Trap: `--mcp-config` is variadic.** `--mcp-config <json> "prompt"` failed: `"Reply with…" was read as a value of --mcp-config, not as a prompt… put a prompt before --mcp-config or after --`. Dispatch passes the single token `--mcp-config=<json>`.
+- **Trap: `--mcp-config` is variadic.** `--mcp-config <json> "prompt"` failed: `"Reply with…" was read as a value of --mcp-config, not as a prompt… put a prompt before --mcp-config or after --`. Dispatch passes the single token `--mcp-config=<path>`: `claude --help` says the flag loads "MCP servers from JSON files or strings", and a file (`runs/<id>.mcp.json`, mode 0600) keeps a kept server's `env` and `headers` secrets off the command line (#603 review).
 - **The environment**: arbitrary variables do not reach a bg session. The binary keeps an allowlist (`CLAUDE_CONFIG_DIR`, the `ANTHROPIC_*MODEL*` aliases, `CLAUDE_CODE_USE_*`, `AWS_*`, `GOOGLE_*`, `CLAUDE_BG_SESSION_CREDENTIAL` and a few more) and logs "not kept for background sessions" for the rest. A flag, not a variable, has to carry anything the session must honor.
 
 ### Keeping named servers

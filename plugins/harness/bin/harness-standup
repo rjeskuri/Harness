@@ -466,7 +466,7 @@ def recent_runs(projects, now):
     first, then the newest ended. A run with no end recorded whose process is gone is `exited` (not swept)."""
     out = []
     for name in sorted(glob.glob(os.path.join(glob.escape(home(".claude", "harness", "runs")), "*.json"))):
-        record = read_json(name)
+        record = None if name.endswith(".mcp.json") else read_json(name)    # a launch's MCP config (#603)
         if not isinstance(record, dict):
             continue
         started, ended = parse_iso_seconds(record.get("started_at")), parse_iso_seconds(record.get("ended_at"))

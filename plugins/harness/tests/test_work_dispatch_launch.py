@@ -1,8 +1,9 @@
 """harness-work dispatch: the argv of a Claude launch (#603). Every bg and headless launch names the ticket's code route
 tier as `--model`, and closes the session's MCP servers to the ones HARNESS_DISPATCH_MCP keeps (`--strict-mcp-config`
-and one `--mcp-config=<json>` token), a bg one with Chrome and the easel plugin off unless kept by name; an ops ticket
-keeps the account's connectors. The fixtures, and the expected argv shapes (bg_launch, headless_launch, parsed_argv),
-are in work_support.py.
+and one `--mcp-config=<path>` token naming `<runs dir>/<run id>.mcp.json`, mode 0600, so no server definition and none
+of its secrets is on the command line), a bg one with Chrome and the easel plugin off unless kept by name; an ops
+ticket keeps the account's connectors. The fixtures, and the expected argv shapes (bg_launch, headless_launch,
+parsed_argv), are in work_support.py.
 
 Run: python3 -m unittest discover -s plugins/harness/tests -p "test_work_dispatch_launch.py" -v
 """
@@ -143,6 +144,39 @@ class DispatchLaunch(RowsInProcess, CopiedProject, WorkTest):
         self.assertNotIn(SECRET, json.dumps(call))
         [record] = self.run_records()
         self.assertEqual((record["venue"], record.get("model")), ("headless", "sonnet"))
+
+    def test_kept_servers_secrets_stay_off_the_command_line(self):
+        # Review of #603: a kept server's env secret and an http server's header token go to the run's own
+        # <id>.mcp.json (mode 0600, written before the session starts), never into the claude argv, on both venues.
+        env_secret, header_token = "envsecret-5c1e9a7d", "hdrtoken-8b2f6e03"
+        kept = {"vault": {"type": "stdio", "command": "/opt/vault/bin/server", "args": ["--quiet"],
+                          "env": {"VAULT_TOKEN": env_secret}},
+                "api": {"type": "http", "url": "https://api.example.test/mcp",
+                        "headers": {"Authorization": "Bearer " + header_token}}}
+        for venue in ("bg", "headless"):
+            with self.subTest(venue=venue):
+                self.setUp()
+                self.claude_config(user=dict(kept, spare=stdio("spare")))
+                self.scenario(issues=[issue()], ready=[ready_row(12)])
+                p = self.ok("dispatch", "--venue", venue, env=self.env(HARNESS_DISPATCH_MCP="vault,api"))
+                self.assertEqual(self.warnings(p), [], p.stderr)
+                if venue == "bg":
+                    [call] = self.claude_calls()
+                    expected = bg_launch(NAME, PROMPT, "sonnet", mcp=kept)
+                else:
+                    call = self.headless_call()
+                    expected = headless_launch(PROMPT, DEFAULT_KEY_CMD, "sonnet", mcp=kept)
+                for secret in (env_secret, header_token):
+                    self.assertFalse([a for a in call["argv"] if secret in a], call["argv"])
+                self.assertEqual(parsed_argv(call["argv"]), expected)
+                [record] = self.run_records()
+                [path] = [a[len("--mcp-config="):] for a in call["argv"] if a.startswith("--mcp-config=")]
+                self.assertEqual(os.path.realpath(path),
+                                 os.path.realpath(os.path.join(self.runs_dir(), record["id"] + ".mcp.json")))
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+                self.assertEqual(json.loads(call.get("mcp_config") or "null"), {"mcpServers": kept})
+                self.assertEqual(self.read_json(path), {"mcpServers": kept})
+                self.assertEqual([r["ticket"] for r in self.ok_json("runs", "--json")], [12])
 
     # ---- HARNESS_DISPATCH_MCP: which servers a session keeps, and where their definitions come from
     def test_kept_servers_come_from_local_then_project_then_user(self):

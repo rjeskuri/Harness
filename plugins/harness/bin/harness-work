@@ -33,7 +33,7 @@ Usage:
 State, under ~/.claude/harness: repos/<repo-key>/tickets/<N>.json (the ticket cache that `harness-board show`
 writes; start adds branch, worktree and started_at, attempt adds to attempts), repos/<repo-key>/cost/<N>.json (the
 record `cost` writes), repos/<repo-key>/waves/<id>.json (a wave, harness_lib/waves.py), runs/<repo-key>-<N>-<stamp>.json
-and .log (one dispatched run), budgets.json
+and .log (one dispatched run; a Claude launch's MCP config is its .mcp.json, never read as a record), budgets.json
 ({"api"|"cloud"|"subscription": {"exhausted_until", "reason"}}), backups/<id>/ (a snapshot, read by backup list and
 restore), dispatch/launchd.log (the LaunchAgent's output).
 
@@ -93,10 +93,10 @@ session is another project's (harness_lib.settings.other_project), CLAUDE_VERIFY
 repository's from its .claude settings, left out where they set none (#299). bg, the
 default whatever the budgets say, runs on the subscription: `claude --bg -n "<repo> #N <title>" --permission-mode
 auto --model T [--effort E] --strict-mcp-config --no-chrome --settings '{"enabledPlugins":{"cc-plugin-easel@builtin":
-false}}' --mcp-config=<json> "/harness:work N"`.
+false}}' --mcp-config=<path> "/harness:work N"`.
 headless, only with --venue headless or its alias --api (--api with --venue bg is an error): `claude -p
 "/harness:work N" --permission-mode auto --output-format json --settings <json> --model T [--effort E]
---strict-mcp-config --mcp-config=<json>` billed to the API key through {"apiKeyHelper": HARNESS_API_KEY_CMD} (the key
+--strict-mcp-config --mcp-config=<path>` billed to the API key through {"apiKeyHelper": HARNESS_API_KEY_CMD} (the key
 itself never reaches a command line or the environment). headless while the api budget is exhausted (judged after the
 sweep, which can be what exhausts it) is refused, --dry-run too: nothing starts, the exit is non-zero and the message
 names the time and `harness-work budget reset api`. bg while the subscription budget is exhausted (also judged after
@@ -110,8 +110,10 @@ HARNESS_DISPATCH_MCP names (comma-separated; read like the routing settings), ea
 config file's ($CLAUDE_CONFIG_DIR/.claude.json, else ~/.claude.json) projects[<main>].mcpServers, <main>/.mcp.json and
 its top-level mcpServers; a name found nowhere is one `harness-work:` warning per command and the launch goes ahead.
 `claude-in-chrome` keeps Chrome (no --no-chrome) and `easel` the easel plugin (no --settings); neither is looked up.
---mcp-config=<json> is one token (the flag is variadic and would take the prompt). An ops ticket gets --model and none
-of the MCP flags: it needs the account's connectors. docs/research/dispatch-mcp.md has the evidence.
+The kept servers' {"mcpServers": {...}} (empty for none) go to runs/<id>.mcp.json, mode 0600 from creation, written
+before claude starts and left for the session's life, so no definition (nor its env or headers secrets) is on a command
+line; --mcp-config=<path> (absolute) is one token (the flag is variadic and would take the prompt). An ops ticket gets
+--model and none of the MCP flags: it needs the account's connectors. docs/research/dispatch-mcp.md has the evidence.
 Under the Codex driver (HARNESS_DRIVER=codex, #567) every launch is venue codex: --api and --venue are refused; the
 codex budget holds as the subscription budget holds bg (neither api nor subscription holds it); an ops ticket is
 skipped; before anything starts, `harness-codex check --json --repo <main>` must answer ready (not under --dry-run).
@@ -961,7 +963,8 @@ def runs_dir():
 def load_runs(ticket=None):
     folder = runs_dir()
     try:
-        names = sorted(n for n in os.listdir(folder) if n.endswith(".json") and not n.startswith("."))
+        names = sorted(n for n in os.listdir(folder) if n.endswith(".json") and not n.startswith(".")
+                       and not n.endswith(".mcp.json"))        # a launch's MCP config file (#603), not a record
     except OSError:
         return []
     records = []
@@ -1698,15 +1701,20 @@ def dispatch_mcp(repo):
     return {"servers": servers, "chrome": "claude-in-chrome" in names, "easel": "easel" in names}
 
 
-def mcp_argv(mcp, bg):
+def mcp_argv(mcp, bg, rid):
     """The flags that close a session's MCP servers to the kept ones (#603); a bg session also drops Chrome and the
-    easel plugin unless kept. One `--mcp-config=<json>` token: the flag is variadic and would take the prompt."""
+    easel plugin unless kept. The kept servers go to runs/<rid>.mcp.json, never the command line, where `ps` would
+    show their env and headers secrets: write_json's mkstemp file is 0600 from creation and the rename keeps that.
+    The file stays for the session's life. One `--mcp-config=<path>` token: the flag is variadic and would take the
+    prompt."""
+    path = os.path.join(runs_dir(), f"{rid}.mcp.json")
+    write_json(path, {"mcpServers": mcp["servers"]})
     argv = ["--strict-mcp-config"]
     if bg and not mcp["chrome"]:
         argv.append("--no-chrome")
     if bg and not mcp["easel"]:
         argv += ["--settings", json.dumps(EASEL_OFF)]
-    return argv + ["--mcp-config=" + json.dumps({"mcpServers": mcp["servers"]})]
+    return argv + ["--mcp-config=" + path]
 
 
 def launch(repo, ticket, record, effort=None, model=None, mcp=None):
@@ -1735,7 +1743,7 @@ def launch(repo, ticket, record, effort=None, model=None, mcp=None):
                 "--settings", settings, "--model", model]
         if effort:
             argv += ["--effort", effort]
-        argv += mcp_argv(mcp, bg=False)
+        argv += mcp_argv(mcp, False, record["id"])
         try:
             with open(log, "ab") as out:
                 proc = subprocess.Popen(argv, cwd=cwd, start_new_session=True, stdout=out,
@@ -1749,7 +1757,7 @@ def launch(repo, ticket, record, effort=None, model=None, mcp=None):
         if effort:
             argv += ["--effort", effort]
         if ticket["type"] != "ops":         # an ops ticket needs the account's connectors
-            argv += mcp_argv(mcp, bg=True)
+            argv += mcp_argv(mcp, True, record["id"])
         argv.append(prompt)
         try:
             done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, errors="replace",
