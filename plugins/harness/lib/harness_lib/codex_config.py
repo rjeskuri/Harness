@@ -4,8 +4,12 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+import shlex
 
 from harness_lib.cli import Problem
+from harness_lib.repo import main_checkout
+
+GUARD_DIRS = ("hooks", "lib/harness_lib")   # the folders of a plugin the guard loads from
 
 
 async def _read(binary, cwd, env, flags, shell_only):
@@ -75,6 +79,35 @@ def trusts_clone(config, main, cwd, hooks_file):
             entry = projects.get(str(main), {})
             return isinstance(entry, dict) and entry.get("trust_level") == "trusted"
     return False
+
+
+def _guard_files(plugin):
+    """Every file under GUARD_DIRS by its path inside `plugin`, bytecode caches aside."""
+    files = ((path.relative_to(plugin), path) for folder in GUARD_DIRS for path in (plugin / folder).rglob("*"))
+    return {name.as_posix(): path for name, path in files
+            if "__pycache__" not in name.parts and (path.is_symlink() or not path.is_dir())}
+
+
+def _same_bytes(one, other):
+    try:
+        return one.read_bytes() == other.read_bytes()
+    except OSError:
+        return False
+
+
+def main_adapter(plugin):
+    """(command, differs) for the adapter in the main checkout of `plugin`'s own repository, which counts for a
+    linked worktree's plugin (#600): the command that registers it, and the first file under GUARD_DIRS that is not
+    byte for byte the same on disk in both plugins (an added or a missing file differs), None when the guards match.
+    (None, None) for the main checkout's own plugin and outside a repository."""
+    main = main_checkout(plugin)
+    other = Path(main, "plugins", "harness") if main else None
+    if other is None or other == plugin:
+        return None, None
+    ours, theirs = _guard_files(plugin), _guard_files(other)
+    differs = next((name for name in sorted(set(ours) | set(theirs))
+                    if name not in ours or name not in theirs or not _same_bytes(ours[name], theirs[name])), None)
+    return shlex.join(["python3", str(other / "hooks" / "codex_pretool.py")]), differs
 
 
 def registered(hooks, cwd, path, command):

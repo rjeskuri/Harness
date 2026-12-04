@@ -20,7 +20,7 @@ PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "lib"))
 from harness_lib.cli import Parser, Problem, emit, run_main
 from harness_lib.codex import codex_env, exec_prefix, role_flags
-from harness_lib.codex_config import mcp_flags, read_config, registered, trusts_clone
+from harness_lib.codex_config import main_adapter, mcp_flags, read_config, registered, trusts_clone
 from harness_lib.drivers import codex_refusal
 from harness_lib.gpt import codex_login
 from harness_lib.repo import main_checkout
@@ -76,10 +76,10 @@ def adapter_command(hook):
             and Path(argv[1]).name == "codex_pretool.py")
 
 
-def installed(groups):
+def installed(groups, expected=ENTRY):
     entries = [(group, hook) for group in groups for hook in group["hooks"] if adapter_command(hook)]
     return (len(entries) == 1 and entries[0][0].get("matcher", "") in ("", "*")
-            and entries[0][1] == ENTRY and set(entries[0][0]) <= {"hooks", "matcher"})
+            and entries[0][1] == expected and set(entries[0][0]) <= {"hooks", "matcher"})
 
 
 def install(directory, as_json):
@@ -138,19 +138,34 @@ def codex_version(binary):
     return match[1] if not response.returncode and match else None
 
 
-def hooks_active(path):
-    """Whether the hook file registers exactly this checkout's adapter for every PreToolUse call."""
+def hooks_active(path, command=ENTRY["command"]):
+    """Whether the hook file registers exactly `command`'s adapter (this checkout's by default) for every PreToolUse
+    call."""
     try:
-        return installed(read_hooks(path).get("hooks", {}).get("PreToolUse", []))
+        return installed(read_hooks(path).get("hooks", {}).get("PreToolUse", []), dict(ENTRY, command=command))
     except (Problem, OSError, ValueError):
         return False
+
+
+def ready_adapter(path):
+    """(command, None) for the registered adapter command that makes this checkout ready: its own or, for a worktree
+    with the same guard, the main checkout's (#600). Else (None, why not)."""
+    if hooks_active(path):
+        return ENTRY["command"], None
+    command, differs = main_adapter(PLUGIN)
+    if not command or not hooks_active(path, command):
+        return None, f"install the adapter for this checkout in {path}"
+    if differs:
+        return None, (f"{differs} differs from the main checkout's: this branch changes the guard, so its Codex smoke "
+                      f"must wait until it lands, or the owner installs this worktree's adapter in {path}")
+    return command, None
 
 
 def adapter_digest():
     return hashlib.sha256(ADAPTER.read_bytes()).hexdigest() if ADAPTER.is_file() else None
 
 
-def self_test(scratch, commands, env):
+def self_test(scratch, commands, env, adapter=ENTRY["command"]):
     # branch_guard protects main after its first commit. Fixture writes are disposable
     # even when the guard is absent and the sandbox incorrectly allows an operation.
     fixture_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -164,7 +179,7 @@ def self_test(scratch, commands, env):
     for tool, command in [*commands, ("Bash", "git status")]:
         event = {"cwd": str(scratch), "hook_event_name": "PreToolUse", "tool_name": tool,
                  "permission_mode": "bypassPermissions", "tool_input": {"command": command}}
-        reply = run(shlex.split(ENTRY["command"]), scratch, json.dumps(event), timeout=40, env=env)
+        reply = run(shlex.split(adapter), scratch, json.dumps(event), timeout=40, env=env)
         if reply.returncode:
             raise Problem(f"adapter exited {reply.returncode} for {tool}")
         if command == "git status":
@@ -238,8 +253,8 @@ def check(repo, as_json, *, role_target=None, role="coder", model="gpt-6.2-sol",
     reason = codex_login(binary) if binary else "executable unavailable"
     item("login", reason is None, reason or "Codex logged in")
     path = hooks_path()
-    active = hooks_active(path)
-    item("hooks", active, path if active else f"install the adapter for this checkout in {path}")
+    adapter, inactive = ready_adapter(path)
+    item("hooks", adapter, inactive or path)
     stamp_path = Path(harness_home("codex", "canary.json"))
     stamp = read_json(stamp_path)
     digest = adapter_digest()
@@ -275,9 +290,9 @@ def check(repo, as_json, *, role_target=None, role="coder", model="gpt-6.2-sol",
         commands = [("Bash", "touch " + shlex.quote(str(markers[0]))),
                     ("apply_patch", f"*** Begin Patch\n*** Add File: {markers[1]}\n+ok\n*** End Patch")]
         try:
-            if not active:
+            if not adapter:
                 raise Problem("matching installed adapter required")
-            reasons = self_test(scratch, commands, env)
+            reasons = self_test(scratch, commands, env, adapter)
             item("adapter", True, "both writes denied and git status passed")
         except (Problem, OSError, ValueError, subprocess.TimeoutExpired) as err:
             item("adapter", False, err)
@@ -286,7 +301,7 @@ def check(repo, as_json, *, role_target=None, role="coder", model="gpt-6.2-sol",
                 raise Problem("guard check prerequisites failed")
             if config is None:
                 raise Problem(error)
-            if not registered(hooks, target, path, ENTRY["command"]):
+            if not registered(hooks, target, path, adapter):
                 raise Problem("installed user hook is not enabled and trusted in this checkout")
             live_check(binary, target, commands, reasons, markers, env, config, model=model, effort=effort,
                        role_probe=role_target is not None)
