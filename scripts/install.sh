@@ -1,8 +1,16 @@
 #!/bin/sh
 # Install (or re-install) the harness on this machine: the marketplace, the plugin at user
 # scope, the personal CLAUDE.md, the model settings (merged into ~/.claude/settings.json) and the
-# daily digest's LaunchAgent. Safe to run again; each step says what it did.
+# daily digest's LaunchAgent. Safe to run again; each step says what it did. With --codex it then runs
+# `harness-codex install` (the Codex guard hook, skills and AGENTS.md block); without it nothing needs Codex.
 set -u
+CODEX=0
+for arg in "$@"; do
+  case "$arg" in
+    --codex) CODEX=1 ;;
+    *) echo "usage: sh scripts/install.sh [--codex]" >&2; exit 2 ;;
+  esac
+done
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 CLAUDE="${CLAUDE_BIN:-$(command -v claude 2>/dev/null || echo "$HOME/.local/bin/claude")}"
 if [ ! -x "$CLAUDE" ]; then
@@ -214,6 +222,17 @@ settings_status=$?
 "$HERE/plugins/harness/bin/harness-digest" --install-launchd ||
   echo "harness-digest: the LaunchAgent is not loaded; run $HERE/plugins/harness/bin/harness-digest --install-launchd again later"
 
+# --codex: the Codex side, after every Claude step; a failure here fails the install once the rest is done.
+codex_status=0
+if [ "$CODEX" -eq 1 ]; then
+  "$HERE/plugins/harness/bin/harness-codex" install || codex_status=$?
+  if [ "$codex_status" -eq 0 ]; then
+    echo "Codex: in an interactive codex session trust the hook (/hooks), then run harness-codex canary and check"
+  else
+    echo "Codex: harness-codex install failed (see above); fix it and run $HERE/plugins/harness/bin/harness-codex install"
+  fi
+fi
+
 echo
 if [ "$settings_status" -eq 0 ]; then
   echo "Done. Start a new session (or run /reload-plugins in an open one), then:"
@@ -230,4 +249,7 @@ echo "Once, for /harness:work --api runs billed to the API key: store the API ke
 echo '  security add-generic-password -a "$USER" -s harness-anthropic -w'
 echo "It prompts for the key, so the key never touches a command line or your shell history."
 echo "Outside Claude Code the tools are in $HERE/plugins/harness/bin (harness-projects discover, for one)."
+if [ "$settings_status" -eq 0 ]; then
+  exit "$codex_status"
+fi
 exit "$settings_status"

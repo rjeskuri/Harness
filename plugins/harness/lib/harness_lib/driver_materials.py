@@ -107,6 +107,22 @@ def render_role(plugin_root, role):
     return f"{source}\n\n{_bindings(root, 'role', role)}\n\n{body}"
 
 
+def instructions_source(plugin_root):
+    """The owner's instructions the Codex AGENTS.md block renders: user/CLAUDE.md in the plugin's checkout."""
+    return Path(plugin_root).resolve().parents[1] / "user" / "CLAUDE.md"
+
+
+def render_instructions(plugin_root):
+    """The body of the AGENTS.md block: the source digest, the common binding, then user/CLAUDE.md."""
+    root = Path(plugin_root).resolve()
+    path = instructions_source(root)
+    binding = _path(root, "codex/bindings/common.md").read_text(encoding="utf-8").rstrip("\r\n")
+    text = path.read_bytes().decode("utf-8").rstrip("\r\n")
+    source = (f"<!-- generated from user/CLAUDE.md {source_digest(path)} by harness-codex install; "
+              "edits inside this block are replaced -->")
+    return f"{source}\n\n{binding}\n\n{text}"
+
+
 def render_skill(plugin_root, name):
     if name not in SUPPORTED_SKILLS:
         raise MaterialError(f"unsupported Codex skill: {name}")
