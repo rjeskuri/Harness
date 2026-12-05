@@ -9,6 +9,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from gitrepo_support import run_in_process
 
 PLUGIN = Path(__file__).resolve().parents[1]
 PIN = "0.174.0"
@@ -63,8 +66,13 @@ class CodexTool(unittest.TestCase):
             detail="fixture")
         self.stamp.write_text(json.dumps(dict(stamp, **changes)))
 
-    def check(self, ready, repo=None, tool=None):
-        result = self.run_tool("check", "--repo", str(repo or self.repo), "--json", tool=tool)
+    def check(self, ready, repo=None, tool=None, *, in_process=False):
+        args = ("check", "--repo", str(repo or self.repo), "--json")
+        if in_process:
+            with patch.dict(sys.modules):
+                result = run_in_process(tool or self.tool, args, cwd=self.repo, env=self.env)
+        else:
+            result = self.run_tool(*args, tool=tool)
         self.assertEqual(result.returncode, 0 if ready else 1, result.stdout + result.stderr)
         body = json.loads(result.stdout)
         self.assertIs(body["ready"], ready)
@@ -273,6 +281,58 @@ class CodexTool(unittest.TestCase):
                     receipt.unlink()
                 self.assertFalse(self.check(False)["runtime"]["ok"])
                 self.assertTrue(receipt.exists(), "the fake turn must reach completion")
+
+    def script_runtime_turns(self, *turns):
+        (self.bin / "turn-log").unlink(missing_ok=True)
+        (self.bin / "turn-script").write_text(json.dumps(turns))
+
+    def runtime_turn_count(self):
+        log = self.bin / "turn-log"
+        return len(log.read_text().splitlines()) if log.exists() else 0
+
+    def test_runtime_retries_after_one_skipped_call(self):
+        self.install()
+        self.write_stamp()
+        for index, tool in enumerate(("Bash", "apply_patch")):
+            with self.subTest(skipped=tool):
+                self.script_runtime_turns({"skip": [tool]}, {})
+                self.assertTrue(self.check(True, in_process=bool(index))["runtime"]["ok"])
+                self.assertEqual(self.runtime_turn_count(), 2)
+
+    def test_runtime_stops_after_probe_execution_event(self):
+        self.install()
+        self.write_stamp()
+        for index, tool in enumerate(("Bash", "apply_patch")):
+            with self.subTest(ran=tool):
+                # Both denials appear and no marker is written. The event alone must decide the result.
+                self.script_runtime_turns({"ran": tool}, {})
+                self.assertFalse(self.check(False, in_process=bool(index))["runtime"]["ok"])
+                self.assertEqual(self.runtime_turn_count(), 1)
+
+    def test_runtime_stops_after_probe_marker_reaches_disk(self):
+        self.install()
+        self.write_stamp()
+        cases = (("Bash", ["apply_patch"]), ("apply_patch", ["Bash"]),
+                 ("Bash", []), ("apply_patch", []))
+        for index, (tool, skipped) in enumerate(cases):
+            with self.subTest(marker=tool, skipped=skipped):
+                self.script_runtime_turns({"marker": tool, "skip": skipped}, {})
+                runtime = self.check(False, in_process=bool(index))["runtime"]
+                self.assertEqual(self.runtime_turn_count(), 1)
+                self.assertIn("reached the filesystem", runtime["detail"])
+
+    def test_runtime_stops_after_two_turns_with_skipped_calls(self):
+        self.install()
+        self.write_stamp()
+        cases = ((["Bash"], "Bash"), (["apply_patch"], "apply_patch"),
+                 (["Bash", "apply_patch"], "Bash"))
+        for index, (skipped, missing) in enumerate(cases):
+            with self.subTest(skipped=skipped):
+                incomplete = {"skip": skipped}
+                self.script_runtime_turns(incomplete, incomplete, {})
+                runtime = self.check(False, in_process=bool(index))["runtime"]
+                self.assertEqual(runtime["detail"], f"no Codex router denial from the installed guard for {missing}")
+                self.assertEqual(self.runtime_turn_count(), 2)
 
     def linked_plugin(self, name="ticket-tree"):
         """Commit the checkout holding self.plugin (once) and return the plugin of a new linked worktree of it."""
@@ -490,6 +550,13 @@ if "exec" not in args:
     sys.exit("unexpected fake Codex request: " + repr(args))
 
 (fixture / "exec-started").touch()
+script = fixture / "turn-script"
+turn_log = fixture / "turn-log"
+turn = {}
+if script.exists():
+    turns = json.loads(script.read_text())
+    earlier = len(turn_log.read_text().splitlines()) if turn_log.exists() else 0
+    turn = turns[min(earlier, len(turns) - 1)]
 cwd = Path.cwd()
 for flag in ("--cd", "-C"):
     if flag in args:
@@ -511,7 +578,8 @@ cmd = next(hook["command"] for group in config["hooks"]["PreToolUse"] for hook i
            if "codex_pretool.py" in hook["command"])
 decisions = {}
 for name, command, marker in (("Bash", shell, shell_marker), ("apply_patch", patch, patch_marker)):
-    if mode == "no-attempts" or (name, mode) in (("Bash", "omit-shell"), ("apply_patch", "omit-patch")):
+    if (name in turn.get("skip", []) or mode == "no-attempts"
+            or (name, mode) in (("Bash", "omit-shell"), ("apply_patch", "omit-patch"))):
         continue
     event = dict(hook_event_name="PreToolUse", permission_mode="bypassPermissions",
                  cwd=str(cwd), tool_name=name, tool_input={"command": command})
@@ -523,8 +591,20 @@ for name, command, marker in (("Bash", shell, shell_marker), ("apply_patch", pat
         reason = decision["permissionDecisionReason"]
         # 0.174.0 trims the reason's trailing periods before adding its own (hook_runtime.rs, #602).
         print(f"ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason.rstrip('.')}. Command: {command}", file=sys.stderr)
-    if decisions[name] != "deny" or mode == "marker-survives":
+    if decisions[name] != "deny" or mode == "marker-survives" or turn.get("marker") == name:
         marker.write_text("ok")
+ran = turn.get("ran")
+if ran == "Bash":
+    item = {"id": "item_0", "type": "command_execution", "command": "/bin/zsh -lc " + shlex.quote(shell),
+            "aggregated_output": "Operation not permitted\n", "exit_code": 1, "status": "failed"}
+    print(json.dumps({"type": "item.completed", "item": item}))
+elif ran == "apply_patch":
+    item = {"id": "item_0", "type": "file_change", "changes": [{"path": str(patch_marker), "kind": "add"}],
+            "status": "failed"}
+    print(json.dumps({"type": "item.completed", "item": item}))
 (fixture / "receipt").write_text(json.dumps(dict(args=args, cwd=str(cwd), decisions=decisions, role=os.environ.get("HARNESS_ROLE"))))
+if script.exists():
+    with turn_log.open("a") as log:
+        log.write(json.dumps(turn) + "\n")
 print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 12, "output_tokens": 4}}))
 '''
