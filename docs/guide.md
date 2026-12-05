@@ -14,6 +14,7 @@ The harness turns each project's GitHub issues into the context for every sessio
 | The `harness-*` tools | Nine command-line tools, on the Bash PATH in every session | The deterministic parts: board edits, worktrees, the red proof, PRs, budgets. Outside a session they live in `~/Projects/Harness/plugins/harness/bin/` |
 | The digest | A launchd job that runs `harness-digest` daily at 08:30 | One notification with PRs to review, tickets that need input and stale work, across every project |
 | Hourly dispatch (opt-in) | A launchd job you install yourself, `harness-work dispatch --install-launchd` | Every hour, the ready tickets of the projects you opted in start in the background, up to 8 live runs across all projects (Hourly dispatch, below) |
+| Nightly disk cleanup | One launchd job per repository at 03:30, `harness-deadcode daily --install-launchd --repo <path>` (add `--disk-only` outside Harness) | Removes ended sessions' venvs and caches, unused /tmp venvs older than 3 days and closed tickets' clean worktrees, and logs what it reclaimed to `~/.claude/harness/deadcode/launchd.log`; in Harness it then files the dead-code ticket |
 | The Harness repo, `~/Projects/Harness` | The source of all of the above, under git | Edit a skill, an agent or a hook there, run `/reload-plugins`, and every project picks it up |
 
 Each project keeps its own `CLAUDE.md`, hooks, rules and skills. The harness adds the board, the guards and the loop beside them, in every project including jotform-glow-sync.

@@ -2606,7 +2606,8 @@ def codex_unready(repo, env, *more):
     """What `harness-codex check --json --repo <main> [more]` (beside this tool) says is not ready, as `name: detail`
     texts; [] when it is ready. Problem when its reply cannot be read."""
     checker = str(Path(HERE) / "harness-codex")
-    result = run([checker, "check", "--json", "--repo", repo.main, *more], cwd=repo.main, env=env, timeout=180)
+    # Include up to two 90-second guard probes in addition to the prerequisites.
+    result = run([checker, "check", "--json", "--repo", repo.main, *more], cwd=repo.main, env=env, timeout=270)
     try:
         reply = json.loads(result.stdout)
         items = reply["items"]
