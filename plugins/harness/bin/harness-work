@@ -249,7 +249,6 @@ import json
 import math
 import fcntl
 import glob
-import hashlib
 from pathlib import Path
 import os
 import plistlib
@@ -2481,12 +2480,12 @@ LAND_RUN_TIMEOUT = 1800       # one land call: its waits, then the merge, cleanu
 REVIEW_TOTAL = re.compile(r"^Harness review \([^)]*\): (\d+) findings?\b")   # harness-pr's summary-line total
 
 
-class Handoff(Exception):
-    """Where a finish stops: its outcome, the orchestrator's next action and the evidence for it."""
-
-    def __init__(self, outcome, said, **evidence):
-        super().__init__(said)
-        self.outcome, self.said, self.evidence = outcome, said, evidence
+def handoff(outcome, said, **evidence):
+    """Where a finish stops: the lib's Problem, its message the orchestrator's next action, carrying the outcome
+    and the evidence for it as `handoff` (which tells it from a refusal in cmd_finish)."""
+    stop = Problem(said)
+    stop.handoff = {"outcome": outcome, "next": said, "evidence": evidence}
+    return stop
 
 
 @contextmanager
@@ -2533,7 +2532,7 @@ def observation(head, entries):
     the same result is recorded once and a later check run on the same commit is a new one."""
     seen = sorted([str(e.get("name")), str(e.get("url") or e.get("state") or "")] for e in entries
                   if isinstance(e, dict))
-    return f"ci {head} " + hashlib.sha1(json.dumps(seen).encode()).hexdigest()[:16]
+    return f"ci {head} " + json.dumps(seen, separators=(",", ":"))
 
 
 class Finish:
@@ -2628,7 +2627,7 @@ class Finish:
         if state != "OPEN":
             raise Problem(f"PR #{pr} is {state.lower() or 'not open'}; nothing to finish")
         if "status:needs-input" in labels[n]:
-            raise Handoff("owner-input", f"#{n} waits in needs-input for the owner's answer: end the turn; the next "
+            raise handoff("owner-input", f"#{n} waits in needs-input for the owner's answer: end the turn; the next "
                                          f"/harness:work {n} goes on once he answers")
         if head != self.state["head"] and head not in self.state["land_heads"]:
             self.new_head(head)
@@ -2637,7 +2636,7 @@ class Finish:
         self.cover(view, head, closes)
         self.ready(view, labels[n])
         if manual:
-            raise Handoff("manual-land", f"PR #{pr} is manual-land and ready: only the owner lands it, with "
+            raise handoff("manual-land", f"PR #{pr} is manual-land and ready: only the owner lands it, with "
                                          f"/harness:land {pr}. End the turn and report that it waits for him; no "
                                          "park and no dispatch")
         self.land(head)
@@ -2699,7 +2698,7 @@ class Finish:
         at = ""
         if answer["action"] == "escalate":
             at = " at " + " ".join(x for x in (answer["next_tier"], answer["next_effort"]) if x)
-        raise Handoff("ci-fix", f"{said}. A #{self.n} fix round{at}: a coder briefed with evidence.logs, the files "
+        raise handoff("ci-fix", f"{said}. A #{self.n} fix round{at}: a coder briefed with evidence.logs, the files "
                                 f"and the head fixes it, runs harness-red run and commits; git push in the "
                                 f"worktree, then harness-work finish {self.n} --pr {self.pr} --json", **evidence)
 
@@ -2724,7 +2723,7 @@ class Finish:
             covered = autoland.at_head(main, reviewed, head, str(view.get("headRefName") or ""), commits)
         if not covered:
             what = f"the latest is of {reviewed[:7]}" if reviewed else f"PR #{pr} has none"
-            raise Handoff("review", f"no harness review covers the head {head[:7]} ({what}, and only clean merges "
+            raise handoff("review", f"no harness review covers the head {head[:7]} ({what}, and only clean merges "
                                     f"of main may follow the reviewed commit): review the head (steps 5 and 6), "
                                     f"then harness-work finish {self.n} --pr {pr} --json")
         blocking, unlisted = self.blockers(review, reviews, slug, closes)
@@ -2833,11 +2832,11 @@ class Finish:
                 after, what = "cleanup-stopped", f"its cleanup stopped: {reason}"
             else:
                 after, what = "unfinished", reason or "its land stopped or was interrupted after the merge"
-            raise Handoff("post-merge", f"PR #{pr} is merged{f' as {sha}' if sha else ''}, but {what}. Report it "
+            raise handoff("post-merge", f"PR #{pr} is merged{f' as {sha}' if sha else ''}, but {what}. Report it "
                                         f"from evidence.land and dispatch nothing; harness-pr land {pr}, run by "
                                         "hand, finishes an unfinished land", after_merge=after)
         if outcome == "manual-land":
-            raise Handoff("manual-land", f"PR #{pr} is manual-land: only the owner lands it, with /harness:land "
+            raise handoff("manual-land", f"PR #{pr} is manual-land: only the owner lands it, with /harness:land "
                                          f"{pr}. End the turn; no park and no dispatch")
         if outcome == "ci-failure":
             at = str(doc.get("head") or head)
@@ -2846,7 +2845,7 @@ class Finish:
                 checks = {"failed": doc.get("failed") or [], "logs": [], "checks": []}
             self.ci_failed(at, checks)
         if outcome == "uncovered-review":
-            raise Handoff("review", f"{reason}: review the head (steps 5 and 6), then harness-work finish {self.n} "
+            raise handoff("review", f"{reason}: review the head (steps 5 and 6), then harness-work finish {self.n} "
                                     f"--pr {pr} --json")
         if outcome == "conflict":
             self.save(conflicts=self.state["conflicts"] + 1)
@@ -2855,20 +2854,20 @@ class Finish:
             if self.state["conflicts"] > CONFLICT_ROUNDS:
                 raise self.park("land", f"PR #{pr} conflicts with main again after {CONFLICT_ROUNDS} resolutions "
                                         f"({named})", conflicts=paths)
-            raise Handoff("conflict", f"PR #{pr} conflicts with main ({named}), nothing pushed: a #{self.n} fix "
+            raise handoff("conflict", f"PR #{pr} conflicts with main ({named}), nothing pushed: a #{self.n} fix "
                                       "round merges origin/main into the branch in the worktree, resolves and "
                                       "commits, runs harness-red run and pushes; then harness-work finish "
                                       f"{self.n} --pr {pr} --json", conflicts=paths)
         raise self.park("land", f"harness-pr land did not land PR #{pr}: {reason or outcome}")
 
     def park(self, stage, reason, **evidence):
-        return Handoff("park", f"park #{self.n}: harness-board park {self.n} --reason \"{stage}: {reason}\" "
+        return handoff("park", f"park #{self.n}: harness-board park {self.n} --reason \"{stage}: {reason}\" "
                                f"--evidence-file <this output>, then harness-work dispatch --after {self.n}",
                        park={"stage": stage, "reason": reason}, **evidence)
 
-    def stop(self, handoff):
-        self.doc.update(outcome=handoff.outcome, next=handoff.said)
-        self.doc["evidence"].update(handoff.evidence)
+    def stop(self, stop):
+        self.doc.update(outcome=stop["outcome"], next=stop["next"])
+        self.doc["evidence"].update(stop["evidence"])
 
     def document(self):
         st = self.state or {}
@@ -2888,12 +2887,13 @@ def cmd_finish(args):
         fin.repo = open_repo(args.repo)
         with finish_lock(fin.repo, n):
             fin.run()
-    except Handoff as stop:
-        fin.stop(stop)
     except Problem as err:
-        why = one_line(err)
-        fin.stop(Handoff("refused", f"{why}. Nothing more done; once that is resolved, harness-work finish {n} "
-                                    f"--pr {pr} --json", reason=why))
+        stop = getattr(err, "handoff", None)
+        if stop is None:
+            why = one_line(err)
+            stop = handoff("refused", f"{why}. Nothing more done; once that is resolved, harness-work finish {n} "
+                                      f"--pr {pr} --json", reason=why).handoff
+        fin.stop(stop)
     data = fin.document()
     emit(wants_json(args), data, f"{data['outcome']}: {data['next']}")
     code = FINISH_EXITS.get(data["outcome"], 1)
