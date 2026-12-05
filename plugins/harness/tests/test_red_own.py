@@ -9,31 +9,27 @@ HARNESS_TEST_CMD and writes no red record.
 Every case builds, with real git under a temporary folder, a bare "origin", a clone with `main`, and the branch
 t/253-own in a linked worktree; HOME is temporary. The expected sets are written out by hand from the ticket's
 Context table and the name rule, never computed by the tool. `python3` on PATH runs the interpreter running
-these tests. This module keeps off test_red.py, which #231 edits.
+these tests. The fixtures are in red_own_support.py; the parallel run's cap, timeout and output cases (#504) are in
+test_harness_red.py.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 import uuid
 
-BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin")
-TOOL = os.path.join(BIN, "harness-red")
+from red_own_support import (BIN, FAILING_TEST, GIT, PASSING_TEST, SLUG, T, TICKET, TOOL, Probes, Repos, probe,
+                             read, starts, write)
+
 SESSION_BRIEF = os.path.join(os.path.dirname(BIN), "hooks", "session_brief.py")
-GIT = shutil.which("git")
-BRANCH, SLUG, TICKET = "t/253-own", "t-253-own", 253
 NOTHING_RUN = "no own test files for this branch's changes; nothing run"
 
-T = "plugins/harness/tests/"
 # The Context table's candidates, plus test_red_own.py (a distractor: its subject `red_own` names nothing here).
 HARNESS_TESTS = [T + n for n in ("test_work.py", "test_pr.py", "test_red.py", "test_hooks.py", "test_guards.py",
                                  "test_harness_lib.py", "test_harness_lib_settings.py", "test_cost.py",
@@ -53,148 +49,6 @@ APP = ["src/app/models.py", "src/app/views.py", "src/app/forms.py", "src/app/hel
 
 EXAMPLE_MAP = ("plugins/harness/hooks/branch_guard.py=plugins/harness/tests/test_guards.py, "
                "plugins/harness/agents/*.md=plugins/harness/tests/test_work.py")
-
-PASSING_TEST = ("import unittest\n\n\nclass ModelsTest(unittest.TestCase):\n"
-                "    def test_ok(self):\n        self.assertEqual(2 + 3, 5)\n")
-FAILING_TEST = PASSING_TEST.replace("2 + 3, 5", "2 + 3, 6")
-
-# The test command these tests install: it appends one JSON line per invocation (argv, cwd, bytecode env) to
-# $RECORD_ARGV, prints $RUNNER_LINES numbered lines, sleeps $RUNNER_SLEEP seconds and exits $RUNNER_EXIT.
-RECORDER = """\
-import json, os, sys, time
-with open(os.environ["RECORD_ARGV"], "a", encoding="utf-8") as fh:
-    fh.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(),
-                         "bytecode": os.environ.get("PYTHONDONTWRITEBYTECODE")}) + "\\n")
-for i in range(1, int(os.environ.get("RUNNER_LINES", "0")) + 1):
-    print("out %03d end" % i)
-sys.stdout.flush()
-time.sleep(float(os.environ.get("RUNNER_SLEEP", "0")))
-sys.exit(int(os.environ.get("RUNNER_EXIT", "0")))
-"""
-
-
-def write(path, text):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(text)
-    return path
-
-
-def read(path):
-    with open(path, encoding="utf-8") as fh:
-        return fh.read()
-
-
-class Repos:
-    """The fixture, mixed into each TestCase: fresh repositories, the tool as a subprocess, a recording command."""
-
-    def setUp(self):
-        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="harness-red-own-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.home = os.path.join(self.tmp, "home")
-        os.makedirs(self.home)
-        fakebin = os.path.join(self.tmp, "fakebin")
-        python3 = write(os.path.join(fakebin, "python3"), f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
-        os.chmod(python3, 0o755)
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("HARNESS_", "GIT_")) and k not in ("CLAUDE_PROJECT_DIR", "PYTHONPATH")}
-        env.update(HOME=self.home, PATH=os.pathsep.join([fakebin, os.path.dirname(GIT), "/usr/bin", "/bin"]),
-                   GIT_CEILING_DIRECTORIES=self.tmp, GIT_CONFIG_NOSYSTEM="1",
-                   GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@localhost",
-                   GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@localhost")
-        self.env = env
-        self.cases = 0
-        self.recorder = write(os.path.join(self.tmp, "recorder.py"), RECORDER)
-        self.argv_log = os.path.join(self.tmp, "argv.jsonl")
-
-    # ------------------------------------------------------------ repositories
-    def git(self, cwd, *args):
-        return subprocess.run([GIT, "-C", cwd, "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false", *args],
-                              env=self.env, capture_output=True, text=True, check=True).stdout.strip()
-
-    def new_repo(self, files, main_extra=None, branch=BRANCH):
-        """A fresh origin, clone and worktree on `branch`; main holds `files` (each with its own text) and
-        `main_extra` (path -> text). Returns (main checkout, worktree)."""
-        self.cases += 1
-        root = os.path.join(self.tmp, f"case{self.cases}")
-        origin, repo = os.path.join(root, "origin.git"), os.path.join(root, "repo")
-        os.makedirs(root)
-        self.git(root, "init", "--bare", "-q", origin)
-        self.git(root, "clone", "-q", origin, repo)
-        self.git(repo, "symbolic-ref", "HEAD", "refs/heads/main")
-        for rel in files:
-            write(os.path.join(repo, rel), f"# {rel}\n")
-        for rel, text in (main_extra or {}).items():
-            write(os.path.join(repo, rel), text)
-        self.git(repo, "add", "-A")
-        self.git(repo, "commit", "-q", "-m", "main")
-        self.git(repo, "push", "-q", "-u", "origin", "main")
-        with open(os.path.join(repo, ".git", "info", "exclude"), "a", encoding="utf-8") as fh:
-            fh.write(".claude/settings.local.json\n")
-        wt = os.path.join(root, "wt")
-        self.git(repo, "worktree", "add", "-q", wt, "-b", branch, "origin/main")
-        return repo, wt
-
-    def change(self, wt, changes, commit=False):
-        """Apply path -> action ('edit', 'new', 'delete' (left unstaged), 'rm' (git rm)), then commit if asked."""
-        for rel, action in changes.items():
-            path = os.path.join(wt, rel)
-            if action == "edit":
-                with open(path, "a", encoding="utf-8") as fh:
-                    fh.write("# changed on the branch\n")
-            elif action == "new":
-                write(path, f"# new {rel}\n")
-            elif action == "delete":
-                os.remove(path)
-            elif action == "rm":
-                self.git(wt, "rm", "-q", rel)
-            else:
-                raise AssertionError(action)
-        if commit:
-            self.git(wt, "add", "-A")
-            self.git(wt, "commit", "-q", "-m", "branch changes")
-
-    def state(self, repo):
-        key = hashlib.sha1(os.path.realpath(repo).encode("utf-8")).hexdigest()[:12]
-        return os.path.join(self.home, ".claude", "harness", "repos", key)
-
-    # ------------------------------------------------------------ the tool
-    def red(self, wt, *args, cwd=None, **extra):
-        return subprocess.run([sys.executable, TOOL, *args], cwd=cwd or wt, env=dict(self.env, **extra),
-                              capture_output=True, text=True, timeout=120)
-
-    def own(self, wt, *args, **extra):
-        """`harness-red files` (text): the listed paths; fails unless it exits 0."""
-        p = self.red(wt, "files", *args, **extra)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertNotIn("Traceback", p.stderr)
-        return p.stdout.splitlines()
-
-    def own_json(self, wt, *args, **extra):
-        p = self.red(wt, "files", "--json", *args, **extra)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        return json.loads(p.stdout)
-
-    def recording(self, **extra):
-        """Environment for a HARNESS_TEST_CMD that records its argv into self.argv_log."""
-        return dict({"HARNESS_TEST_CMD": f"python3 {shlex.quote(self.recorder)} {{files}}",
-                     "RECORD_ARGV": self.argv_log}, **extra)
-
-    def invocations(self):
-        if not os.path.exists(self.argv_log):
-            return []
-        with open(self.argv_log, encoding="utf-8") as fh:
-            calls = [json.loads(line) for line in fh if line.strip()]
-        os.remove(self.argv_log)
-        return calls
-
-    def assertOneLineError(self, p, *needles):
-        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertEqual(len(p.stderr.strip().splitlines()), 1, p.stderr)
-        self.assertNotIn("Traceback", p.stderr)
-        for needle in needles:
-            self.assertIn(needle, p.stderr)
-
 
 # The name rule over the Context table and other layouts: (name, files on main, changes, commit, expected).
 # Each row runs in a fresh repository; `expected` is written out by hand.
@@ -572,7 +426,7 @@ class OwnRun(Repos, unittest.TestCase):
         p = self.red(wt, "run")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("own tests: 1 files, exit 0", p.stdout.splitlines())
-        self.assertIn("OK", p.stdout)
+        self.assertRegex(p.stdout, r"\b(?:OK|ok)\b")                   # unittest's verdict or the module's (#504)
         write(os.path.join(wt, "tests", "test_models.py"), FAILING_TEST)
         p = self.red(wt, "run")
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
@@ -667,6 +521,31 @@ class OwnRun(Repos, unittest.TestCase):
             self.assertEqual(int(os.stat(path).st_mtime), int(past))
         self.assertEqual(sorted(os.listdir(os.path.join(state, "red"))), [SLUG + ".json"])
         self.assertEqual(sorted(os.listdir(os.path.join(state, "red-files"))), [SLUG + ".json"])
+
+
+@unittest.skipUnless(GIT, "git is not installed")
+class OwnRunParallel(Probes, unittest.TestCase):
+    """Ticket #504: under the detected unittest default `run` gives each own module its own process, side by side."""
+
+    def test_run_finishes_slow_modules_under_the_timeout_by_running_them_in_parallel(self):
+        # A branch touching harness-pr and harness-work selects four modules. Each waits until all four have started,
+        # so one after another in one process they cannot finish at all.
+        names = ["test_pr", "test_pr_findings", "test_work", "test_work_stage"]
+        modules = [f"{T}{n}.py" for n in names]
+        sources = ["plugins/harness/bin/harness-pr", "plugins/harness/bin/harness-work"]
+        _, wt = self.new_repo(sources, {m: probe() for m in modules})
+        self.change(wt, {s: "edit" for s in sources}, commit=True)
+        log = self.probe_log()
+        p = self.red(wt, "run", PROBE_LOG=log, PROBE_PEERS="4", HARNESS_TEST_JOBS="4", HARNESS_TEST_TIMEOUT="20",
+                     HARNESS_TEST_MAP=f"{sources[0]}={modules[1]},{sources[1]}={modules[3]}")
+        self.assertSummary(p, "own tests: 4 files, exit 0")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        for module in modules:
+            self.assertModule(p, module, "ok", others=modules)
+        ran = starts(log)
+        self.assertEqual(sorted(e["module"] for e in ran), names)             # each module once
+        self.assertEqual(len({e["pid"] for e in ran}), 4, ran)                # in a process of its own
 
 
 @unittest.skipUnless(GIT, "git is not installed")
