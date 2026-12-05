@@ -22,7 +22,8 @@ refuses the call when one of them would change files, git state, packages or pro
     python -m pip install;
   - python -c, or a python program read from a heredoc, that calls open() with a w, a, x
     or + mode or a pathlib, os or shutil function that writes, moves or deletes;
-  - make with no target, or a target other than check, test or lint.
+  - make with no target, or a target other than check, test or lint;
+  - harness-work finish (#635), which readies and lands a pull request.
 Leading VAR=value assignments and wrappers such as env, xargs, nohup and timeout are
 looked through; a heredoc body is data unless a shell or python reads it as its program.
 Everything else runs, test runners included. The splitting is harness_lib.shellwalk's, the
@@ -264,6 +265,8 @@ def words_refusal(words: list[str], depth: int) -> str | None:
         return python_refusal(args)
     if name == "make":
         return make_refusal(args)
+    if name == "harness-work" and [a for a in args if not a.startswith("-")][:1] == ["finish"]:
+        return "harness-work finish readies and lands a pull request"
     if name in SHELLS or name == "eval":
         if name == "eval":
             script: str | None = " ".join(args)

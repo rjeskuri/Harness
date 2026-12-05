@@ -18,13 +18,19 @@ whose origin is {"kind": "human"} is the /harness:land command whose <command-ar
 whitespace-separated word, read as harness-pr reads P, so `570` is not 57); else it is denied, the reason naming
 `/harness:land P`. A PR without the label gets no decision.
 
+`harness-work finish N --pr P` (#635; `--repo PATH` reads the labels in that project) readies PR P and runs
+`harness-pr land P --loop` in a process this hook never sees, so it is judged here like that land: the labels of PR P
+and of the tickets it closes, read as above; with `manual-land` on one of them a subagent's finish is denied and the
+main session's gets no decision (finish stops at ready for such a PR); labels that cannot be read deny it in any
+session (finish refuses them anyway).
+
 A part that starts a session (`claude` with --bg, -p or --print) whose prompt starts with /harness:land is denied,
 on any PR and in any session: dispatch only ever sends /harness:work N. Any of its arguments counts as the prompt,
 and so does what a heredoc, a here-string or the command piped into it puts on its stdin.
 
 A part whose command word is anything else (git commit -m "...", echo, gh pr create --body "...") lands nothing,
-whatever its text holds. A command naming none of harness-pr, gh and claude is not walked, and gh runs only for a
-landing part.
+whatever its text holds. A command naming none of harness-pr, harness-work, gh and claude is not walked, and gh runs
+only for a landing part.
 
 When the labels or the transcript cannot be read, a `harness-pr land ... --loop` (which refuses a manual-land PR
 anyway) is denied and anything else gets no decision, with one stderr line saying so, as the other hooks fail open.
@@ -54,7 +60,8 @@ except Exception as exc:  # fail open, like the __main__ wrapper below: one line
 
 MANUAL_LAND = "manual-land"
 LAND_COMMAND = "/harness:land"
-LANDING_WORD = re.compile(r"(?<![\w-])(?:harness-pr|gh|claude)(?![\w-])")  # else nothing in it can land
+LANDING_WORD = re.compile(r"(?<![\w-])(?:harness-pr|harness-work|gh|claude)(?![\w-])")  # else nothing can land
+FINISH_VALUES = {"--pr", "--repo"}  # harness-work finish's options that take a value
 BUDGET = 25.0  # seconds for every gh call together; hooks.json gives the hook 30
 GH_TIMEOUT = 10.0
 PR_FIELDS = "number,labels,closingIssuesReferences"
@@ -132,6 +139,15 @@ def landing(guard, name: str, args: list[str]):
     selector = words[2] if len(words) > 2 else ""
     number = PR_NUMBER.match(selector)
     return number.group(1) if number else selector, guard.option_value(args, ("-R", "--repo")), False
+
+
+def finishing(guard, name: str, args: list[str]):
+    """(P, its --repo or None) when the part is `harness-work finish N --pr P` (#635), which readies PR P and runs
+    `harness-pr land P --loop` in a process no hook sees; else None."""
+    if name != "harness-work" or guard.plain_args(args, FINISH_VALUES)[:1] != ["finish"]:
+        return None
+    number = PR_NUMBER.match(guard.option_value(args, ("--pr",)) or "")
+    return (number.group(1), guard.option_value(args, ("--repo",))) if number else None
 
 
 def starts_land(text: str) -> bool:
@@ -256,10 +272,14 @@ def refusal(data: dict, command: str, notes: list) -> str | None:
         if name == "claude" and land_launch(args, part, before):
             return LAUNCH_REASON
         before = part
-        found = landing(guard, name, args)
+        finish = finishing(guard, name, args)
+        found = (finish[0], None, True) if finish else landing(guard, name, args)
         if found is None:
             continue
         selector, repo, loop = found
+        if finish and finish[1]:  # finish --repo PATH: the PR is that project's
+            target = guard.absolute(finish[1], here)
+            here = target if target and os.path.isdir(target) else here
         what = f"PR #{selector}" if selector.isdigit() else f"the PR `{guard.shown(part.text)}` merges"
         try:
             number, manual = gated(selector, repo, here, deadline)
@@ -268,9 +288,16 @@ def refusal(data: dict, command: str, notes: list) -> str | None:
             what = f"PR #{number}"
             if data.get("agent_id"):
                 return refused(number, f"this call comes from a subagent ({data.get('agent_type') or 'unnamed'})")
+            if finish:  # the main session's finish readies a manual-land PR and stops there
+                continue
             if not prompt:
                 prompt.append(newest_human(data.get("transcript_path")))
         except Unread as err:
+            if finish:
+                return (
+                    f"Cannot tell whether {what} is manual-land ({err}), so this harness-work finish is refused: "
+                    "finish refuses labels it cannot read anyway. Retry it once gh answers."
+                )
             if loop:
                 return (
                     f"Cannot tell whether {what} is manual-land and the owner asked for it ({err}), so this --loop "
