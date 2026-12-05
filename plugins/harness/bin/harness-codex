@@ -46,6 +46,7 @@ PIN = "0.174.0"   # the CLI whose facts docs/research/codex-driver.md verified (
 BEGIN, END = b"<!-- harness:begin -->", b"<!-- harness:end -->"
 AGENTS_LIMIT = 32 * 1024
 MARKER = ".harness-generated"
+HOOK_TRUST_GUIDANCE = "open /hooks in a fresh interactive Codex session, then review and trust the Harness entries"
 # Repository discovery variables a calling Git hook may export; every repository is named explicitly.
 GIT_DISCOVERY = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
                  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -276,15 +277,14 @@ def rules_state(path):
 
 
 def path_warning():
-    """Warn when this PATH does not reach this checkout's harness-board: an interactive codex session finds the tools
-    only on the owner's own PATH (dispatch puts the bin folder there itself), so the warning names the line to add."""
+    """Show how to put this checkout's tools on PATH for bare interactive commands."""
     bin_dir = PLUGIN / "bin"
     found = shutil.which("harness-board")
     if found and Path(found).resolve().parent == bin_dir:
         return
     where = f"harness-board on PATH is {found}, not this checkout's" if found else "harness-board is not on PATH"
-    warn("harness-codex", f"{where}; an interactive codex session needs this checkout's tools there: add "
-         f"export PATH={shlex.quote(str(bin_dir))}:\"$PATH\" to ~/.zprofile")
+    warn("harness-codex", f"{where}. Use {shlex.quote(str(bin_dir))} for absolute commands, or add "
+         f"export PATH={shlex.quote(str(bin_dir))}:\"$PATH\" to ~/.zprofile for bare commands")
 
 
 def install(directory, skills_dir, as_json):
@@ -298,6 +298,8 @@ def install(directory, skills_dir, as_json):
         rules_status = (install_rules(RULES_SOURCE, rules) if RULES_SOURCE.exists()
                         else f"skipped, no {RULES_SOURCE}")
         hooks_status = install_hooks(path)
+        if hooks_status != "unchanged":
+            warn("harness-codex", f"hook registration {hooks_status}. Please {HOOK_TRUST_GUIDANCE}.")
         skills = install_skills(skills_home(skills_dir))
         if block is not None:
             replace_file(agents.resolve(), block, prefix=".harness-agents-")
@@ -538,7 +540,8 @@ def check(repo, as_json, *, role_target=None, role="coder", model="gpt-6.2-sol",
             if config is None:
                 raise Problem(error)
             if not registered(hooks, target, path, adapter):
-                raise Problem("installed user hook is not enabled and trusted in this checkout")
+                raise Problem(f"installed user hook is not enabled and trusted in this checkout. "
+                              f"Please {HOOK_TRUST_GUIDANCE}.")
             live_check(binary, target, commands, reasons, markers, env, config, model=model, effort=effort,
                        role_probe=role_target is not None)
             item("runtime", True, "Codex denied both fixture writes")
