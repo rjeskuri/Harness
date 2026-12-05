@@ -1,5 +1,5 @@
-"""`harness-codex install` writes the Codex skills and the AGENTS.md block, `harness-codex status` names what is
-stale, and `scripts/install.sh --codex` runs the Codex install after the Claude steps (#571).
+"""`harness-codex install` writes the Codex skills, AGENTS.md block and terminal rules, `harness-codex status`
+names what is stale, and `scripts/install.sh --codex` runs the Codex install after the Claude steps (#571, #618).
 
 Each test copies the plugin's bin, hooks, lib, skills and codex folders into a temporary checkout beside a small
 user/CLAUDE.md fixture, so the sources the tool renders can change under it. HOME, CODEX_HOME and PATH are
@@ -10,13 +10,16 @@ The interface this module pins (#571's rulings):
 - the instructions source is <checkout>/user/CLAUDE.md, the checkout being the plugin folder's grandparent;
 - install takes --codex-home (else CODEX_HOME, else ~/.codex) and --skills-dir (else ~/.agents/skills); AGENTS.md
   is <codex home>/AGENTS.md and each skill <skills dir>/harness-<name>/ with SKILL.md and .harness-generated;
+- terminal rules come from <checkout>/.codex/rules/harness.rules and go to <codex home>/rules/harness.rules;
 - `status --json` prints {"current": bool, "items": [{"name", "ok", "detail"}, ...]}, one item per thing it
-  checks: "hooks", "agents" (the AGENTS.md block), "canary" and "skill:<name>" for each supported skill;
+  checks: "hooks", "agents" (the AGENTS.md block), "rules", "canary" and "skill:<name>" for each supported skill;
 - `install.sh --codex` runs <checkout>/plugins/harness/bin/harness-codex install.
 """
 from __future__ import annotations
 
+import ast
 import hashlib
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -38,6 +41,14 @@ from harness_lib.driver_materials import SUPPORTED_SKILLS, render_skill  # noqa:
 
 PIN = "0.174.0"
 BEGIN, END = "<!-- harness:begin -->", "<!-- harness:end -->"
+RULES_PATH = Path("rules/harness.rules")
+RULES_BEGIN, RULES_END = b"# BEGIN Harness terminal rules", b"# END Harness terminal rules"
+FORBIDDEN_PREFIXES = {
+    ("git", "push", "--force"), ("git", "push", "-f"), ("git", "push", "--force-with-lease"),
+    ("gh", "repo", "delete"), ("gh", "release", "delete"),
+    ("gh", "secret", "set"), ("gh", "secret", "delete"),
+    ("security", "add-generic-password"), ("security", "delete-generic-password"),
+}
 LIMIT = 32 * 1024   # Codex's project-doc limit (project_doc_max_bytes), in bytes
 INSTRUCTIONS = ("# How I work\n\n"
                 "- Fixture rule alpha-571: answer in one paragraph.\n"
@@ -99,6 +110,20 @@ def without_block(text):
     return text[:text.index(BEGIN)] + text[text.index(END) + len(END):]
 
 
+def rule_prefixes(block, decision):
+    """Expand literal alternatives in the installed policy without evaluating the rule file."""
+    for statement in ast.parse(block).body:
+        if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
+            continue
+        call = statement.value
+        if not isinstance(call.func, ast.Name) or call.func.id != "prefix_rule":
+            continue
+        arguments = {keyword.arg: keyword.value for keyword in call.keywords}
+        if ast.literal_eval(arguments["decision"]) == decision:
+            pattern = ast.literal_eval(arguments["pattern"])
+            yield from product(*(word if isinstance(word, list) else [word] for word in pattern))
+
+
 def filler(size, tag):
     """Owner text of exactly `size` ASCII bytes, in 64-byte lines ending with a newline."""
     lines = [f"{tag} {i:05d} ".ljust(63, "x") + "\n" for i in range(size // 64)]
@@ -145,6 +170,9 @@ class CodexInstall(unittest.TestCase):
         self.instructions = self.checkout / "user/CLAUDE.md"
         self.instructions.parent.mkdir(parents=True)
         self.instructions.write_text(INSTRUCTIONS, encoding="utf-8")
+        self.rules_source = self.checkout / ".codex" / RULES_PATH
+        self.rules_source.parent.mkdir(parents=True)
+        shutil.copyfile(REPO / ".codex" / RULES_PATH, self.rules_source)
         self.home = self.root / "home"
         self.codex_home = self.home / ".codex"
         self.codex_home.mkdir(parents=True)
@@ -307,6 +335,55 @@ class CodexInstall(unittest.TestCase):
                     self.assertEqual(path.read_text(encoding="utf-8"), original)
                     self.assertEqual(len(nonblank(result.stderr)), 1, result.stderr)
 
+    def rules_parts(self, path):
+        self.assertTrue(path.is_file(), f"Missing installed rules: {path}")
+        data = path.read_bytes()
+        self.assertEqual((data.count(RULES_BEGIN), data.count(RULES_END)), (1, 1), data)
+        before, _, block = data.partition(RULES_BEGIN)
+        block, end, after = block.partition(RULES_END)
+        self.assertTrue(end, data)
+        return before, block, after
+
+    def test_install_rules_in_selected_codex_home(self):
+        explicit_home, env_home = self.root / "explicit home", self.root / "environment home"
+        self.env["CODEX_HOME"] = str(env_home)
+        cases = (
+            ("flag overrides environment", explicit_home, ("--codex-home", str(explicit_home)),
+             (env_home, self.codex_home)),
+            ("CODEX_HOME", env_home, (), (self.codex_home,)),
+            ("default", self.codex_home, (), ()),
+        )
+        for case, home, args, untouched in cases:
+            with self.subTest(case=case):
+                if home == self.codex_home:
+                    del self.env["CODEX_HOME"]
+                self.install(*args)
+                _, block, _ = self.rules_parts(home / RULES_PATH)
+                self.assertEqual(FORBIDDEN_PREFIXES - set(rule_prefixes(block, "forbidden")), set())
+                for other in untouched:
+                    self.assertFalse((other / RULES_PATH).exists(), other)
+
+    def test_install_rules_preserves_owner_bytes(self):
+        path = self.codex_home / RULES_PATH
+        path.parent.mkdir()
+        prefix = '# Café  \r\n\r\nprefix_rule(pattern=["owner-check"], decision="allow")\n'.encode()
+        suffix = b'\n\r\nprefix_rule(pattern=["owner-footer"], decision="prompt")  '
+        retired = b'prefix_rule(pattern=["retired-harness-check"], decision="allow")'
+        earlier_block = RULES_BEGIN + b"\n" + retired + b"\n" + RULES_END
+        for case, original in (("owner only", prefix), ("old block", prefix + earlier_block + suffix)):
+            with self.subTest(case=case):
+                path.write_bytes(original)
+                self.install()
+                before, block, after = self.rules_parts(path)
+                if case == "old block":
+                    self.assertEqual((before, after), (prefix, suffix))
+                    self.assertNotIn(retired, block)
+                else:
+                    self.assertTrue(before.startswith(prefix) or after.endswith(prefix), (before, after))
+                installed = path.read_bytes()
+                self.install()
+                self.assertEqual(path.read_bytes(), installed)
+
     def write_stamp(self):
         self.stamp.parent.mkdir(parents=True, exist_ok=True)
         self.stamp.write_text(json.dumps({"codex_version": PIN, "adapter_sha256": sha256(self.adapter), "ok": True,
@@ -319,7 +396,7 @@ class CodexInstall(unittest.TestCase):
         body = json.loads(result.stdout)
         names = [item["name"] for item in body["items"]]
         self.assertEqual(len(names), len(set(names)), names)
-        self.assertEqual(set(names), {"hooks", "agents", "canary"} | {f"skill:{name}" for name in SUPPORTED_SKILLS})
+        self.assertEqual(set(names), {"hooks", "agents", "rules", "canary"} | {f"skill:{name}" for name in SUPPORTED_SKILLS})
         stale = {item["name"] for item in body["items"] if item["ok"] is not True}
         self.assertIs(body["current"], not stale)
         self.assertEqual(result.returncode, 0 if not stale else 1, result.stdout + result.stderr)
@@ -367,6 +444,15 @@ class CodexInstall(unittest.TestCase):
                     for step in reversed(undo):
                         step()
         self.assertEqual(self.status(), set())
+
+        new_rule = b'prefix_rule(pattern=["new-fixture-check", "inspect"], decision="allow")\n'
+        source = self.rules_source.read_bytes()
+        self.rules_source.write_bytes(source.replace(RULES_END, new_rule + RULES_END, 1))
+        self.assertEqual(self.status(), {"rules"})
+        self.install()
+        self.assertEqual(self.status(), set())
+        _, block, _ = self.rules_parts(self.codex_home / RULES_PATH)
+        self.assertIn(("new-fixture-check", "inspect"), set(rule_prefixes(block, "allow")))
 
     def test_install_sh_codex_flag(self):
         tree = self.root / "installer"
