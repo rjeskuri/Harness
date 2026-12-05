@@ -2965,9 +2965,9 @@ def dispatch_after(repo, number):
     return said or [f"after #{number}: nothing started"]
 
 
-def cmd_land(args):
-    """The land, under its PR's lock. With --json (#634) every human line goes to stderr and stdout is one
-    document (Landing.doc) whatever happens, its outcome giving the exit (LAND_EXITS, else 1)."""
+def land_command(args):
+    """harness-pr land: cmd_land under its PR's lock. With --json (#634) every human line goes to stderr and
+    stdout is one document (Landing.doc) whatever happens, its outcome giving the exit (LAND_EXITS, else 1)."""
     as_json = getattr(args, "json", False)
     try:
         repo = open_repo()
@@ -2979,10 +2979,10 @@ def cmd_land(args):
     landing = Landing(repo, args.number, as_json)
     if not landing.as_json:
         with landing.lock():
-            return land_pr(args, repo, landing)
+            return cmd_land(args, repo, landing)
     try:
         with contextlib.redirect_stdout(sys.stderr), landing.lock():
-            land_pr(args, repo, landing)
+            cmd_land(args, repo, landing)
     except Exception as err:                  # the document says what stopped it, before or after the merge
         landing.stopped(err)
     sys.stderr.flush()
@@ -2991,7 +2991,7 @@ def cmd_land(args):
     return LAND_EXITS.get(landing.doc["outcome"], 1)
 
 
-def land_pr(args, repo, landing):
+def cmd_land(args, repo, landing):
     """Merge and clean up; on a PR that is already merged (an earlier land stopped at a dirty worktree, or it
     was merged on GitHub), skip the preconditions and the merge and finish the cleanup. Under --json a merged PR
     is never resumed (Landing.settle), and from the merge on each step is recorded in the receipt."""
@@ -3616,7 +3616,7 @@ def cmd_gpt_status(args):
 COMMANDS = {"gpt-status": cmd_gpt_status, "open": cmd_open, "review": cmd_review, "findings": cmd_findings,
             "checks": cmd_checks, "ready": cmd_ready,
             "comments": cmd_comments, "learn": cmd_learn,
-            "awaiting": cmd_awaiting, "land": cmd_land,
+            "awaiting": cmd_awaiting, "land": land_command,
             "gate": cmd_gate, "revert": cmd_revert}
 
 
