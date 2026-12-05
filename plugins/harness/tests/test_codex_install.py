@@ -49,6 +49,12 @@ FORBIDDEN_PREFIXES = {
     ("gh", "secret", "set"), ("gh", "secret", "delete"),
     ("security", "add-generic-password"), ("security", "delete-generic-password"),
 }
+HARNESS_COMMANDS = (
+    ("harness-board", "ready"), ("harness-pr", "checks", "632"), ("harness-work", "runs"),
+    ("harness-red", "--help"), ("harness-gpt", "--help"),
+)
+CODEX_DIAGNOSTICS = (("harness-codex", "probe"), ("harness-codex", "check"), ("harness-codex", "check", "--json"))
+BARE_COMMANDS = (("git", "status"), ("gh", "pr", "view"), *HARNESS_COMMANDS)
 LIMIT = 32 * 1024   # Codex's project-doc limit (project_doc_max_bytes), in bytes
 INSTRUCTIONS = ("# How I work\n\n"
                 "- Fixture rule alpha-571: answer in one paragraph.\n"
@@ -344,6 +350,81 @@ class CodexInstall(unittest.TestCase):
         self.assertTrue(end, data)
         return before, block, after
 
+    def assert_policy(self, path, *, allowed, unapproved=()):
+        policy = path.read_bytes()
+        rules = {decision: tuple(rule_prefixes(policy, decision)) for decision in ("forbidden", "prompt", "allow")}
+        for wanted, commands in (("allow", allowed), ("forbidden", sorted(FORBIDDEN_PREFIXES)),
+                                 (None, unapproved)):
+            for argv in commands:
+                with self.subTest(argv=argv, decision=wanted):
+                    decision = next((decision for decision, prefixes in rules.items()
+                                     if any(argv[:len(prefix)] == prefix for prefix in prefixes)), None)
+                    if wanted is None:
+                        self.assertNotEqual(decision, "allow")
+                    else:
+                        self.assertEqual(decision, wanted)
+
+    def test_install_rules_follow_selected_checkout(self):
+        other_checkout = self.root / "other checkout with spaces"
+        shutil.copytree(self.checkout, other_checkout)
+        login_bin = self.root / "login checkout/plugins/harness/bin"
+        target_bin = self.root / "plugins/harness/bin"
+        for bin_dir in (login_bin, target_bin):
+            executable(bin_dir / "harness-board", "#!/bin/sh\nexit 99\n")
+        self.env["PATH"] = os.pathsep.join((str(login_bin), self.env["PATH"]))
+        path = self.codex_home / RULES_PATH
+        path.parent.mkdir()
+        owner_before = b'prefix_rule(pattern=["owner-check"], decision="allow")\n'
+        owner_after = b'\n# Owner footer\n'
+        path.write_bytes(owner_before + self.rules_source.read_bytes().rstrip(b"\n") + owner_after)
+        harness_commands = (*HARNESS_COMMANDS, *CODEX_DIAGNOSTICS)
+
+        previous_bin = None
+        for checkout in (self.checkout, other_checkout):
+            with self.subTest(checkout=checkout.name):
+                selected_bin = checkout / "plugins/harness/bin"
+                self.tool = selected_bin / "harness-codex"
+                self.install()
+                before, block, after = self.rules_parts(path)
+                self.assertEqual((before, after), (owner_before, owner_after))
+                absolute = tuple((str(selected_bin / command), *args) for command, *args in harness_commands)
+                wrong_bins = (login_bin, target_bin) if previous_bin is None else (login_bin, target_bin, previous_bin)
+                unapproved = [(str(bin_dir / command), *args) for bin_dir in wrong_bins
+                              for command, *args in harness_commands]
+                for tool in ("harness-codex", str(self.tool)):
+                    unapproved.extend(((tool,), (tool, "install"), (tool, "canary"), (tool, "unknown"),
+                                       (tool, "--dangerously-bypass-hook-trust", "check")))
+                check = (str(self.tool), "check")
+                assignment = f"PATH={selected_bin}"
+                unapproved.extend((("env", *check), ("env", assignment, *check), ("export", assignment),
+                                   (assignment, *check), ("sh", "-c", "harness-codex check"),
+                                   ("bash", "-lc", "harness-codex check"),
+                                   ("codex", "--dangerously-bypass-approvals-and-sandbox")))
+                self.assert_policy(path, allowed=(*BARE_COMMANDS, *CODEX_DIAGNOSTICS, *absolute, ("owner-check",)),
+                                   unapproved=unapproved)
+                if previous_bin is not None:
+                    self.assertNotIn(os.fsencode(previous_bin), block)
+                previous_bin = selected_bin
+
+    def test_install_reports_hook_trust_when_registration_changes(self):
+        with self.subTest(registration="created"):
+            created = self.install()
+            self.assertIn("/hooks", created.stderr)
+            self.assertRegex(created.stderr.lower(), r"\b(?:trust|approve)\b")
+
+        current = self.hooks.read_text(encoding="utf-8")
+        self.hooks.write_text(current.replace(str(self.checkout), str(self.root / "older checkout")), encoding="utf-8")
+        with self.subTest(registration="updated"):
+            updated = self.install()
+            self.assertEqual(self.hooks.read_text(encoding="utf-8"), current)
+            self.assertIn("/hooks", updated.stderr)
+            self.assertRegex(updated.stderr.lower(), r"\b(?:trust|approve)\b")
+
+        with self.subTest(registration="unchanged"):
+            unchanged = self.install()
+            self.assertIn("hooks: unchanged", unchanged.stdout)
+            self.assertNotIn("/hooks", unchanged.stderr)
+
     def test_install_rules_in_selected_codex_home(self):
         explicit_home, env_home = self.root / "explicit home", self.root / "environment home"
         self.env["CODEX_HOME"] = str(env_home)
@@ -493,6 +574,7 @@ class CodexInstall(unittest.TestCase):
                                     capture_output=True, text=True, timeout=120)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             settings = home / ".claude/settings.json"
+            self.assert_policy(home / ".codex" / RULES_PATH, allowed=BARE_COMMANDS)
             return {"stdout": result.stdout.splitlines(), "claude": records(logs["claude"]),
                     "codex": records(logs["codex"]),
                     "claude_md": (home / ".claude/CLAUDE.md").read_bytes(),
