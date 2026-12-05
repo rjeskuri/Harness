@@ -56,10 +56,19 @@ class OptionalGPT(PostTest):
 
     def test_off_records_claude_on_first_and_fixed_head(self):
         self.mode = "off"
+        self.fake("codex", 'test "$1 $2" = "login status"')
+        attempted = Path(self.tmp) / "gpt-attempted"
+        self.fake("harness-gpt", f'touch "{attempted}"\necho "unexpected GPT review" >&2\nexit 1')
         self.open_pr(34)
+        first_head = self.head()
         args = ["findings", "12", "--model", "opus", "--review", self.review_file([])]
-        first = self.result(*args, "--head", self.head(), "--gpt-check")
+        first = self.result(*args, "--head", first_head, "--gpt-check")
+        self.assertEqual(first["record"], {"stage": "review", "result": "pass"})
+        self.assertNotIn("candidates_file", first)
+        self.assertEqual(list(Path(self.reviews_dir()).glob("*-candidates.json")), [])
         self.assertIn("GPT review: off (HARNESS_GPT=off)", Path(first["files"]["notes"]).read_text())
+        latest = self.result("findings", "12", "--latest")
+        self.assertEqual((latest["head"], latest["mode"], latest["reviewers"]), (first_head, "claude", ["opus"]))
         head = self.commit("src/app.py", "fixed = True\n")
         self.open_pr(34)
         fix = self.result(*args, "--head", head)
@@ -67,6 +76,7 @@ class OptionalGPT(PostTest):
         latest = self.result("findings", "12", "--latest")
         self.assertEqual(latest["head"], head)
         self.assertEqual(latest["reviewers"], ["opus"])
+        self.assertFalse(attempted.exists(), "harness-gpt ran with HARNESS_GPT=off")
 
     def test_auto_retries_only_availability_and_strict_stops_after_one_attempt(self):
         self.fake("codex", 'test "$1 $2" = "login status"')
