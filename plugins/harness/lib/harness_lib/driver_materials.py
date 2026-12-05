@@ -52,15 +52,15 @@ def plan_rules(source, target):
         raise MaterialError(f"{source}: expected one Harness terminal rules block")
     bin_dir = (source.parents[2] / "plugins/harness/bin").resolve()
     patterns = ([[str(bin_dir / tool) for tool in TERMINAL_TOOLS]],
-                [str(bin_dir / "harness-codex"), ["probe", "check"]])
+                [["harness-codex", str(bin_dir / "harness-codex")], ["probe", "check"]])
     newline = b"\r\n" if policy.startswith(RULES_BEGIN + b"\r\n") else b"\n"
-    absolute = []
+    generated = []
     for pattern in patterns:
         # Keep literal marker text out of generated strings even if the checkout name contains it.
         literal = json.dumps(pattern, ensure_ascii=False).replace("#", r"\u0023")
-        absolute.append(f'prefix_rule(pattern={literal}, decision="allow")'.encode("utf-8"))
+        generated.append(f'prefix_rule(pattern={literal}, decision="allow")'.encode("utf-8"))
     end = block.end() - len(RULES_END)
-    managed = policy[:end] + newline.join([*absolute, RULES_END])
+    managed = policy[:end] + newline.join([*generated, RULES_END])
     policy = managed + policy[block.end():]
     try:
         before = target.read_bytes()
