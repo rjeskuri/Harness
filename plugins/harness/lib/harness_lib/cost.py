@@ -1,9 +1,9 @@
 """What one ticket cost in tokens and model time, from a repository's Claude Code transcripts
-(read by transcripts.py): rows per stage, round, agent and model, their totals and per-model
-sums, Claude Code's own totals for the ticket's own sessions, and the sessions that
+and Codex run logs: rows per stage, round, agent and model, their totals and per-model
+sums, Claude Code's own totals for the ticket's own sessions, and the Claude sessions that
 contributed. Tokens and time only: no dollar figure. See docs/design.md (Layout).
 
-Attribution: a session whose main transcript is on t/N-... (HEAD aside) is N's own and every
+Claude attribution: a session whose main transcript is on t/N-... (HEAD aside) is N's own and every
 message in it counts for N, except a subagent whose description names another ticket. Elsewhere
 an orchestrator message counts when its own branch is t/N-..., and a subagent when its
 description starts `#N`, or names no ticket and its first branch is t/N-.... One message id
@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 import statistics
 
-from harness_lib import transcripts
+from harness_lib import codex, transcripts
 from harness_lib.cli import table
 from harness_lib.routing import next_attempt_route
 from harness_lib.settings import glob_match
@@ -186,22 +186,65 @@ def _zero():
     return {key: 0 for key in TOTAL_KEYS}
 
 
-def ticket_usage(main: str, number: int, dirs: list[str] | None = None) -> dict:
-    """{"rows", "totals", "by_model", "session_totals", "sessions"} for ticket `number` from the
-    transcripts in `dirs` (default: transcripts.session_dirs(main)).
+def _codex_turns(record):
+    """One usage entry per completed turn in the recorded log, including live or failed runs."""
+    log, model = record.get("log"), record.get("model")
+    if record.get("driver") != "codex" or not isinstance(log, str) or not isinstance(model, str) or not model:
+        return
+    try:
+        for event in codex.iter_events(log):
+            usage = event.get("usage")
+            if event.get("type") != "turn.completed" or not isinstance(usage, dict):
+                continue
+            inp, out = usage.get("input_tokens"), usage.get("output_tokens")
+            cached = usage.get("cached_input_tokens", 0)
+            cache_write = usage.get("cache_write_input_tokens", 0)
+            if any(type(count) is not int or count < 0 for count in (inp, out, cached, cache_write)) or cached > inp:
+                continue
+            # Cached tokens are part of input, and reasoning tokens are already part of output.
+            yield {"model": model, "start": None, "end": None,
+                   "usage": {"input": inp - cached, "output": out, "cache_read": cached, "cache_write": cache_write}}
+    except (OSError, ValueError):
+        return
+
+
+def _codex_entries(runs, role_runs):
+    for run in runs:
+        for turn in _codex_turns(run):
+            yield "orchestrator", 1, "main", turn
+    rounds = {}
+    for run in role_runs:      # roles_of returns records ordered by their timestamped ids
+        turns = list(_codex_turns(run))
+        if not turns:
+            continue
+        agent = run.get("role")
+        agent = agent if isinstance(agent, str) and agent else "unknown"
+        stage = run.get("stage")
+        if stage not in STAGE_WORDS:
+            stage = TYPE_STAGES.get(agent, "other")
+        rounds[stage] = rounds.get(stage, 0) + 1
+        for turn in turns:
+            yield stage, rounds[stage], agent, turn
+
+
+def ticket_usage(main: str, number: int, dirs: list[str] | None = None, *, runs=(), role_runs=()) -> dict:
+    """{"rows", "totals", "by_model", "session_totals", "sessions", "coverage"} for ticket `number` from
+    the transcripts in `dirs` (default: transcripts.session_dirs(main)) and its matched Harness run records.
 
     A row per stage, round, agent and model: input, output, cache_write, cache_read, total (their
     sum), messages, model_ms (each message's end minus start, summed) and wall_ms (the row's
     latest end minus its earliest start; None on orchestrator rows, whose agent is `main`),
-    sorted by stage (STAGES), round, agent, model. `totals` and `by_model` sum the rows.
+    sorted by stage (STAGES), round, agent, model. One Codex turn counts as one message with no timing.
+    `totals` and `by_model` sum the rows.
     `session_totals` sums the cost-state of N's own sessions that have one ({"models", "api_ms",
     "sessions"}), None when none has. `sessions` lists each contributing session once as
     {"id", "own", "cost_state"} (cost_state None on sessions that are not N's own)."""
     found = transcripts.sessions(transcripts.session_dirs(main) if dirs is None else dirs)
     entries, info = _attribute(number, found)
+    codex_entries = list(_codex_entries(runs, role_runs))
 
     groups = {}
-    for stage, rnd, agent, m in entries:
+    for stage, rnd, agent, m in entries + codex_entries:
         groups.setdefault((stage, rnd, agent, m["model"]), []).append(m)
     rows = []
     for (stage, rnd, agent, model), msgs in groups.items():
@@ -242,14 +285,19 @@ def ticket_usage(main: str, number: int, dirs: list[str] | None = None) -> dict:
     sessions = [{"id": sid, "own": known["own"], "cost_state": known["cost_state"]}
                 for sid, known in info.items()]
     return {"rows": rows, "totals": totals, "by_model": by_model,
-            "session_totals": session_totals, "sessions": sessions}
+            "session_totals": session_totals, "sessions": sessions,
+            "coverage": CODEX_COVERAGE if codex_entries else COVERAGE}
 
 
 # --------------------------------------------------------------- the record and its renderings
 # The record's coverage note, printed under the table: what the figures leave out.
 COVERAGE = ("A lower bound: only the transcripts on this Mac are read, and the orchestrator turns of shared "
             "sessions are left out")
+CODEX_COVERAGE = ("A lower bound from local records. Claude coverage excludes shared-session orchestrator totals. "
+                  "Codex coverage includes completed turns with usage in Harness run logs. "
+                  "Codex usage events provide no timing.")
 HEADER = "**Cost** (tokens and model time from the transcripts, a lower bound)"
+CODEX_HEADER = "**Cost** (tokens and model time from Claude transcripts and Codex run logs, a lower bound)"
 TABLE_HEAD = ("Stage", "Model", "Rounds", "Tokens", "Output", "Model time", "Agent time")
 ROUND_KEYS = {"retry": "retry", "escalate": "escalate", "park": "park"}
 LANDED_BY = ("loop", "hand")     # who landed the PR: the loop's `harness-pr land --loop`, else a person
@@ -311,7 +359,7 @@ def build_record(number: int, main: str, usage: dict, cache: dict | None, pr: in
             "session_totals": usage["session_totals"], "sessions": usage["sessions"],
             "rounds": rounds(attempts) if cache else None,
             "needs_input": None, "lines": None, "elapsed": None, "ci": None, "landed_at": None,
-            "landed_by": landed_by, "coverage": COVERAGE}
+            "landed_by": landed_by, "coverage": usage["coverage"]}
 
 
 # --------------------------------------------------------------- the gh-backed parts (pure; harness-work asks gh)
@@ -545,11 +593,14 @@ def render_markdown(record: dict) -> str:
     def line(cells):
         return "|" + "|".join(f" {c} " if c else " " for c in cells) + "|"
 
-    out = [HEADER, ""]
+    has_codex = record["coverage"] == CODEX_COVERAGE
+    out = [CODEX_HEADER if has_codex else HEADER, ""]
     if record["rows"]:
         out += [line(TABLE_HEAD), "|---|---|---:|---:|---:|---:|---:|"]
         out += [line(r) for r in stage_rows(record["rows"])] + [line(total_row(record))]
     else:
         out.append("No transcripts of this ticket were found.")
     extra = notes(record)
+    if has_codex:
+        extra.append(record["coverage"])
     return "\n".join(out + ([""] + extra if extra else []))
