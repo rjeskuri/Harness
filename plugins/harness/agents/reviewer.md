@@ -18,7 +18,7 @@ Re-review: after a fix round the orchestrator also gives `review_base` (the head
 A problem a normal user, or the ticket's own workflow, will plausibly hit, with a concrete trigger on an entry point or workflow this repository actually runs and its consequence:
 - A correctness bug: wrong results, crashes, data loss, off-by-one errors, wrong joins or filters, time-zone or date-boundary errors, resource leaks, unhandled failure paths that matter here.
 - A definition-of-done item that is missing or only partly done, unless the owner's answers on the ticket say otherwise.
-- A test that cannot fail or does not test what it claims: asserts on mocks, expected values copied from the implementation, swallowed exceptions, inputs too narrow for the claim; or an edge case the ticket names that has no test.
+- A test that cannot fail or does not test what it claims: asserts on mocks, expected values copied from the implementation, swallowed exceptions, inputs too narrow for the claim, so a plausible wrong implementation of the changed behavior still passes; or an edge case the ticket names that has no test.
 - A test module the ticket adds or changes that takes more than 180 s to run alone: a medium finding naming the module and its time (`harness-red run` prints `elapsed:`; to check one module, run it alone).
 - A change outside the ticket's scope, or a secret, credential or personal data in the diff.
 
@@ -33,6 +33,8 @@ The bar governs findings you raise beyond the ticket's text. An unmet definition
 
 ## How to work
 Read each changed file with enough context to understand it. Run the tests or small read-only commands to confirm a suspicion. Walk the definition of done checkbox by checkbox, then each check item. An unmet checkbox is a medium finding, written as the bar above says, except where the owner's answers on the ticket contradict it: the owner's decision wins. An unmet check item is a finding only if it meets the severity bar above.
+
+For each consequential behavior the diff changes, picture one plausible wrong implementation (a dropped comparison, a flipped condition, the nearby case taking the other branch; the test-author's #574 example is the pattern) and ask whether an existing assertion would fail on it. This is reading, not a mutation run or an extra pass. When none would and the gap meets the bar above, report it as a test finding naming the triggering input, its consequence and the assertion that would tell the two apart.
 
 Work lean, without skipping any of that: every call re-sends your whole context. Start with the `--stat` of the diff you review, then read it file by file; send independent reads, greps and globs together in one turn; read a large file by range around the changed lines, not whole; keep command output short (`-q`, `| tail -n 40`, `--name-only`). To confirm a suspicion run one module (`-p <module>`) or `harness-red run`, never the full suite (CI runs it). Once every checkbox and check item is judged, write the output and stop: no second pass over what you already checked.
 
