@@ -151,6 +151,9 @@ def check_shell_parts(command: str, cwd: str, role, protected):
         if role and (name in ("codex", "claude") or
                      (name == "harness-work" and args[:1] in (["role"], ["dispatch"]))):
             raise CodexDenied(f"The {role} role cannot launch another agent or role through {name}.")
+        if role and name == "harness-work" and args[:1] == ["finish"]:
+            raise CodexDenied(f"The {role} role cannot run harness-work finish: it readies and lands the pull "
+                              "request and dispatches after it, which only the main session does.")
         if name == "codex" and args not in (["--help"], ["--version"], ["login", "status"]):
             raise CodexDenied("A Codex session cannot start another Codex process with these arguments.")
         for _, path, _, _ in branch_guard.writes(part, name, args, state["cwd"]):

@@ -95,7 +95,7 @@ Hooks run outside the sandbox with your permissions. Point `CLAUDE_VERIFY_CMD` a
 | Tool | What it does |
 |---|---|
 | `harness-board` | The board: labels, epics, tasks, status, comments, needs-input, tier |
-| `harness-work` | Start a ticket's branch and worktree, record attempts, dispatch runs, budgets, worktrees |
+| `harness-work` | Start a ticket's branch and worktree, record attempts, finish a reviewed PR, dispatch runs, budgets, worktrees |
 | `harness-red` | Prove the branch's tests fail before the implementation; the breaker's scratch copy |
 | `harness-codex` | Install Codex guard hooks and check whether a project is ready for a writable Codex run |
 | `harness-pr` | Open, review, check, mark ready and land pull requests |
@@ -107,6 +107,8 @@ Hooks run outside the sandbox with your permissions. Point `CLAUDE_VERIFY_CMD` a
 | `harness-runner` | Self-hosted CI runners on the Mac for private projects: add, list, upgrade, remove |
 
 Two `harness-pr` options let a script finish a PR. `harness-pr checks P --head H [--wait] [--json]` counts only the checks of commit `H`. If the PR's head moves to another commit, it stops with `head-changed` and exit 1, and never reports success or failure for `H`. `harness-pr land P --catch-up --loop --json` prints one JSON result on stdout and sends its progress to stderr. Its outcome is `landed`, `pending`, `ci-failure`, `uncovered-review`, `conflict`, `manual-land`, `refused` or `post-merge`, with land's usual exits. It keeps a receipt per PR, so running it again on a landed PR returns the same result without a second merge, cleanup, canary or dispatch. A land interrupted after the merge comes back as `post-merge`; finish it with a plain `harness-pr land P`.
+
+`harness-work finish N --pr P --json` runs the rest of a reviewed ticket's loop in one foreground command that launches no model: it waits for CI, checks that the latest harness review covers the head, readies the PR and lands it with `harness-pr land P --catch-up --loop`. It prints one JSON result whose `outcome` is `landed` (exit 0), `manual-land` (exit 9), or `ci-fix`, `review`, `conflict`, `owner-input`, `park`, `refused` or `post-merge` (exit 1), with the evidence and the next action. Its wait and land caps are kept per ticket, so running it again after a fix or a new review resumes without resetting them or repeating a ready or a land.
 
 ## Per-project settings
 
