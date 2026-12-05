@@ -11,12 +11,12 @@ Usage:
     harness-pr findings N --head SHA --review-run ID [--worktree PATH] [--rulings R] [--json]
     harness-pr findings N --latest [--json]
     harness-pr findings N --refresh [--worktree PATH] [--json]
-    harness-pr checks P [--wait] [--timeout 1200] [--json]
+    harness-pr checks P [--head H] [--wait] [--timeout 1200] [--json]
     harness-pr ready P [--ticket N]
     harness-pr comments P [--since ISO] [--unresolved] [--json]
     harness-pr learn [--since ISO] [--json] | learn --mark
     harness-pr awaiting [--all-projects] [--json]
-    harness-pr land P [--discard] [--accept-findings] [--catch-up [--rounds 3] [--timeout 420]]
+    harness-pr land P [--discard] [--accept-findings] [--catch-up [--rounds 3] [--timeout 420]] [--loop] [--json]
     harness-pr gate P [--json]
     harness-pr revert P|SHA [--reason TEXT] [--evidence-file F] [--json]
 
@@ -46,6 +46,13 @@ failed read refuses, exit 1) prints `PR #P is manual-land: the owner lands it wi
 anything else, catch-up included, nothing merged; without --loop it lands as any PR. ready on such a PR (the
 labels of --ticket's ticket when given; a failed read is one warning) prints `manual-land: waiting for /harness:land
 P` after its line and adds it to the notification.
+
+checks --head H (#634) reads the head and its checks from one view per poll: a head other than H ends it as
+head-changed, exit 1, never a result of H; --json adds requested_head, head and outcome. Every land holds its PR's
+lock (lands/<P>.lock under ~/.claude/harness/repos/<key>/; another land of the same PR is refused at once). land
+--json prints one document on stdout (progress on stderr) whose outcome gives the exit and keeps a receipt
+(lands/<P>.json) from the merge on: a merged PR is never resumed under --json, its completed receipt returned
+again, anything else a post-merge handoff that a plain land finishes. docs/design.md has the schema.
 
 ready refuses a PR whose latest harness review (the newest review carrying the harness marker) has high or
 medium findings and no commit newer than it, naming those findings, and refuses when gh cannot tell. land judges
@@ -108,6 +115,7 @@ a land whose cleanup stopped; 8 checks still pending (as gh pr checks; land --ca
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import math
@@ -1755,16 +1763,32 @@ def failed_logs(repo, failed):
     return logs
 
 
+def pinned_to(observed, head):
+    """Whether the observed headRefOid is the commit --head named (its full sha, or a prefix of 7 or more)."""
+    return bool(observed) and observed.lower().startswith(head.lower())
+
+
 def cmd_checks(args):
     repo = open_repo()
     number = args.number
+    head = getattr(args, "head", None)        # --head H (#634): the head and its checks from one view
     interval = poll_interval()
     deadline = time.monotonic() + args.timeout
     started = time.monotonic()
     empty_polls = 0
+    observed = None
     while True:
-        entries = check_entries(pr_view(repo, number, "statusCheckRollup").get("statusCheckRollup"))
+        if head:
+            view = pr_view(repo, number, "headRefOid,statusCheckRollup")
+            observed = str(view.get("headRefOid") or "")
+            if not observed:
+                raise Problem(f"gh pr view {number} printed no headRefOid")
+        else:
+            view = pr_view(repo, number, "statusCheckRollup")
+        entries = check_entries(view.get("statusCheckRollup"))
         state = overall(entries)
+        if head and not pinned_to(observed, head):
+            break                             # another head's checks: never a result of H
         empty_polls = empty_polls + 1 if state == "none" else 0
         if not args.wait or state in ("success", "failure"):
             break
@@ -1773,27 +1797,38 @@ def cmd_checks(args):
         if time.monotonic() + interval > deadline:
             break
         time.sleep(interval)
+    moved = bool(head) and not pinned_to(observed, head)
     failed = [e for e in entries if e["bucket"] == "fail"]
     pending = [e for e in entries if e["bucket"] == "pending"]
-    logs = failed_logs(repo, failed) if failed else []
+    logs = failed_logs(repo, failed) if failed and not moved else []
     if args.json:
-        emit(True, {"number": number, "state": state, "checks": entries,
-                    "failed": [e["name"] for e in failed], "pending": [e["name"] for e in pending],
-                    "logs": logs}, "")
+        data = {"number": number, "state": state, "checks": entries,
+                "failed": [e["name"] for e in failed], "pending": [e["name"] for e in pending], "logs": logs}
+        if head:
+            data.update(requested_head=head, head=observed, outcome="head-changed" if moved else state)
+        emit(True, data, "")
+    if moved:
+        if not args.json:
+            print(f"PR #{number}: the head is {observed[:7]}, not {head[:7]}; no checks of {head[:7]} to report")
+        sys.stdout.flush()
+        sys.stderr.write(f"harness-pr: PR #{number} moved from {head[:7]} to {observed[:7]}; "
+                         f"its checks are not {head[:7]}'s\n")
+        return 1
+    at = f" at {observed[:7]}" if head else ""
     if state == "none":
         warn("harness-pr", f"no checks registered on PR #{number}")
         return 0
     if state == "success":
         if not args.json:
-            print(f"PR #{number}: checks green ({', '.join(e['name'] for e in entries)})")
+            print(f"PR #{number}: checks green{at} ({', '.join(e['name'] for e in entries)})")
         return 0
     if state == "pending":
         waited = f" after {round(time.monotonic() - started)} s" if args.wait else ""
         if not args.json:
-            print(f"PR #{number}: checks pending{waited}: {', '.join(e['name'] for e in pending)}")
+            print(f"PR #{number}: checks pending{at}{waited}: {', '.join(e['name'] for e in pending)}")
         return 8
     if not args.json:
-        print(f"PR #{number}: checks failed: " + ", ".join(f"{e['name']} ({e['state'].lower()})" for e in failed))
+        print(f"PR #{number}: checks failed{at}: " + ", ".join(f"{e['name']} ({e['state'].lower()})" for e in failed))
         for log in logs:
             print(f"\n--- {log['name']}: gh run view {log['run']} --log-failed (last {RUN_LOG_LINES} lines) ---")
             print(log["tail"])
@@ -2454,7 +2489,169 @@ def land_ticket(repo, number, sha, pr, resolution, url=None, landed_by="hand"):
     return f"#{number} {', '.join(done)}", None
 
 
-def merge_preconditions(repo, number, view):
+# --------------------------------------------------------------- land --json: outcomes, evidence, the receipt (#634)
+LAND_EXITS = {"landed": 0, "pending": 8, "manual-land": OWNER_LANDS}   # every other outcome exits 1
+LAND_OUTCOMES = ("landed", "pending", "ci-failure", "uncovered-review", "conflict", "manual-land", "refused",
+                 "post-merge")
+CANARY_RESULTS = ("healthy", "degraded", "failed", "none", "skipped")    # a canary that finished, or never ran
+
+
+class LandStop(Problem):
+    """A land stopping before the merge for a reason land --json names: its `outcome` (ci-failure, conflict,
+    uncovered-review, pending; any plain Problem before the merge is refused) and the evidence it carries."""
+
+    def __init__(self, message, outcome, **evidence):
+        super().__init__(message)
+        self.outcome, self.evidence = outcome, evidence
+
+
+def land_document(number):
+    """land --json's document before anything is known (docs/design.md has each field)."""
+    return {"pr": number, "outcome": None, "head": None, "checks_state": None, "failed": [], "reviewed_head": None,
+            "catch_up_head": None, "conflicts": [], "merged": None, "merge_commit": None, "cleanup": None,
+            "canary": None, "revert": None, "reason": None}
+
+
+class Landing:
+    """What a land knows as it goes: the --json document, and (--json only) its receipt lands/<P>.json in the
+    repository's state area, written at the merge boundary and at each step after it. A plain land writes no
+    receipt; it reads one only to leave alone a merged PR whose --json land finished."""
+
+    def __init__(self, repo, number, as_json):
+        self.repo, self.number, self.as_json = repo, number, as_json
+        self.path = repo.state("lands", f"{number}.json")
+        self.phase = None                     # None before the merge; merging, merged, completed
+        self.doc = land_document(number)
+
+    @contextlib.contextmanager
+    def lock(self):
+        """The PR's land lock (flock on lands/<P>.lock, gone with the process however it ends), held for the whole
+        land; another land of the same PR holding it refuses this one at once, changing nothing. A plain land that
+        cannot open the lock file warns and goes on as before; --json refuses."""
+        path, held = Path(self.repo.state("lands", f"{self.number}.lock")), None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            held = path.open("a")             # created when missing, never written: only its flock counts
+        except OSError as err:
+            if self.as_json:
+                raise Problem(f"cannot open the land lock {short_home(str(path))}: {err.strerror or err}; "
+                              "nothing landed") from None
+            warn("harness-pr", f"cannot open the land lock {short_home(str(path))} ({err.strerror or err}); "
+                               "landing without it")
+        if held is None:
+            yield
+            return
+        with held:
+            try:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Problem(f"another land of PR #{self.number} is running; nothing done") from None
+            except OSError as err:
+                raise Problem(f"cannot lock {short_home(str(path))}: {err.strerror or err}; nothing done") from None
+            yield
+
+    def note(self, **evidence):
+        """Evidence for the document; nothing written (before the merge a land leaves no receipt)."""
+        self.doc.update(evidence)
+
+    def judged(self, view):
+        """The head, its checks and whether it is merged, from a view the land judged."""
+        entries = check_entries(view.get("statusCheckRollup"))
+        self.doc.update(head=str(view.get("headRefOid") or "") or None, checks_state=overall(entries),
+                        failed=[e["name"] for e in entries if e["bucket"] == "fail"],
+                        merged=str(view.get("state") or "OPEN").upper() == "MERGED")
+
+    def record(self, phase=None, **evidence):
+        """Note `evidence` and move to `phase`; --json writes the receipt. One that cannot be written at the merge
+        boundary refuses (nothing merged); after the merge it is a warning, and a retry finds the land unfinished."""
+        self.doc.update(evidence)
+        phase = phase or self.phase
+        if self.as_json:
+            try:
+                write_json(self.path, dict(self.doc, phase=phase, at=now_iso()), prefix=".land-")
+            except OSError as err:
+                said = f"cannot write the land receipt {short_home(self.path)}: {err.strerror or err}"
+                if phase == "merging":
+                    raise Problem(said + "; nothing merged") from None
+                warn("harness-pr", said)
+        self.phase = phase
+
+    def receipt(self, sha):
+        """(the receipt, why it cannot vouch for GitHub's merge commit `sha` or None)."""
+        if not os.path.exists(self.path):
+            return None, f"no receipt of a --json land ({short_home(self.path)})"
+        kept = read_json(self.path)
+        if not isinstance(kept, dict) or kept.get("pr") != self.number:
+            return None, f"its receipt {short_home(self.path)} is unreadable"
+        if not sha:
+            return None, "GitHub named no merge commit"
+        if kept.get("phase") == "merging" and not kept.get("merge_commit"):
+            return None, "its land was interrupted at the merge"
+        if kept.get("merge_commit") != sha:
+            return None, f"its receipt names {str(kept.get('merge_commit') or 'no merge commit')[:12]}, not {sha[:12]}"
+        return kept, None
+
+    def finished(self, sha):
+        """Whether a --json land of this PR landed it as GitHub's merge commit `sha` and finished every step."""
+        kept, _ = self.receipt(sha)
+        return bool(kept) and kept.get("phase") == "completed" and kept.get("outcome") == "landed"
+
+    def settle(self):
+        """--json on a merged PR: never resumed. A completed receipt naming GitHub's merge commit is the document
+        again; anything else is the post-merge handoff, vouching only for the steps a matching receipt recorded as
+        finished (cleanup done, a canary result), every other step unknown."""
+        number, sha, why = self.number, "", None
+        try:
+            merged = pr_view(self.repo, number, "mergeCommit", self.repo.main).get("mergeCommit")
+            sha = str(merged.get("oid") or "") if isinstance(merged, dict) else ""
+        except Problem as err:
+            why = f"its merge commit could not be read: {err}"
+        kept, unmatched = self.receipt(sha)
+        if kept and kept.get("phase") == "completed" and kept.get("outcome") in LAND_OUTCOMES:
+            self.doc = {key: kept.get(key, value) for key, value in self.doc.items()}
+            return
+        self.doc.update(outcome="post-merge", merged=True, merge_commit=sha or None, cleanup="unknown",
+                        canary="unknown")
+        if kept:
+            self.doc.update({key: kept.get(key) for key in ("head", "checks_state", "failed", "reviewed_head",
+                                                             "catch_up_head", "revert")})
+            if kept.get("cleanup") == "done":
+                self.doc["cleanup"] = "done"
+            if kept.get("canary") in CANARY_RESULTS:
+                self.doc["canary"] = kept["canary"]
+            why = "its land stopped or was interrupted after the merge"
+        self.doc["reason"] = (f"PR #{number} is merged{f' as {sha[:12]}' if sha else ''}, but {why or unmatched}; "
+                              f"nothing replayed: harness-pr land {number} finishes it")
+
+    def stopped(self, err):
+        """The document for a land that raised `err`: before the merge its outcome (LandStop's, else refused);
+        at the merge, what GitHub says happened; after it, the post-merge handoff, kept in the receipt."""
+        reason = one_line(err) if isinstance(err, Problem) else f"{type(err).__name__}: {one_line(err)}"
+        if self.phase is None:
+            stop = err if isinstance(err, LandStop) else None
+            self.doc.update(stop.evidence if stop else {}, outcome=stop.outcome if stop else "refused",
+                            reason=reason)
+        elif self.phase == "merging":        # the merge call failed or never answered: ask GitHub
+            try:
+                seen = pr_view(self.repo, self.number, "state,mergeCommit", self.repo.main)
+            except Problem as again:
+                self.doc.update(outcome="post-merge", merged=None, cleanup="unknown", canary="unknown",
+                                reason=f"{reason}; whether PR #{self.number} merged is unknown ({one_line(again)})")
+                return
+            if str(seen.get("state") or "").upper() != "MERGED":
+                self.doc.update(outcome="refused", merged=False, reason=reason)
+                return
+            merged = seen.get("mergeCommit")
+            sha = str(merged.get("oid") or "") if isinstance(merged, dict) else ""
+            self.doc.update(outcome="post-merge", merged=True, merge_commit=sha or None, cleanup="unknown",
+                            canary="unknown", reason=f"{reason}; but GitHub shows PR #{self.number} merged")
+        elif self.phase == "merged":
+            canary = "unknown" if self.doc["canary"] == "running" else self.doc["canary"]
+            self.record(outcome="post-merge", cleanup="done" if self.doc["cleanup"] == "done" else "stopped",
+                        canary=canary, reason=reason)
+
+
+def merge_preconditions(repo, number, view, landing):
     """Refuse a draft, a conflict or checks that are not green; the view, fetched again while GitHub has not
     worked out mergeability."""
     main = repo.main
@@ -2466,25 +2663,27 @@ def merge_preconditions(repo, number, view):
             break
         time.sleep(min(MERGEABLE_SLEEP, interval))
         view = pr_view(repo, number, LAND_FIELDS, main)
+    landing.judged(view)
     mergeable = str(view.get("mergeable") or "").upper()
     if mergeable == "CONFLICTING":
-        raise Problem(f"PR #{number} conflicts with main; update the branch, then land again")
+        raise LandStop(f"PR #{number} conflicts with main; update the branch, then land again", "conflict")
     if mergeable == "UNKNOWN":
         warn("harness-pr", f"GitHub has not worked out whether PR #{number} merges cleanly; trying the merge")
     entries = check_entries(view.get("statusCheckRollup"))
     checks = overall(entries)
     if checks == "failure":
-        raise Problem(f"checks are red on PR #{number}: " + ", ".join(
-            f"{e['name']} ({e['state'].lower()})" for e in entries if e["bucket"] == "fail"))
+        raise LandStop(f"checks are red on PR #{number}: " + ", ".join(
+            f"{e['name']} ({e['state'].lower()})" for e in entries if e["bucket"] == "fail"), "ci-failure")
     if checks == "pending":
-        raise Problem(f"checks are still running on PR #{number}: " + ", ".join(
-            e["name"] for e in entries if e["bucket"] == "pending") + f"; harness-pr checks {number} --wait")
+        raise LandStop(f"checks are still running on PR #{number}: " + ", ".join(
+            e["name"] for e in entries if e["bucket"] == "pending") + f"; harness-pr checks {number} --wait",
+                       "pending")
     if checks == "none":
         warn("harness-pr", f"no checks registered on PR #{number}")
     return view
 
 
-def land_gate(repo, number, view, accept):
+def land_gate(repo, number, view, accept, landing):
     """The head checks, autoland's rules that hold for any land, at the view's headRefOid: not behind main; the
     latest harness review at the head (of the head itself, or of a commit the head adds only clean merges of main
     to: autoland.at_head, after a fetch of origin in the main checkout); and that review's high or medium findings,
@@ -2509,6 +2708,7 @@ def land_gate(repo, number, view, accept):
         reviews = api_list(repo, f"repos/{slug}/pulls/{number}/reviews")
         review = latest_harness_review(reviews)
         reviewed = str(review.get("commit_id") or "") if review else ""
+        landing.note(reviewed_head=reviewed or None)
         covered = review is None or reviewed == head
         if not covered:
             commits = [c for c in api_list(repo, f"repos/{slug}/pulls/{number}/commits") if isinstance(c, dict)]
@@ -2518,9 +2718,10 @@ def land_gate(repo, number, view, accept):
         raise Problem(f"cannot check whether the latest harness review of PR #{number} covers its head "
                       f"{head[:7]}: {err}") from None
     if not covered:
-        raise Problem(f"PR #{number}: the latest harness review ({review.get('submitted_at')}) is of "
-                      f"{reviewed[:7] or 'no commit'}, and the head {head[:7]} is not that commit with only clean "
-                      f"merges of main after it; review the head again, then harness-pr land {number}")
+        raise LandStop(f"PR #{number}: the latest harness review ({review.get('submitted_at')}) is of "
+                       f"{reviewed[:7] or 'no commit'}, and the head {head[:7]} is not that commit with only clean "
+                       f"merges of main after it; review the head again, then harness-pr land {number}",
+                       "uncovered-review")
     if review is None:
         return
     try:
@@ -2575,8 +2776,9 @@ def merge_main_into(repo, number, branch, head):
     if tried.returncode == 1:                 # the tree's oid, then the conflicted files, then an empty field
         names = tried.stdout.split("\0")[1:]
         names = names[:names.index("")] if "" in names else names
-        raise Problem(f"merging origin/main ({tip[:7]}) into {branch} conflicts in {listing(names) or 'some files'}; "
-                      f"nothing merged: merge it in {wt} and push, then harness-pr land {number} --catch-up")
+        raise LandStop(f"merging origin/main ({tip[:7]}) into {branch} conflicts in {listing(names) or 'some files'}; "
+                       f"nothing merged: merge it in {wt} and push, then harness-pr land {number} --catch-up",
+                       "conflict", conflicts=names)
     if tried.returncode != 0:
         raise Problem(f"git merge-tree failed in {wt}: {last_line(tried.stderr) or f'exit {tried.returncode}'}; "
                       "nothing merged")
@@ -2614,10 +2816,11 @@ def catch_up_command(args):
         words += ["--timeout", f"{args.timeout:g}"]
     return " ".join(words + [f for f, on in (("--discard", args.discard),
                                              ("--accept-findings", args.accept_findings),
-                                             ("--loop", args.loop)) if on])
+                                             ("--loop", args.loop), ("--json", getattr(args, "json", False)))
+                             if on])
 
 
-def catch_up(repo, number, view, args):
+def catch_up(repo, number, view, args, landing):
     """land --catch-up, before the land's preconditions, from the PR view `view`. Each round, while the head is
     behind main and --rounds allows: merge origin/main into the branch and push it (merge_main_into). Then the
     checks at the head, read only from a view whose headRefOid is the pushed merge, polled as checks --wait polls
@@ -2635,13 +2838,14 @@ def catch_up(repo, number, view, args):
         head = str(view.get("headRefOid") or "")
         if not head:
             raise Problem(f"gh pr view {number} printed no headRefOid")
+        landing.judged(view)
         if want is None or head == want:      # until GitHub shows the pushed merge, its checks are not these
             entries = check_entries(view.get("statusCheckRollup"))
             checks = overall(entries)
             red = f"checks are red on PR #{number} at {head[:7]}: " + ", ".join(
                 f"{e['name']} ({e['state'].lower()})" for e in entries if e["bucket"] == "fail") + "; nothing landed"
             if want and checks == "failure":
-                raise Problem(red)
+                raise LandStop(red, "ci-failure")
             try:
                 behind = behind_main(main, slug, head)
             except Problem as err:
@@ -2653,8 +2857,9 @@ def catch_up(repo, number, view, args):
             if behind:
                 branch = str(view.get("headRefName") or "")
                 want, left, empty = merge_main_into(repo, number, branch, head), left - 1, 0
+                landing.note(catch_up_head=want)
             elif checks == "failure":
-                raise Problem(red)
+                raise LandStop(red, "ci-failure")
             else:
                 empty = empty + 1 if checks == "none" else 0
                 if checks == "success" or (checks == "none" and (want is None or empty >= NO_CHECKS_POLLS)):
@@ -2665,11 +2870,13 @@ def catch_up(repo, number, view, args):
         if time.monotonic() + interval > deadline:
             waited = f"after {round(time.monotonic() - started)} s"
             if want and head != want:
-                print(f"PR #{number}: GitHub does not show the pushed merge {want[:7]} as its head yet {waited}")
+                said = f"PR #{number}: GitHub does not show the pushed merge {want[:7]} as its head yet {waited}"
             else:
                 pending = ", ".join(e["name"] for e in entries if e["bucket"] == "pending") or "none registered yet"
-                print(f"PR #{number}: checks pending at {head[:7]} {waited}: {pending}")
+                said = f"PR #{number}: checks pending at {head[:7]} {waited}: {pending}"
+            print(said)
             print(f"Run the same command again: {catch_up_command(args)}")
+            landing.note(reason=f"{said}; run the same command again")
             return None
         time.sleep(interval)
         view = pr_view(repo, number, LAND_FIELDS, main)
@@ -2692,13 +2899,15 @@ def smoke_limit(main):
     return SMOKE_TIMEOUT
 
 
-def land_canary(repo, number, sha, tickets):
+def land_canary(repo, number, sha, tickets, landing):
     """The canary after a land that pulled the main checkout (harness_lib.canary's run_canary): healthy changes
     nothing; degraded is one warning and a comment on each ticket, nothing reverted; failed reverts the merge `sha`
     on main as `revert` does (revert_landed, the canary's output as the evidence). (summary lines, problems, stands):
     a revert is a problem, so the land exits 1 naming it; `stands` is False for a failed canary, whether or not
-    the revert worked, and the land then dispatches nothing."""
+    the revert worked, and the land then dispatches nothing. The verdict (none without a script) and the revert
+    commit go to `landing` as they are known."""
     ran = run_canary(repo.main, smoke_limit(repo.main))
+    landing.record(canary=ran[0] if ran else "none")
     if ran is None:
         return [], [], True
     verdict, said, output = ran
@@ -2729,6 +2938,7 @@ def land_canary(repo, number, sha, tickets):
                 [f"{SMOKE} {said}, and reverting {sha[:7]} failed: {err}; harness-pr revert {number} once that is "
                  "fixed"], False)
     revert, ticket = result["revert"], result["ticket"]
+    landing.record(revert=revert)
     asked = f", ticket #{ticket} parked" if ticket else ""
     return ([f"Canary: {SMOKE} {said}, so the land was reverted:"] + [f"  {line}" for line in result["summary"]],
             [f"{SMOKE} {said} in the main checkout, so the merge was reverted in {revert[:7]} "
@@ -2756,28 +2966,60 @@ def dispatch_after(repo, number):
 
 
 def cmd_land(args):
+    """The land, under its PR's lock. With --json (#634) every human line goes to stderr and stdout is one
+    document (Landing.doc) whatever happens, its outcome giving the exit (LAND_EXITS, else 1)."""
+    as_json = getattr(args, "json", False)
+    try:
+        repo = open_repo()
+    except Problem as err:
+        if not as_json:
+            raise
+        emit(True, dict(land_document(args.number), outcome="refused", reason=one_line(err)), "")
+        return 1
+    landing = Landing(repo, args.number, as_json)
+    if not landing.as_json:
+        with landing.lock():
+            return land_pr(args, repo, landing)
+    try:
+        with contextlib.redirect_stdout(sys.stderr), landing.lock():
+            land_pr(args, repo, landing)
+    except Exception as err:                  # the document says what stopped it, before or after the merge
+        landing.stopped(err)
+    sys.stderr.flush()
+    landing.doc["outcome"] = landing.doc["outcome"] or "refused"
+    emit(True, landing.doc, "")               # stdout again: the redirect ended with the land
+    return LAND_EXITS.get(landing.doc["outcome"], 1)
+
+
+def land_pr(args, repo, landing):
     """Merge and clean up; on a PR that is already merged (an earlier land stopped at a dirty worktree, or it
-    was merged on GitHub), skip the preconditions and the merge and finish the cleanup."""
-    repo = open_repo()
+    was merged on GitHub), skip the preconditions and the merge and finish the cleanup. Under --json a merged PR
+    is never resumed (Landing.settle), and from the merge on each step is recorded in the receipt."""
     main = repo.main
     number = args.number
     view = pr_view(repo, number, LAND_FIELDS, main)
+    landing.judged(view)
     if args.loop:                             # only the owner lands a manual-land PR (#451): before anything merges
         try:
             gated = manual_land(view, closing_numbers(view), main)
         except Problem as err:
             raise Problem(f"cannot tell whether PR #{number} is manual-land: {err}; nothing landed") from None
         if gated:
-            print(f"harness-pr: PR #{number} is manual-land: the owner lands it with /harness:land {number}",
-                  file=sys.stderr)
+            said = f"PR #{number} is manual-land: the owner lands it with /harness:land {number}"
+            print(f"harness-pr: {said}", file=sys.stderr)
+            landing.note(outcome="manual-land", reason=said)
             return OWNER_LANDS
     state = str(view.get("state") or "OPEN").upper()
     if args.catch_up and state == "OPEN":
-        view = catch_up(repo, number, view, args)
+        view = catch_up(repo, number, view, args, landing)
         if view is None:
+            landing.note(outcome="pending")
             return 8
         state = str(view.get("state") or "OPEN").upper()
     resume = state == "MERGED"
+    if resume and landing.as_json:
+        landing.settle()
+        return LAND_EXITS.get(landing.doc["outcome"], 1)
     if resume:
         print("already merged, finishing cleanup")
         sys.stdout.flush()
@@ -2786,8 +3028,8 @@ def cmd_land(args):
     elif state != "OPEN":
         raise Problem(f"PR #{number} is {state.lower()}, not open")
     else:
-        view = merge_preconditions(repo, number, view)
-        land_gate(repo, number, view, args.accept_findings)
+        view = merge_preconditions(repo, number, view, landing)
+        land_gate(repo, number, view, args.accept_findings, landing)
     tickets = closing_numbers(view)
     if not tickets:
         warn("harness-pr", f"PR #{number} closes no issue (no Closes #N in its body); no ticket to close")
@@ -2795,13 +3037,20 @@ def cmd_land(args):
     title = view.get("title") or ""
 
     if not resume:
-        gh(["pr", "merge", str(number), "-R", repo.slug(), "--squash", "--delete-branch"], main, timeout=120)
+        slug = repo.slug()
+        landing.record("merging")             # the irreversible boundary: recorded before it is crossed
+        gh(["pr", "merge", str(number), "-R", slug, "--squash", "--delete-branch"], main, timeout=120)
     sha = ""
     try:
         merged = pr_view(repo, number, "mergeCommit", main).get("mergeCommit")
         sha = str(merged.get("oid") or "") if isinstance(merged, dict) else ""
     except Problem as err:
         warn("harness-pr", f"could not read the merge commit: {err}")
+    if resume and landing.finished(sha):      # its --json land did every step: nothing to repeat
+        print(f'PR #{number} "{title}" already landed as {sha[:12]}; its land finished every step, nothing to do.')
+        return 0
+    if not resume:
+        landing.record("merged", merged=True, merge_commit=sha or None)
     merged_as = f" as {sha[:12]}." if sha else "."
     summary = [(f'PR #{number} "{title}" was already merged into main' if resume
                 else f'Merged PR #{number} "{title}" into main') + merged_as]
@@ -2881,6 +3130,7 @@ def cmd_land(args):
         main_line = f"fetched; on {on or 'a detached HEAD'}, so main was not pulled"
     summary.append(f"Main checkout: {main_line if fetched.returncode == 0 else 'fetch failed'}.")
     summary.extend(f"  cleaned {name} (identical to the landed content)" for name in cleaned)
+    landing.record(cleanup="stopped" if problems else "done")
 
     made = {}
 
@@ -2916,14 +3166,19 @@ def cmd_land(args):
     summary.append("Ticket: " + ("; ".join(ticket_lines) if ticket_lines else "none linked") + ".")
     stands = True                             # False when the canary failed: the merge is (being) reverted
     if pulled_main:                           # after the ticket steps: a revert reopens the ticket they closed
-        lines, trouble, stands = land_canary(repo, number, sha, tickets)
+        landing.record(canary="running")
+        lines, trouble, stands = land_canary(repo, number, sha, tickets, landing)
         summary.extend(lines)
         problems.extend(trouble)
+    else:
+        landing.note(canary="skipped")        # main not pulled: no canary ran
     if stands:                                # last: what each closed ticket unblocks (#390)
         said = [line for n in closed for line in dispatch_after(repo, n)]
         if said:
             summary.extend(["Dispatch:"] + [f"  {line}" for line in said])
     print("\n".join(summary))
+    landing.record("completed", outcome="post-merge" if problems else "landed",
+                   reason=f"PR #{number} is merged, but: " + "; ".join(problems) if problems else None)
     if problems:
         sys.stdout.flush()
         raise Problem(f"PR #{number} is merged, but: " + "; ".join(problems))
@@ -3237,6 +3492,12 @@ def seconds_arg(text):
     return value
 
 
+def sha_arg(text):
+    if not SHA_TEXT.fullmatch(text.strip()):
+        raise argparse.ArgumentTypeError(f"not a commit sha (7 to 40 hex digits): {text!r}")
+    return text.strip().lower()
+
+
 def rounds_arg(text):
     if not text.isdigit() or int(text) <= 0:
         raise argparse.ArgumentTypeError(f"not a positive number of rounds: {text!r}")
@@ -3288,6 +3549,8 @@ def parser():
 
     ck = sub.add_parser("checks", help="the PR's checks: 0 green, 1 failed, 8 pending")
     ck.add_argument("number", type=number_arg, metavar="P")
+    ck.add_argument("--head", type=sha_arg, metavar="H",
+                    help="only checks of this head count: a PR whose head is another is head-changed, exit 1")
     ck.add_argument("--wait", action="store_true", help="poll until the checks finish")
     ck.add_argument("--timeout", type=seconds_arg, default=1200.0, metavar="SECONDS", help="with --wait (1200)")
     ck.add_argument("--json", action="store_true")
@@ -3327,6 +3590,9 @@ def parser():
     ld.add_argument("--loop", action="store_true",
                     help="the /harness:work loop is landing it: the Cost block records `Landed by: loop`, else hand; "
                          "a manual-land PR exits 9, nothing merged")
+    ld.add_argument("--json", action="store_true",
+                    help='print {"pr", "outcome", "head", ...} on stdout, progress on stderr; keep a receipt and '
+                         "never replay a merged PR's land")
 
     gt = sub.add_parser("gate", help="the auto-land verdict: land, wait, fix or manual, and why")
     gt.add_argument("number", type=number_arg, metavar="P")
