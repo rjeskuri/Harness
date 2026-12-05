@@ -24,6 +24,14 @@ Rulings these tests rest on (the ticket leaves them open):
 - A test-only candidate is one whose `refs` is `test`. A candidate's removed lines are its definition's lines.
 - The ticket body names each candidate and its path, `docs/design.md` with the line number of each line naming
   a contract candidate, and, under a `Tests that must pass` heading, the test cases that reach only it.
+- One LaunchAgent per repository (#620): label `com.ryaneskuri.harness-deadcode.<repo-key>` (repo_key of the main
+  checkout, the sha1 of its real path cut to 12), in ~/Library/LaunchAgents/<label>.plist, its ProgramArguments
+  carrying `--disk-only` exactly when installed with it; every agent logs to ~/.claude/harness/deadcode/launchd.log.
+  `--install-launchd` and `--uninstall-launchd` take a repository without plugins/harness/. An install that finds
+  the legacy `com.ryaneskuri.harness-deadcode.plist` boots it out, removes it and installs the repository it names
+  (its `--repo`) under that repository's own label, whichever repository the install was for, so installing only
+  HorseTrackBetting's job migrates Harness's; `--uninstall-launchd --repo P` removes only P's.
+The disk step's tests and rulings are in test_deadcode_disk.py.
 """
 from __future__ import annotations
 
@@ -236,8 +244,10 @@ class DailyCase(unittest.TestCase):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("HARNESS_", "FAKEGH_", "GIT_", "CLAUDE_", "LAUNCHCTL_", "BODY_"))}
         dirs = [W["fakebin"], os.path.dirname(GIT), os.path.dirname(sys.executable), "/usr/bin", "/bin"]
+        disk_tmp = os.path.join(self.tmp, "disk-tmp")       # the disk step (#620) never sees the real /private/tmp
+        os.makedirs(disk_tmp, exist_ok=True)
         env.update(HOME=home, PATH=os.pathsep.join(dict.fromkeys(dirs)), HARNESS_GH=os.path.join(W["fakebin"], "gh"),
-                   HARNESS_LAUNCHCTL=os.path.join(W["fakebin"], "launchctl"),
+                   HARNESS_LAUNCHCTL=os.path.join(W["fakebin"], "launchctl"), HARNESS_DISK_TMP=disk_tmp,
                    FAKEGH_SCENARIO=self.scenario, FAKEGH_LOG=self.ghlog, BODY_LOG=self.bodylog,
                    LAUNCHCTL_LOG=self.launchlog, GIT_CONFIG_NOSYSTEM="1")
         env.update(extra)
@@ -496,37 +506,116 @@ class Rejections(DailyCase):
             self.assertEqual(self.filed_names(body, names), set(names))
 
 
-# ====================================================================== launchd
+# ====================================================================== launchd (one LaunchAgent per repository, #620)
 class Launchd(DailyCase):
-    def test_install_and_uninstall_launchd(self):
-        repo = self.repo({CORE: core_py(fn("dead_r1", 1))})
-        home = self.new_home()
-        plist = os.path.join(home, "Library", "LaunchAgents", f"{LABEL}.plist")
+    @staticmethod
+    def label(repo):
+        """com.ryaneskuri.harness-deadcode.<repo-key>, the key being repo_key's of the main checkout."""
+        return f"{LABEL}.{hashlib.sha1(os.path.realpath(repo).encode('utf-8')).hexdigest()[:12]}"
+
+    @staticmethod
+    def agents_dir(home):
+        return os.path.join(home, "Library", "LaunchAgents")
+
+    def plist(self, home, label):
+        return os.path.join(self.agents_dir(home), f"{label}.plist")
+
+    def agents(self, home):
+        """{file name: the plist} of every LaunchAgent in the HOME."""
+        folder, out = self.agents_dir(home), {}
+        for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+            with open(os.path.join(folder, name), "rb") as fh:
+                out[name] = plistlib.load(fh)
+        return out
+
+    def plain_repo(self):
+        """A git repository without plugins/harness/ (HorseTrackBetting's shape)."""
+        self.n += 1
+        root = os.path.join(self.tmp, f"plain{self.n}")
+        copy_repo(W["template"], root)
+        write(os.path.join(root, "README.md"), "a project of its own\n")
+        return root
+
+    def assertAgent(self, home, repo, job, disk_only):
         log = os.path.join(home, ".claude", "harness", "deadcode", "launchd.log")
-        job_path = f"/opt/homebrew/bin:/usr/local/bin:{home}/.local/bin:/usr/bin:/bin"
-        uid = os.getuid()
-        self.gh()
-        self.run_tool(home, "daily", "--install-launchd", "--repo", repo)
-        with open(plist, "rb") as fh:
-            job = plistlib.load(fh)
-        self.assertEqual(job["Label"], LABEL)
+        self.assertEqual(job["Label"], self.label(repo))
         args = job["ProgramArguments"]
         self.assertEqual(args[1:3], [os.path.realpath(TOOL), "daily"], args)
         self.assertTrue(os.access(args[0], os.X_OK), args)
         self.assertTrue(os.path.realpath(repo) in args[3:] or job.get("WorkingDirectory") == os.path.realpath(repo),
                         job)
+        self.assertEqual("--disk-only" in args, disk_only, args)
         self.assertEqual(job["StartCalendarInterval"], {"Hour": 3, "Minute": 30})
         self.assertIs(job["RunAtLoad"], False)
-        self.assertEqual(job["EnvironmentVariables"], {"PATH": job_path})
+        self.assertEqual(job["EnvironmentVariables"],
+                         {"PATH": f"/opt/homebrew/bin:/usr/local/bin:{home}/.local/bin:/usr/bin:/bin"})
         self.assertEqual((job["StandardOutPath"], job["StandardErrorPath"]), (log, log))
         self.assertTrue(os.path.isdir(os.path.dirname(log)))
-        self.assertIn(["launchctl", "bootstrap", f"gui/{uid}", plist], self.lines(self.launchlog))
+
+    def test_one_launch_agent_per_repository(self):
+        """Two repositories get two LaunchAgents, --disk-only passed through; uninstall removes only that repo's."""
+        harness = self.repo({CORE: core_py(fn("dead_r1", 1))})
+        other = self.plain_repo()
+        home = self.new_home()
+        uid = os.getuid()
+        self.gh()
+        self.run_tool(home, "daily", "--install-launchd", "--repo", harness)
+        self.run_tool(home, "daily", "--install-launchd", "--repo", other, "--disk-only")
+        agents = self.agents(home)
+        self.assertEqual(set(agents), {f"{self.label(harness)}.plist", f"{self.label(other)}.plist"})
+        for repo, disk_only in ((harness, False), (other, True)):
+            with self.subTest(repo=os.path.basename(repo)):
+                self.assertAgent(home, repo, agents[f"{self.label(repo)}.plist"], disk_only)
+                self.assertIn(["launchctl", "bootstrap", f"gui/{uid}", self.plist(home, self.label(repo))],
+                              self.lines(self.launchlog))
         self.assertFiledNothing()
 
         os.remove(self.launchlog)
-        self.run_tool(home, "daily", "--uninstall-launchd")
-        self.assertFalse(os.path.exists(plist))
+        self.run_tool(home, "daily", "--uninstall-launchd", "--repo", other)
+        self.assertEqual(set(self.agents(home)), {f"{self.label(harness)}.plist"})
+        calls = self.lines(self.launchlog)
+        self.assertIn(["launchctl", "bootout", f"gui/{uid}/{self.label(other)}"], calls)
+        self.assertNotIn(["launchctl", "bootout", f"gui/{uid}/{self.label(harness)}"], calls)
+
+        self.run_tool(home, "daily", "--uninstall-launchd", "--repo", harness)
+        self.assertEqual(self.agents(home), {})
+        self.assertIn(["launchctl", "bootout", f"gui/{uid}/{self.label(harness)}"], self.lines(self.launchlog))
+
+    def test_the_single_legacy_plist_migrates(self):
+        """The one com.ryaneskuri.harness-deadcode plist becomes its repository's own, on any install, never twice."""
+        harness = self.repo({CORE: core_py(fn("dead_r2", 1))})
+        other = self.plain_repo()
+        home = self.new_home()
+        uid = os.getuid()
+        legacy = self.plist(home, LABEL)
+
+        def write_legacy():
+            os.makedirs(os.path.dirname(legacy), exist_ok=True)
+            with open(legacy, "wb") as fh:
+                plistlib.dump({"Label": LABEL, "ProgramArguments": [sys.executable, os.path.realpath(TOOL), "daily",
+                                                                    "--repo", os.path.realpath(harness)],
+                               "StartCalendarInterval": {"Hour": 3, "Minute": 30}, "RunAtLoad": False}, fh)
+
+        write_legacy()
+        self.gh()
+        self.run_tool(home, "daily", "--install-launchd", "--repo", other, "--disk-only")
+        self.assertFalse(os.path.exists(legacy), "the legacy plist is still there")
         self.assertIn(["launchctl", "bootout", f"gui/{uid}/{LABEL}"], self.lines(self.launchlog))
+        agents = self.agents(home)
+        self.assertEqual(set(agents), {f"{self.label(harness)}.plist", f"{self.label(other)}.plist"})
+        self.assertAgent(home, harness, agents[f"{self.label(harness)}.plist"], disk_only=False)
+        self.assertAgent(home, other, agents[f"{self.label(other)}.plist"], disk_only=True)
+
+        self.run_tool(home, "daily", "--install-launchd", "--repo", harness)    # again: still one for Harness
+        self.assertEqual(set(self.agents(home)), {f"{self.label(harness)}.plist", f"{self.label(other)}.plist"})
+
+        with self.subTest("the install for the legacy plist's own repository"):
+            home = self.new_home()
+            legacy = self.plist(home, LABEL)
+            write_legacy()
+            self.run_tool(home, "daily", "--install-launchd", "--repo", harness)
+            self.assertEqual(set(self.agents(home)), {f"{self.label(harness)}.plist"})
+            self.assertAgent(home, harness, self.agents(home)[f"{self.label(harness)}.plist"], disk_only=False)
 
 
 if __name__ == "__main__":
