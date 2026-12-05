@@ -27,6 +27,8 @@ import time
 import types
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 
@@ -68,6 +70,7 @@ finally:
 """
 FAKE_CLAUDE = r'''
 import json, os, select, subprocess, sys, time
+from pathlib import Path
 argv = sys.argv[1:]
 try:
     ready, _, _ = select.select([0], [], [], 0.3)
@@ -83,6 +86,22 @@ if "--settings" in argv and argv.index("--settings") + 1 < len(argv):
     settings = value
 record = {"argv": argv, "cwd": os.getcwd(), "path": os.environ.get("PATH", ""), "stdin": stdin,
           "settings": settings, "pid": os.getpid()}
+if os.environ.get("FAKECLAUDE_MODE") == "gpt-status":
+    # Simulate Claude starting the plugin hook and sourcing its exports in a Bash tool call.
+    plugin = Path(argv[argv.index("--plugin-dir") + 1])
+    env_file = Path(os.environ["HOME"]) / "bash.env"
+    env_file.touch()
+    env = dict(os.environ)
+    if settings:
+        env.update(json.loads(settings).get("env", {}))
+    event = {"cwd": os.getcwd(), "hook_event_name": "SessionStart", "source": "startup"}
+    hook_env = dict(env, CLAUDE_PROJECT_DIR=os.getcwd(), CLAUDE_ENV_FILE=str(env_file))
+    subprocess.run([sys.executable, str(plugin / "hooks" / "session_brief.py")],
+                   input=json.dumps(event), text=True, env=hook_env, stdout=subprocess.DEVNULL, check=True)
+    status = subprocess.check_output(
+        ["/bin/bash", "-c", '. "$1" && shift && exec "$@"', "bash", str(env_file),
+         sys.executable, str(plugin / "bin" / "harness-pr"), "gpt-status", "--json"], env=env, text=True)
+    record["gpt_status"] = json.loads(status)
 hang = os.environ.get("FAKECLAUDE_MODE") == "hang"
 if hang:
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.DEVNULL,
@@ -733,6 +752,33 @@ class Run(SandboxTest):
                 self.assertEqual(os.path.realpath(first), os.path.realpath(os.path.join(plugin, "bin")))
                 self.assertEqual(self.pushes(), "")
                 self.assertEqual(self.refs(bare), bare_refs)
+
+    def test_headless_claude_honors_gpt_policy_after_session_start(self):
+        self.mode = "gpt-status"
+        plugin = os.path.dirname(DEFAULT_BIN)
+        previous_project, _ = self.sandbox()
+        for source in ("launch environment", "project settings", "machine settings", "default"):
+            with self.subTest(source=source):
+                self.fresh_home()
+                clone, _ = self.sandbox()
+                self.run_scenario(41)
+                launch_env = dict(self.env(), HARNESS_SESSION_PROJECT=previous_project)
+                if source == "launch environment":
+                    launch_env["HARNESS_GPT"] = "off"
+                elif source in ("project settings", "machine settings"):
+                    root = clone if source == "project settings" else self.home
+                    settings = Path(root) / ".claude" / "settings.json"
+                    settings.parent.mkdir(exist_ok=True)
+                    settings.write_text('{"env":{"HARNESS_GPT":"off"}}\n', encoding="utf-8")
+                    if source == "project settings":
+                        self.git("-C", clone, "pull", "--ff-only")
+                        self.git("-C", clone, "add", ".claude/settings.json")
+                        self.git("-C", clone, "commit", "-qm", "Turn off GPT review")
+                with patch.object(self, "env", return_value=launch_env):
+                    p = self.run_script("run", "--sandbox", clone, "--plugin", plugin)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                [launch] = self.launches()
+                self.assertEqual(launch["gpt_status"]["mode"], "auto" if source == "default" else "off")
 
     def codex_run(self, clone, *args, fake_clock=False):
         argv = ("run", "--sandbox", clone, "--plugin", MOD["plugin"], "--driver", "codex", *args)
