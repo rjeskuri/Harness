@@ -14,8 +14,9 @@ the process, from a spare another project's session started: #345) names another
 CLAUDE_PROJECT_DIR, it appends `unset <KEY>` for each harness key (HARNESS_* but
 HARNESS_SESSION_PROJECT, CLAUDE_VERIFY_CMD, CLAUDE_VERIFY_TIMEOUT) in its environment that no
 `env` of ~/.claude/settings.json or the project's .claude/settings.json and settings.local.json
-sets, and the brief names those keys and that project right after the heading (or alone, where
-the project has its own SessionStart hook). Adds at most 40 lines of context:
+sets. It preserves an inherited HARNESS_GPT=off. The brief names the dropped keys and their
+source project right after the heading (or alone, where the project has its own SessionStart
+hook). Adds at most 40 lines of context:
   ## Session brief: <repo> on <branch>, <n> uncommitted, last commit <age>: <subject>
   - on a ticket branch (t/<N>-...): Ticket #N: <title> (<status>, tier <tier>), up to six
     definition-of-done lines and Red run: <kind> at <time> (or none), from the ticket
@@ -757,8 +758,9 @@ def drop_strays() -> list[str]:
     `unset <KEY>` to CLAUDE_ENV_FILE for each harness key in this environment that none of this
     project's settings files (~/.claude/settings.json, <CLAUDE_PROJECT_DIR>/.claude/settings.json
     and settings.local.json) sets in its `env`: Claude Code overlays those, so any other one came
-    with the process. Returns the brief lines naming the keys and that project; nothing without
-    the lib, which alone tells repositories apart."""
+    with the process. Preserves the launch's GPT opt-out. Returns the brief lines naming the
+    dropped keys and that project; nothing without the lib, which alone tells repositories
+    apart."""
     project = claude_project_dir() or ""
     if LIB_PROBLEM or not project.strip():
         return []
@@ -767,7 +769,12 @@ def drop_strays() -> list[str]:
         return []
     user = settings_env(os.path.expanduser("~"), ("settings.json",))
     own = set(user) | set(settings_env(project))
-    strays = sorted(k for k in os.environ if is_harness_key(k) and k not in own)
+    # Keep a GPT opt-out across project boundaries, including when a headless launch inherits it.
+    strays = sorted(
+        key for key, value in os.environ.items()
+        if is_harness_key(key) and key not in own
+        and (key != "HARNESS_GPT" or value.strip().lower() != "off")
+    )
     if not strays:
         return []
     came = (
