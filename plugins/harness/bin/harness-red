@@ -25,7 +25,8 @@ Usage:
                                              # test modules each other changed path names or HARNESS_TEST_MAP adds
     harness-red run [--base origin/main]     # HARNESS_TEST_CMD on those files: exit 0 when it passes, else 1;
                                              # prints the elapsed seconds; no files runs nothing (exit 0);
-                                             # writes no record
+                                             # writes no record. The detected unittest command runs one process
+                                             # per module, in parallel under a machine-wide cap, and reports each
     harness-red scratch create               # a detached worktree of HEAD for the test-breaker; prints its path
     harness-red scratch run                  # the record's tests in the scratch: cheat passed (0) or cheat failed (1)
     harness-red scratch remove
@@ -35,7 +36,9 @@ Settings: HARNESS_TEST_PATTERNS and HARNESS_SOURCE_EXEMPT (comma-separated globs
 environment, then `env` in the main checkout's tracked .claude/settings.json only, as in tests_first;
 the others come from the environment, then `env` in the worktree's .claude/settings.json, with
 .claude/settings.local.json over it: HARNESS_TEST_CMD ({files} becomes the test files, shell-quoted; detected when unset) and
-HARNESS_TEST_TIMEOUT (seconds, default 300) and HARNESS_TEST_MAP (comma-separated SOURCE_GLOB=TEST_GLOB pairs:
+HARNESS_TEST_TIMEOUT (seconds, default 300; for `run`'s parallel modules, each one's own), HARNESS_TEST_JOBS
+(modules all `harness-red run`s under this HOME have running at once, default the cpu count) and
+HARNESS_TEST_MAP (comma-separated SOURCE_GLOB=TEST_GLOB pairs:
 a changed path matching SOURCE_GLOB adds the test modules matching TEST_GLOB to `files`). In a session of another project
 (CLAUDE_PROJECT_DIR names a folder whose main checkout is not this repository's) the environment holds that
 project's settings, so these come from the worktree's settings alone. A test command that cannot start (exit 126
@@ -48,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
 import fnmatch
 import json
 import os
@@ -72,12 +76,13 @@ try:
     from harness_lib.settings import DEFAULT_TEST_PATTERNS as TEST_PATTERNS  # also read by tests/test_red.py
     from harness_lib.settings import DEFAULT_SOURCE_EXEMPT as SOURCE_EXEMPT  # also read by tests/test_red.py
     from harness_lib.cli import Parser, Problem, run_main, warn  # Problem also caught by tests/test_red.py
-    from harness_lib.text import last_line, now_iso, parse_iso_seconds, read_json, write_json
+    from harness_lib.text import harness_home, last_line, now_iso, parse_iso_seconds, read_json, write_json
 except Exception as exc:  # one line, exit 1, like the __main__ wrapper below
     sys.exit(f"harness-red: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
 
 DEFAULT_TIMEOUT = 300.0
 TAIL_LINES = 40
+POLL_SECONDS = 0.05                # how often `run` looks for a finished module or a free slot
 CANNOT_START = (126, 127)          # the shell's "not executable" and "command not found"
 # The runner itself did not start, whatever its exit, when the whole output is its own complaint: npm's lines alone,
 # one saying it found no package.json (ENOENT) or no test script, or the interpreter's one line for a missing -m
@@ -175,6 +180,15 @@ def test_timeout(file_env, foreign=False):
     except ValueError:
         value = DEFAULT_TIMEOUT
     return value if value > 0 else DEFAULT_TIMEOUT       # also catches nan
+
+
+def test_jobs(file_env, foreign=False):
+    raw = project_setting("HARNESS_TEST_JOBS", file_env, foreign)
+    try:
+        value = int(raw) if raw is not None else 0
+    except ValueError:
+        value = 0
+    return value if value > 0 else os.cpu_count() or 1
 
 
 # --------------------------------------------------------------- git and the repository
@@ -318,12 +332,17 @@ def kill_group(proc):
             pass
 
 
-def run_command(cmd, cwd, timeout):
-    """(exit status, combined output) of `cmd` through the shell. Raises TimeoutExpired or OSError."""
+def start_command(cmd, cwd, stdout):
+    """`cmd` started through the shell, its stderr going to `stdout` too. Raises OSError."""
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     # A session of its own, so a timeout or an interrupt can stop the shell and everything it started.
-    proc = subprocess.Popen(cmd, shell=True, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    return subprocess.Popen(cmd, shell=True, cwd=cwd, stdin=subprocess.DEVNULL, stdout=stdout,
                             stderr=subprocess.STDOUT, env=env, start_new_session=True)
+
+
+def run_command(cmd, cwd, timeout):
+    """(exit status, combined output) of `cmd` through the shell. Raises TimeoutExpired or OSError."""
+    proc = start_command(cmd, cwd, subprocess.PIPE)
     try:
         out, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -392,13 +411,114 @@ def run_tests(repo, files, cwd):
         return cmd, None, f"timed out after {timeout:g}s and was stopped", timeout
     except OSError as err:
         raise Problem(f"could not start {cmd}: {err.strerror or err}")
+    refuse_unstarted(cmd, code, output)
+    return cmd, code, output, None
+
+
+def refuse_unstarted(cmd, code, output):
+    """Refuse the run of a command that ended without its runner ever starting."""
     if code in CANNOT_START:
         said = [ln.strip() for ln in output.splitlines() if ln.strip()]
         raise Problem(f"could not start {cmd}: {said[-1] if said else f'exit {code}'}; set HARNESS_TEST_CMD")
     said = cannot_start(output) if code else None
     if said:
         raise Problem(f"could not start {cmd}: {said} (exit {code}); set HARNESS_TEST_CMD")
-    return cmd, code, output, None
+
+
+# --------------------------------------------------------------- own modules in parallel
+def take_slot(jobs):
+    """An open lock file holding one of the first `jobs` test slots, which every `harness-red run` under this HOME
+    shares, or None when all are held. Closing it, or this process ending in any way, frees the slot. The module's
+    processes do not inherit it, so one that outlives a killed harness-red cannot hold it for ever."""
+    os.makedirs(harness_home("test-slots"), exist_ok=True)
+    for number in range(jobs):
+        slot = open(harness_home("test-slots", str(number)), "ab")
+        try:
+            fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            slot.close()
+            continue
+        return slot
+    return None
+
+
+def run_modules(repo, files, timeout):
+    """{file: (cmd, exit or None when stopped at `timeout`, output, seconds)}: the detected unittest command run once
+    per file, the largest file first, each when a slot is free and timed from its own start."""
+    jobs = test_jobs(repo.env, repo.foreign)
+    template = unittest_cmd(repo.top, files)       # each module gets the PYTHONPATH of the combined command
+    pending = sorted(files, key=lambda f: os.path.getsize(os.path.join(repo.top, f)))      # popped from the end
+    running, done = [], {}
+    try:
+        while pending or running:
+            while pending:
+                slot = take_slot(jobs)
+                if slot is None:
+                    break
+                name = pending.pop()
+                cmd = template.replace("{files}", shlex.quote(name))
+                out = tempfile.TemporaryFile()     # a file, so no module blocks on a pipe nobody is reading
+                try:
+                    proc = start_command(cmd, repo.top, out)
+                except OSError as err:
+                    raise Problem(f"could not start {cmd}: {err.strerror or err}")
+                running.append((name, cmd, proc, out, slot, time.monotonic()))
+            time.sleep(POLL_SECONDS)
+            for entry in list(running):
+                name, cmd, proc, out, slot, started = entry
+                code, seconds = proc.poll(), time.monotonic() - started
+                if code is None:
+                    if seconds < timeout:
+                        continue
+                    kill_group(proc)
+                    proc.wait()
+                out.seek(0)
+                output = out.read().decode("utf-8", "replace")
+                out.close()
+                slot.close()
+                running.remove(entry)
+                if code is not None:
+                    refuse_unstarted(cmd, code, output)
+                done[name] = (cmd, code, output, seconds)
+    finally:                                       # a refusal, a signal or an interrupt stops every module
+        for entry in running:
+            kill_group(entry[2])
+    return done
+
+
+def run_own_modules(repo, files):
+    """`run` under the detected unittest command: the summary, a line per module and the tail of each that failed or
+    was stopped. Returns the exit status."""
+    started = time.monotonic()
+    timeout = test_timeout(repo.env, repo.foreign)
+    done = run_modules(repo, files, timeout)
+    elapsed = time.monotonic() - started
+    stopped_after = f"timed out after {timeout:g}s and was stopped"
+    lines, tails, stopped, failed, empty = [], [], [], [], 0
+    for name in files:
+        cmd, code, output, seconds = done[name]
+        broken = False
+        if code is None:
+            status, broken = stopped_after, True
+            stopped.append(cmd)
+        elif code == 0:
+            status = "ok"
+        elif code == NO_TESTS_EXIT and NO_TESTS_RE.search(output):
+            status = NO_TESTS
+            empty += 1
+        else:
+            status, broken = f"failed (exit {code})", True
+            failed.append(code)
+        lines.append(f"{name}: {status}, {seconds:.1f}s")
+        if broken:
+            tails.extend([f"--- {name}, last {TAIL_LINES} lines of output ---", tail(output)])
+    # A module without tests fails the run only when no module ran any.
+    code = failed[0] if failed else NO_TESTS_EXIT if empty == len(files) else 0
+    summary = f"{stopped[0]} {stopped_after}" if stopped else f"exit {code}"
+    print(f"own tests: {len(files)} files, {summary}")
+    print(f"elapsed: {elapsed:.1f}s")
+    print("\n".join(lines + tails))
+    return 1 if stopped or code else 0
 
 
 # --------------------------------------------------------------- own test files
@@ -785,6 +905,10 @@ def cmd_run(repo, args):
     if not files:
         print(NOTHING_RUN)
         return 0
+    # A configured command and the other detected ones stay one invocation with every file.
+    if (not repo.worktree_setting("HARNESS_TEST_CMD")
+            and detect_test_cmd(repo.top, files) == unittest_cmd(repo.top, files)):
+        return run_own_modules(repo, files)
     started = time.monotonic()
     cmd, code, output, timed_out = run_tests(repo, files, repo.top)
     elapsed = f"elapsed: {time.monotonic() - started:.1f}s"

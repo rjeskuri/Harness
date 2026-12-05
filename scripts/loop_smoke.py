@@ -34,9 +34,12 @@ its lines printed, then the log path and the elapsed time. Exit: check's. A fail
 or a timeout prints one `FAIL ...` line naming it and exits 1 (a timeout runs no check). It never pushes and never
 registers the sandbox in projects.json; it runs on the claude login (no apiKeyHelper), the subscription.
 
-With --driver codex, run checks driver selection, creates the ticket, dispatches only that ticket and polls its
-run record through harness-work runs --sweep --json. --manual-land labels the ticket and checks for an open issue
-in review with a ready PR and no merged PR or blocked label. A timeout stops the sandbox run's process group.
+With --driver codex, run checks driver selection, creates the ticket and dispatches only that ticket. An empty
+launch list with a `not ready,` skip reason for the ticket allows retries every 3 seconds for up to 60 seconds
+within the smoke timeout. If dispatch skips the ticket through its final attempt, the FAIL line includes its
+reason. After launch, run polls the record through harness-work runs --sweep --json. --manual-land labels the
+ticket and checks for an open issue in review with a ready PR and no merged PR or blocked label. A timeout
+stops the sandbox run's process group.
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -456,14 +459,30 @@ def stop_codex_run(path, n, launched):
 
 
 def run_codex(path, repo, plugin, n, minutes, manual_land):
-    deadline = time.monotonic() + minutes * 60
+    start = time.monotonic()
+    deadline = start + minutes * 60
+    readiness_deadline = min(start + 60, deadline)
     receipt = None
     scope = ["--sweep-ticket", str(n)]
     try:
-        result = codex_work(path, plugin, ["dispatch", "--only", str(n), *scope], minutes * 60)
-        launched = list(smoke_records(result["launched"], path, n))
-        if len(launched) != 1:
-            raise RuntimeError(f"expected one Codex launch for #{n}, got {len(launched)}")
+        while True:
+            result = codex_work(path, plugin, ["dispatch", "--only", str(n), *scope],
+                                max(0, deadline - time.monotonic()))
+            raw_launches = result["launched"]
+            launched = list(smoke_records(raw_launches, path, n))
+            if raw_launches:
+                if len(raw_launches) != 1 or len(launched) != 1:
+                    raise RuntimeError(f"expected one Codex launch for #{n}, got {len(raw_launches)} "
+                                       f"({len(launched)} matching)")
+                break
+            reason = next((row["why"] for row in result.get("skipped", [])
+                           if isinstance(row, dict) and row.get("number") == n and isinstance(row.get("why"), str)), "")
+            delay = min(3, readiness_deadline - time.monotonic())
+            if reason.startswith("not ready,") and delay > 0:
+                time.sleep(delay)
+                if time.monotonic() < readiness_deadline:
+                    continue
+            raise RuntimeError(reason or f"expected one Codex launch for #{n}, got 0")
         receipt = launched[0]
         run_id = receipt["id"]
         print(f"launched Codex run {run_id} for #{n}", flush=True)

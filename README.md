@@ -120,7 +120,8 @@ Under `env` in the project's `.claude/settings.json`; `.claude/settings.local.js
 | `HARNESS_SOURCE_EXEMPT` | Globs tests-first never gates | docs, markdown, config, lock files |
 | `HARNESS_WORKTREE_SETUP` | Command run in a fresh worktree | `uv sync` or `npm ci`, then `.worktreeinclude` files copied |
 | `HARNESS_ALLOW_MAIN` | `1` turns the branch guard off for this project | unset |
-| `HARNESS_TEST_TIMEOUT` | Seconds for a red run | 300 |
+| `HARNESS_TEST_TIMEOUT` | Seconds for a red run, or for each module of a parallel `harness-red run` | 300 |
+| `HARNESS_TEST_JOBS` | Test modules all `harness-red run`s on the machine run at once (detected unittest command) | the CPU count |
 
 Machine-wide, under `env` in `~/.claude/settings.json`: `HARNESS_API_KEY_CMD` (default reads the keychain entry above), `HARNESS_NOTIFY_APP`, `HARNESS_NOTIFY_SOUND`, `HARNESS_SECRET_SCAN`, `CLAUDE_VERIFY_TIMEOUT`.
 
