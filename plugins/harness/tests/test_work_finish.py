@@ -928,8 +928,9 @@ class Finish(FinishFixture):
     def test_manual_land_and_owner_input_stop_without_follow_on_actions(self):
         """`manual-land` on the PR, or on its ticket only: finish readies the PR and exits 9, outcome manual-land,
         with nothing merged, parked or dispatched and the worktree kept; finish again changes nothing (no second
-        ready, status change or notification). A ticket waiting in needs-input with no answer: owner-input, exit
-        1, with no ready, merge, park, dispatch, question or comment."""
+        ready, status change or notification). A manual-land PR whose checks are red (ci-fix) or still pending at
+        the third window (park) is neither readied nor merged. A ticket waiting in needs-input with no answer:
+        owner-input, exit 1, with no ready, merge, park, dispatch, question or comment."""
         for where in ("the PR", "the ticket"):
             with self.subTest(f"manual-land on {where}"):
                 if where == "the ticket":
@@ -945,6 +946,16 @@ class Finish(FinishFixture):
                 self.assertEqual(len(self.readies()), 1, "ready is not repeated")
                 self.assertEqual((len(self.board("status")), len(self.notifications())), said)
                 self.assertEqual(self.effects(), self.NOTHING)
+
+        # #644: Codex manual-land tickets go through finish too, so CI that is red or still pending at the third
+        # window readies nothing and merges nothing.
+        for checks, outcome in ((["red"], "ci-fix"), ([P, P, P, G], "park")):
+            with self.subTest(f"manual-land with {outcome} checks"):
+                self.new_repos()
+                self.live(checks={self.head0: checks}, labels=["manual-land"])
+                self.conversation()
+                self.result(self.finish(), 1, outcome)
+                self.assertEqual((self.readies(), self.merges()), ([], []))
 
         with self.subTest("an unanswered needs-input question"):
             self.new_repos(status="needs-input")
@@ -962,7 +973,8 @@ class Finish(FinishFixture):
         Through the hooks: a read-only role (Claude's reviewer,
         researcher or planner, Codex's reviewer) and a Codex coder role cannot run finish, directly or wrapped; a
         subagent's finish of a manual-land PR is denied, and so is any finish whose labels cannot be read; the main
-        session's finish of an ordinary PR, and a reviewer's read-only harness-work call, go through."""
+        session's finish of an ordinary PR, the main Codex session's finish of a manual-land PR (#644), and a
+        reviewer's read-only harness-work call, go through."""
         other = self.mk("other")
         self.git(other, "init", "-q", "-b", "main")
         write(os.path.join(other, "README.md"), "# other\n")
@@ -1032,6 +1044,9 @@ class Finish(FinishFixture):
                 self.assertIsNotNone(self.codex_denial(command, role), f"{role}: {command}")
             self.assertIsNone(self.codex_denial("harness-pr checks 34 --json", "coder"))
             self.assertIsNone(self.codex_denial(FINISH_CMD), "the main Codex session finishes an ordinary PR")
+            self.hook_gh(["manual-land"])       # #644: codex-main's finish of a manual-land PR goes through
+            self.assertIsNone(self.codex_denial(FINISH_CMD), "the main Codex session finishes a manual-land PR")
+            self.assertIsNotNone(self.codex_denial(FINISH_CMD, "coder"), "a Codex coder's finish of it")
 
     def test_resume_does_not_repeat_merge_or_post_merge_effects(self):
         """A landed finish run again: landed, the same land evidence, one of each landing effect and no new

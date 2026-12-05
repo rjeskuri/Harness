@@ -20,9 +20,12 @@ whitespace-separated word, read as harness-pr reads P, so `570` is not 57); else
 
 `harness-work finish N --pr P` (#635; `--repo PATH` reads the labels in that project) readies PR P and runs
 `harness-pr land P --loop` in a process this hook never sees, so it is judged here like that land: the labels of PR P
-and of the tickets it closes, read as above; with `manual-land` on one of them a subagent's finish is denied and the
-main session's gets no decision (finish stops at ready for such a PR); labels that cannot be read deny it in any
-session (finish refuses them anyway).
+and of the tickets it closes, read as above; with `manual-land` on one of them a subagent's finish is denied (any
+agent_id, with or without agent_type, a Codex role's `codex-<role>` among them) and the main session's gets no
+decision (finish stops at ready for such a PR); labels that cannot be read deny it in any session (finish refuses them
+anyway). The main Codex session (#644: codex_pretool.py sends exactly agent_id `codex-main`) counts as the main
+session for finish only: its finish of a manual-land PR gets no decision, and its own land or merge of one is denied
+whatever the transcript says.
 
 A part that starts a session (`claude` with --bg, -p or --print) whose prompt starts with /harness:land is denied,
 on any PR and in any session: dispatch only ever sends /harness:work N. Any of its arguments counts as the prompt,
@@ -60,6 +63,7 @@ except Exception as exc:  # fail open, like the __main__ wrapper below: one line
 
 MANUAL_LAND = "manual-land"
 LAND_COMMAND = "/harness:land"
+CODEX_MAIN = "codex-main"  # codex_pretool.py's agent_id for the main Codex session (a role is codex-<role>)
 LANDING_WORD = re.compile(r"(?<![\w-])(?:harness-pr|harness-work|gh|claude)(?![\w-])")  # else nothing can land
 FINISH_VALUES = {"--pr", "--repo"}  # harness-work finish's options that take a value
 BUDGET = 25.0  # seconds for every gh call together; hooks.json gives the hook 30
@@ -286,7 +290,12 @@ def refusal(data: dict, command: str, notes: list) -> str | None:
             if not manual:
                 continue
             what = f"PR #{number}"
-            if data.get("agent_id"):
+            agent = data.get("agent_id")
+            if finish and agent == CODEX_MAIN:  # the main Codex session's finish, as the main session's below
+                continue
+            if agent == CODEX_MAIN:
+                return refused(number, "this call comes from the main Codex session, which may only finish it")
+            if agent:
                 return refused(number, f"this call comes from a subagent ({data.get('agent_type') or 'unnamed'})")
             if finish:  # the main session's finish readies a manual-land PR and stops there
                 continue
