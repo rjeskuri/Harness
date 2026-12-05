@@ -344,7 +344,7 @@ On December 4, 2026, the epic's first milestone ran on this Mac against `harness
 | Manual-land Codex smoke | `loop_smoke.py run … --driver codex --manual-land` | The same race on #48, 5 s after the create. `run_codex` on #48 with the manual-land expectation passed in 4m49s. #48 was open with `status:in-review` and `manual-land`, and PR #49 was ready and not merged. There was no `status:blocked`. The Claude smoke's reset later closed #48 and #49 |
 | Claude loop smoke | `loop_smoke.py run --sandbox <sandbox>` | Exit 0 in 3m08s. #50 was closed, PR #51 merged (`3163018`), and no worktree remained |
 | Whole suite on main | `python3 scripts/run_suite.py` at `523ad36` | `Ran 2605 tests in 818.7s across 119 modules`, `OK (skipped=2)` |
-| Interactive | `$work 52` in a `codex` session in the sandbox | The owner ran it on #52 (created 14:18Z) from 15:15:33Z to 16:11:28Z. Tests `a91fb24`, code `ebcca52`, landed as PR #53 (merge `d5a5455`). `loop_smoke.py check --sandbox . --ticket 52` exited 0: #52 closed, PR #53 merged, no `t/52-*` worktree left. There were about 23 approval prompts, and the session waited about 20 min at `harness-work stage 52 code pass` until the owner approved it. #580's allow rules exist only in the Harness repo, and the skills call tools by absolute path. Gap: #618 |
+| Interactive | `$work 52` in a `codex` session in the sandbox | The owner ran it on #52 (created 14:18Z) from 15:15:33Z to 16:11:28Z. Tests `a91fb24`, code `ebcca52`, landed as PR #53 (merge `d5a5455`). `loop_smoke.py check --sandbox . --ticket 52` exited 0: #52 closed, PR #53 merged, no `t/52-*` worktree left. There were about 23 approval prompts, and the session waited about 20 min at `harness-work stage 52 code pass` until the owner approved it. Gap tracked in #618. |
 
 Ticket cache attempts (`~/.claude/harness/repos/<sandbox key>/tickets/N.json`) and the latest review round (`harness-pr findings N --latest --json`):
 
@@ -358,7 +358,17 @@ Observed gaps, each a proposed task under #553:
 
 - #613: Codex smoke dispatch races its new ticket's ready listing. It reproduced on both Codex runs.
 - #614: A Codex ticket's land Cost block says `No transcripts of this ticket were found.`, and `harness-work cost` reports zero tokens. Codex usage is in the run logs' `turn.completed` events, which cost never reads. The Rounds line was correct.
-- #618: Interactive Codex asks for approval on harness tools (about 23 prompts on #52), because #580's allow rules live only in the Harness repo and the skills call tools by absolute path.
+- #618: Interactive Codex prompted about 23 times on #52. See the terminal policy findings below.
+
+## 2p. Interactive terminal rules in 0.174.0 (#618)
+
+- Codex loads `rules/*.rules` beside each active config layer. The user layer supplies rules across projects. A project layer supplies rules when trusted. `--ignore-rules` omits user and project rules. [Rules guide](https://developers.openai.com/codex/rules) · [Pinned config loader](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/config/src/loader/mod.rs#L559-L586) · [Policy loading](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/core/src/exec_policy.rs#L749-L797) · [Layer tests](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/core/src/exec_policy_tests.rs#L568-L675)
+- The matcher tries the exact `argv[0]` and can fall back to the basename of an absolute executable when the exact match fails. Live approval enables host executable resolution. `codex execpolicy check` needs `--resolve-host-executables` to exercise this path. The stock Harness policy has no `host_executable()` restrictions on that fallback. The rendered `$work` uses bare PATH names. [Matching semantics](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/execpolicy/README.md#matching-semantics) · [Live approval options](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/core/src/exec_policy.rs#L401-L408)
+- Codex unwraps a simple `zsh -lc 'harness-board ready'` to the inner argv. It can split simple shell lists and pipelines, and every segment needs a matching allow for the whole command to run outside the sandbox. Redirections, command substitutions, and control flow make the shell parse ineligible, leaving the wrapper argv for policy matching. The Codex `$work` rendering uses `harness-board ready` without the original redirection and pipeline. [Shell parsing](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/shell-command/src/bash.rs#L22-L29) · [Pipeline policy test](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/core/src/exec_policy_tests.rs#L1952-L1985) · [Wrapper fallback](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/core/src/exec_policy.rs#L974-L1004)
+
+During #618 research, `codex --version` reported `codex-cli 0.174.0` and `cmp .codex/rules/harness.rules ~/.codex/rules/harness.rules` exited 0. That comparison captures the current installation. The configuration and commands behind the December 4 prompts remain undetermined.
+
+Interactive sandbox smoke is pending a separate owner terminal run with a fresh candidate install. The session guard blocks nested Codex launches. Record the sandbox ticket, approval prompts and their commands, and the loop-smoke check result here after that run.
 
 ## Decisions for the build
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Install the Codex guard, skills and instructions, prove the guard with a live canary, report what is stale and
-check readiness for a writable launch."""
+"""Install the Codex guard, skills, instructions and terminal rules, prove the guard with a live canary,
+report what is stale and check readiness for a writable launch."""
 from __future__ import annotations
 
 import datetime as dt
@@ -22,14 +22,15 @@ sys.path.insert(0, str(PLUGIN / "lib"))
 from harness_lib.cli import Parser, Problem, emit, run_main, warn
 from harness_lib.codex import codex_env, exec_prefix, role_flags
 from harness_lib.codex_config import main_adapter, mcp_flags, read_config, registered, trusts_clone
-from harness_lib.driver_materials import (SUPPORTED_SKILLS, instructions_source, render_instructions, render_skill,
-                                          source_digest)
+from harness_lib.driver_materials import (RULES_PATH, SUPPORTED_SKILLS, install_rules, instructions_source,
+                                          plan_rules, render_instructions, render_skill, replace_file, source_digest)
 from harness_lib.drivers import codex_refusal
 from harness_lib.gpt import codex_login
 from harness_lib.repo import main_checkout
 from harness_lib.text import harness_home, home, one_line, read_json, write_json, write_text
 
 ADAPTER = PLUGIN / "hooks" / "codex_pretool.py"
+RULES_SOURCE = PLUGIN.parents[1] / ".codex" / RULES_PATH
 ENTRY = {"type": "command", "command": shlex.join(["python3", str(ADAPTER)]), "timeout": 40}
 # The session brief at start and the secret scan after a shell or patch call (#573), beside the guard adapter.
 EVENTS_ADAPTER = PLUGIN / "hooks" / "codex_events.py"
@@ -249,20 +250,6 @@ def plan_agents(path):
     return ("installed" if before is None else "updated"), after
 
 
-def replace_file(path, data):
-    """`data` over `path` through a temporary file beside it, keeping an existing file's mode."""
-    fd, tmp = tempfile.mkstemp(prefix=".harness-agents-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-            if path.exists():
-                os.fchmod(fh.fileno(), stat.S_IMODE(path.stat().st_mode))
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
-
-
 def agents_state(path):
     """(ok, detail): whether AGENTS.md holds this checkout's current harness block."""
     try:
@@ -276,6 +263,16 @@ def agents_state(path):
     except (Problem, OSError, ValueError) as err:
         return False, err
     return ok, "current" if ok else f"no current harness block in {path}"
+
+
+def rules_state(path):
+    try:
+        before, after = plan_rules(RULES_SOURCE, path)
+    except (OSError, ValueError) as err:
+        return False, f"{path}: {err}"
+    if before is None:
+        return False, f"missing {path}"
+    return before == after, str(path) if before == after else f"no current Harness rules block in {path}"
 
 
 def path_warning():
@@ -293,14 +290,17 @@ def path_warning():
 def install(directory, skills_dir, as_json):
     path = hooks_path(directory)
     agents = path.parent / "AGENTS.md"
+    rules = path.parent / RULES_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
     with (path.parent / ".harness-hooks.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         agents_status, block = plan_agents(agents)   # a refused block stops the install before any write
+        rules_status = (install_rules(RULES_SOURCE, rules) if RULES_SOURCE.exists()
+                        else f"skipped, no {RULES_SOURCE}")
         hooks_status = install_hooks(path)
         skills = install_skills(skills_home(skills_dir))
         if block is not None:
-            replace_file(agents.resolve(), block)    # through a symlink, so a linked AGENTS.md stays linked
+            replace_file(agents.resolve(), block, prefix=".harness-agents-")
     if "skipped" in skills:
         summary = f"skipped, {skills['skipped']}"
     else:
@@ -308,9 +308,11 @@ def install(directory, skills_dir, as_json):
                  if skills[key]]
         summary = "; ".join([*parts, f"{len(skills['unchanged'])} unchanged"]) + f" in {skills['dir']}"
     emit(as_json, {"status": hooks_status, "path": str(path), "skills": skills,
-                   "agents": {"status": agents_status, "path": str(agents)}},
+                   "agents": {"status": agents_status, "path": str(agents)},
+                   "rules": {"status": rules_status, "path": str(rules)}},
          f"hooks: {hooks_status} {path}\nskills: {summary}\nagents: {agents_status}"
-         + ("" if agents_status.startswith("skipped") else f" {agents}"))
+         + ("" if agents_status.startswith("skipped") else f" {agents}")
+         + f"\nrules: {rules_status} {rules}")
     path_warning()
 
 
@@ -326,6 +328,7 @@ def status(directory, skills_dir, as_json):
     item("hooks", active and events, path if active and events else
          f"this checkout's {'SessionStart and PostToolUse adapter' if active else 'adapter'} is not registered in {path}")
     item("agents", *agents_state(path.parent / "AGENTS.md"))
+    item("rules", *rules_state(path.parent / RULES_PATH))
     item("canary", *canary_state(codex_version(codex_binary())))
     folder = skills_home(skills_dir)
     for name in SUPPORTED_SKILLS:
