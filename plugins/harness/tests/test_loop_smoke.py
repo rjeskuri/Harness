@@ -45,6 +45,29 @@ PRE_PUSH = '#!/bin/sh\necho "pre-push $*" >> "$PUSH_LOG"\nexit 1\n'
 BOARD = os.path.join(REPO, "plugins", "harness", "bin", "harness-board")
 DEFAULT_BIN = os.path.join(REPO, "plugins", "harness", "bin")
 RESULT_MARK = "fakeclaude-result-7c1e"
+NOT_READY = ("not ready, and not in progress with an ended run to redispatch, nor in review with one that "
+             "ended before the land")
+SMOKE_WITH_FAKE_CLOCK = """
+import os, runpy, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+
+elapsed = 0
+
+def sleep(seconds):
+    global elapsed
+    elapsed += seconds
+    assert elapsed <= 120, "readiness retry exceeded two simulated minutes"
+
+sys.argv = sys.argv[1:]
+main = runpy.run_path(sys.argv[0])["main"]
+main.__globals__["time"] = SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep,
+                                          mktime=time.mktime, strptime=time.strptime)
+try:
+    sys.exit(main())
+finally:
+    Path(os.environ["HOME"], "smoke.elapsed").write_text(str(elapsed))
+"""
 FAKE_CLAUDE = r'''
 import json, os, select, subprocess, sys, time
 from pathlib import Path
@@ -98,23 +121,34 @@ from pathlib import Path
 argv = sys.argv[1:]
 folder = Path(os.environ["HOME"])
 mode = os.environ["FAKEWORK_MODE"]
-with (folder / "work.calls").open("a") as log:
+calls = folder / "work.calls"
+with calls.open("a") as log:
     print(json.dumps([argv, os.getcwd(), os.environ["HARNESS_DRIVER"], os.environ["PATH"]]), file=log)
-record = {"ticket": 41, "driver": "codex", "repo": os.getcwd(), "id": "smoke-41-test",
-          "started_at": datetime.now(timezone.utc).isoformat(),
-          "pid": int(os.environ["FAKEWORK_PID"]), "ended_at": None}
 if argv[0] == "driver":
     print(json.dumps({"driver": "codex"}))
-elif argv[0] == "dispatch":
+    sys.exit(0)
+ticket = int(argv[argv.index("--sweep-ticket") + 1])
+run_id = f"smoke-{ticket}-test"
+record = {"ticket": ticket, "driver": "codex", "repo": os.getcwd(), "id": run_id,
+          "started_at": datetime.now(timezone.utc).isoformat(),
+          "pid": int(os.environ["FAKEWORK_PID"]), "ended_at": None}
+if argv[0] == "dispatch":
+    replies = json.loads(os.environ["FAKEWORK_DISPATCH_SKIPS"])
+    skipped = []
+    if replies:
+        dispatch_count = sum(json.loads(line)[0][0] == "dispatch" for line in calls.read_text().splitlines())
+        skipped = replies[min(dispatch_count, len(replies)) - 1]
+    launched = [] if skipped or mode == "skipped" else [record]
     if mode == "stale-pid":
         record["started_at"] = "2000-01-01T00:00:00+00:00"
-    runs = folder / ".claude" / "harness" / "runs"
-    runs.mkdir(parents=True, exist_ok=True)
-    if mode != "skipped":
-        (runs / "smoke-41-test.json").write_text(json.dumps(record))
+    if launched:
+        runs = folder / ".claude" / "harness" / "runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        (runs / (run_id + ".json")).write_text(json.dumps(record))
     if mode == "dispatch-hang":
         time.sleep(30)
-    print(json.dumps({"launched": [] if mode == "skipped" else [record]}))
+    print(json.dumps({"venue": "codex", "driver": "codex", "launched": launched,
+                      "failed": [], "skipped": skipped}))
 elif argv[0] == "runs":
     if mode == "poll-hang":
         time.sleep(30)
@@ -549,6 +583,7 @@ class Run(SandboxTest):
         self.mode = ""
         self.work_mode = "ended"
         self.work_pid = 0
+        self.dispatch_skips = []
         self.ps_bin = None
         self.homes = 0
 
@@ -556,7 +591,8 @@ class Run(SandboxTest):
         env = super().env()
         if self.ps_bin:
             env["PATH"] = os.pathsep.join([self.ps_bin, env["PATH"]])
-        env.update(FAKEWORK_MODE=self.work_mode, FAKEWORK_PID=str(self.work_pid))
+        env.update(FAKEWORK_MODE=self.work_mode, FAKEWORK_PID=str(self.work_pid),
+                   FAKEWORK_DISPATCH_SKIPS=json.dumps(self.dispatch_skips))
         env.update(HARNESS_CLAUDE=self.claude, FAKECLAUDE_LOG=self.claude_log, FAKECLAUDE_MODE=self.mode)
         return env
 
@@ -744,8 +780,21 @@ class Run(SandboxTest):
                 [launch] = self.launches()
                 self.assertEqual(launch["gpt_status"]["mode"], "auto" if source == "default" else "off")
 
-    def codex_run(self, clone, *args):
-        return self.run_script("run", "--sandbox", clone, "--plugin", MOD["plugin"], "--driver", "codex", *args)
+    def codex_run(self, clone, *args, fake_clock=False):
+        argv = ("run", "--sandbox", clone, "--plugin", MOD["plugin"], "--driver", "codex", *args)
+        if fake_clock:
+            self.ran_a_process = True
+            return subprocess.run([sys.executable, "-c", SMOKE_WITH_FAKE_CLOCK, SCRIPT, *argv], cwd=self.cwd,
+                                  env=self.env(), capture_output=True, text=True, timeout=20)
+        return self.run_script(*argv)
+
+    def dispatch_targets(self):
+        with open(os.path.join(self.home, "work.calls")) as log:
+            return [after(argv, "--only") for argv, *_ in map(json.loads, log) if argv[0] == "dispatch"]
+
+    def smoke_elapsed(self):
+        with open(os.path.join(self.home, "smoke.elapsed")) as clock:
+            return float(clock.read())
 
     def test_codex_run_dispatches_with_driver(self):
         clone, _ = self.sandbox()
@@ -852,6 +901,41 @@ class Run(SandboxTest):
         self.work_mode = "skipped"
         p = self.codex_run(clone)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertFalse(any(c["argv"][:2] == ["issue", "view"] for c in self.calls()))
+
+    def test_codex_dispatch_retries_not_ready_and_stops_at_launch(self):
+        clone, _ = self.sandbox()
+        self.run_scenario(46)
+        self.dispatch_skips = [[{"number": 46, "why": NOT_READY}], []]
+        p = self.codex_run(clone, fake_clock=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.dispatch_targets(), ["46", "46"])
+        self.assertEqual(len(self.creates()), 1)
+        self.assertTrue(any(c["argv"][:3] == ["issue", "view", "46"] for c in self.calls()))
+
+    def test_codex_dispatch_readiness_retry_expires_with_target_reason(self):
+        clone, _ = self.sandbox()
+        self.run_scenario(48)
+        self.dispatch_skips = [[{"number": 48, "why": NOT_READY}, {"number": 49, "why": "over --max 4"}]]
+        p = self.codex_run(clone, fake_clock=True)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn(NOT_READY, p.stdout + p.stderr)
+        targets = self.dispatch_targets()
+        self.assertGreater(len(targets), 1)
+        self.assertEqual(set(targets), {"48"})
+        self.assertGreater(self.smoke_elapsed(), 0)
+        self.assertFalse(any(c["argv"][:2] == ["issue", "view"] for c in self.calls()))
+
+    def test_codex_dispatch_non_readiness_skip_fails_immediately_with_target_reason(self):
+        clone, _ = self.sandbox()
+        self.run_scenario(52)
+        reason = "live run smoke-52-existing"
+        self.dispatch_skips = [[{"number": 51, "why": NOT_READY}, {"number": 52, "why": reason}], []]
+        p = self.codex_run(clone, fake_clock=True)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn(reason, p.stdout + p.stderr)
+        self.assertEqual(self.dispatch_targets(), ["52"])
+        self.assertEqual(self.smoke_elapsed(), 0)
         self.assertFalse(any(c["argv"][:2] == ["issue", "view"] for c in self.calls()))
 
     def test_a_session_past_the_timeout_is_killed_and_fails(self):
