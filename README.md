@@ -106,6 +106,8 @@ Hooks run outside the sandbox with your permissions. Point `CLAUDE_VERIFY_CMD` a
 | `harness-worklog` | Hours from session transcripts for invoicing |
 | `harness-runner` | Self-hosted CI runners on the Mac for private projects: add, list, upgrade, remove |
 
+Two `harness-pr` options let a script finish a PR. `harness-pr checks P --head H [--wait] [--json]` counts only the checks of commit `H`. If the PR's head moves to another commit, it stops with `head-changed` and exit 1, and never reports success or failure for `H`. `harness-pr land P --catch-up --loop --json` prints one JSON result on stdout and sends its progress to stderr. Its outcome is `landed`, `pending`, `ci-failure`, `uncovered-review`, `conflict`, `manual-land`, `refused` or `post-merge`, with land's usual exits. It keeps a receipt per PR, so running it again on a landed PR returns the same result without a second merge, cleanup, canary or dispatch. A land interrupted after the merge comes back as `post-merge`; finish it with a plain `harness-pr land P`.
+
 ## Per-project settings
 
 Under `env` in the project's `.claude/settings.json`; `.claude/settings.local.json` overrides it, and the process environment overrides both. The exception is `HARNESS_TEST_PATTERNS` and `HARNESS_SOURCE_EXEMPT`: they are read from the environment, then the main checkout's tracked `.claude/settings.json` only, never from a worktree or a `settings.local.json`.
