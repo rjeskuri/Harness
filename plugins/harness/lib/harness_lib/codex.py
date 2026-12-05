@@ -163,35 +163,40 @@ def exec_argv(model, effort, sandbox, cwd, output, extra=()):
     return prefix + ["--json", *role_flags(model, effort, sandbox, cwd, extra), "--ignore-rules", "-o", str(output), "-"]
 
 
-def read_events(log):
-    """Mixed stdout/stderr JSONL. Only provider error events can signal a usage limit. `completed`: the last turn
-    event was turn.completed."""
-    result = dict(thread_id=None, final=None, usage_limit=False, reset=None, error=None, completed=False)
+def iter_events(log):
+    """Yield JSON objects from a mixed stdout/stderr Codex log."""
     with open(log, encoding="utf-8", errors="replace") as lines:
         for line in lines:
             try:
                 event = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(event, dict):
-                continue
-            kind = event.get("type")
-            if kind == "thread.started":
-                result["thread_id"] = event.get("thread_id")
-            if kind in ("turn.completed", "turn.failed"):
-                result["completed"] = kind == "turn.completed"
-            item = event.get("item")
-            if kind == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
-                result["final"] = item.get("text")
-            detail = event if kind == "error" else event.get("error") if kind == "turn.failed" else None
-            message = detail.get("message") if isinstance(detail, dict) else None
-            if isinstance(message, str):
-                if re.search(r"you['’]ve hit your .*usage limit|usage limit for", message, re.I):
-                    result.update(usage_limit=True, error=message)
-                    reset = re.search(r"try again (?:at|on|in) (.+?)[.!]?$", message, re.I)
-                    result["reset"] = reset.group(1) if reset else None
-                elif not result["usage_limit"]:
-                    result["error"] = message
+            if isinstance(event, dict):
+                yield event
+
+
+def read_events(log):
+    """Mixed stdout/stderr JSONL. Only provider error events can signal a usage limit. `completed`: the last turn
+    event was turn.completed."""
+    result = dict(thread_id=None, final=None, usage_limit=False, reset=None, error=None, completed=False)
+    for event in iter_events(log):
+        kind = event.get("type")
+        if kind == "thread.started":
+            result["thread_id"] = event.get("thread_id")
+        if kind in ("turn.completed", "turn.failed"):
+            result["completed"] = kind == "turn.completed"
+        item = event.get("item")
+        if kind == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
+            result["final"] = item.get("text")
+        detail = event if kind == "error" else event.get("error") if kind == "turn.failed" else None
+        message = detail.get("message") if isinstance(detail, dict) else None
+        if isinstance(message, str):
+            if re.search(r"you['’]ve hit your .*usage limit|usage limit for", message, re.I):
+                result.update(usage_limit=True, error=message)
+                reset = re.search(r"try again (?:at|on|in) (.+?)[.!]?$", message, re.I)
+                result["reset"] = reset.group(1) if reset else None
+            elif not result["usage_limit"]:
+                result["error"] = message
     return result
 
 
