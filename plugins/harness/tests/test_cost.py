@@ -55,6 +55,8 @@ import unittest
 import uuid
 from collections import namedtuple
 
+from gitrepo_support import run_in_process
+
 sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1018,6 +1020,149 @@ class CostCommand(CostBase):
         # and the good ones next to them work
         self.assertEqual(json.loads(self.cost(12, "--json"))["ticket"], 12)
         self.assertTrue(self.cost(12, "--markdown").startswith(HEADER))
+
+
+class CodexCost(CostBase):
+    """Ticket #614: usage from persisted Codex dispatch and role logs, alongside Claude transcripts."""
+
+    SOL = "gpt-6.2-sol"
+    ASTRA = "gpt-6-astra"
+    TOKEN_KEYS = ("input", "output", "cache_read", "cache_write", "total")
+
+    @staticmethod
+    def completed(input_tokens, cached_input, output_tokens, reasoning=0):
+        return {"type": "turn.completed", "usage": {
+            "input_tokens": input_tokens, "cached_input_tokens": cached_input, "cache_write_input_tokens": 0,
+            "output_tokens": output_tokens, "reasoning_output_tokens": reasoning,
+        }}
+
+    def run_path(self, *parts):
+        return os.path.join(self.home, ".claude", "harness", "runs", *parts)
+
+    def codex_log(self, path, rid, events, tail=""):
+        prefix = [{"type": "thread.started", "thread_id": rid}, {"type": "turn.started"}]
+        lines = (event if isinstance(event, str) else json.dumps(event) for event in [*prefix, *events])
+        write(path, "\n".join(lines) + "\n" + tail)
+
+    def orchestrator(self, n, *events, repo=None, live=False, tail=""):
+        repo = repo or self.main
+        key = hashlib.sha1(repo.encode("utf-8")).hexdigest()[:12]
+        rid = f"{key}-{n}-20261020080000-{uuid.uuid4().hex[:12]}"
+        path = self.run_path(rid + ".log")
+        record = {"id": rid, "ticket": n, "repo": repo, "driver": "codex", "venue": "codex",
+                  "model": self.SOL, "effort": "high", "pid": os.getpid(), "log": path,
+                  "branch": f"t/{n}-widget", "worktree": os.path.join(repo, ".claude", "worktrees", f"t-{n}-widget"),
+                  "started_at": T("08:00:00.000"), "ended_at": None if live else T("08:40:00.000"),
+                  "exit": None if live else 0, "outcome": None if live else "ok"}
+        write(self.run_path(rid + ".json"), json.dumps(record))
+        self.codex_log(path, rid, events, tail if live else '{"type":"harness.exit","exit":0}\n')
+
+    def role_run(self, n, role, stage, model, *events, repo=None):
+        repo = repo or self.main
+        key = hashlib.sha1(repo.encode("utf-8")).hexdigest()[:12]
+        rid = f"20261020T081000Z-{n}-{role}-{uuid.uuid4().hex[:16]}"
+        path = self.run_path(rid, "events.jsonl")
+        record = {"id": rid, "ticket": n, "role": role, "stage": stage, "driver": "codex",
+                  "model": model, "effort": "high", "pid": os.getpid(), "log": path,
+                  "sandbox": "read-only" if role == "reviewer" else "workspace-write",
+                  "cwd": os.path.join(repo, ".claude", "worktrees", f"t-{n}-widget"),
+                  "output": self.run_path(rid, "output.txt"), "started_at": T("08:10:00.000"),
+                  "ended_at": T("08:12:00.000"), "exit": 0, "outcome": "ok", "error": None}
+        write(os.path.join(self.home, ".claude", "harness", "repos", key, "roles", rid + ".json"),
+              json.dumps(record))
+        self.codex_log(path, rid, events)
+
+    def assertTokenCounts(self, record, expected_by_model, expected_total):
+        # Both the rows and by_model must contribute to the public tally.
+        row_totals, row_models = sums(record["rows"])
+        for label, counts in (("rows", row_models), ("by_model", record["by_model"])):
+            actual = {model: tuple(row[key] for key in self.TOKEN_KEYS) for model, row in counts.items()}
+            self.assertEqual(actual, expected_by_model, label)
+        for label, counts in (("sum of rows", row_totals), ("totals", record["totals"])):
+            self.assertEqual(tuple(counts[key] for key in self.TOKEN_KEYS), expected_total, label)
+
+    def test_counts_every_codex_turn_across_dispatch_and_role_runs(self):
+        n = 52
+        self.orchestrator(n, self.completed(93, 31, 12, reasoning=3), {"type": "turn.started"},
+                          self.completed(141, 60, 19, reasoning=5))
+        self.role_run(n, "test-author", "tests", self.SOL, self.completed(106, 0, 17))
+        self.role_run(n, "coder", "code", self.SOL, self.completed(188, 100, 22))
+        for inp, cached, out in ((245, 133, 30), (91, 20, 9)):
+            self.role_run(n, "reviewer", "review", self.ASTRA, self.completed(inp, cached, out))
+
+        record = json.loads(self.cost(n, "--json"))
+        # Codex's input already includes its cache hits, and output already includes reasoning.
+        self.assertTokenCounts(record, {self.SOL: (337, 70, 191, 0, 598), self.ASTRA: (183, 39, 153, 0, 375)},
+                               (520, 109, 344, 0, 973))
+        self.assertEqual({(r["stage"], r["model"]) for r in record["rows"]},
+                         {("orchestrator", self.SOL), ("tests", self.SOL), ("code", self.SOL), ("review", self.ASTRA)})
+        self.assertEqual(self.read_record(n), record)
+
+    def test_keeps_claude_and_codex_usage_when_the_driver_changes(self):
+        n = 53
+        claude = [Msg("claude-53", T("07:15:00.000"), T("07:15:03.000"), (65, 7, 15, 40))]
+        self.own_session(n, "widget", orchestrator=claude, cost=cost_state(3000, {OPUS: (65, 7, 2, 40, 15)}))
+        self.orchestrator(n, self.completed(122, 55, 13))
+        self.role_run(n, "reviewer", "review", self.ASTRA, self.completed(187, 113, 21))
+
+        for driver in ("claude", "codex"):
+            with self.subTest(driver=driver):
+                if driver == "claude":
+                    out = self.cost(n, "--json", env={"HARNESS_DRIVER": driver})
+                else:
+                    p = run_in_process(TOOL, ("cost", n, "--json", "--repo", self.repo), cwd=self.tmp,
+                                       env=self.env({"HARNESS_DRIVER": driver}))
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    out = p.stdout
+                record = json.loads(out)
+                self.assertEqual([r for r in record["rows"] if r["model"] == OPUS],
+                                 [row("orchestrator", 1, "main", OPUS, claude)])
+                self.assertEqual(record["session_totals"], {
+                    "models": {OPUS: {"input": 65, "output": 7, "thinking": 2, "cache_read": 40, "cache_write": 15}},
+                    "api_ms": 3000, "sessions": 1,
+                })
+                self.assertTokenCounts(record, {OPUS: (65, 7, 40, 15, 127), self.SOL: (67, 13, 55, 0, 135),
+                                               self.ASTRA: (74, 21, 113, 0, 208)}, (206, 41, 208, 15, 470))
+
+    def test_attributes_codex_logs_by_ticket_and_repository(self):
+        n = 54
+        other_repo = os.path.join(self.tmp, "other-project")
+        self.orchestrator(n, self.completed(73, 23, 11))
+        self.role_run(n, "reviewer", "review", self.ASTRA, self.completed(90, 25, 16))
+        for ticket, repo in ((n + 1, self.main), (n, other_repo)):
+            self.orchestrator(ticket, self.completed(730, 230, 110), repo=repo)
+            self.role_run(ticket, "reviewer", "review", self.ASTRA, self.completed(900, 250, 160), repo=repo)
+        orphan = f"{self.key}-{n}-20261020120000-df7254aa8f34"
+        self.codex_log(self.run_path(orphan + ".log"), orphan, [self.completed(700, 311, 27)])
+
+        record = json.loads(self.cost(n, "--json"))
+        self.assertTokenCounts(record, {self.SOL: (50, 11, 23, 0, 84), self.ASTRA: (65, 16, 25, 0, 106)},
+                               (115, 27, 48, 0, 190))
+
+    def test_live_codex_run_counts_complete_turns_through_bad_log_lines(self):
+        n = 56
+        self.orchestrator(n, self.completed(111, 49, 12), "WARNING: Codex diagnostic on stderr", "{bad json", [],
+                          {"type": "turn.completed"}, {"type": "turn.started"}, self.completed(205, 70, 34),
+                          {"type": "turn.started"}, {"type": "turn.failed", "error": {"message": "interrupted"}},
+                          live=True, tail='{"type":"turn.completed","usage":{"input_tokens":8300')
+
+        record = json.loads(self.cost(n, "--json"))
+        self.assertTokenCounts(record, {self.SOL: (197, 46, 119, 0, 362)}, (197, 46, 119, 0, 362))
+
+    def test_codex_only_has_a_cost_table_in_land_markdown(self):
+        n = 57
+        self.orchestrator(n, self.completed(175, 89, 25))
+        self.role_run(n, "reviewer", "review", self.ASTRA, self.completed(250, 85, 29))
+
+        out = self.cost(n, "--pr", 415, "--markdown", "--landed-by", "loop")
+        self.assertNotIn("no transcripts", out.lower())
+        self.assertIn("**Cost**", out)
+        cells = [[cell.strip() for cell in line.strip("|").split("|")]
+                 for line in out.splitlines() if line.startswith("|")]
+        counts = {tuple(c[:2]): c[3:5] for c in cells}
+        self.assertEqual(counts.get(("orchestrator", self.SOL)), ["200", "25"])
+        self.assertEqual(counts.get(("review", self.ASTRA)), ["279", "29"])
+        self.assertEqual(counts.get(("total", "")), ["479", "54"])
 
 
 # ------------------------------------------------------------------ ticket #114: the gh-backed parts
