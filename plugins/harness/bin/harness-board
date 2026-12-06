@@ -63,7 +63,7 @@ try:
     from harness_lib.gh import describe, gh as lib_gh, gh_json as lib_gh_json
     from harness_lib.issues import Issues, Rest
     from harness_lib.owner_comments import BOT_LOGINS, MARKER, NEEDS_INPUT, question_times, replies_since
-    from harness_lib import providers
+    from harness_lib.providers import BUDGETS, stage_provider
     from harness_lib.routing import codex_code_route, codex_review_route
     from harness_lib.routing import cached_code_route, code_route, label_tier, load_routing, review_route
 except Exception as exc:  # no state key can be guessed without the lib: one line, exit 1
@@ -980,7 +980,7 @@ def provider_hold(provider):
     """The hold of the budget behind `provider` (providers.BUDGETS) in ~/.claude/harness/budgets.json, as harness-work's
     provider_hold reports it: held while its `exhausted_until` is ahead (of HARNESS_NOW when set), or on the gemini
     budget an open hold ({"exhausted": true, "exhausted_until": null}), which lasts until `harness-work budget reset`."""
-    name = providers.BUDGETS[provider]
+    name = BUDGETS[provider]
     data = read_json(harness_home("budgets.json"))
     entry = data.get(name) if isinstance(data, dict) else None
     entry = entry if isinstance(entry, dict) else {}
@@ -996,8 +996,7 @@ def provider_hold(provider):
 def cmd_tier(repo, args):
     # #653: the stage's provider routes, as `harness-work driver --stage` previews it (the builder for code, the
     # reviewer for review); a stage with no route (Gemini's, or no independent reviewer) is refused
-    provider, problem = providers.stage_provider(repo.main if repo else os.getcwd(), args.stage or "code",
-                                                 provider_hold)
+    provider, problem = stage_provider(repo.main if repo else os.getcwd(), args.stage or "code", provider_hold)
     if problem:
         raise Problem(problem)
     codex = provider == "codex"
