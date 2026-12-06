@@ -1849,6 +1849,33 @@ class Tier(BoardTest):
                                                 "from": "labels", "labels_tier": "sonnet", "effort": None})
 
 
+class TierFixtureEnvironment(BoardTest):
+    OUTER_SESSION = {"HARNESS_DRIVER": "codex", "HARNESS_CODEX": "outer-session-codex",
+                     "CODEX_THREAD_ID": "outer-thread"}
+
+    def setUp(self):
+        outer_session = mock.patch.dict(os.environ, self.OUTER_SESSION)
+        outer_session.start()
+        self.addCleanup(outer_session.stop)
+        super().setUp()
+        self.put_cache(12, {"number": 12, "labels": ["task", "size:S", "risk:low"]})
+
+    def test_default_fixture_drops_outer_codex_session(self):
+        with self.subTest("tier"):
+            self.assertEqual(self.ok("tier", "12").stdout.strip(), "sonnet")
+        with self.subTest("environment"):
+            self.assertEqual(self.OUTER_SESSION.keys() & self.env().keys(), set())
+
+    def test_explicit_fixture_overrides_still_select_the_driver(self):
+        for driver, tier in (("codex", "gpt-6.2-sol"), ("claude", "sonnet")):
+            with self.subTest(driver=driver):
+                overrides = {"HARNESS_DRIVER": driver, "HARNESS_CODEX": "fixture-codex",
+                             "CODEX_THREAD_ID": "fixture-thread"}
+                env = self.env(**overrides)
+                self.assertEqual({key: env.get(key) for key in overrides}, overrides)
+                self.assertEqual(self.ok("tier", "12", **overrides).stdout.strip(), tier)
+
+
 # Ticket #67: reviews run on Opus 5.5. Ticket #239: `tier N --stage review` gives opus for every combination (a
 # risk:high ticket's review runs at effort xhigh, see TierEffort), never fable by the labels. Plain `tier N` keeps the
 # rubric (size:S, risk:low and not a bug gives sonnet; else opus, size:L and risk:high included).
