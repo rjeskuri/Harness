@@ -375,7 +375,7 @@ During the initial #618 research, `codex --version` reported `codex-cli 0.174.0`
 
 The owner reported a separate `rg` escalation request. The writer stopped separately because the refreshed hook registration had yet to be trusted.
 
-End-to-end interactive sandbox smoke is pending a fresh owner terminal run against the new candidate. The session guard blocks nested Codex launches, and the owner reviews and trusts the updated hooks in `/hooks`. Record the sandbox ticket, any approval prompts and their commands, and the loop-smoke check result after that run. CI and policy checks provide separate evidence.
+On December 6, 2026, the owner ran interactive `$work 78` in a normal terminal in `rjeskuri/harness-sandbox`, which had no project `.codex`, using Codex CLI 0.174.0, the installed candidate, and the existing trusted guard hooks. The first attempt on `efd0b3c` left the test-only commit `03ad815` and parked before coder launch because the preflight could not confirm the `apply_patch` denial. The owner's prompt count for that attempt is unknown. On `a8292d4`, which included #607, the live preflight confirmed both write denials. The owner reported 0 command-approval prompts, no prompted commands, and `check_exit` 0. The interactive transcript records calls to `harness-board`, `harness-work`, `harness-pr`, `harness-red`, `git`, and `gh`, with no explicit escalation requests. The resumed coder committed `b73be8f`, both stamp tests passed, Astra found 0 issues, and CI passed. The official `loop_smoke.py check` returned `ok: true` for all 3 checks. Issue #78 closed, PR #80 merged as `09eddac`, and the ticket worktree was removed. [Smoke PR #80](https://github.com/rjeskuri/harness-sandbox/pull/80)
 
 ## Decisions for the build
 
