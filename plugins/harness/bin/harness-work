@@ -1951,6 +1951,8 @@ def confirm_started(repo, pending):
         if not waiting or left <= 0:
             break
         time.sleep(min(1.0, left))
+        if time.monotonic() > deadline:             # a round may still start exactly at the deadline
+            break
     for record, _ in waiting:
         n = record["ticket"]
         why = (f"the session did not start within {wait:g} s (no \"Started on\" comment on #{n}); "
