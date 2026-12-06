@@ -85,7 +85,8 @@ The main session runs Opus 5.5 at high effort. `harness-board tier N` picks the 
 | git hooks (`.githooks/`, installed by the scaffold) | commit, push | `pre-commit` refuses a commit on main or master; `pre-push` refuses a push to either, a push that is not a fast-forward and a branch deletion, whatever the command was spelled as |
 | tests first | before edits | On a `t/N-` branch, refuses source edits until a current red run exists; the test-author edits tests only, the coder and breaker never edit tests |
 | read-only guard | before Bash | Keeps planner, reviewer and researcher from changing files |
-| Codex PreToolUse adapter (`codex_pretool.py`) | Codex Bash and apply_patch | Runs the existing guards on the shell command and each patch path. A denial refuses the whole call. Hosted tools and interactive stdin need separate launch controls |
+| landing and subrole guard | before Bash | Reserves provider launches, role management, dispatch and finish for main sessions. Only the owner lands a `manual-land` PR |
+| Codex PreToolUse adapter (`codex_pretool.py`) | Codex Bash and apply_patch | Uses the launch-bound role when running the guards on shell commands and patch paths. A denial refuses the whole call. Hosted tools and interactive stdin need separate launch controls |
 | Codex events adapter (`codex_events.py`) | Codex session start and resume; after Bash and apply_patch | Gives a Codex session the session brief, and runs the secret scan on the shell call's changed files and each patch path |
 
 Hooks run outside the sandbox with your permissions. Point `CLAUDE_VERIFY_CMD` and `HARNESS_TEST_CMD` only at commands you trust.
