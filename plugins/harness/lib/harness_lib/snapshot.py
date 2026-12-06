@@ -346,6 +346,9 @@ def resolve_catalog(catalog, patterns, omit_private):
         if not isinstance(row, dict) or not isinstance(row.get("kind"), str) or row["kind"] not in RELATIONS:
             excluded["relationship"] += 1
             continue
+        if row.get("private"):
+            excluded["private_evidence"] += 1
+            continue
         links.append(dict(kind=row["kind"], **{k: row[k] if visible(row.get(k), path=True) else None
                                              for k in ("source", "target")}))
         wanted.update(links[-1][k] for k in ("source", "target") if links[-1][k] is not None)
