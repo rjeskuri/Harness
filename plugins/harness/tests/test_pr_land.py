@@ -19,9 +19,8 @@ from pr_support import *  # noqa: F401,F403
 # LAND_FIELDS, HEAD_SHA, land_view, compare_calls and land_gate_calls are pr_support's (#348).
 
 
-def compare_failure(head=None):
-    """The compare of main with `head` (HEAD_SHA unless given) failing; placed first in a scenario so it wins."""
-    head = HEAD_SHA if head is None else head
+def compare_failure(head):
+    """The compare of main with `head` failing; placed first in a scenario so it wins."""
     return gate_failure({"contains": ["api", f"repos/o/r/compare/main...{head}"]})
 
 
@@ -188,7 +187,8 @@ class BranchHistory:
 
 class Land(LandBase):
     def test_land_merges_then_cleans_up_in_order(self):
-        self.scenario(self.land_calls(views=[land_view(mergeable="UNKNOWN"), land_view()]))
+        view = land_view(headRefOid=self.fixture_branch_head)
+        self.scenario(self.land_calls(views=[dict(view, mergeable="UNKNOWN"), view]))
         p = self.ok("land", "34", cwd=self.wt)
         m = self.main
         steps = [self.position("gh pr merge 34 -R o/r --squash --delete-branch"),
@@ -355,7 +355,8 @@ class Land(LandBase):
                 self.assertEqual([c for c in own if c.split(" ")[0] == "issue"], [], own)
 
     def test_land_without_a_closing_reference_warns_and_merges(self):
-        self.scenario(self.land_calls(views=[land_view(closingIssuesReferences=[])]))
+        view = land_view(headRefOid=self.fixture_branch_head, closingIssuesReferences=[])
+        self.scenario(self.land_calls(views=[view]))
         p = self.ok("land", "34", cwd=self.main)
         self.assertIn("closes no issue", p.stderr)
         self.position("gh pr merge 34")
@@ -370,7 +371,8 @@ class Land(LandBase):
         self.assertOneLineError(self.pr("land", "34", cwd=self.main), "cleanup stopped")
         self.position("gh pr merge 34")
         # Now GitHub reports the PR merged; its checks and mergeability no longer matter.
-        merged = land_view(state="MERGED", mergeable="UNKNOWN", statusCheckRollup=PENDING)
+        merged = land_view(headRefOid=self.fixture_branch_head, state="MERGED", mergeable="UNKNOWN",
+                           statusCheckRollup=PENDING)
         self.scenario(self.land_calls(views=[merged]))
         p = self.ok("land", "34", "--discard", cwd=self.main)
         self.assertFalse(any(a[:2] == ["pr", "merge"] for a in self.gh_argv()))
@@ -433,7 +435,8 @@ class Land(LandBase):
         # A cache without a parent asks too; a 404 means no epic, and the land still succeeds.
         write(self.state_path("tickets", "12.json"), json.dumps({"number": 12, "parent": None}))
         none = {"match": ["api", "repos/o/r/issues/12/parent"], "stderr": "gh: Not Found (HTTP 404)\n", "exit": 1}
-        self.scenario([none] + self.land_calls(views=[land_view(state="MERGED")], issue_state="CLOSED"))
+        merged = land_view(headRefOid=self.fixture_branch_head, state="MERGED")
+        self.scenario([none] + self.land_calls(views=[merged], issue_state="CLOSED"))
         p = self.ok("land", "34", cwd=self.main)
         self.assertIn(["api", "repos/o/r/issues/12/parent"], self.gh_argv())
         self.assertFalse(any(a[0] == "epic-check" for a in self.stub_calls("harness-board")))
@@ -441,7 +444,8 @@ class Land(LandBase):
 
     def test_land_on_a_merged_pr_does_not_repeat_the_landed_comment(self):
         landed = {"author": {"login": "rjeskuri"}, "body": f"Landed in {SHA}", "createdAt": "2026-10-13T10:00:00Z"}
-        self.scenario(self.land_calls(views=[land_view(state="MERGED")], issue_state="CLOSED", comments=[landed]))
+        merged = land_view(headRefOid=self.fixture_branch_head, state="MERGED")
+        self.scenario(self.land_calls(views=[merged], issue_state="CLOSED", comments=[landed]))
         p = self.ok("land", "34", cwd=self.main)
         self.assertEqual(p.stdout.splitlines()[0], "already merged, finishing cleanup")
         self.assertFalse(any(a[:2] == ["pr", "merge"] for a in self.gh_argv()))
@@ -450,6 +454,138 @@ class Land(LandBase):
         self.assertIn("landed comment already there", p.stdout)
         self.assertFalse(os.path.exists(self.wt))
         self.assertFalse(self.branch_exists())
+
+
+class LandLocalCommits(BranchHistory, LandBase):
+    """Post-merge cleanup compares the local branch with the PR's actual head (#550)."""
+
+    def commit_here(self, repo, subject="Save local work"):
+        write(os.path.join(repo, "extra.py"), "EXTRA = 1\n")
+        self.git(repo, "add", "extra.py")
+        self.git(repo, "commit", "-q", "-m", subject)
+        return self.git(repo, "rev-parse", "HEAD")
+
+    def scenario_at(self, head, *, merged=False):
+        state = "MERGED" if merged else "OPEN"
+        view = land_view(headRefOid=head, state=state, closingIssuesReferences=[])
+        self.scenario(self.land_calls(head=head, views=[view]))
+
+    def assertMergeCalls(self, count):
+        merges = [args[:3] for args in self.gh_argv() if args[:2] == ["pr", "merge"]]
+        self.assertEqual(merges, [["pr", "merge", "34"]] * count)
+
+    def assertKept(self, p, tip, *, worktree=True):
+        report = p.stdout + p.stderr
+        self.assertNotEqual(p.returncode, 0, report)
+        self.assertNotIn("Traceback", report)
+        self.assertEqual(os.path.isdir(self.wt), worktree, report)
+        self.assertTrue(self.branch_exists(), report)
+        self.assertEqual(self.git(self.main, "rev-parse", f"refs/heads/{BRANCH}"), tip)
+
+    def assertNamesLocalCommit(self, p, tip):
+        report = p.stdout + p.stderr
+        self.assertRegex(report, rf"{tip[:7]}|Save local work")
+
+    def test_land_keeps_a_clean_ahead_branch_unless_discarding(self):
+        for flags in ((), ("--discard",)):
+            with self.subTest(flags=flags):
+                if flags:
+                    self.setUp()
+                head = self.push_branch()
+                tip = self.commit_here(self.wt)
+                self.assertEqual(self.git(self.wt, "status", "--porcelain"), "")
+                self.scenario_at(head)
+
+                p = self.pr("land", "34", *flags, cwd=self.main)
+
+                self.assertMergeCalls(1)
+                if flags:
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    self.assertFalse(os.path.exists(self.wt))
+                    self.assertFalse(self.branch_exists())
+                else:
+                    self.assertKept(p, tip)
+                    self.assertNamesLocalCommit(p, tip)
+                    self.assertEqual(self.branch_head(), tip)
+
+    def test_resumed_land_keeps_commits_absent_from_the_pr_head(self):
+        for relation in ("ahead", "diverged", "no worktree"):
+            with self.subTest(relation=relation):
+                if relation != "ahead":
+                    self.setUp()
+                head = self.push_branch()
+                if relation == "diverged":
+                    self.git(self.wt, "reset", "-q", "--hard", "HEAD^")
+                tip = self.commit_here(self.wt)
+                if relation == "no worktree":
+                    # The remote branch advanced after the PR merged. Its tracking ref contains
+                    # the local tip, but the merged PR's head still does not.
+                    self.push_branch()
+                    self.git(self.main, "worktree", "remove", self.wt)
+                self.scenario_at(head, merged=True)
+
+                p = self.pr("land", "34", cwd=self.main)
+
+                self.assertMergeCalls(0)
+                self.assertKept(p, tip, worktree=relation != "no worktree")
+                self.assertNamesLocalCommit(p, tip)
+
+    def test_land_cleans_up_equal_or_behind_tips(self):
+        for relation in ("equal", "behind", "behind with a remote-only PR head"):
+            with self.subTest(relation=relation):
+                if relation != "equal":
+                    self.setUp()
+                local = head = self.push_branch()
+                if relation == "behind":
+                    head = self.plain_commit()
+                    self.git(self.wt, "reset", "-q", "--hard", local)
+                elif relation == "behind with a remote-only PR head":
+                    # After merging, GitHub can still serve the PR ref even though the branch is gone.
+                    clone = self.elsewhere()
+                    self.git(clone, "switch", "-q", "--detach", f"origin/{BRANCH}")
+                    head = self.commit_here(clone, "Extend the PR on the remote")
+                    self.git(clone, "push", "-q", "origin", "HEAD:refs/pull/34/head", f":refs/heads/{BRANCH}")
+                    probe = subprocess.run([GIT, "-C", self.main, "cat-file", "-e", f"{head}^{{commit}}"],
+                                           env=self.env(), capture_output=True)
+                    self.assertNotEqual(probe.returncode, 0, "the PR head must be missing locally")
+                merged = relation == "behind with a remote-only PR head"
+                self.scenario_at(head, merged=merged)
+
+                self.ok("land", "34", cwd=self.main)
+
+                self.assertMergeCalls(0 if merged else 1)
+                self.assertFalse(os.path.exists(self.wt))
+                self.assertFalse(self.branch_exists())
+
+    def test_resumed_land_keeps_the_branch_when_the_pr_head_cannot_be_read(self):
+        for head in ("e" * 40, ""):
+            with self.subTest(head=head):
+                if not head:
+                    self.setUp()
+                tip = self.push_branch()
+                self.scenario_at(head, merged=True)
+
+                p = self.pr("land", "34", cwd=self.main)
+
+                self.assertMergeCalls(0)
+                self.assertKept(p, tip)
+                report = p.stdout + p.stderr
+                self.assertRegex(report, r"(?i)\bhead(?:RefOid)?\b")
+                self.assertRegex(report, r"(?i)cannot|could not|can't|couldn't|unable|missing|unknown|unavailable|"
+                                         r"unreadable|failed|\bno (?:PR )?head\b|not (?:available|found)")
+
+    def test_land_keeps_the_main_checkout_on_the_pr_branch_even_with_discard(self):
+        head = self.push_branch()
+        self.git(self.main, "worktree", "remove", self.wt)
+        self.git(self.main, "switch", "-q", BRANCH)
+        self.scenario_at(head)
+
+        p = self.pr("land", "34", "--discard", cwd=self.main)
+
+        self.assertMergeCalls(1)
+        self.assertKept(p, head, worktree=False)
+        self.assertEqual(self.git(self.main, "branch", "--show-current"), BRANCH)
+        self.assertRegex(p.stdout + p.stderr, rf"main checkout[^\n]*{re.escape(BRANCH)}")
 
 
 class LandDirtyMain(RowsInProcess, CopiedWorktree, WorktreeTest):
@@ -497,8 +633,7 @@ class LandDirtyMain(RowsInProcess, CopiedWorktree, WorktreeTest):
         return self.git(clone, "rev-parse", "HEAD")
 
     def land(self, sha):
-        merge = {"match": ["pr", "view", "34", "--json", "mergeCommit"], "stdout_json": {"mergeCommit": {"oid": sha}}}
-        self.scenario([merge] + self.land_calls())
+        self.scenario(self.land_calls(merge_sha=sha))
         return self.pr("land", "34", cwd=self.main)
 
     def head(self):
@@ -826,7 +961,7 @@ class LandManual(LandBase):
 
 
 class LandGate(GateAsserts, RowsInProcess, CopiedWorktree, WorktreeTest):
-    """`harness-pr land P` refuses a PR whose latest harness review, at the head (HEAD_SHA here), has high or medium
+    """`harness-pr land P` refuses a PR whose latest harness review, at the head, has high or medium
     findings, unless --accept-findings; it lands the PR when that review is clean or has only low findings, or there
     is no harness review. A review of another commit than the head: LandAtHead."""
 
@@ -838,6 +973,7 @@ class LandGate(GateAsserts, RowsInProcess, CopiedWorktree, WorktreeTest):
 
     def land_case(self, name, *flags):
         reviews, commits, named, not_named = GATE_CASES[name]
+        reviews = reviews_at_head(reviews, self.fixture_branch_head)
         self.scenario(Land.land_calls(self, reviews=reviews, commits=commits))
         return self.pr("land", "34", *flags, cwd=self.main), named, not_named
 
@@ -913,13 +1049,15 @@ class LandGate(GateAsserts, RowsInProcess, CopiedWorktree, WorktreeTest):
         # are read), so only the failed read can refuse it.
         reviews, commits, named, _ = GATE_CASES["only low findings and no commit since"]
         self.assertIsNone(named)
+        reviews = reviews_at_head(reviews, self.fixture_branch_head)
         self.scenario([failing] + Land.land_calls(self, reviews=reviews, commits=commits))
         return self.pr("land", "34", *flags, cwd=self.main)
 
     def test_land_fails_closed_when_a_gate_read_fails(self):
         # The compare of main with the head is a read of the gate now (#337). The PR's commits are not needed for a
         # review at the head; LandAtHead fails closed on them where they are.
-        failures = dict({k: v for k, v in GATE_READ_FAILURES.items() if k != "commits"}, compare=compare_failure())
+        failures = dict({k: v for k, v in GATE_READ_FAILURES.items() if k != "commits"},
+                        compare=compare_failure(self.fixture_branch_head))
         for what, failing in failures.items():
             with self.subTest(what):
                 p = self.failing_land(failing)
