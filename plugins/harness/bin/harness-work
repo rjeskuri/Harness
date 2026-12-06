@@ -19,8 +19,9 @@ Usage:
     harness-work runs [--sweep] [--sweep-ticket N] [--all]
     harness-work waves [--all] [--refresh]
     harness-work wave drop ID N
-    harness-work budget [status | exhaust api|cloud|subscription|codex --reason TEXT [--hours 24]
-                         | reset api|cloud|subscription|codex]
+    harness-work provider-status claude|codex|gemini --purpose planning|review|writer [--json]
+    harness-work budget [status | exhaust api|cloud|subscription|codex|gemini --reason TEXT [--hours 24]
+                         | reset api|cloud|subscription|codex|gemini]
     harness-work budget calls [--hours 24] [--json]
     harness-work budget clear-gh-cache [--json]
     harness-work worktrees [--stale DAYS]
@@ -28,15 +29,17 @@ Usage:
     harness-work worktree remove BRANCH [--discard]
     harness-work backup list [--all]
     harness-work backup restore ID [--path P] [--to DIR] [--force]
-    start, attempt, stage, cost, finish, dispatch, cloud, waves, wave, worktrees, branches, worktree and backup take
+    start, attempt, stage, cost, finish, dispatch, cloud, provider-status, waves, wave, worktrees, branches, worktree
+    and backup take
     --repo PATH (default: CLAUDE_PROJECT_DIR, else the cwd's repository); every subcommand except worktree remove takes --json.
 
 State, under ~/.claude/harness: repos/<repo-key>/tickets/<N>.json (the ticket cache that `harness-board show`
 writes; start adds branch, worktree and started_at, attempt adds to attempts), repos/<repo-key>/cost/<N>.json (the
 record `cost` writes), repos/<repo-key>/waves/<id>.json (a wave, harness_lib/waves.py), runs/<repo-key>-<N>-<stamp>.json
 and .log (one dispatched run; a Claude launch's MCP config is its .mcp.json, never read as a record), budgets.json
-({"api"|"cloud"|"subscription": {"exhausted_until", "reason"}}), backups/<id>/ (a snapshot, read by backup list and
-restore), dispatch/launchd.log (the LaunchAgent's output).
+({"api"|"cloud"|"subscription"|"codex"|"gemini": {"exhausted_until", "reason"}}; a gemini usage limit, which names
+no reset, is the open hold {"exhausted_until": null, "exhausted": true} until `budget reset gemini`), backups/<id>/
+(a snapshot, read by backup list and restore), dispatch/launchd.log (the LaunchAgent's output).
 
 attempt: appends {stage, tier, effort, result, at} to the ticket cache's attempts and prints the failure policy's
 answer. The tier is --tier, else the stage's route (harness_lib.routing: review_route for review, code_route for the
@@ -282,7 +285,7 @@ try:
     from harness_lib.registry import load_registry
     from harness_lib.cli import Parser, Problem, emit, issue_number, run_main, table
     from harness_lib import autoland, backups, codex, codex_config, cost, dismissals, drivers, redproof, reviews
-    from harness_lib import roles, timeline, waves
+    from harness_lib import providers, roles, timeline, waves
     from harness_lib.driver_materials import render_role, render_skill
     from harness_lib.text import age_text as ago_text
     from harness_lib.text import first_line, harness_home, last_line, one_line, parse_iso, parse_iso_seconds
@@ -299,7 +302,8 @@ STAGES = ("tests", "breaker", "code", "review", "fix", "ci")
 TIERS = ("sonnet", "opus", "fable")
 DEFAULT_TIER = "opus"
 VENUES = ("headless", "bg")
-BUDGETS = ("api", "cloud", "subscription", "codex")
+BUDGETS = ("api", "cloud", "subscription", "codex", "gemini")
+OPEN_HOLDS = ("gemini",)      # budgets a provider limit with no known reset holds until `budget reset` (#651)
 DISPATCH_MAX = 10             # dispatch --max: live runs of this repository
 ALL_PROJECTS_MAX = 8          # dispatch --all-projects --max: live runs across every project (#164)
 AUTODISPATCH = "HARNESS_AUTODISPATCH"   # "1" in a project's committed settings opts it into --all-projects
@@ -878,6 +882,15 @@ def exhausted_until(entry, at=None):
     return until if until is not None and until > (at or now()) else None
 
 
+def budget_held(name, entry):
+    """Is budget `name` exhausted now: a hold whose time is still ahead, or on an OPEN_HOLDS budget an open hold
+    ({"exhausted": true, "exhausted_until": null}: the provider named no reset), which lasts until `budget reset`."""
+    if exhausted_until(entry) is not None:
+        return True
+    return (name in OPEN_HOLDS and isinstance(entry, dict) and entry.get("exhausted") is True
+            and entry.get("exhausted_until") is None)
+
+
 @contextmanager
 def budget_lock():
     # The JSON inode is replaced on every write. Serialize on a stable sibling.
@@ -921,20 +934,36 @@ def codex_hold():
                       "nothing started. Use `harness-work budget reset codex` after the limit resets")
 
 
+def hold_open(name, reason):
+    """Under budget_lock, an open hold on the OPEN_HOLDS budget `name` (its reset unknown, so it outlasts any timed
+    hold), unless one is already open."""
+    budgets = load_budgets()
+    entry = budgets[name]
+    if entry.get("exhausted") is True and entry.get("exhausted_until") is None:
+        return False
+    budgets[name] = {"exhausted_until": None, "exhausted": True, "reason": reason}
+    write_json(budgets_path(), budgets)
+    return True
+
+
 def mark_role_budget(key, record):
     # Finalized role records are immutable except for this acknowledgement. A
     # repeated wait after an explicit budget reset must not replay the same refusal.
     with budget_lock():
         record = roles.load_role(key, record["id"])
         if not record.get("budget_marked"):
-            until = parse_iso(record.get("codex_reset"))
-            if until is None:  # Includes role records finalized before this field existed.
-                at = parse_iso(record["ended_at"])
-                reset = codex.read_events(record["log"])["reset"] if os.path.isfile(record["log"]) else None
-                until = codex.usage_reset(reset, at)
             ticket = record.get("ticket")
             context = f"#{ticket}" if ticket is not None else "project"
-            extend_budget(load_budgets(), "codex", until, f"Codex usage limit ({context} {record['role']})")
+            if record.get("driver") == "gemini":
+                # A Gemini limit holds Gemini alone, and names no reset: none is invented (#651).
+                hold_open("gemini", f"Gemini usage limit ({context} {record['role']})")
+            else:
+                until = parse_iso(record.get("codex_reset"))
+                if until is None:  # Includes role records finalized before this field existed.
+                    at = parse_iso(record["ended_at"])
+                    reset = codex.read_events(record["log"])["reset"] if os.path.isfile(record["log"]) else None
+                    until = codex.usage_reset(reset, at)
+                extend_budget(load_budgets(), "codex", until, f"Codex usage limit ({context} {record['role']})")
             record["budget_marked"] = True
             roles.save_role(key, record)
         return record
@@ -953,10 +982,21 @@ def mark_codex_limit(record, reset):
 
 def budget_line(name, entry):
     until = exhausted_until(entry)
-    if until is None:
+    if not budget_held(name, entry):
         return f"{name}: available"
     reason = one_line(entry.get("reason") or "")
-    return f"{name}: exhausted until {iso(until)}" + (f" ({reason})" if reason else "")
+    state = f"exhausted until {iso(until)}" if until else "exhausted, reset time unknown"
+    return f"{name}: {state}" + (f" ({reason})" if reason else "")
+
+
+def provider_hold(provider):
+    """The hold of the budget behind `provider` (providers.BUDGETS), as provider-status reports it."""
+    name = providers.BUDGETS[provider]
+    entry = load_budgets()[name]
+    held = budget_held(name, entry)
+    until = exhausted_until(entry)
+    return {"budget": name, "exhausted": held, "exhausted_until": iso(until) if until else None,
+            "reason": one_line(entry.get("reason") or "") if held else ""}
 
 
 def subscription_hold():
@@ -3269,8 +3309,32 @@ def role_target(repo, args, cache):
     return settings_tree, cwd, branch
 
 
+def gemini_role_refusal(repo, role):
+    """Why `role start --provider gemini` starts nothing (#651): no Gemini execution path is verified, so the refusal
+    names the first blocking reason provider-status gives (consent, hold, availability, then capability)."""
+    purpose = "writer" if role in WRITER_ROLES else {"planner": "planning", "reviewer": "review"}.get(role)
+    if purpose is None:
+        raise Problem(f"unsupported read-only role: {role}")
+    state = providers.status(repo.main, "gemini", purpose, provider_hold("gemini"))
+    return f"Gemini {role} not started: {state['reason']}"
+
+
+def cmd_provider_status(repo, args):
+    state = providers.status(repo.main, args.provider, args.purpose, provider_hold(args.provider))
+    hold, details = state["hold"], state["details"]
+    yes = {True: "yes", False: "no"}
+    lines = [f"{args.provider} for {args.purpose}: {'ready' if state['ready'] else 'refused'} ({state['reason']})",
+             f"consent: {yes[state['consent']]} ({details['consent']})",
+             f"availability: {yes[state['availability']]} ({details['availability']})",
+             f"capability: {state['capability']} ({details['capability']})",
+             "hold: " + (providers.hold_text(hold) if hold["exhausted"] else f"the {hold['budget']} budget is available")]
+    emit(args.json, state, "\n".join(lines))
+
+
 def cmd_role(repo, args):
     if args.action == "start":
+        if args.provider == "gemini":
+            raise Problem(gemini_role_refusal(repo, args.role))
         codex_hold()
         writer = args.role in WRITER_ROLES
         if not writer and args.role not in ("reviewer", "planner"):
@@ -3311,7 +3375,7 @@ def cmd_role(repo, args):
                       brief_sha256=reviews.text_sha256(brief), started_at=iso(now()),
                       ended_at=None, exit=None, outcome=None, error=None)
         argv = codex.exec_argv(model, effort, sandbox, cwd, record["output"], extra)
-        refusal = drivers.codex_refusal(repo.main)
+        refusal = drivers.codex_refusal(repo.main)   # before the HEAD check, so revoked consent is what it reports
         if refusal:
             raise Problem(refusal)
         if writer and role_target(repo, args, ticket_cache(repo, args.ticket)) != (settings_tree, cwd, branch):
@@ -3321,7 +3385,12 @@ def cmd_role(repo, args):
             # role wait commits with these, never with what the sandboxed run could leave in the worktree.
             record.update(branch=branch, git_dir=writer_git_dir(repo, cwd))
         with budget_lock():
+            # The last policy check, beside the hold's and immediately before the prompt is sent (#651): consent
+            # revoked or a hold set while discovery and readiness ran starts nothing.
             codex_hold()
+            refusal = drivers.codex_refusal(repo.main)
+            if refusal:
+                raise Problem(refusal)
             roles.launch(repo.key, record, argv, env, prompt)
         print(json.dumps({key: record[key] for key in ("id", "role", "model", "effort", "pid", "log", "output")}))
         return
@@ -4091,7 +4160,7 @@ def cmd_budget(args):
         names = list(BUDGETS) + sorted(k for k in budgets if k not in BUDGETS and isinstance(budgets[k], dict))
     data = {name: {"exhausted_until": budgets[name].get("exhausted_until"),
                    "reason": budgets[name].get("reason") or "",
-                   "exhausted": exhausted_until(budgets[name]) is not None} for name in names}
+                   "exhausted": budget_held(name, budgets[name])} for name in names}
     lines = [budget_line(name, budgets[name]) for name in names]
     if action == "status":
         cached = gh_cache_refusals()
@@ -4515,6 +4584,9 @@ def parser():
     rstart.add_argument("--scratch", metavar="PATH")
     rstart.add_argument("--model")
     rstart.add_argument("--effort", choices=EFFORTS)
+    rstart.add_argument("--provider", choices=("codex", "gemini"), default="codex",
+                        help="default codex; gemini is checked as provider-status does and refused, starting nothing, "
+                             "until a Gemini execution path is verified")
     for name in ("wait", "stop"):
         action = actions.add_parser(name, parents=[with_repo, with_json])
         action.add_argument("id")
@@ -4560,6 +4632,11 @@ def parser():
     finish.add_argument("--pr", type=issue_number, metavar="P", required=True, help="the ticket's pull request")
 
     sub.add_parser("driver", parents=[with_repo, with_json], help="show the selected ticket driver and its source")
+    pstatus = sub.add_parser("provider-status", parents=[with_repo, with_json],
+                             help="a provider's consent, account availability, capability and budget hold for one "
+                                  "purpose, each reported separately; probes local metadata only, never a prompt")
+    pstatus.add_argument("provider", choices=providers.PROVIDERS)
+    pstatus.add_argument("--purpose", required=True, choices=providers.PURPOSES)
 
     dispatch = sub.add_parser("dispatch", parents=[with_repo, with_json],
                               help="start and launch a session per ready ticket")
@@ -4617,7 +4694,8 @@ def parser():
     drop.add_argument("id", metavar="ID")
     drop.add_argument("number", type=issue_number, metavar="N")
 
-    budget = sub.add_parser("budget", parents=[with_json], help="the api, cloud, subscription and codex budgets")
+    budget = sub.add_parser("budget", parents=[with_json],
+                            help="the api, cloud, subscription, codex and gemini budgets")
     budget_sub = budget.add_subparsers(dest="action", metavar="{status,exhaust,reset,calls,clear-gh-cache}")
     budget_sub.add_parser("status", parents=[nested_json], help="each budget's state (the default)")
     ex = budget_sub.add_parser("exhaust", parents=[nested_json], help="mark a budget exhausted")
@@ -4710,7 +4788,7 @@ def main():
             cmd_finish(args)
         else:
             command = {"start": cmd_start, "attempt": cmd_attempt, "stage": cmd_stage, "cost": cmd_cost, "dispatch": cmd_dispatch,
-                       "role": cmd_role, "driver": cmd_driver, "cloud": cmd_cloud, "waves": cmd_waves, "wave": cmd_wave_drop, "worktrees": cmd_worktrees,
+                       "role": cmd_role, "driver": cmd_driver, "provider-status": cmd_provider_status, "cloud": cmd_cloud, "waves": cmd_waves, "wave": cmd_wave_drop, "worktrees": cmd_worktrees,
                        "branches": cmd_branches, "worktree": cmd_worktree_remove}[args.cmd]
             command(open_repo(args.repo), args)
     except Problem as err:
