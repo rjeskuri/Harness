@@ -49,7 +49,7 @@ class Attempt(WorkTest):
                 self.assertEqual(self.ok("attempt", "12", *argv).stdout.strip(), expected)
         attempts = self.read_json(self.cache_path())["attempts"]
         self.assertEqual(len(attempts), len(sequence))
-        self.assertEqual(set(attempts[0]), {"stage", "tier", "effort", "result", "at"})     # #239: effort recorded
+        self.assertEqual(set(attempts[0]), {"stage", "tier", "effort", "result", "at", "provider", "observed_model"})     # #239: effort recorded
         self.assertEqual((attempts[0]["stage"], attempts[0]["tier"], attempts[0]["result"]), ("code", "sonnet", "fail"))
         self.assertEqual(attempts[-1]["tier"], "fable")
 
@@ -97,7 +97,7 @@ class Attempt(WorkTest):
                 self.assertEqual(self.ok("attempt", "12", *argv).stdout.strip(), expected)
         attempts = self.read_json(self.cache_path())["attempts"]
         self.assertEqual(len(attempts), len(sequence))
-        self.assertEqual(set(attempts[0]), {"stage", "tier", "effort", "result", "at"})
+        self.assertEqual(set(attempts[0]), {"stage", "tier", "effort", "result", "at", "provider", "observed_model"})
         self.assertEqual([a["stage"] for a in attempts], ["fix"] * len(sequence))
         self.assertEqual((attempts[0]["tier"], attempts[0]["result"]), ("sonnet", "fail"))
         self.assertEqual((attempts[3]["tier"], attempts[3]["result"]), ("sonnet", "pass"))
@@ -146,7 +146,7 @@ class Attempt(WorkTest):
                 self.assertEqual(self.ok("attempt", "12", *argv).stdout.strip(), expected)
         attempts = self.read_json(self.cache_path())["attempts"]
         self.assertEqual(len(attempts), len(sequence))
-        self.assertEqual(set(attempts[0]), {"stage", "tier", "effort", "result", "at"})     # the record is unchanged
+        self.assertEqual(set(attempts[0]), {"stage", "tier", "effort", "result", "at", "provider", "observed_model"})     # the record is unchanged
         self.assertEqual([(a["stage"], a["result"]) for a in attempts], [(argv[0], argv[1]) for argv, _ in sequence])
         self.assertEqual((attempts[0]["tier"], attempts[0]["result"]), ("sonnet", "fail"))
         self.assertEqual((attempts[6]["tier"], attempts[6]["result"]), ("opus", "fail"))
@@ -191,7 +191,7 @@ class Attempt(WorkTest):
                     self.assertEqual(out, expected)
             attempts = self.read_json(self.cache_path())["attempts"]
             self.assertEqual([(a["stage"], a["result"]) for a in attempts], [(stage, argv[0]) for argv, _ in sequence])
-            self.assertEqual(set(attempts[0]), {"stage", "tier", "effort", "result", "at"})
+            self.assertEqual(set(attempts[0]), {"stage", "tier", "effort", "result", "at", "provider", "observed_model"})
         self.assertEqual(answers["tests"], answers["ci"])
 
         # --json: tests' escalation names the next tier as ci's does
@@ -618,7 +618,8 @@ class AttemptEffort(WorkTest):
 class Budget(WorkTest):
     def test_status_exhaust_and_reset(self):
         self.assertEqual(self.ok("budget").stdout.splitlines(),
-                         ["api: available", "cloud: available", "subscription: available", "codex: available"])
+                         ["api: available", "cloud: available", "subscription: available", "codex: available",
+                          "gemini: available"])
         p = self.ok("budget", "exhaust", "cloud", "--reason", "cloud sessions: out of credits", "--hours", "2")
         self.assertRegex(p.stdout.strip(), r"^cloud: exhausted until \S+Z \(cloud sessions: out of credits\)$")
         saved = self.read_json(self.budgets_path())

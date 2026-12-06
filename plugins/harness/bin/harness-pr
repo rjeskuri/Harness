@@ -258,10 +258,10 @@ def poll_interval():
 
 
 # --------------------------------------------------------------- git and the repository
-def git(path, *args, timeout=60):
+def git(path, *args, timeout=60, env=None):
     try:
         return subprocess.run(["git", "-C", str(path)] + list(args), capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=timeout)
+                              encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=timeout, env=env)
     except FileNotFoundError:
         raise Problem("git not found on PATH") from None
     except subprocess.TimeoutExpired:
@@ -2281,6 +2281,87 @@ def worktree_for(main, branch):
     return next((w.path for w in worktree_entries(main, git_ok) if w.branch == branch), None)
 
 
+def stop_land_cleanup(number, reason, commits=""):
+    if commits:
+        print(f"Commits absent from the merged PR head:\n{commits}")
+        sys.stdout.flush()
+    raise Problem(f"PR #{number} is merged, but {reason}; cleanup stopped "
+                  f"(harness-pr land {number} --discard finishes it)")
+
+
+def cleanup_tip(main, number, branch):
+    """The current local branch tip, or empty when the branch is absent."""
+    try:
+        ref = git(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+    except Problem as err:
+        stop_land_cleanup(number, f"could not read the tip of {branch}: {err}")
+    if ref.returncode == 1 and not ref.stderr:
+        return ""
+    tip = ref.stdout.strip()
+    if ref.returncode != 0 or not tip:
+        stop_land_cleanup(number, f"could not read the tip of {branch}: "
+                          f"{last_line(ref.stderr) or f'exit {ref.returncode}'}")
+    return tip
+
+
+def check_cleanup_tip(main, number, branch, tip, head):
+    """Only a branch whose history is in the exact merged PR head is safe to delete."""
+    commits = ""
+    try:
+        if not isinstance(head, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", head):
+            raise Problem("GitHub did not report the merged PR head (headRefOid)")
+        if git(main, "--no-replace-objects", "cat-file", "-t", head).stdout.strip() != "commit":
+            git_ok(main, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin",
+                   f"refs/pull/{number}/head", timeout=PUSH_TIMEOUT)
+            if git(main, "--no-replace-objects", "cat-file", "-t", head).stdout.strip() != "commit":
+                raise Problem(f"the fetched PR ref did not supply commit {head}")
+        ancestry = git(main, "--no-replace-objects", "merge-base", "--is-ancestor", tip, head)
+        if ancestry.returncode == 0:
+            return
+        if ancestry.returncode != 1:
+            raise Problem(f"git merge-base failed: {last_line(ancestry.stderr) or f'exit {ancestry.returncode}'}")
+        commits = git_ok(main, "--no-replace-objects", "log", "--oneline", f"{head}..{tip}", "--").strip()
+    except Problem as err:
+        stop_land_cleanup(number, f"could not verify {branch} against the merged PR head: {err}")
+    stop_land_cleanup(number, f"branch {branch} holds commits absent from the merged PR head {head[:12]}", commits)
+
+
+def require_same_cleanup_tip(main, number, branch, tip, head):
+    current = cleanup_tip(main, number, branch)
+    if current != tip:
+        if current:
+            check_cleanup_tip(main, number, branch, current, head)
+        stop_land_cleanup(number, f"the tip of {branch} changed during cleanup")
+
+
+def delete_land_branch(main, branch, tip):
+    """Keep branch -D's checked-out-branch check and verify the tip while Git holds the ref lock."""
+    prior_hook = git_ok(main, "rev-parse", "--path-format=absolute", "--git-path", "hooks/reference-transaction").strip()
+    with tempfile.TemporaryDirectory(prefix="harness-land-") as folder:
+        hook = Path(folder, "reference-transaction")
+        write_text(hook, r"""#!/bin/sh
+if [ "$1" = prepared ]; then
+    # Git may have already removed the packed ref in an earlier transaction.
+    current=$(git rev-parse --verify --quiet "$HARNESS_LAND_REF" </dev/null) || [ "$?" -eq 1 ] || exit 1
+    if [ -n "$current" ] && [ "$current" != "$HARNESS_LAND_TIP" ]; then
+        printf '%s\n' "branch tip changed during cleanup" >&2
+        exit 1
+    fi
+fi
+if [ -x "$HARNESS_LAND_PRIOR_HOOK" ]; then
+    export GIT_CONFIG_PARAMETERS="$HARNESS_LAND_PRIOR_CONFIG"
+    exec "$HARNESS_LAND_PRIOR_HOOK" "$@"
+fi
+""", prefix=".harness-pr-")
+        hook.chmod(0o700)
+        prior_config = os.environ.get("GIT_CONFIG_PARAMETERS", "")
+        quoted_folder = folder.replace("'", "'\\''")
+        env = dict(os.environ, GIT_CONFIG_PARAMETERS=f"{prior_config} 'core.hooksPath={quoted_folder}'".lstrip(),
+                   HARNESS_LAND_PRIOR_CONFIG=prior_config, HARNESS_LAND_PRIOR_HOOK=prior_hook,
+                   HARNESS_LAND_REF=f"refs/heads/{branch}", HARNESS_LAND_TIP=tip)
+        return git(main, "branch", "-D", branch, env=env)
+
+
 def ticket_parent(repo, number):
     """The ticket's epic: `parent` in the ticket cache, else GitHub's sub-issue parent (404: none)."""
     data = read_json(repo.state("tickets", f"{number}.json"))
@@ -3031,7 +3112,7 @@ def merge_at(repo, number, slug, head, landing):
 
 
 def cmd_land(args, repo, landing):
-    """Merge and clean up; on a PR that is already merged (an earlier land stopped at a dirty worktree, or it
+    """Merge and clean up; on a PR that is already merged (an earlier land stopped during cleanup, or it
     was merged on GitHub), skip the preconditions and the merge and finish the cleanup. Under --json a merged PR
     is never resumed (Landing.settle), and from the merge on each step is recorded in the receipt."""
     main = repo.main
@@ -3079,9 +3160,12 @@ def cmd_land(args, repo, landing):
         slug = repo.slug()
         landing.record("merging")             # the irreversible boundary: recorded before it is crossed
         merge_at(repo, number, slug, str(view.get("headRefOid") or ""), landing)
-    sha = ""
+    sha, merged_head = "", view.get("headRefOid") if resume else None
     try:
-        merged = pr_view(repo, number, "mergeCommit", main).get("mergeCommit")
+        after_merge = pr_view(repo, number, "mergeCommit" if resume else "mergeCommit,headRefOid", main)
+        if not resume:
+            merged_head = after_merge.get("headRefOid")
+        merged = after_merge.get("mergeCommit")
         sha = str(merged.get("oid") or "") if isinstance(merged, dict) else ""
     except Problem as err:
         warn("harness-pr", f"could not read the merge commit: {err}")
@@ -3116,15 +3200,28 @@ def cmd_land(args, repo, landing):
                 sys.stdout.flush()
                 raise Problem(f"PR #{number} is merged, but the worktree {wt} is dirty; cleanup stopped "
                               f"(harness-pr land {number} --discard finishes it)")
+        tip = None
+        if branch and not args.discard:
+            tip = cleanup_tip(main, number, branch)
+            if tip:
+                check_cleanup_tip(main, number, branch, tip, merged_head)
+            if wt:
+                checked_out = git(wt, "symbolic-ref", "--quiet", "HEAD").stdout.strip()
+                if not tip or checked_out != f"refs/heads/{branch}":
+                    stop_land_cleanup(number, f"the worktree {wt} or branch {branch} changed during cleanup")
+                require_same_cleanup_tip(main, number, branch, tip, merged_head)
+        if wt:
             removed = git(main, "worktree", "remove", *(["--force"] if args.discard else []), wt)
             if removed.returncode != 0:
                 problems.append(f"git worktree remove {wt} failed: {last_line(removed.stderr)}")
-        exists = branch and git(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0
+        exists = bool(tip) if tip is not None else bool(branch and cleanup_tip(main, number, branch))
         deleted = False
         if exists and not problems:
-            gone = git(main, "branch", "-D", branch)
+            gone = delete_land_branch(main, branch, tip) if tip else git(main, "branch", "-D", branch)
             deleted = gone.returncode == 0
             if not deleted:
+                if tip:
+                    require_same_cleanup_tip(main, number, branch, tip, merged_head)
                 problems.append(f"git branch -D {branch} failed: {last_line(gone.stderr)}")
         where_line = (f"removed {wt}" if wt and not problems else f"kept {wt}" if wt
                       else f"{vanished} was already gone" if vanished else f"no worktree for {branch}")
@@ -3616,7 +3713,7 @@ def parser():
 
     ld = sub.add_parser("land", help="squash-merge, remove the worktree and branch, update main, close the ticket")
     ld.add_argument("number", type=number_arg, metavar="P")
-    ld.add_argument("--discard", action="store_true", help="remove the worktree even with uncommitted changes")
+    ld.add_argument("--discard", action="store_true", help="discard uncommitted changes and commits outside the PR head")
     ld.add_argument("--accept-findings", action="store_true",
                     help="land even though the latest harness review has high or medium findings at the head")
     ld.add_argument("--catch-up", action="store_true",

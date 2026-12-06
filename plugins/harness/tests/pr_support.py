@@ -718,8 +718,8 @@ LIB = os.path.join(os.path.dirname(HERE), "lib")
 
 
 # =========================================================================== land
-# The head checks (#337): the fixtures the land modules share (#348). The PR's head in the fake-only land fixtures:
-# the commit harness_review's reviews are of, so by default the latest harness review is at the head.
+# The head checks (#337): the fixtures the land modules share (#348). The synthetic head used by gate-only
+# scenarios is the commit harness_review's reviews are of.
 HEAD_SHA = harness_review(1, at(1))[0]["commit_id"]
 
 
@@ -731,6 +731,21 @@ def land_view(**over):
             "url": PR_URL, "state": "OPEN", "labels": []}
     view.update(over)
     return view
+
+
+def land_merge_view_calls(pr, sha, head, *, error=None):
+    """The merged PR's squash commit and, when requested, the head that was merged."""
+    merge_commit = {"oid": sha} if sha else None
+    answers = {"mergeCommit": {"mergeCommit": merge_commit},
+               "mergeCommit,headRefOid": {"mergeCommit": merge_commit, "headRefOid": head}}
+    return [{"match": ["pr", "view", pr, "--json", fields],
+             **({"stderr": error, "exit": 1} if error else {"stdout_json": answer})}
+            for fields, answer in answers.items()]
+
+
+def reviews_at_head(reviews, head):
+    """Use the fixture's real commit for reviews written at the synthetic head."""
+    return [(dict(review, commit_id=head), comments) for review, comments in reviews]
 
 
 def compare_calls(head, behind):
@@ -979,6 +994,7 @@ class CopiedWorktree:
         write(os.path.join(wt, "tests", "test_widget.py"), "def test_frob():\n    assert True\n")
         git(wt, "add", "-A")
         git(wt, "commit", "-q", "-m", "Add the widget")
+        cls.fixture_branch_head = git(wt, "rev-parse", "HEAD")
         cls.extend_template(git, origin, main, wt)
         cls.template_root = root
 
@@ -1006,24 +1022,24 @@ class LandBase(RowsInProcess, CopiedWorktree, WorktreeTest):
     their own tests on it (LandResolution once inherited Land's and ran each of them a second time, unchanged)."""
 
     def land_calls(self, views=None, issue_state="OPEN", comments=(), reviews=(), commits=None, head=None,
-                   behind=0, fx=None, pr_labels=(), ticket_labels=()):
+                   behind=0, fx=None, pr_labels=(), ticket_labels=(), *, merge_sha=SHA):
         """The land conversation: the review gate's reads first (no harness review by default, so the gate
-        passes; `head` (HEAD_SHA unless given) and `behind` the compare of main with the head), then the land; the
-        last entries answer the PR's body and files, the ticket's other fields and a comment posted straight through
-        gh, so the land may read and post the Resolution either way. `fx` (FIXTURE_A unless given) is the PR landed,
-        its number and its files; `pr_labels` are the labels of the PR's land view and `ticket_labels` are added to
-        ticket #12's, in every answer gh gives about it (#451). The gh issue entries reach the land through
-        scenario()'s REST layer (#447)."""
+        passes; `head` defaults to the fixture branch tip, and `behind` is the compare of main with that head), then
+        the land. The last entries answer the PR's body and files, the ticket's other fields and a comment posted
+        straight through gh, so the land may read and post the Resolution either way. `fx` (FIXTURE_A unless given)
+        supplies the landed PR's number and files. `pr_labels` are the labels of the PR's land view. `ticket_labels`
+        are added to ticket #12's labels in every answer gh gives about it (#451). The gh issue entries reach the land
+        through scenario()'s REST layer (#447)."""
         fx = FIXTURE_A if fx is None else fx
         pr = str(fx["pr"])
-        head = HEAD_SHA if head is None else head
+        head = self.fixture_branch_head if head is None else head
         views = views or [land_view(headRefOid=head, url=f"https://github.com/o/r/pull/{pr}",
                                     labels=[{"name": n} for n in pr_labels])]
         commits = [pr_commit("a", at(9))] if commits is None else commits
         issue = {"state": issue_state, "comments": list(comments),
                  "labels": [{"name": n} for n in ("task", "status:in-review", *ticket_labels)]}
         return land_gate_calls(reviews, commits, pull=f"repos/o/r/pulls/{pr}", head=head, behind=behind) + [
-                {"match": ["pr", "view", pr, "--json", "mergeCommit"], "stdout_json": {"mergeCommit": {"oid": SHA}}},
+                *land_merge_view_calls(pr, merge_sha, head),
                 {"match": ["pr", "view", pr, "--json", LAND_FIELDS],
                  "responses": [{"stdout_json": v} for v in views]},
                 REPO_VIEW, {"match": ["pr", "merge", pr], "stdout": ""},
