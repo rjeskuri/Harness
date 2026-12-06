@@ -2335,7 +2335,7 @@ def delete_land_branch(main, branch, tip):
     prior_hook = git_ok(main, "rev-parse", "--path-format=absolute", "--git-path", "hooks/reference-transaction").strip()
     with tempfile.TemporaryDirectory(prefix="harness-land-") as folder:
         hook = Path(folder, "reference-transaction")
-        hook.write_text(r"""#!/bin/sh
+        write_text(hook, r"""#!/bin/sh
 if [ "$1" = prepared ]; then
     # Git may have already removed the packed ref in an earlier transaction.
     current=$(git rev-parse --verify --quiet "$HARNESS_LAND_REF" </dev/null) || [ "$?" -eq 1 ] || exit 1
@@ -2348,7 +2348,7 @@ if [ -x "$HARNESS_LAND_PRIOR_HOOK" ]; then
     export GIT_CONFIG_PARAMETERS="$HARNESS_LAND_PRIOR_CONFIG"
     exec "$HARNESS_LAND_PRIOR_HOOK" "$@"
 fi
-""", encoding="utf-8")
+""", prefix=".harness-pr-")
         hook.chmod(0o700)
         prior_config = os.environ.get("GIT_CONFIG_PARAMETERS", "")
         quoted_folder = folder.replace("'", "'\\''")
