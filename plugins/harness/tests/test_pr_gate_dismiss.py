@@ -142,6 +142,7 @@ class GateDismissals(LandBase):
         notes = dict(notes or {})
         ticket = notes.pop(12, [])
         notes.setdefault(34, [])
+        reviews = reviews_at_head(reviews, self.fixture_branch_head)
         self.scenario(list(first) + comment_world(notes) + snapshot_calls(reviews)
                       + self.land_calls(reviews=reviews, commits=[pr_commit("a", at(7))], comments=ticket))
         return self.pr("land", "34", *flags, cwd=self.main)

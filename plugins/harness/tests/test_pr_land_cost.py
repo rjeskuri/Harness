@@ -24,6 +24,7 @@ class LandCost(WorktreeTest):
 
     def setUp(self):
         super().setUp()
+        self.pr_head = self.git(self.wt, "rev-parse", "HEAD")
         for n in (12, 13, 21):
             write(self.state_path("tickets", f"{n}.json"),
                   json.dumps({"number": n, "parent": {"number": 3, "title": "Widgets", "goal": ""}}))
@@ -39,11 +40,12 @@ class LandCost(WorktreeTest):
         pr, sha = str(fx["pr"]), fx["sha"]
         url = f"https://github.com/o/r/pull/{pr}"
         comments = comments or {}
-        # the head checks (#337): the head, HEAD_SHA, level with main and with no harness review
-        calls = land_gate_calls(commits=[pr_commit("a", at(9))], pull=f"repos/o/r/pulls/{pr}") + [
-            {"match": ["pr", "view", pr, "--json", "mergeCommit"], "stdout_json": {"mergeCommit": {"oid": sha}}},
+        head = self.pr_head
+        calls = land_gate_calls(commits=[pr_commit("a", at(9))], pull=f"repos/o/r/pulls/{pr}", head=head) + [
+            *land_merge_view_calls(pr, sha, head),
             {"match": ["pr", "view", pr, "--json", LAND_FIELDS],
-             "stdout_json": land_view(url=url, state=state, closingIssuesReferences=[{"number": n} for n in tickets])},
+             "stdout_json": land_view(url=url, state=state, headRefOid=head,
+                                      closingIssuesReferences=[{"number": n} for n in tickets])},
             REPO_VIEW,
             {"match": ["pr", "merge", pr], "stdout": ""}]
         for n in tickets:
@@ -59,10 +61,7 @@ class LandCost(WorktreeTest):
         """The ticket worktree and branch again, as before the first land, so every land cleans up alike."""
         if not os.path.isdir(self.wt):
             self.git(self.main, "worktree", "prune")
-            self.git(self.main, "worktree", "add", "-q", "-b", BRANCH, self.wt, "origin/main")
-            write(os.path.join(self.wt, "widget.py"), "def frob():\n    return 2\n")
-            self.git(self.wt, "add", "-A")
-            self.git(self.wt, "commit", "-q", "-m", "Add the widget")
+            self.git(self.main, "worktree", "add", "-q", "-b", BRANCH, self.wt, self.pr_head)
 
     def land(self, fx, tickets, cwd=None, flags=(), **scenario):
         self.fresh_worktree()
