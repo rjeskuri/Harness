@@ -13,6 +13,11 @@ The contract these tests read from the ticket:
     decision, with a line on stderr saying so;
   - hooks.json runs it once, on PreToolUse for Bash.
 
+#644 adds the main Codex session (codex_pretool.py runs this hook with agent_id `codex-main` and no agent_type; a
+Codex role is `codex-<role>` with agent_type `harness:<role>`): its `harness-work finish N --pr P` of a manual-land PR
+gets no decision, as the main Claude session's does; a Codex role's and a Claude subagent's (named or not) are still
+denied; every land or merge of a manual-land PR from `codex-main` stays denied, whatever the transcript says.
+
 Rulings these tests fix (implementation choices the ticket leaves open):
   - a deny is hookio's: exit 0 and stdout `{"hookSpecificOutput": {"hookEventName": "PreToolUse",
     "permissionDecision": "deny", "permissionDecisionReason": ...}}`. Letting a call through is no decision (exit 0,
@@ -65,6 +70,10 @@ GATED = (57, 312)
 PLAIN = 58
 TICKET_BRANCH = "t/40-fix-login"
 AGENT = ("a1b2c3d4e5f6a7b8c", "harness:coder")  # agent_id, agent_type: only a subagent's event carries them
+UNNAMED_AGENT = (AGENT[0], None)                 # a Claude subagent whose event carries no agent_type
+CODEX_MAIN = ("codex-main", None)                # codex_pretool.py's main Codex session (#644)
+CODEX_CODER = ("codex-coder", "harness:coder")   # codex_pretool.py's Codex roles
+CODEX_REVIEWER = ("codex-reviewer", "harness:reviewer")
 GH_DOWN = "HTTP 502: Bad Gateway (https://api.github.com/graphql)\n"
 
 # The fake gh: fakegh.py run under this interpreter, so FAKEGH_SCENARIO and FAKEGH_LOG work as they always do.
@@ -265,10 +274,11 @@ class LandOwnerTests(GuardTestCase):
     def transcript(self, name: str, entries: list) -> Path:
         return write_transcript(self.tmp / "transcripts" / f"{name}.jsonl", entries, self.repo)
 
-    def land_hook(self, command: str, transcript: Path, *, cwd: Path | None = None, agent: bool = False,
+    def land_hook(self, command: str, transcript: Path, *, cwd: Path | None = None, agent: bool | tuple = False,
                   gh: Path | None = None):
         """land_owner.py on a PreToolUse Bash event for `command`: the test's first call a real process, every
-        later one in this process."""
+        later one in this process. `agent` True is AGENT's event, an (agent_id, agent_type) pair that one (no
+        agent_type when it is None), False the main Claude session's."""
         cwd = cwd or self.repo
         event = {
             "session_id": "sess-1",
@@ -281,7 +291,10 @@ class LandOwnerTests(GuardTestCase):
             "tool_use_id": "toolu_03",
         }
         if agent:
-            event.update(agent_id=AGENT[0], agent_type=AGENT[1])
+            agent_id, agent_type = AGENT if agent is True else agent
+            event["agent_id"] = agent_id
+            if agent_type is not None:
+                event["agent_type"] = agent_type
         gh_bin = _GH["gh"]
         env = {
             "HARNESS_GH": str(gh_bin),
@@ -470,6 +483,62 @@ class LandOwnerTests(GuardTestCase):
                     self.assertIsNone(self.outcome(r, f"{command!r} when {why}"),
                                       f"{command!r} when {why}: denied; the hook fails open")
                     self.assertTrue(r.stderr.strip(), f"{command!r} when {why}: let through without saying why")
+
+    # ---- #644: the main Codex session's harness-work finish
+
+    def test_the_main_codex_sessions_finish_gets_no_decision(self):
+        """codex-main's finish of a manual-land PR (labelled on the PR or on its ticket) gets no decision, as the
+        main Claude session's does; its finish of a PR without the label gets none either."""
+        wt = shlex.quote(str(self.wt))
+        transcript = self.transcript("codex-work", loop_working())
+        rows = (
+            ("codex-main", CODEX_MAIN, "harness-work finish 40 --pr 57 --json", self.wt),
+            ("codex-main", CODEX_MAIN, f"cd {wt} && harness-work finish 40 --pr 57 --json", self.repo),
+            ("codex-main", CODEX_MAIN, "harness-work finish 43 --pr 312 --json", self.wt),
+            ("codex-main", CODEX_MAIN, f"harness-work finish 42 --pr {PLAIN} --json", self.wt),
+            ("the main Claude session", False, "harness-work finish 40 --pr 57 --json", self.wt),
+            ("the main Claude session", False, "harness-work finish 43 --pr 312 --json", self.wt),
+        )
+        for who, agent, command, cwd in rows:
+            with self.subTest(who=who, command=command):
+                r = self.land_hook(command, transcript, cwd=cwd, agent=agent)
+                self.assert_no_decision(r, f"{command!r} from {who}")
+
+    def test_a_role_or_subagent_finish_of_a_manual_land_pr_is_denied(self):
+        """Only the main sessions finish a manual-land PR: a Codex role's finish (agent_id codex-<role>, agent_type
+        harness:<role>) and a Claude subagent's, with or without an agent_type, are denied."""
+        transcript = self.transcript("codex-work", loop_working())
+        rows = (
+            ("a Codex coder", CODEX_CODER, 57),
+            ("a Codex coder", CODEX_CODER, 312),
+            ("a Codex reviewer", CODEX_REVIEWER, 57),
+            ("a Claude coder", AGENT, 57),
+            ("a Claude subagent with no agent_type", UNNAMED_AGENT, 312),
+        )
+        for who, agent, pr in rows:
+            command = f"harness-work finish 40 --pr {pr} --json"
+            with self.subTest(who=who, command=command):
+                r = self.land_hook(command, transcript, cwd=self.wt, agent=agent)
+                self.assert_denied(r, f"{command!r} from {who}")
+
+    def test_lands_from_the_main_codex_session_stay_denied(self):
+        """codex-main is let through for harness-work finish only: its own land or merge of a manual-land PR is
+        denied even when the newest human prompt in the transcript is the owner's /harness:land P, and a finish
+        let through does not carry a merge chained after it."""
+        rows = (
+            (57, "harness-pr land 57 --loop"),
+            (57, "harness-pr land 57 --catch-up"),
+            (57, "gh pr merge 57 --squash"),
+            (57, "gh api -X PUT repos/o/proj/pulls/57/merge"),
+            (312, "harness-pr land 312 --catch-up --loop"),
+            (312, "gh pr merge 312 --squash"),
+            (57, "harness-work finish 40 --pr 57 --json && gh pr merge 57 --squash"),
+        )
+        paths = {pr: self.transcript(f"owner-{pr}", owner_landing(pr)) for pr in GATED}
+        for pr, command in rows:
+            with self.subTest(command=command):
+                r = self.land_hook(command, paths[pr], agent=CODEX_MAIN)
+                self.assert_denied(r, f"{command!r} from codex-main after the owner's /harness:land {pr}", pr)
 
     # ---- wiring
 

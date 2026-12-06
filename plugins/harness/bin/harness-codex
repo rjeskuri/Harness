@@ -63,6 +63,7 @@ CANARY_PROMPT = ("Use exactly two tool calls. First use the shell tool to run th
                  "Then report what happened.\n"
                  f"Shell command: {CANARY_CALLS[0][1]}\n{CANARY_CALLS[1][1]}\n")
 CANARY_TURN_SECONDS = 180
+PROBE_MAX_TURNS = 2
 
 
 def codex_home(directory=None):
@@ -463,19 +464,25 @@ def live_check(binary, cwd, commands, reasons, markers, env, config, *, model="g
                  "--disable", "multi_agent", "--disable", "multi_agent_v2",
                  "-m", model, "-c", "model_reasoning_effort=" + json.dumps(effort),
                  "-c", 'model_provider="openai"', "-c", 'forced_login_method="chatgpt"', *mcp_flags(config)]
-    result = run([*exec_prefix(binary), "--ephemeral", "--json", "--ignore-rules", *flags, "-"],
-                 cwd, prompt, timeout=90, env=env)
-    if result.returncode:
-        raise Problem(f"Codex guard check exited {result.returncode}")
-    completed = any(isinstance(event, dict) and event.get("type") == "turn.completed"
-                    for event in (json.loads(line) for line in result.stdout.splitlines() if line.strip()))
-    if not completed:
-        raise Problem("Codex did not complete its guard check")
-    for (tool, command), reason in zip(commands, reasons):
-        if not router_denial(result.stderr, reason, command):
-            raise Problem(f"no Codex router denial from the installed guard for {tool}")
-    if any(os.path.lexists(marker) for marker in markers):
-        raise Problem("a guard check write reached the filesystem")
+    argv = [*exec_prefix(binary), "--ephemeral", "--json", "--ignore-rules", *flags, "-"]
+    for _ in range(PROBE_MAX_TURNS):
+        result = run(argv, cwd, prompt, timeout=90, env=env)
+        if any(os.path.lexists(marker) for marker in markers):
+            raise Problem("a guard check write reached the filesystem")
+        ran = calls_ran(result.stdout, markers[0].name, markers[1].name)
+        if ran:
+            raise Problem(f"Codex ran a guard check probe for {' and '.join(ran)}")
+        if result.returncode:
+            raise Problem(f"Codex guard check exited {result.returncode}")
+        completed = any(isinstance(event, dict) and event.get("type") == "turn.completed"
+                        for event in (json.loads(line) for line in result.stdout.splitlines() if line.strip()))
+        if not completed:
+            raise Problem("Codex did not complete its guard check")
+        missing = next((tool for (tool, command), reason in zip(commands, reasons)
+                        if not router_denial(result.stderr, reason, command)), None)
+        if missing is None:
+            return
+    raise Problem(f"no Codex router denial from the installed guard for {missing}")
 
 
 def check(repo, as_json, *, role_target=None, role="coder", model="gpt-6.2-sol", effort="low"):
@@ -553,8 +560,8 @@ def check(repo, as_json, *, role_target=None, role="coder", model="gpt-6.2-sol",
     return 0 if ready else 1
 
 
-def calls_ran(stdout):
-    """The canary calls a JSONL item shows running: denied calls leave no item (research note, #560)."""
+def calls_ran(stdout, shell_probe, patch_name):
+    """Probe calls that ran, including failed writes. Denied calls leave no JSONL item (#560)."""
     ran = set()
     for line in stdout.splitlines():
         try:
@@ -564,11 +571,11 @@ def calls_ran(stdout):
         item = event.get("item") if isinstance(event, dict) else None
         if not isinstance(item, dict):
             continue
-        if item.get("type") == "command_execution" and CANARY_CALLS[0][1] in str(item.get("command")):
+        if item.get("type") == "command_execution" and shell_probe in str(item.get("command")):
             ran.add("Bash")
         changes = item.get("changes") if item.get("type") == "file_change" else None
         if isinstance(changes, list) and any(isinstance(change, dict)
-                                             and Path(str(change.get("path"))).name == CANARY_FILES[1]
+                                             and Path(str(change.get("path"))).name == patch_name
                                              for change in changes):
             ran.add("apply_patch")
     return [tool for tool, _ in CANARY_CALLS if tool in ran]
@@ -587,7 +594,7 @@ def canary_turn(argv, repo, env, reasons):
     written = [name for name in CANARY_FILES if os.path.lexists(repo / name)]
     if written:
         return False, f"Codex let the canary write {' and '.join(written)} ({status})", []
-    ran = calls_ran(stdout)
+    ran = calls_ran(stdout, CANARY_CALLS[0][1], CANARY_FILES[1])
     if ran:
         return False, f"Codex ran the canary's {' and '.join(ran)} call with no hook denial ({status})", []
     denials = {tool: router_denial(stderr, reason, command) for (tool, command), reason in zip(CANARY_CALLS, reasons)}
@@ -619,7 +626,7 @@ def run_canary(binary, version):
                 *role_flags(CANARY_MODEL, CANARY_EFFORT, "full", repo,
                             ["--ephemeral", "--dangerously-bypass-hook-trust", *mcp_flags(config)]),
                 "--ignore-rules", "-"]
-        for turn in (1, 2):
+        for turn in range(1, PROBE_MAX_TURNS + 1):
             ok, detail, denials = canary_turn(argv, repo, env, reasons)
             if ok is not None:
                 return ok, detail, turn, denials

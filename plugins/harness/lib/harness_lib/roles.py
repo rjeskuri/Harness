@@ -49,9 +49,18 @@ def load_role(key, role_id):
     return record
 
 
-def roles_of(key, ticket):
-    records = (load_role(key, p.stem) for p in sorted(_path(key, "index").parent.glob("[!.]*.json")))
-    return [record for record in records if record["ticket"] == ticket]
+def roles_of(key, ticket, *, strict=True):
+    """Read the ticket's role records. Dispatch requires every record to be readable."""
+    records = []
+    for path in sorted(_path(key, "index").parent.glob("[!.]*.json")):
+        try:
+            record = load_role(key, path.stem)
+            if record["ticket"] == ticket:
+                records.append(record)
+        except (Problem, KeyError, TypeError):
+            if strict:
+                raise
+    return records
 
 
 @contextmanager
