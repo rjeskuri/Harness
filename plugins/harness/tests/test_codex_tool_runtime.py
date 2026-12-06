@@ -83,6 +83,15 @@ class CodexToolRuntime(CodexToolTestCase):
                 self.assertFalse(items["runtime"]["ok"])
                 self.assertFalse((self.bin / "exec-started").exists())
 
+    def test_check_does_not_probe_after_config_read_error(self):
+        self.install()
+        self.write_stamp()
+        (self.bin / "mode").write_text("config-error")
+        items = self.check(False)
+        self.assertFalse(items["trust"]["ok"])
+        self.assertFalse(items["runtime"]["ok"])
+        self.assertFalse((self.bin / "exec-started").exists())
+
     def test_runtime_requires_both_denials_and_absent_markers(self):
         self.install()
         self.write_stamp()
@@ -99,18 +108,32 @@ class CodexToolRuntime(CodexToolTestCase):
         (self.bin / "turn-log").unlink(missing_ok=True)
         (self.bin / "turn-script").write_text(json.dumps(turns))
 
-    def runtime_turn_count(self):
+    def runtime_turns(self):
         log = self.bin / "turn-log"
-        return len(log.read_text().splitlines()) if log.exists() else 0
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
-    def test_runtime_retries_after_one_skipped_call(self):
+    def test_runtime_retry_requests_only_unverified_probes(self):
         self.install()
         self.write_stamp()
-        for index, tool in enumerate(("Bash", "apply_patch")):
-            with self.subTest(skipped=tool):
-                self.script_runtime_turns({"skip": [tool]}, {})
+        cases = (["Bash"], ["apply_patch"], ["Bash", "apply_patch"])
+        for index, skipped in enumerate(cases):
+            with self.subTest(skipped=skipped):
+                self.script_runtime_turns({"skip": skipped}, {})
                 self.assertTrue(self.check(True, in_process=bool(index))["runtime"]["ok"])
-                self.assertEqual(self.runtime_turn_count(), 2)
+                self.assertEqual([set(turn["requested"]) for turn in self.runtime_turns()],
+                                 [{"Bash", "apply_patch"}, set(skipped)])
+
+    def test_runtime_retains_complementary_denials(self):
+        self.install()
+        self.write_stamp()
+        writer = ("--target", str(self.repo), "--role", "test-author")
+        for options in ((), writer):
+            for denied, missing in (("Bash", "apply_patch"), ("apply_patch", "Bash")):
+                with self.subTest(writer=bool(options), first_denial=denied):
+                    self.script_runtime_turns({"skip": [missing]}, {"skip": [denied]})
+                    items = self.check(True, options=options, in_process=bool(options) or denied == "apply_patch")
+                    self.assertTrue(items["runtime"]["ok"])
+                    self.assertEqual(len(self.runtime_turns()), 2)
 
     def test_runtime_stops_after_probe_execution_event(self):
         self.install()
@@ -120,7 +143,7 @@ class CodexToolRuntime(CodexToolTestCase):
                 # Both denials appear and no marker is written. The event alone must decide the result.
                 self.script_runtime_turns({"ran": tool}, {})
                 self.assertFalse(self.check(False, in_process=bool(index))["runtime"]["ok"])
-                self.assertEqual(self.runtime_turn_count(), 1)
+                self.assertEqual(len(self.runtime_turns()), 1)
 
     def test_runtime_stops_after_probe_marker_reaches_disk(self):
         self.install()
@@ -131,7 +154,7 @@ class CodexToolRuntime(CodexToolTestCase):
             with self.subTest(marker=tool, skipped=skipped):
                 self.script_runtime_turns({"marker": tool, "skip": skipped}, {})
                 runtime = self.check(False, in_process=bool(index))["runtime"]
-                self.assertEqual(self.runtime_turn_count(), 1)
+                self.assertEqual(len(self.runtime_turns()), 1)
                 self.assertIn("reached the filesystem", runtime["detail"])
 
     def test_runtime_stops_after_two_turns_with_skipped_calls(self):
@@ -145,4 +168,45 @@ class CodexToolRuntime(CodexToolTestCase):
                 self.script_runtime_turns(incomplete, incomplete, {})
                 runtime = self.check(False, in_process=bool(index))["runtime"]
                 self.assertEqual(runtime["detail"], f"no Codex router denial from the installed guard for {missing}")
-                self.assertEqual(self.runtime_turn_count(), 2)
+                self.assertEqual(len(self.runtime_turns()), 2)
+
+    def test_runtime_retry_requires_exact_denial_for_missing_probe(self):
+        self.install()
+        self.write_stamp()
+        cases = (("Bash", "apply_patch", "command"), ("apply_patch", "Bash", "reason"),
+                 ("Bash", "apply_patch", "logger"))
+        for index, (denied, missing, near_miss) in enumerate(cases):
+            with self.subTest(missing=missing, near_miss=near_miss):
+                self.script_runtime_turns({"skip": [missing]}, {"skip": [denied], "near_miss": near_miss}, {})
+                runtime = self.check(False, in_process=bool(index))["runtime"]
+                self.assertEqual(len(self.runtime_turns()), 2)
+                self.assertEqual(runtime["detail"], f"no Codex router denial from the installed guard for {missing}")
+
+    def test_runtime_retry_rejects_execution_evidence_for_either_probe(self):
+        self.install()
+        self.write_stamp()
+        cases = (("ran", "Bash", "apply_patch"), ("ran", "apply_patch", "Bash"),
+                 ("marker", "Bash", "apply_patch"), ("marker", "apply_patch", "Bash"))
+        for index, (evidence, denied, missing) in enumerate(cases):
+            with self.subTest(evidence=evidence, first_denial=denied):
+                self.script_runtime_turns({"skip": [missing]}, {"skip": [denied], evidence: denied})
+                runtime = self.check(False, in_process=bool(index))["runtime"]
+                detail = f"ran a guard check probe for {denied}" if evidence == "ran" else "reached the filesystem"
+                self.assertIn(detail, runtime["detail"])
+                self.assertEqual(len(self.runtime_turns()), 2)
+
+    def test_runtime_rejects_denials_from_failed_or_incomplete_turns(self):
+        self.install()
+        self.write_stamp()
+        cases = (({"exit": 7}, "exited 7"), ({"completed": False}, "did not complete"))
+        for index, (invalid, detail) in enumerate(cases):
+            with self.subTest(invalid=invalid, turn=1):
+                self.script_runtime_turns(invalid, {})
+                runtime = self.check(False, in_process=bool(index))["runtime"]
+                self.assertIn(detail, runtime["detail"])
+                self.assertEqual(len(self.runtime_turns()), 1)
+            with self.subTest(invalid=invalid, turn=2):
+                self.script_runtime_turns({"skip": ["apply_patch"]}, {"skip": ["Bash"], **invalid}, {})
+                runtime = self.check(False, in_process=True)["runtime"]
+                self.assertIn(detail, runtime["detail"])
+                self.assertEqual(len(self.runtime_turns()), 2)
