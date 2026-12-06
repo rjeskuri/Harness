@@ -110,7 +110,7 @@ The PR body is laid out the same way every time:
 | `/harness:work` dispatch (the default), and the hourly dispatch | The Max subscription: one background session per ticket | A background session that hits the usage limit marks the `subscription` budget exhausted until the reset its refusal names (else 5 hours after it), found by the next sweep. Until then background dispatch, the hourly one included, starts nothing and says until when (with `HARNESS_DRIVER_FALLBACK=codex`, a single-project dispatch launches under Codex instead); `--api` still runs |
 | `/harness:work --api` (or `--venue headless`) dispatch | The API key in the keychain | A billing or auth failure marks the `api` budget exhausted for 24 hours. Until then `--api` and `--venue headless` are refused; dispatch without them still runs on the subscription |
 
-`harness-work budget status` shows the three budgets. After a top-up, `harness-work budget reset api` clears the mark; `harness-work budget reset subscription` clears the usage-limit hold early (the same refusal never marks it again; a new one does). `harness-work budget exhaust api --reason <text>` marks it exhausted by hand, which stops `--api` runs. The session brief and the standup name an exhausted budget.
+`harness-work budget status` shows the budgets: `api`, `cloud` and `subscription` here, `codex` for Codex roles and `gemini` for Gemini. A Gemini usage limit holds Gemini only, and because Gemini names no reset time it holds until `harness-work budget reset gemini` (status shows it exhausted with no time). A Gemini sign-in failure is not a usage limit and holds nothing. After a top-up, `harness-work budget reset api` clears the mark; `harness-work budget reset subscription` clears the usage-limit hold early (the same refusal never marks it again; a new one does). `harness-work budget exhaust api --reason <text>` marks it exhausted by hand, which stops `--api` runs. The session brief and the standup name an exhausted budget.
 
 ## Selecting the dispatch driver
 
@@ -251,6 +251,10 @@ The sandbox stays out of `projects.json`.
 ### Working without a Codex subscription
 
 Set `HARNESS_GPT=off` in your shell or set `"env": {"HARNESS_GPT": "off"}` in `~/.claude/settings.json`. To choose for an entire project, commit the setting in its `.claude/settings.json`; this overrides the machine and shell. Run `harness-pr gpt-status --json` to see the effective choice and reason. The default `auto` uses Claude alone when Codex is unavailable. Choose `on` to require the independent GPT check.
+
+### Checking a provider before it sees project data
+
+`harness-work provider-status claude|codex|gemini --purpose planning|review|writer` answers four questions separately: may project data go there (consent), is the account signed in (availability), does Harness have a verified path for it (capability), and is its budget held. `--json` gives each field and a `reason`, the first thing that blocks. A project that sets `HARNESS_SENSITIVE_PATHS` or `HARNESS_GPT_OMIT_PRIVATE` needs each outside provider's own opt-in: `HARNESS_CODEX_DATA=allow` for Codex, `HARNESS_GEMINI_DATA=allow` for Gemini, exported or committed in the project's `.claude/settings.json` (an uncommitted file does not count). Allowing one never allows the other. `HARNESS_GPT=off` also declines Codex for planning and review. Gemini's capability stays `unverified`, so `harness-work role start <role> --provider gemini` refuses with its reason and sends nothing. The checks run `claude auth status`, `codex login status` and `agy usage --json` only, with API keys removed from their environment, and never send a prompt.
 
 ### Codex shell and patch guards
 
