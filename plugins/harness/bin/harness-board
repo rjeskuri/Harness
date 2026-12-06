@@ -43,6 +43,7 @@ GitHub's core rate-limit bucket, not GraphQL), each issue read once per command.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import os
 import re
 import subprocess
@@ -62,7 +63,7 @@ try:
     from harness_lib.gh import describe, gh as lib_gh, gh_json as lib_gh_json
     from harness_lib.issues import Issues, Rest
     from harness_lib.owner_comments import BOT_LOGINS, MARKER, NEEDS_INPUT, question_times, replies_since
-    from harness_lib.drivers import resolve_driver
+    from harness_lib import providers
     from harness_lib.routing import codex_code_route, codex_review_route
     from harness_lib.routing import cached_code_route, code_route, label_tier, load_routing, review_route
 except Exception as exc:  # no state key can be guessed without the lib: one line, exit 1
@@ -975,11 +976,31 @@ def cmd_board(repo, args):
     print("\n".join(lines))
 
 
+def provider_hold(provider):
+    """The hold of the budget behind `provider` (providers.BUDGETS) in ~/.claude/harness/budgets.json, as harness-work's
+    provider_hold reports it: held while its `exhausted_until` is ahead (of HARNESS_NOW when set), or on the gemini
+    budget an open hold ({"exhausted": true, "exhausted_until": null}), which lasts until `harness-work budget reset`."""
+    name = providers.BUDGETS[provider]
+    data = read_json(harness_home("budgets.json"))
+    entry = data.get(name) if isinstance(data, dict) else None
+    entry = entry if isinstance(entry, dict) else {}
+    until = parse_iso(entry.get("exhausted_until"))
+    clock = parse_iso(os.environ.get("HARNESS_NOW")) or dt.datetime.now(dt.timezone.utc)
+    ahead = until is not None and until > clock
+    held = ahead or (name == "gemini" and entry.get("exhausted") is True and entry.get("exhausted_until") is None)
+    return {"budget": name, "exhausted": held,
+            "exhausted_until": until.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if ahead else None,
+            "reason": one_line(entry.get("reason") or "") if held else ""}
+
+
 def cmd_tier(repo, args):
-    choice = resolve_driver(repo.main if repo else os.getcwd())
-    if choice["problem"]:
-        raise Problem(choice["problem"])
-    codex = choice["driver"] == "codex"
+    # #653: the stage's provider routes, as `harness-work driver --stage` previews it (the builder for code, the
+    # reviewer for review); a stage with no route (Gemini's, or no independent reviewer) is refused
+    provider, problem = providers.stage_provider(repo.main if repo else os.getcwd(), args.stage or "code",
+                                                 provider_hold)
+    if problem:
+        raise Problem(problem)
+    codex = provider == "codex"
     routing = None if codex else routing_for(repo)
 
     def route(names):
@@ -1003,7 +1024,8 @@ def cmd_tier(repo, args):
         data = issues(repo).view(args.number, "labels")
         found, source = route(label_names(data.get("labels") if isinstance(data, dict) else None)), "github"
     result = {"number": args.number, "tier": found["tier"], "source": source, "stage": args.stage or "code",
-              "from": found["from"], "labels_tier": found["labels_tier"], "effort": found["effort"]}
+              "from": found["from"], "labels_tier": found["labels_tier"], "effort": found["effort"],
+              "provider": provider}
     if codex:
         result["driver"] = "codex"
     emit(args.json, result, found["tier"])
@@ -1114,12 +1136,15 @@ def parser():
     sub.add_parser("board", parents=[common], help="open issues by status")
 
     tier = sub.add_parser("tier", parents=[common],
-                          help="sonnet, opus or fable: HARNESS_CODE_TIER when set, else from the ticket's labels "
-                               "(sonnet or opus; --json adds the effort, xhigh for size:L or risk:high)")
+                          help="the stage's tier for its provider (the builder, HARNESS_BUILD_DRIVER else "
+                               "HARNESS_DRIVER; the reviewer for --stage review, as `harness-work driver --stage` "
+                               "previews it): for Claude sonnet, opus or fable, HARNESS_CODE_TIER when set, else from "
+                               "the ticket's labels (sonnet or opus); for Codex gpt-6.2-sol; a Gemini stage has no "
+                               "route (exit 1). --json adds the effort (xhigh for size:L or risk:high) and provider")
     tier.add_argument("number", type=issue_number, metavar="N")
     tier.add_argument("--stage", choices=("review",),
-                      help="the review stage: HARNESS_REVIEW_TIER when set, else opus (at effort xhigh for a "
-                           "risk:high ticket)")
+                      help="the review stage, routed by the reviewer: for Claude HARNESS_REVIEW_TIER when set, else "
+                           "opus (at effort xhigh for a risk:high ticket); for Codex gpt-6-astra")
     return ap
 
 
