@@ -292,7 +292,7 @@ try:
     from harness_lib.registry import load_registry
     from harness_lib.cli import Parser, Problem, emit, issue_number, run_main, table
     from harness_lib import autoland, backups, codex, codex_config, cost, dismissals, drivers, redproof, reviews
-    from harness_lib import providers, roles, timeline, waves
+    from harness_lib import providers, roles, snapshot, timeline, waves
     from harness_lib.driver_materials import render_role, render_skill
     from harness_lib.text import age_text as ago_text
     from harness_lib.text import first_line, harness_home, last_line, one_line, parse_iso, parse_iso_seconds
@@ -3395,11 +3395,99 @@ def cmd_provider_status(repo, args):
     emit(args.json, state, "\n".join(lines))
 
 
+def start_bundle_role(repo, args):
+    if args.role not in ("reviewer", "researcher") or args.scratch:
+        raise Problem("--bundle is for reviewer or researcher without --scratch")
+    if args.role == "reviewer" and (args.ticket is None or not args.head or args.stage is None):
+        raise Problem("a bundle reviewer requires --ticket, --head and --stage")
+    if args.stage not in (None, "review", "fix") or (args.stage and args.ticket is None):
+        raise Problem("a bundle stage requires --ticket and must be review or fix")
+    timeout = 480 if args.run_timeout is None else args.run_timeout
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise Problem("--run-timeout must be a finite positive number of seconds")
+    purpose = "review" if args.role == "reviewer" else "planning"
+    allowed, detail = providers.consent(repo.main, "codex", purpose)
+    if not allowed:
+        raise Problem(detail)
+    cache = ticket_cache(repo, args.ticket) if args.role == "reviewer" else {}
+    target = role_target(repo, args, cache)[1] if args.role == "reviewer" else repo.root
+    route = codex_ticket_route(cache, "review" if args.role == "reviewer" else "planner")
+    binary = shutil.which(codex.codex_exe()) or codex.codex_exe()
+    store = snapshot.bundle_store()
+    if any(store.is_relative_to(Path(tree)) for tree in (repo.main, repo.root, target)):
+        raise Problem("bundle material must be outside the project checkouts")
+    rid = roles.new_role_id(args.ticket, args.role)
+    location = Path.home().resolve() / ".claude" / "harness"
+    run_root, state_root = location / "runs", location / "repos" / repo.key / "roles"
+    if any(path.resolve() != path for path in (run_root, state_root)):
+        raise Problem("bundle role state and output directories must not use symlinks")
+    folder = run_root / rid
+    with ExitStack() as owned:
+        root = Path(tempfile.mkdtemp(prefix="role-", dir=store))
+        owned.callback(shutil.rmtree, root)
+        cwd = root / "evidence"
+        cwd.mkdir(mode=0o700)
+        receipt = snapshot.copy_discovery(args.bundle, repo.main, cwd)
+        head = receipt["head"]
+        if args.head is not None and args.head != head:
+            raise Problem("requested head does not match the discovery receipt")
+        brief_path = Path(os.path.abspath(args.brief_file))
+        if sys.platform == "darwin" and brief_path.parts[1:2] in (("tmp",), ("var",)):
+            brief_path = Path("/private") / brief_path.relative_to("/")
+        if brief_path.parent.resolve() != brief_path.parent:
+            raise Problem("--brief-file must not use symlinked directories")
+        brief = snapshot.read_regular(brief_path, snapshot.BRIEF_LIMIT * 4)
+        if snapshot.digest(brief) != receipt["brief_sha256"]:
+            raise Problem("--brief-file does not match the approved brief")
+        text = brief.decode("utf-8")
+        base = None
+        if args.ticket is not None:
+            request = json.loads(text)
+            review = request.get("review") if isinstance(request, dict) else None
+            mode = "fix" if args.stage == "fix" else "full"
+            if (not isinstance(review, dict) or type(request.get("ticket")) is not int
+                    or request["ticket"] != args.ticket or review.get("head") != head
+                    or review.get("mode", mode) != mode or not isinstance(review.get("base"), str)
+                    or not snapshot.SHA_RE.fullmatch(review["base"])):
+                raise Problem("approved brief does not bind the requested ticket, revisions and stage")
+            base = review["base"]
+            snapshot.git(repo.main, "merge-base", "--is-ancestor", base, head)
+        prompt = render_role(Path(HERE).parent, args.role) + (
+            "\n\nUse only the approved brief and the evidence in manifest.json, evidence.json and source/. "
+            "These replace checkout, diff, test and external lookup instructions. Report gaps in the evidence.\n\n"
+        ) + text
+        record = dict(id=rid, ticket=args.ticket, role=args.role, stage=args.stage, driver="codex", base=base,
+                      model=args.model or route["tier"], effort=args.effort or route["effort"], observed_model=None,
+                      sandbox="read-only", cwd=str(cwd), private_identity=snapshot.bundle_identity(root.lstat()),
+                      log=str(folder / "events.jsonl"), output=str(folder / "output.txt"), run_timeout=timeout,
+                      started_at=iso(now()), ended_at=None, exit=None, outcome=None, error=None, **receipt)
+        env = {name: os.environ[name] for name in ("HOME", "TZ", "HARNESS_NOW", "CODEX_HOME") if name in os.environ}
+        with budget_lock():
+            codex_hold()
+            allowed, detail = providers.consent(repo.main, "codex", purpose)
+            if not allowed:
+                raise Problem(detail)
+            if args.role == "reviewer":
+                writer_head(role_target(repo, args, ticket_cache(repo, args.ticket))[1], head)
+            roles.launch(repo.key, record, [os.path.abspath(binary) if os.path.sep in binary else binary], env, prompt)
+            owned.pop_all()
+    return record
+
+
+def print_role_start(record):
+    print(json.dumps({key: record[key] for key in ("id", "role", "model", "effort", "pid", "log", "output")}))
+
+
 def cmd_role(repo, args):
     if args.action == "start":
         if args.provider == "gemini":
             raise Problem(gemini_role_refusal(repo, args.role))
         codex_hold()
+        if args.bundle is not None:
+            print_role_start(start_bundle_role(repo, args))
+            return
+        if args.run_timeout is not None:
+            raise Problem("--run-timeout requires --bundle")
         writer = args.role in WRITER_ROLES
         if not writer and args.role not in ("reviewer", "planner"):
             raise Problem(f"unsupported read-only role: {args.role}")
@@ -3456,7 +3544,7 @@ def cmd_role(repo, args):
             if refusal:
                 raise Problem(refusal)
             roles.launch(repo.key, record, argv, env, prompt)
-        print(json.dumps({key: record[key] for key in ("id", "role", "model", "effort", "pid", "log", "output")}))
+        print_role_start(record)
         return
     if args.action == "stop":
         record = roles.stop_role(repo.key, args.id)
@@ -4655,25 +4743,31 @@ def parser():
     start.add_argument("--venue", default="interactive", choices=("interactive",) + VENUES + ("cloud",),
                        help="named in the start comment (dispatch passes its own)")
 
-    role = sub.add_parser("role", help="launch, wait for or stop a read-only Codex role")
+    role = sub.add_parser("role", help="launch, wait for or stop a supervised role")
     actions = role.add_subparsers(dest="action", required=True)
     rstart = actions.add_parser("start", parents=[with_repo, with_json])
     rstart.add_argument("role")
     rstart.add_argument("--ticket", type=issue_number)
-    rstart.add_argument("--brief-file", required=True)
+    rstart.add_argument("--brief-file", required=True, help="approved brief, byte-for-byte as supplied to discover with --bundle")
     rstart.add_argument("--head")
-    rstart.add_argument("--stage")
+    rstart.add_argument("--stage", help="record the stage (review or fix for bundle reviews)")
     rstart.add_argument("--scratch", metavar="PATH")
-    rstart.add_argument("--model")
+    rstart.add_argument("--model", help="requested model; bundle waits report observed_model separately")
     rstart.add_argument("--effort", choices=EFFORTS)
-    rstart.add_argument("--provider", choices=("codex", "gemini"), default="codex",
+    rstart.add_argument("--bundle", metavar="PATH", help="use a validated discovery bundle for reviewer or researcher")
+    rstart.add_argument("--run-timeout", type=float, metavar="SECONDS",
+                        help="bundle turn deadline (default 480), separate from role wait --timeout")
+    select_provider = rstart.add_mutually_exclusive_group()
+    select_provider.add_argument("--driver", dest="provider", choices=("codex",),
+                                 help="select the Codex driver for a bundle run")
+    select_provider.add_argument("--provider", choices=("codex", "gemini"), default="codex",
                         help="default codex; gemini is checked as provider-status does and refused, starting nothing, "
                              "until a Gemini execution path is verified")
     for name in ("wait", "stop"):
         action = actions.add_parser(name, parents=[with_repo, with_json])
         action.add_argument("id")
         if name == "wait":
-            action.add_argument("--timeout", type=float, default=540)
+            action.add_argument("--timeout", type=float, default=540, help="how long to poll before returning exit 8")
 
     attempt = sub.add_parser("attempt", parents=[with_repo, with_json],
                              help="record a stage's result; prints done, retry, escalate <tier> [<effort>] or "

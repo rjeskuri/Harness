@@ -19,8 +19,10 @@ if __name__ == "__main__":  # The supervisor starts in isolated Python in the ro
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from harness_lib.cli import Problem
-from harness_lib.codex import read_events, usage_reset
-from harness_lib.text import harness_home, parse_iso, read_json, write_json
+from harness_lib import codex, codex_config, snapshot
+from harness_lib.text import harness_home, read_json, write_json
+
+ROLE_RESULTS = {"codex": codex.role_result}
 
 
 def timestamp():
@@ -107,20 +109,68 @@ def supervise(key, role_id, argv):
     log = Path(harness_home("runs", role_id, "events.jsonl"))
     with _locked(log):  # Launch publishes the record before the first model turn.
         record = load_role(key, role_id)
-        try:
-            child = subprocess.Popen(argv)
-        except OSError as exc:
-            record.update(outcome="failed", error=str(exc), ended_at=timestamp())
-            save_role(key, record)
+        if record["outcome"]:
             return
-    exit_code = child.wait()
+        try:
+            env = None
+            if "receipt_sha256" in record:
+                argv, env = bundle_command(record, argv[0])
+                save_role(key, record)
+            child = subprocess.Popen(argv, env=env)
+        except (OSError, Problem) as exc:
+            record["error"] = str(exc)
+            save_role(key, record)
+            child = None
+    try:
+        result = str(child.wait(timeout=record.get("run_timeout"))) if child else "startup"
+    except subprocess.TimeoutExpired:
+        result = "timed-out"
     # Keep the group leader alive until a process outside its group has killed any
     # remaining descendants. Its PID therefore cannot be reused during finalization.
-    subprocess.run([sys.executable, "-I", __file__, "--finish", key, role_id, str(exit_code)],
+    subprocess.run([sys.executable, "-I", __file__, "--finish", key, role_id, result],
                    start_new_session=True, stdin=subprocess.DEVNULL, check=True)
 
 
-def finish(key, role_id, exit_code):
+def bundle_command(record, binary):
+    cwd = Path(record["cwd"])
+    env = codex.bundle_env(cwd.parent)
+    flags = codex.bundle_flags(record["model"], record["effort"], cwd)
+    prefix = codex.exec_prefix(binary)
+    reply, _ = codex_config.read_config(binary, cwd, env, flags=[*prefix[-2:], *flags], shell_only=True)
+    config = reply["config"]
+    policy = config.get("shell_environment_policy") or {}
+    servers = config.get("mcp_servers", {})
+    profile = (config.get("permissions") or {}).get("harness")
+    if (not isinstance(policy, dict) or policy.get("inherit") != "none"
+            or policy.get("set") or policy.get("experimental_use_profile")
+            or config.get("model_provider") not in (None, "openai")
+            or config.get("sandbox_mode") not in (None, "read-only")
+            or config.get("approval_policy") not in (None, "never")
+            or config.get("default_permissions") not in (None, "harness")
+            or (profile is not None and (not isinstance(profile, dict)
+                                        or profile.get("filesystem") != {":minimal": "read", ":workspace_roots": "read"}
+                                        or profile.get("network") != {"enabled": False}))
+            or not isinstance(servers, dict)
+            or any(not isinstance(server, dict) or server.get("enabled") is not False for server in servers.values())):
+        raise Problem("effective Codex configuration conflicts with bundle isolation")
+    model = config.get("model")
+    record["observed_model"] = model.strip() if isinstance(model, str) and model.strip() else None
+    return (prefix + ["--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
+                      *flags, "-o", str(cwd.parent / "response.txt"), "-"], env)
+
+
+def cleanup(record):
+    if "private_identity" in record:
+        root = Path(record["cwd"]).parent
+        try:
+            identity = snapshot.bundle_identity(root.lstat())
+        except (FileNotFoundError, ValueError):
+            return
+        if identity == record["private_identity"]:
+            shutil.rmtree(root)
+
+
+def finish(key, role_id, result):
     record = load_role(key, role_id)
     log = record["log"]
     with _locked(log):
@@ -130,20 +180,15 @@ def finish(key, role_id, exit_code):
         _signal_group(record["pid"], signal.SIGKILL)
         while _alive(record):
             time.sleep(0.01)
-        events = read_events(log)
-        error = events["error"]
-        if events["usage_limit"]:
-            outcome = "usage-limit"
-        elif exit_code:
-            outcome, error = "failed", error or f"codex exited {exit_code}"
-        elif not Path(record["output"]).is_file() or not Path(record["output"]).stat().st_size:
-            outcome, error = "failed", "codex produced no output"
+        record["ended_at"] = timestamp()
+        if result == "timed-out":
+            record.update(outcome=result, error="role deadline expired")
+        elif result == "startup":
+            record["outcome"] = "unavailable" if "receipt_sha256" in record else "failed"
         else:
-            outcome = "ok"
-        record.update(exit=exit_code, outcome=outcome, error=error, ended_at=timestamp())
-        if outcome == "usage-limit":
-            # Capture the provider's local reset while the launch timezone is available.
-            record["codex_reset"] = usage_reset(events["reset"], parse_iso(record["ended_at"])).isoformat()
+            record["exit"] = int(result)
+            record.update(ROLE_RESULTS[record.get("driver", "codex")](record, record["exit"]))
+        cleanup(record)
         save_role(key, record)
 
 
@@ -189,6 +234,7 @@ def _refresh(key, role_id, stop=False):
         else:
             return record
         record["ended_at"] = timestamp()
+        cleanup(record)
         save_role(key, record)
         return record
 
@@ -222,6 +268,6 @@ def settle(key, role_id, step):
 
 if __name__ == "__main__":
     if sys.argv[1] == "--finish":
-        finish(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+        finish(sys.argv[2], sys.argv[3], sys.argv[4])
     else:
         supervise(sys.argv[1], sys.argv[2], sys.argv[3:])

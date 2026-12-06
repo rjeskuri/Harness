@@ -5,11 +5,13 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 
 from harness_lib.cli import Problem
 from harness_lib.settings import setting_from, settings_env
+from harness_lib.snapshot import FILE_LIMIT, read_regular
 from harness_lib.text import parse_iso
 
 
@@ -163,6 +165,29 @@ def exec_argv(model, effort, sandbox, cwd, output, extra=()):
     return prefix + ["--json", *role_flags(model, effort, sandbox, cwd, extra), "--ignore-rules", "-o", str(output), "-"]
 
 
+def bundle_flags(model, effort, cwd):
+    return ["-C", str(cwd), "-m", model, *CHATGPT, *EXTENSIONS_OFF,
+            "-c", 'default_permissions="harness"', "-c", 'cli_auth_credentials_store="file"',
+            "-c", 'permissions.harness.filesystem={":minimal"="read",":workspace_roots"="read"}',
+            "-c", "permissions.harness.network.enabled=false", "-c", 'shell_environment_policy.inherit="none"',
+            "-c", "allow_login_shell=false", "-c", "project_doc_max_bytes=0", "-c", "project_root_markers=[]",
+            "-c", 'web_search="disabled"', "-c", "agents.enabled=false",
+            "-c", "model_reasoning_effort=" + json.dumps(effort),
+            "--disable", "memories", "--disable", "view_image", "--disable", "shell_snapshot",
+            "--disable", "multi_agent", "--disable", "multi_agent_v2", "--disable", "tool_suggest",
+            "--disable", "skill_mcp_dependency_install", "--disable", "unified_exec", "--disable", "unified_exec_tty"]
+
+
+def bundle_env(root):
+    # Separate the model workspace from both native authentication and provider scratch space.
+    home = root / "home"
+    home.mkdir(mode=0o700)
+    native = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
+    (home / "auth.json").symlink_to(native / "auth.json")
+    return dict(HOME=str(home), CODEX_HOME=str(home), TMPDIR=str(root),
+                PATH=os.pathsep.join(("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin")))
+
+
 def iter_events(log):
     """Yield JSON objects from a mixed stdout/stderr Codex log."""
     with open(log, encoding="utf-8", errors="replace") as lines:
@@ -183,6 +208,8 @@ def read_events(log):
         kind = event.get("type")
         if kind == "thread.started":
             result["thread_id"] = event.get("thread_id")
+        if kind == "turn.started":
+            result.update(completed=False, final=None)
         if kind in ("turn.completed", "turn.failed"):
             result["completed"] = kind == "turn.completed"
         item = event.get("item")
@@ -198,6 +225,35 @@ def read_events(log):
             elif not result["usage_limit"]:
                 result["error"] = message
     return result
+
+
+def role_result(record, exit_code):
+    events = read_events(record["log"])
+    error = events["error"]
+    if events["usage_limit"]:
+        reset = usage_reset(events["reset"], parse_iso(record["ended_at"])).isoformat()
+        return dict(outcome="usage-limit", error=error, codex_reset=reset)
+    if "receipt_sha256" in record:
+        if exit_code:
+            return dict(outcome="unavailable", error=error or f"codex exited {exit_code}")
+        final = events["final"]
+        if not events["completed"] or not isinstance(final, str) or not final.strip():
+            return dict(outcome="invalid", error=error or "codex produced no completed answer")
+        try:
+            data = read_regular(Path(record["cwd"]).parent / "response.txt", FILE_LIMIT)
+            if data.decode("utf-8").strip() != final.strip():
+                return dict(outcome="invalid", error="codex output did not match its completed answer")
+            with Path(record["output"]).open("xb") as stream:
+                stream.write(data)
+        except (OSError, ValueError):
+            return dict(outcome="invalid", error="cannot read or publish the completed Codex answer")
+        return dict(outcome="ok", error=None)
+    if exit_code:
+        return dict(outcome="failed", error=error or f"codex exited {exit_code}")
+    output = Path(record["output"])
+    if not output.is_file() or not output.stat().st_size:
+        return dict(outcome="failed", error="codex produced no output")
+    return dict(outcome="ok", error=error)
 
 
 def usage_reset(text, ended):

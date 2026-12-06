@@ -135,6 +135,16 @@ On stock Codex 0.174.0, reviewer and planner shell commands run with `-s read-on
 
 Each start prints its ID, PID, log and output paths, role, model and effort. Both roles use a fresh ChatGPT-authenticated Codex process in the read-only sandbox and default to `gpt-6-astra` at `high`. Set `--model` or `--effort` to override them, and `--stage` to label the record. Use `--repo PATH` to select the project from elsewhere. Wait exits 0 with the output path for a successful run, 8 when the timeout expires, or 1 with the failure. With `--json` it prints the record. Wait defaults to 540 seconds. Stop signals the whole process group and allows ten seconds for it to exit.
 
+To limit Codex to selected sources and captured evidence, run `harness-gpt discover` with the approved brief on stdin. Pass the returned bundle path and the same brief file to a bundle role.
+
+```sh
+harness-work role start reviewer --driver codex --bundle "$bundle" --brief-file "$brief" \
+  --ticket 12 --head "$head" --stage review
+harness-work role start researcher --driver codex --bundle "$bundle" --brief-file "$brief"
+```
+
+A review brief is JSON with `ticket`, `review.base` and `review.head` for that review or fix. A researcher without a ticket can use plain text and takes the bundle's pinned head. The same wait and stop commands work for both roles. `--run-timeout` limits the turn itself and defaults to 480 seconds. In the wait record, `model` is what you requested and `observed_model` is what Codex configuration established, or null when unavailable. After the run, release the discovery bundle with `harness-gpt release --bundle "$bundle"`.
+
 Claude is the default. Selecting Codex makes single-project dispatch start one Codex session per ticket (see [Running on Codex](#running-on-codex)). The hourly tick skips projects set to Codex.
 
 Before using Codex to write code, run `harness-codex install` from the Harness installation you intend to use. Follow its stderr guidance to review and trust newly registered or updated hooks in `/hooks`. From the project checkout, run `harness-codex check --repo .`. It checks the saved trust for the main clone and requires both a current canary and a fresh denial of two disposable writes. The output names each failed check. A `never run` canary means the full-access canary has yet to record a result.
