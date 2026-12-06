@@ -68,13 +68,14 @@ A script that finishes a PR uses two options. `harness-pr checks <P> --head <H> 
 
 Every stage reports pass or fail to `harness-work attempt`. A first failure retries at the same tier and effort. A second re-runs one step up: Sonnet goes to Opus, Opus goes to Opus at effort xhigh, and a second failure already at Opus xhigh (or max), or on an explicitly named Fable run, parks the ticket instead. A third parks it: `status:blocked`, a **Parked** comment with the stage, the reason and the evidence, a proposed follow-up, and a notification; then the loop launches the next ready ticket. A land that hits its caps, or a refusal the loop cannot handle, parks the same way. No escalation goes to Fable.
 
-The hooks refuse three kinds of action, so the rules hold even when a prompt is ignored:
+The hooks enforce these rules before a tool call.
 
 | Hook | Refuses | Why |
 | --- | --- | --- |
 | Branch guard | Edits, commits, merges, resets and pushes to main in a repo on main or master. Force pushes on any branch | GitHub Free does not protect branches on private repos. The git hooks the scaffold installs (`.githooks/pre-commit`, `pre-push`) are the block git enforces; this hook refuses earlier, in the session, with the way forward. `docs/agent/` and gitignored files stay editable on main |
 | Tests first | On a `t/N-` branch: any source edit before a current red run; the test-author editing source; the coder or breaker editing tests | The tests are the contract, written and proven before the code. A `no-tests` ticket is exempt; a `refactor` ticket accepts a green record |
 | Read-only guard | Writes from the planner, reviewer and researcher | They advise; they never change files |
+| Landing and subrole guard | Provider launches, role management, dispatch and finish from subroles. Landing a `manual-land` PR without the owner's instruction | Main Claude and Codex can finish a manual-land PR and leave it ready for the owner |
 
 On GitHub you see the work in two places. The ticket gets comments as it moves: started on its branch, the PR link, ready for review, landed with the merge commit. The PR body carries the red proof, and the reviewer's findings arrive as a review titled `Harness review (<model>): <n> findings`, inline on the changed lines, with any finding outside the diff listed in the review body.
 
@@ -274,6 +275,8 @@ Set `HARNESS_GPT=off` in your shell or set `"env": {"HARNESS_GPT": "off"}` in `~
 ### Codex shell and patch guards
 
 For Harness-launched Codex runs, `codex_pretool.py` adapts Bash commands and patch operations to the existing branch, test and role guards. A refused patch names the guard and the affected file. For a move, the adapter checks the source and the destination. It also checks literal patches passed through Bash. Hosted tools and interactive stdin sit outside this guardrail. The launcher must restrict them and verify that a denial takes effect in the trusted checkout. [Codex driver evidence](research/codex-driver.md)
+
+A ticket worktree admits one writer at a time. The main session that launched it waits for or stops it. Harness keeps the reservation while descendants may still run and, on success, until the main session settles the result. Shell guards use the writer's launch-bound role even when its shell environment changes.
 
 ### Codex terminal approvals
 

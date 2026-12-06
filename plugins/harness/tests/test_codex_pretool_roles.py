@@ -25,6 +25,29 @@ class CodexPretoolRoles(CodexTestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.shell(cmd))
 
+    def test_bound_role_denies_wrapped_provider_launches_and_finish(self):
+        # These commands are hook input only. The test never starts the commands it judges.
+        self.env["HARNESS_DRIVER"] = "claude"
+        commands = (
+            "env HARNESS_DRIVER=codex codex exec 'fixture'",
+            "command claude -p 'fixture'",
+            "sh -c 'agy -p fixture'",
+            "env HARNESS_DRIVER=claude gemini -p 'fixture'",
+            "command harness-work role start reviewer --ticket 12",
+            "env HARNESS_DRIVER=codex harness-work dispatch --only 12",
+            "sh -c 'harness-work finish 12 --pr 34 --json'",
+        )
+        head = self.git(self.ticket, "rev-parse", "HEAD")
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertIsNotNone(self.judge(command, tool="Bash", cwd=self.ticket, role="coder"))
+        self.assertIsNotNone(self.judge(commands[-1], tool="Bash", cwd=self.ticket, role="coder",
+                                       env_role="reviewer"))
+        self.assertIsNone(self.shell("printf '%s' " + shlex.quote(commands[-1]), role="coder"))
+        self.assertIsNone(self.shell("git status --short", role="coder"))
+        self.assertEqual(self.git(self.ticket, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.git(self.ticket, "status", "--porcelain"), "")
+
     def test_raw_codex_launch_denied_everywhere(self):
         for role in (None, "coder"):
             for args in ("exec 'review'", "--help exec", "login status --extra"):
