@@ -414,6 +414,39 @@ class DispatchResume(RowsInProcess, CopiedProject, WorkTest):
     def edits(self, n):
         return [a for a in self.gh_calls() if a[:3] == ["issue", "edit", str(n)]]
 
+    def dispatch_with_clock(self, only, wait, *, wake_delay=0, post=None):
+        """Run the real CLI with a fake monotonic clock local to harness-work.
+
+        A scheduled post switches fake gh to a scenario that includes the new comment once the clock reaches it.
+        Git, gh and Claude still run as subprocesses and their elapsed time cannot affect this clock.
+        """
+        clock_log = os.path.join(self.tmp, "elapsed")
+        runner = write(os.path.join(self.tmp, "dispatch_clock.py"), f"""import os, runpy, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.argv[0] = {TOOL!r}
+module = runpy.run_path(sys.argv[0])["main"].__globals__
+elapsed = 0.0
+post = {post!r}
+
+def sleep(seconds):
+    global elapsed
+    elapsed += seconds + {wake_delay!r}
+    if post is not None and elapsed >= post[0]:
+        os.environ["FAKEGH_SCENARIO"] = post[1]
+
+module["time"] = SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep, time=time.time)
+try:
+    module["run_main"]("harness-work", module["main"])
+finally:
+    Path({clock_log!r}).write_text(str(elapsed), encoding="utf-8")
+""")
+        env = self.env(FAKECLAUDE_NO_START="1", FAKECLAUDE_BG_ID="clocked", HARNESS_START_WAIT=str(wait), **CREDENTIALS)
+        p = subprocess.run([sys.executable, runner, "dispatch", "--only", only], cwd=self.repo, env=env,
+                           capture_output=True, text=True, timeout=120)
+        return p, float(Path(clock_log).read_text(encoding="utf-8"))
+
     def test_only_launches_an_answered_needs_input_ticket_with_a_run_record(self):
         cases = ((12, [comment(ME, iso_ago(hours=1), "Use main.")]),
                  (40, [comment("drive-by-user", iso_ago(hours=2), "Me too"),
@@ -493,23 +526,43 @@ class DispatchResume(RowsInProcess, CopiedProject, WorkTest):
             comment(ME, iso_ago(hours=5), self.STARTED_EARLIER.format(n=n)), comment(ME, iso_ago(hours=3), QUESTION),
             comment(ME, iso_ago(hours=1), "Use main.")]) for n in (12, 13)]
         self.scenario(issues=issues)
-        wait = 8                                                          # big enough that the fixed overhead is small beside it
-        began = time.monotonic()
-        p = self.work("dispatch", "--only", "12,13", env=self.env(FAKECLAUDE_NO_START="1", FAKECLAUDE_BG_ID="never",
-                                                                  HARNESS_START_WAIT=str(wait), **CREDENTIALS))
-        took = time.monotonic() - began
-        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertGreaterEqual(took, wait - 0.5)
-        self.assertLess(took, 2 * wait - 1)                               # waits in turn take at least 2 * wait plus the overhead
+        wait = 2.5
+        p, elapsed = self.dispatch_with_clock("12,13", wait)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         records = self.run_records()
         self.assertEqual(sorted((r["ticket"], r["outcome"]) for r in records), [(12, "error"), (13, "error")])
-        self.assertTrue(all(r["ended_at"] for r in records), records)
+        for record in records:
+            self.assertTrue(record["ended_at"])
+            self.assertTrue(record.get("error") and "\n" not in record["error"], record)
+            self.assertIn(f"#{record['ticket']} not launched: {record['error']}", p.stderr)
         calls = self.claude_calls()
         self.assertEqual(sorted(c["argv"][-1] for c in calls if c["argv"][0] == "--bg"),
                          ["/harness:work 12", "/harness:work 13"])
-        self.assertEqual([c["argv"] for c in calls if c["argv"][0] == "stop"], [["stop", "never"]] * 2)
-        for n in (12, 13):
-            self.assertIn(f"#{n}", p.stderr)
+        self.assertEqual([c["argv"] for c in calls if c["argv"][0] == "stop"], [["stop", "clocked"]] * 2)
+        self.assertEqual(elapsed, wait)  # a separate full wait per ticket advances the clock twice
+
+    def test_start_comment_at_the_deadline_counts_but_a_comment_after_it_does_not(self):
+        wait = 1.5
+        for posted_at, wake_delay, expected_exit in ((wait, 0, 0), (2.0, 1.0, 1)):
+            with self.subTest(posted_at=posted_at):
+                self.setUp()
+                started = comment(ME, iso_ago(), f"Started on {BRANCH} (host, bg)" + MARK)
+                self.scenario(issues=[issue(12, comments=[started])], ready=[ready_row(12)])
+                posted_scenario = self.scenario_path + ".posted"
+                os.replace(self.scenario_path, posted_scenario)
+                self.scenario(issues=[issue(12)], ready=[ready_row(12)])
+
+                p, _ = self.dispatch_with_clock("12", wait, wake_delay=wake_delay, post=(posted_at, posted_scenario))
+                self.assertEqual(p.returncode, expected_exit, p.stdout + p.stderr)
+                [record] = self.run_records()
+                stops = [c["argv"] for c in self.claude_calls() if c["argv"][0] == "stop"]
+                if expected_exit:
+                    self.assertTrue(record["ended_at"], record)
+                    self.assertEqual(record["outcome"], "error")
+                    self.assertEqual(stops, [["stop", record["bg_id"]]])
+                else:
+                    self.assertEqual((record["ended_at"], record["outcome"]), (None, None))
+                    self.assertEqual(stops, [])
 
     def test_a_headless_run_that_exits_without_starting_is_left_for_the_sweep_to_classify(self):
         self.scenario(issues=[issue(12)], ready=[ready_row(12)])
