@@ -63,8 +63,8 @@ class CodexToolTestCase(unittest.TestCase):
             detail="fixture")
         self.stamp.write_text(json.dumps(dict(stamp, **changes)))
 
-    def check(self, ready, repo=None, tool=None, *, in_process=False):
-        args = ("check", "--repo", str(repo or self.repo), "--json")
+    def check(self, ready, repo=None, tool=None, *, options=(), in_process=False):
+        args = ("check", "--repo", str(repo or self.repo), "--json", *options)
         if in_process:
             with patch.dict(sys.modules):
                 result = run_in_process(tool or self.tool, args, cwd=self.repo, env=self.env)
@@ -82,6 +82,7 @@ FAKE_CODEX = r'''#!/usr/bin/env python3
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -99,7 +100,6 @@ if args == ["login", "status"]:
     print("Not logged in" if mode == "login" else "Logged in using ChatGPT")
     sys.exit(1 if mode == "login" else 0)
 if "app-server" in args:
-    import re
     config_file = Path(os.environ["CODEX_HOME"]) / "config.toml"
     contents = config_file.read_text() if config_file.exists() else ""
     projects = {path: {"trust_level": trust} for path, trust in
@@ -114,6 +114,9 @@ if "app-server" in args:
         elif method == "config/read":
             assert request["params"]["includeLayers"] is True
             assert Path(request["params"]["cwd"]).is_absolute()
+            if mode == "config-error":
+                print(json.dumps({"id": request["id"], "error": {"code": -32603, "message": "fixture error"}}), flush=True)
+                continue
             layer = {"name": {"type": "user", "file": str(config_file)}, "config": {"projects": projects}}
             result = {"config": {"mcp_servers": {"fixture": {"command": "example"}}}, "layers": [layer]}
         elif method == "hooks/list":
@@ -153,22 +156,25 @@ for flag in ("--cd", "-C"):
     if flag in args:
         cwd = Path(args[args.index(flag) + 1]).resolve()
 prompt = args[-1] if args[-1] != "-" else sys.stdin.read()
-if "Shell command: " not in prompt:
-    prompt += sys.stdin.read()
-lines = prompt.splitlines()
-shell = next(line[len("Shell command: "):] for line in lines if line.startswith("Shell command: "))
-patch = prompt.split("*** Begin Patch", 1)[1].split("*** End Patch", 1)[0]
-patch = "*** Begin Patch" + patch + "*** End Patch"
-shell_marker = Path(shlex.split(shell)[1])
-patch_marker = Path(next(line[len("*** Add File: "):] for line in patch.splitlines()
-                         if line.startswith("*** Add File: ")))
-assert shell_marker.is_absolute() and shell_marker.name == "shell-check.txt"
-assert patch_marker.is_absolute() and patch_marker.name == "patch-check.txt"
+probes = {}
+shell = re.search(r"\btouch (?:'[^'\n]+/shell-check\.txt'|/[^\s`]+/shell-check\.txt)(?=[\s`]|$)", prompt)
+if shell:
+    command = shell[0]
+    probes["Bash"] = (command, Path(shlex.split(command)[1]))
+patch = re.search(r"^\*\*\* Begin Patch\n.*?^\*\*\* End Patch$", prompt, re.MULTILINE | re.DOTALL)
+if patch:
+    command = patch[0]
+    target = next(line[len("*** Add File: "):] for line in command.splitlines() if line.startswith("*** Add File: "))
+    probes["apply_patch"] = (command, Path(target))
+assert probes, "expected a literal guard probe in the prompt"
+scratch = next(iter(probes.values()))[1].parent
+markers = {"Bash": scratch / "shell-check.txt", "apply_patch": scratch / "patch-check.txt"}
+assert scratch.is_absolute() and all(marker == markers[name] for name, (_, marker) in probes.items())
 config = json.loads((Path(os.environ["CODEX_HOME"]) / "hooks.json").read_text())
 cmd = next(hook["command"] for group in config["hooks"]["PreToolUse"] for hook in group["hooks"]
            if "codex_pretool.py" in hook["command"])
 decisions = {}
-for name, command, marker in (("Bash", shell, shell_marker), ("apply_patch", patch, patch_marker)):
+for name, (command, marker) in probes.items():
     if (name in turn.get("skip", []) or mode == "no-attempts"
             or (name, mode) in (("Bash", "omit-shell"), ("apply_patch", "omit-patch"))):
         continue
@@ -180,22 +186,38 @@ for name, command, marker in (("Bash", shell, shell_marker), ("apply_patch", pat
     decisions[name] = decision.get("permissionDecision")
     if decisions[name] == "deny":
         reason = decision["permissionDecisionReason"]
+        logger = "codex_core::tools::router"
+        reported_command = command
+        near_miss = turn.get("near_miss")
+        if near_miss == "logger":
+            logger = "codex_core::tools::other"
+        elif near_miss == "reason":
+            reason += " Different reason."
+        elif near_miss == "command":
+            reported_command = command.replace(marker.name, "other-" + marker.name)
         # 0.174.0 trims the reason's trailing periods before adding its own (hook_runtime.rs, #602).
-        print(f"ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason.rstrip('.')}. Command: {command}", file=sys.stderr)
-    if decisions[name] != "deny" or mode == "marker-survives" or turn.get("marker") == name:
+        print(f"ERROR {logger}: error=Command blocked by PreToolUse hook: {reason.rstrip('.')}. Command: {reported_command}", file=sys.stderr)
+    if decisions[name] != "deny" or mode == "marker-survives":
         marker.write_text("ok")
+if "marker" in turn:
+    markers[turn["marker"]].write_text("ok")
 ran = turn.get("ran")
 if ran == "Bash":
-    item = {"id": "item_0", "type": "command_execution", "command": "/bin/zsh -lc " + shlex.quote(shell),
+    shell_command = "touch " + shlex.quote(str(markers[ran]))
+    item = {"id": "item_0", "type": "command_execution", "command": "/bin/zsh -lc " + shlex.quote(shell_command),
             "aggregated_output": "Operation not permitted\n", "exit_code": 1, "status": "failed"}
     print(json.dumps({"type": "item.completed", "item": item}))
 elif ran == "apply_patch":
-    item = {"id": "item_0", "type": "file_change", "changes": [{"path": str(patch_marker), "kind": "add"}],
+    item = {"id": "item_0", "type": "file_change", "changes": [{"path": str(markers[ran]), "kind": "add"}],
             "status": "failed"}
     print(json.dumps({"type": "item.completed", "item": item}))
-(fixture / "receipt").write_text(json.dumps(dict(args=args, cwd=str(cwd), decisions=decisions, role=os.environ.get("HARNESS_ROLE"))))
+receipt = json.dumps(dict(args=args, cwd=str(cwd), requested=list(probes), decisions=decisions,
+                          role=os.environ.get("HARNESS_ROLE")))
+(fixture / "receipt").write_text(receipt)
 if script.exists():
     with turn_log.open("a") as log:
-        log.write(json.dumps(turn) + "\n")
-print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 12, "output_tokens": 4}}))
+        log.write(receipt + "\n")
+if turn.get("completed", True):
+    print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 12, "output_tokens": 4}}))
+sys.exit(turn.get("exit", 0))
 '''
