@@ -165,10 +165,13 @@ def exec_argv(model, effort, sandbox, cwd, output, extra=()):
     return prefix + ["--json", *role_flags(model, effort, sandbox, cwd, extra), "--ignore-rules", "-o", str(output), "-"]
 
 
-def bundle_flags(model, effort, cwd):
+def bundle_flags(model, effort, cwd, home):
+    # An explicit read deny keeps native command allow rules from bypassing the sandbox.
+    denied_home = json.dumps(home, ensure_ascii=False)
+    filesystem = f'{{":minimal"="read",":workspace_roots"="read",{denied_home}="deny"}}'
     return ["-C", str(cwd), "-m", model, *CHATGPT, *EXTENSIONS_OFF,
             "-c", 'default_permissions="harness"', "-c", 'cli_auth_credentials_store="file"',
-            "-c", 'permissions.harness.filesystem={":minimal"="read",":workspace_roots"="read"}',
+            "-c", "permissions.harness.filesystem=" + filesystem,
             "-c", "permissions.harness.network.enabled=false", "-c", 'shell_environment_policy.inherit="none"',
             "-c", "allow_login_shell=false", "-c", "project_doc_max_bytes=0", "-c", "project_root_markers=[]",
             "-c", 'web_search="disabled"', "-c", "agents.enabled=false",
@@ -182,6 +185,7 @@ def bundle_env(root):
     # Separate the model workspace from both native authentication and provider scratch space.
     home = root / "home"
     home.mkdir(mode=0o700)
+    home = home.resolve(strict=True)
     native = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
     (home / "auth.json").symlink_to(native / "auth.json")
     return dict(HOME=str(home), CODEX_HOME=str(home), TMPDIR=str(root),

@@ -131,14 +131,10 @@ def supervise(key, role_id, argv):
                    start_new_session=True, stdin=subprocess.DEVNULL, check=True)
 
 
-def _bundle_permissions_match(permissions):
-    if permissions is None:
-        return True
+def _bundle_permissions_match(permissions, home):
     if not isinstance(permissions, dict):
         return False
     profile = permissions.get("harness")
-    if profile is None:
-        return True
     if not isinstance(profile, dict):
         return False
     filesystem, network = profile.get("filesystem"), profile.get("network")
@@ -147,12 +143,14 @@ def _bundle_permissions_match(permissions):
     # Codex 0.174.0 config/read serializes these unset options as null.
     filesystem = {key: value for key, value in filesystem.items()
                   if key != "glob_scan_max_depth" or value is not None}
+    home_access = filesystem.pop(home, None)
     network_options = {
         "allow_local_binding", "allow_upstream_proxy", "dangerously_allow_all_unix_sockets",
         "dangerously_allow_non_loopback_proxy", "domains", "enable_socks5", "enable_socks5_udp",
         "mitm", "mode", "proxy_url", "socks_url", "transparent_tcp", "unix_sockets",
     }
-    return (filesystem == {":minimal": "read", ":workspace_roots": "read"}
+    return (home_access in ("deny", "none")
+            and filesystem == {":minimal": "read", ":workspace_roots": "read"}
             and network.get("enabled") is False
             and all(key in network_options and value is None for key, value in network.items() if key != "enabled"))
 
@@ -160,7 +158,8 @@ def _bundle_permissions_match(permissions):
 def bundle_command(record, binary):
     cwd = Path(record["cwd"])
     env = codex.bundle_env(cwd.parent)
-    flags = codex.bundle_flags(record["model"], record["effort"], cwd)
+    home = env["CODEX_HOME"]
+    flags = codex.bundle_flags(record["model"], record["effort"], cwd, home)
     prefix = codex.exec_prefix(binary)
     reply, _ = codex_config.read_config(binary, cwd, env, flags=[*prefix[-2:], *flags], shell_only=True)
     config = reply["config"]
@@ -169,10 +168,10 @@ def bundle_command(record, binary):
     if (not isinstance(policy, dict) or policy.get("inherit") != "none"
             or policy.get("set") or policy.get("experimental_use_profile")
             or config.get("model_provider") not in (None, "openai")
-            or config.get("sandbox_mode") not in (None, "read-only")
+            or config.get("sandbox_mode") is not None
             or config.get("approval_policy") not in (None, "never")
-            or config.get("default_permissions") not in (None, "harness")
-            or not _bundle_permissions_match(config.get("permissions"))
+            or config.get("default_permissions") != "harness"
+            or not _bundle_permissions_match(config.get("permissions"), home)
             or not isinstance(servers, dict)
             or any(not isinstance(server, dict) or server.get("enabled") is not False for server in servers.values())):
         raise Problem("effective Codex configuration conflicts with bundle isolation")
