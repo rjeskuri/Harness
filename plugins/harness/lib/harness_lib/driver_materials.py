@@ -1,10 +1,16 @@
-"""Render Codex role and skill material from canonical plugin Markdown."""
+"""Render and install Codex material from the Harness checkout."""
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import os
 import re
+import shlex
+import stat
+import tempfile
+import textwrap
 from pathlib import Path
 
 SUPPORTED_SKILLS = (
@@ -19,10 +25,82 @@ SUPPORTED_SKILLS = (
     "work",
     "worklog",
 )
+RULES_PATH = Path("rules/harness.rules")
+RULES_BEGIN, RULES_END = b"# BEGIN Harness terminal rules", b"# END Harness terminal rules"
+RULES_BLOCK = re.compile(rb"^" + RULES_BEGIN + rb"\r?\n.*?^" + RULES_END + rb"(?=\r?\n|\Z)", re.M | re.S)
+TERMINAL_TOOLS = ("harness-board", "harness-pr", "harness-work", "harness-red", "harness-gpt")
 
 
 class MaterialError(ValueError):
-    """A source or binding cannot be rendered."""
+    """Codex material cannot be rendered or safely installed."""
+
+
+def _rules_block(path, data):
+    if RULES_BEGIN not in data and RULES_END not in data:
+        return None
+    match = RULES_BLOCK.search(data)
+    if data.count(RULES_BEGIN) != 1 or data.count(RULES_END) != 1 or match is None:
+        raise MaterialError(f"{path}: ambiguous Harness rule markers; existing rules preserved")
+    return match
+
+
+def plan_rules(source, target):
+    """Existing rules (None if missing) and desired bytes, changing only the owned block."""
+    policy = source.read_bytes()
+    block = _rules_block(source, policy)
+    if block is None or block.start() != 0 or policy[block.end():] not in (b"", b"\n", b"\r\n"):
+        raise MaterialError(f"{source}: expected one Harness terminal rules block")
+    bin_dir = (source.parents[2] / "plugins/harness/bin").resolve()
+    patterns = ([[str(bin_dir / tool) for tool in TERMINAL_TOOLS]],
+                [["harness-codex", str(bin_dir / "harness-codex")], ["probe", "check"]])
+    newline = b"\r\n" if policy.startswith(RULES_BEGIN + b"\r\n") else b"\n"
+    generated = []
+    for pattern in patterns:
+        # Keep literal marker text out of generated strings even if the checkout name contains it.
+        literal = json.dumps(pattern, ensure_ascii=False).replace("#", r"\u0023")
+        generated.append(f'prefix_rule(pattern={literal}, decision="allow")'.encode("utf-8"))
+    end = block.end() - len(RULES_END)
+    managed = policy[:end] + newline.join([*generated, RULES_END])
+    policy = managed + policy[block.end():]
+    try:
+        before = target.read_bytes()
+    except FileNotFoundError:
+        return None, policy
+    old = _rules_block(target, before)
+    if old is not None:
+        return before, before[:old.start()] + managed + before[old.end():]
+    separator = b"\n" if before and not before.endswith(b"\n") else b""
+    return before, before + separator + policy
+
+
+def replace_file(path, data, *, prefix):
+    """Replace a file atomically, keeping its mode if it already exists."""
+    fd, tmp = tempfile.mkstemp(prefix=prefix, dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            if path.exists():
+                os.fchmod(fh.fileno(), stat.S_IMODE(path.stat().st_mode))
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def install_rules(source, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Both installers take this lock, including on first install when there is no file to lock.
+    directory = os.open(target.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        before, after = plan_rules(source, target)
+        if before == after:
+            return "unchanged"
+        if target.is_symlink():
+            raise MaterialError(f"{target}: managed by a symlink; merge {source} at its source")
+        replace_file(target, after, prefix=".harness-rules-")
+        return "installed" if before is None else "updated"
+    finally:
+        os.close(directory)
 
 
 def _scalar(value, path, number):
@@ -137,6 +215,25 @@ def render_skill(plugin_root, name):
         raise MaterialError(f"{relative}: expected a title")
     binding = _bindings(root, "skill", name)
     body = body[: title.end()] + "\n\n" + binding + body[title.end() :]
+    if name == "work":
+        examples = "\n".join(shlex.join([str(root / "bin" / tool), verb]) for tool, verb in (
+            ("harness-codex", "probe"), ("harness-board", "ready"),
+        ))
+        body = body.replace(
+            "!`harness-board ready 2>/dev/null | head -20`",
+            "!`harness-board ready`\n\n"
+            "For interactive use, the owner selects the Codex driver before starting the session, for example "
+            "with `HARNESS_DRIVER=codex codex` in their terminal or through project or machine settings.\n\n"
+            "Use standalone shell commands throughout this skill, including the initial probe. Set the shell tool's "
+            "`workdir` to select the target checkout. Keep environment assignments, exports, pipes, redirects, "
+            "and shell wrappers out of these calls. Use bare names for `git` and `gh`, and for Harness tools when "
+            "PATH points to the selected main installation. For a candidate installation or when PATH is missing, "
+            "different, or uncertain, use the selected absolute executable paths. The probe and ready calls then look like this.\n\n"
+            + textwrap.indent(examples, "    ", lambda _: True)
+            + "\n\nUse that same absolute bin directory for the other Harness commands in this skill.",
+            1,
+        )
+        body = body.replace(" (a `cd <main checkout> &&` in front is the one addition allowed)", "", 1)
     body = re.sub(
         r"`(harness-[\w-]+(?: [\w-]+)*) \$ARGUMENTS`",
         rf"`\1` with the arguments supplied after `${name}` in the user's message",

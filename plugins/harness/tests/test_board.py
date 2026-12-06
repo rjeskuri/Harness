@@ -185,6 +185,7 @@ class BoardTest(unittest.TestCase):
         env = {k: v for k, v in os.environ.items()
                if k not in ("CLAUDE_PROJECT_DIR", "HARNESS_GH", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
                             "HARNESS_NOTIFY_APP", "HARNESS_NOTIFY_SOUND",
+                            "HARNESS_DRIVER", "HARNESS_DRIVER_FROM", "HARNESS_CODEX", "CODEX_THREAD_ID",
                             "HARNESS_SESSION_PROJECT") + ROUTING_KEYS}
         paths = [self.fakebin] + ([os.path.dirname(GIT)] if GIT else []) + ["/usr/bin", "/bin"]
         env.update(HOME=self.home, PATH=os.pathsep.join(paths), GIT_CEILING_DIRECTORIES=self.tmp,
@@ -1847,6 +1848,33 @@ class Tier(BoardTest):
         p = self.ok("tier", "12", "--json")
         self.assertEqual(json.loads(p.stdout), {"number": 12, "tier": "sonnet", "source": "github", "stage": "code",
                                                 "from": "labels", "labels_tier": "sonnet", "effort": None})
+
+
+class TierFixtureEnvironment(BoardTest):
+    OUTER_SESSION = {"HARNESS_DRIVER": "codex", "HARNESS_CODEX": "outer-session-codex",
+                     "CODEX_THREAD_ID": "outer-thread"}
+
+    def setUp(self):
+        outer_session = mock.patch.dict(os.environ, self.OUTER_SESSION)
+        outer_session.start()
+        self.addCleanup(outer_session.stop)
+        super().setUp()
+        self.put_cache(12, {"number": 12, "labels": ["task", "size:S", "risk:low"]})
+
+    def test_default_fixture_drops_outer_codex_session(self):
+        with self.subTest("tier"):
+            self.assertEqual(self.ok("tier", "12").stdout.strip(), "sonnet")
+        with self.subTest("environment"):
+            self.assertEqual(self.OUTER_SESSION.keys() & self.env().keys(), set())
+
+    def test_explicit_fixture_overrides_still_select_the_driver(self):
+        for driver, tier in (("codex", "gpt-6.2-sol"), ("claude", "sonnet")):
+            with self.subTest(driver=driver):
+                overrides = {"HARNESS_DRIVER": driver, "HARNESS_CODEX": "fixture-codex",
+                             "CODEX_THREAD_ID": "fixture-thread"}
+                env = self.env(**overrides)
+                self.assertEqual({key: env.get(key) for key in overrides}, overrides)
+                self.assertEqual(self.ok("tier", "12", **overrides).stdout.strip(), tier)
 
 
 # Ticket #67: reviews run on Opus 5.5. Ticket #239: `tier N --stage review` gives opus for every combination (a
