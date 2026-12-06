@@ -49,6 +49,9 @@ if "app-server" in args:
                 key, _, raw = value.partition("=")
                 if flag == "-c" and key.startswith("shell_environment_policy."):
                     config["shell_environment_policy"][key.split(".", 1)[1]] = json.loads(raw)
+            if fixture["profile"] is not None:
+                config.update(default_permissions="harness", permissions={"harness": fixture["profile"]},
+                              sandbox_mode=None, approval_policy="never", model=None, mcp_servers={})
             if fixture["observed_model"] is not None:
                 config["model"] = fixture["observed_model"]
             result = {"config": config, "layers": [], "origins": {}}
@@ -132,8 +135,9 @@ class BundleRoles(RowsInProcess, RoleFixture):
              "captured_at": "2026-01-20T09:15:00+00:00", "text": EVIDENCE}]}))
         self.provider()
 
-    def provider(self, mode="ok", reply=REVIEW, observed="gpt-6-astra-2026-11-28"):
-        (self.root / "provider.json").write_text(json.dumps({"mode": mode, "reply": reply, "observed_model": observed}))
+    def provider(self, mode="ok", reply=REVIEW, observed="gpt-6-astra-2026-11-28", *, profile=None):
+        (self.root / "provider.json").write_text(json.dumps({"mode": mode, "reply": reply, "observed_model": observed,
+                                                           "profile": profile}))
 
     def work(self, *args, env=None, cwd=None):
         # In-process table rows need the same private TMPDIR as a fresh subprocess.
@@ -234,6 +238,30 @@ class BundleRoles(RowsInProcess, RoleFixture):
                 self.assertNotIn(".git", call["files"])
                 self.assert_isolated(call)
                 self.assert_cleaned(bundle, call, before)
+
+    def test_codex_role_accepts_normalized_isolation_profile(self):
+        bundle = self.bundle(review=False)
+        # Codex 0.174.0 expands the named profile's unset fields in config/read.
+        network_defaults = dict.fromkeys((
+            "allow_local_binding", "allow_upstream_proxy", "dangerously_allow_all_unix_sockets",
+            "dangerously_allow_non_loopback_proxy", "domains", "enable_socks5", "enable_socks5_udp",
+            "mitm", "mode", "proxy_url", "socks_url", "transparent_tcp", "unix_sockets",
+        ))
+        for network_enabled in (False, True):
+            with self.subTest(network_enabled=network_enabled):
+                self.calls.unlink(missing_ok=True)
+                profile = {"filesystem": {":minimal": "read", ":workspace_roots": "read", "glob_scan_max_depth": None},
+                           "network": dict(network_defaults, enabled=network_enabled)}
+                self.provider(reply=RESEARCH, observed=None, profile=profile)
+                run = self.started(self.launch(bundle, role="researcher"))
+                record = self.wait(run, 1 if network_enabled else 0)
+                if network_enabled:
+                    self.assertEqual(record["outcome"], "unavailable")
+                    self.assertFalse(self.calls.exists(), "Codex received a prompt with tool networking enabled")
+                else:
+                    self.assertEqual(record["outcome"], "ok")
+                    self.assertEqual(Path(record["output"]).read_text().strip(), RESEARCH)
+                    self.assertIn(Path(self.brief).read_text().strip(), self.received()["prompt"])
 
     def test_changed_bundle_or_head_starts_nothing(self):
         role_records = Path(self.cache_path()).parents[1] / "roles"
