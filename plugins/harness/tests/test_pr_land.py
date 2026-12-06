@@ -452,6 +452,138 @@ class Land(LandBase):
         self.assertFalse(self.branch_exists())
 
 
+class LandLocalCommits(BranchHistory, LandBase):
+    """Post-merge cleanup compares the local branch with the PR's actual head (#550)."""
+
+    def commit_here(self, repo, subject="Save local work"):
+        write(os.path.join(repo, "extra.py"), "EXTRA = 1\n")
+        self.git(repo, "add", "extra.py")
+        self.git(repo, "commit", "-q", "-m", subject)
+        return self.git(repo, "rev-parse", "HEAD")
+
+    def scenario_at(self, head, *, merged=False):
+        state = "MERGED" if merged else "OPEN"
+        view = land_view(headRefOid=head, state=state, closingIssuesReferences=[])
+        self.scenario(self.land_calls(head=head, views=[view]))
+
+    def assertMergeCalls(self, count):
+        merges = [args[:3] for args in self.gh_argv() if args[:2] == ["pr", "merge"]]
+        self.assertEqual(merges, [["pr", "merge", "34"]] * count)
+
+    def assertKept(self, p, tip, *, worktree=True):
+        report = p.stdout + p.stderr
+        self.assertNotEqual(p.returncode, 0, report)
+        self.assertNotIn("Traceback", report)
+        self.assertEqual(os.path.isdir(self.wt), worktree, report)
+        self.assertTrue(self.branch_exists(), report)
+        self.assertEqual(self.git(self.main, "rev-parse", f"refs/heads/{BRANCH}"), tip)
+
+    def assertNamesLocalCommit(self, p, tip):
+        report = p.stdout + p.stderr
+        self.assertRegex(report, rf"{tip[:7]}|Save local work")
+
+    def test_land_keeps_a_clean_ahead_branch_unless_discarding(self):
+        for flags in ((), ("--discard",)):
+            with self.subTest(flags=flags):
+                if flags:
+                    self.setUp()
+                head = self.push_branch()
+                tip = self.commit_here(self.wt)
+                self.assertEqual(self.git(self.wt, "status", "--porcelain"), "")
+                self.scenario_at(head)
+
+                p = self.pr("land", "34", *flags, cwd=self.main)
+
+                self.assertMergeCalls(1)
+                if flags:
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    self.assertFalse(os.path.exists(self.wt))
+                    self.assertFalse(self.branch_exists())
+                else:
+                    self.assertKept(p, tip)
+                    self.assertNamesLocalCommit(p, tip)
+                    self.assertEqual(self.branch_head(), tip)
+
+    def test_resumed_land_keeps_commits_absent_from_the_pr_head(self):
+        for relation in ("ahead", "diverged", "no worktree"):
+            with self.subTest(relation=relation):
+                if relation != "ahead":
+                    self.setUp()
+                head = self.push_branch()
+                if relation == "diverged":
+                    self.git(self.wt, "reset", "-q", "--hard", "HEAD^")
+                tip = self.commit_here(self.wt)
+                if relation == "no worktree":
+                    # The remote branch advanced after the PR merged. Its tracking ref contains
+                    # the local tip, but the merged PR's head still does not.
+                    self.push_branch()
+                    self.git(self.main, "worktree", "remove", self.wt)
+                self.scenario_at(head, merged=True)
+
+                p = self.pr("land", "34", cwd=self.main)
+
+                self.assertMergeCalls(0)
+                self.assertKept(p, tip, worktree=relation != "no worktree")
+                self.assertNamesLocalCommit(p, tip)
+
+    def test_land_cleans_up_equal_or_behind_tips(self):
+        for relation in ("equal", "behind", "behind with a remote-only PR head"):
+            with self.subTest(relation=relation):
+                if relation != "equal":
+                    self.setUp()
+                local = head = self.push_branch()
+                if relation == "behind":
+                    head = self.plain_commit()
+                    self.git(self.wt, "reset", "-q", "--hard", local)
+                elif relation == "behind with a remote-only PR head":
+                    # After merging, GitHub can still serve the PR ref even though the branch is gone.
+                    clone = self.elsewhere()
+                    self.git(clone, "switch", "-q", "--detach", f"origin/{BRANCH}")
+                    head = self.commit_here(clone, "Extend the PR on the remote")
+                    self.git(clone, "push", "-q", "origin", "HEAD:refs/pull/34/head", f":refs/heads/{BRANCH}")
+                    probe = subprocess.run([GIT, "-C", self.main, "cat-file", "-e", f"{head}^{{commit}}"],
+                                           env=self.env(), capture_output=True)
+                    self.assertNotEqual(probe.returncode, 0, "the PR head must be missing locally")
+                merged = relation == "behind with a remote-only PR head"
+                self.scenario_at(head, merged=merged)
+
+                self.ok("land", "34", cwd=self.main)
+
+                self.assertMergeCalls(0 if merged else 1)
+                self.assertFalse(os.path.exists(self.wt))
+                self.assertFalse(self.branch_exists())
+
+    def test_resumed_land_keeps_the_branch_when_the_pr_head_cannot_be_read(self):
+        for head in ("e" * 40, ""):
+            with self.subTest(head=head):
+                if not head:
+                    self.setUp()
+                tip = self.push_branch()
+                self.scenario_at(head, merged=True)
+
+                p = self.pr("land", "34", cwd=self.main)
+
+                self.assertMergeCalls(0)
+                self.assertKept(p, tip)
+                report = p.stdout + p.stderr
+                self.assertRegex(report, r"(?i)\bhead(?:RefOid)?\b")
+                self.assertRegex(report, r"(?i)cannot|could not|can't|couldn't|unable|missing|unknown|unavailable|"
+                                         r"unreadable|failed|\bno (?:PR )?head\b|not (?:available|found)")
+
+    def test_land_keeps_the_main_checkout_on_the_pr_branch_even_with_discard(self):
+        head = self.push_branch()
+        self.git(self.main, "worktree", "remove", self.wt)
+        self.git(self.main, "switch", "-q", BRANCH)
+        self.scenario_at(head)
+
+        p = self.pr("land", "34", "--discard", cwd=self.main)
+
+        self.assertMergeCalls(1)
+        self.assertKept(p, head, worktree=False)
+        self.assertEqual(self.git(self.main, "branch", "--show-current"), BRANCH)
+        self.assertRegex(p.stdout + p.stderr, rf"main checkout[^\n]*{re.escape(BRANCH)}")
+
+
 class LandDirtyMain(RowsInProcess, CopiedWorktree, WorktreeTest):
     """The main checkout has uncommitted changes when `land` fast-forwards it. The squash merge is a real commit
     on origin/main (pushed from a second clone, as GitHub's merge would be), and gh reports its sha, so the land's
