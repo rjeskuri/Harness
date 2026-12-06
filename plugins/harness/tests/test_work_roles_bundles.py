@@ -25,7 +25,7 @@ RESEARCH = 'Confirmed by source/example.py: fixture_value returns the approved b
 
 # Keep fixture controls beside the fake binary so they need not reach any provider's environment.
 CODEX = r'''
-import json, os, signal, subprocess, sys
+import json, os, shlex, signal, subprocess, sys
 from pathlib import Path
 
 root = Path(__file__).resolve().parent
@@ -37,6 +37,22 @@ if args == ["--version"]:
 if "login" in args and "status" in args:
     print("Logged in using ChatGPT")
     sys.exit(0)
+settings = dict(value.split("=", 1) for flag, value in zip(args, args[1:])
+                if flag in ("-c", "--config") and "=" in value)
+profile_name = settings.get("default_permissions", "").strip("\"'")
+filesystem_key = f"permissions.{profile_name}.filesystem"
+filesystem = {}
+for key, raw in settings.items():
+    if key == filesystem_key:
+        # These overrides use a TOML inline table of quoted paths and access modes.
+        lexer = shlex.shlex(raw, posix=True)
+        lexer.whitespace += "{},="
+        lexer.whitespace_split = True
+        fields = list(lexer)
+        filesystem.update(zip(fields[::2], fields[1::2]))
+    elif key.startswith(filesystem_key + "."):
+        path = shlex.split(key[len(filesystem_key) + 1:])[0]
+        filesystem[path] = shlex.split(raw)[0]
 if "app-server" in args:
     for line in sys.stdin:
         req = json.loads(line)
@@ -45,12 +61,25 @@ if "app-server" in args:
         if req["method"] == "config/read":
             config = {"model_provider": "openai", "shell_environment_policy": {
                 "inherit": "all", "include_only": ["*"], "exclude": [], "ignore_default_excludes": True}}
-            for flag, value in zip(args, args[1:]):
-                key, _, raw = value.partition("=")
-                if flag == "-c" and key.startswith("shell_environment_policy."):
+            for key, raw in settings.items():
+                if key.startswith("shell_environment_policy."):
                     config["shell_environment_policy"][key.split(".", 1)[1]] = json.loads(raw)
-            if fixture["profile"] is not None:
-                config.update(default_permissions="harness", permissions={"harness": fixture["profile"]},
+            if profile_name:
+                # Codex 0.174.0 serializes these unset options as null in config/read.
+                effective_filesystem = dict(filesystem, glob_scan_max_depth=None)
+                network = dict.fromkeys((
+                    "allow_local_binding", "allow_upstream_proxy", "dangerously_allow_all_unix_sockets",
+                    "dangerously_allow_non_loopback_proxy", "domains", "enable_socks5", "enable_socks5_udp",
+                    "mitm", "mode", "proxy_url", "socks_url", "transparent_tcp", "unix_sockets",
+                ))
+                network["enabled"] = json.loads(settings.get(f"permissions.{profile_name}.network.enabled", "null"))
+                if fixture["profile_override"] == "missing-deny":
+                    effective_filesystem = {path: access for path, access in effective_filesystem.items()
+                                            if access not in ("deny", "none")}
+                if fixture["profile_override"] == "network-enabled":
+                    network["enabled"] = True
+                profile = {"filesystem": effective_filesystem, "network": network}
+                config.update(default_permissions=profile_name, permissions={profile_name: profile},
                               sandbox_mode=None, approval_policy="never", model=None, mcp_servers={})
             if fixture["observed_model"] is not None:
                 config["model"] = fixture["observed_model"]
@@ -78,7 +107,7 @@ if "exec" in args:
             assert child.stdout.readline() == b"ready\n"
     with (root / "calls").open("a") as f:
         print(json.dumps({"args": args, "prompt": prompt, "cwd": str(cwd), "env": dict(os.environ),
-                          "files": files}), file=f)
+                          "files": files, "filesystem": filesystem}), file=f)
     if fixture["mode"] == "hang":
         signal.alarm(15)
         signal.pause()
@@ -135,9 +164,9 @@ class BundleRoles(RowsInProcess, RoleFixture):
              "captured_at": "2026-01-20T09:15:00+00:00", "text": EVIDENCE}]}))
         self.provider()
 
-    def provider(self, mode="ok", reply=REVIEW, observed="gpt-6-astra-2026-11-28", *, profile=None):
+    def provider(self, mode="ok", reply=REVIEW, observed="gpt-6-astra-2026-11-28", *, profile_override=None):
         (self.root / "provider.json").write_text(json.dumps({"mode": mode, "reply": reply, "observed_model": observed,
-                                                           "profile": profile}))
+                                                           "profile_override": profile_override}))
 
     def work(self, *args, env=None, cwd=None):
         # In-process table rows need the same private TMPDIR as a fresh subprocess.
@@ -241,27 +270,26 @@ class BundleRoles(RowsInProcess, RoleFixture):
 
     def test_codex_role_accepts_normalized_isolation_profile(self):
         bundle = self.bundle(review=False)
-        # Codex 0.174.0 expands the named profile's unset fields in config/read.
-        network_defaults = dict.fromkeys((
-            "allow_local_binding", "allow_upstream_proxy", "dangerously_allow_all_unix_sockets",
-            "dangerously_allow_non_loopback_proxy", "domains", "enable_socks5", "enable_socks5_udp",
-            "mitm", "mode", "proxy_url", "socks_url", "transparent_tcp", "unix_sockets",
-        ))
-        for network_enabled in (False, True):
-            with self.subTest(network_enabled=network_enabled):
+        for override in (None, "missing-deny", "network-enabled"):
+            with self.subTest(profile_override=override):
                 self.calls.unlink(missing_ok=True)
-                profile = {"filesystem": {":minimal": "read", ":workspace_roots": "read", "glob_scan_max_depth": None},
-                           "network": dict(network_defaults, enabled=network_enabled)}
-                self.provider(reply=RESEARCH, observed=None, profile=profile)
+                self.provider(reply=RESEARCH, observed=None, profile_override=override)
                 run = self.started(self.launch(bundle, role="researcher"))
-                record = self.wait(run, 1 if network_enabled else 0)
-                if network_enabled:
-                    self.assertEqual(record["outcome"], "unavailable")
-                    self.assertFalse(self.calls.exists(), "Codex received a prompt with tool networking enabled")
-                else:
-                    self.assertEqual(record["outcome"], "ok")
+                result = self.work("role", "wait", run["id"], "--json", "--timeout", "5", env=self.environment)
+                record = json.loads(result.stdout)
+                expected = (0, "ok", True) if override is None else (1, "unavailable", False)
+                self.assertEqual((result.returncode, record["outcome"], self.calls.exists()), expected, result.stderr)
+                if override is None:
+                    call = self.received()
+                    home = Path(call["env"]["CODEX_HOME"])
+                    workspace = Path(call["cwd"])
+                    self.assertEqual(home.resolve().parent, workspace.resolve().parent)
+                    self.assertNotEqual(home.resolve(), workspace.resolve())
+                    filesystem = dict(call["filesystem"])
+                    self.assertIn(filesystem.pop(str(home.resolve()), None), ("deny", "none"), call["filesystem"])
+                    self.assertEqual(filesystem, {":minimal": "read", ":workspace_roots": "read"})
                     self.assertEqual(Path(record["output"]).read_text().strip(), RESEARCH)
-                    self.assertIn(Path(self.brief).read_text().strip(), self.received()["prompt"])
+                    self.assertIn(Path(self.brief).read_text().strip(), call["prompt"])
 
     def test_changed_bundle_or_head_starts_nothing(self):
         role_records = Path(self.cache_path()).parents[1] / "roles"
