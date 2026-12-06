@@ -3429,8 +3429,7 @@ def role_target(repo, args, cache):
 
 
 def gemini_role_refusal(repo, role):
-    """Why `role start --provider gemini` starts nothing (#651): no Gemini execution path is verified, so the refusal
-    names the first blocking reason provider-status gives (consent, hold, availability, then capability)."""
+    """Check consent, hold and availability before refusing the unavailable Gemini launch path."""
     purpose = "writer" if role in WRITER_ROLES else {"planner": "planning", "reviewer": "review"}.get(role)
     if purpose is None:
         raise Problem(f"unsupported read-only role: {role}")
@@ -3439,7 +3438,11 @@ def gemini_role_refusal(repo, role):
 
 
 def cmd_provider_status(repo, args):
-    state = providers.status(repo.main, args.provider, args.purpose, provider_hold(args.provider))
+    observed = None
+    if args.provider == "gemini":
+        observed = providers.gemini_capability(Path(HERE) / "harness-gemini", repo.root, args.purpose, now())
+    state = providers.status(repo.main, args.provider, args.purpose, provider_hold(args.provider),
+                             observed_capability=observed)
     hold, details = state["hold"], state["details"]
     yes = {True: "yes", False: "no"}
     lines = [f"{args.provider} for {args.purpose}: {'ready' if state['ready'] else 'refused'} ({state['reason']})",
@@ -4740,8 +4743,8 @@ def parser():
     rstart.add_argument("--model")
     rstart.add_argument("--effort", choices=EFFORTS)
     rstart.add_argument("--provider", choices=("codex", "gemini"), default="codex",
-                        help="default codex; gemini is checked as provider-status does and refused, starting nothing, "
-                             "until a Gemini execution path is verified")
+                        help="default codex; gemini checks consent, budget and sign-in, then refuses the unavailable "
+                             "Gemini launch path")
     for name in ("wait", "stop"):
         action = actions.add_parser(name, parents=[with_repo, with_json])
         action.add_argument("id")
