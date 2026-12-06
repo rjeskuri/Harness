@@ -142,6 +142,7 @@ class GateDismissals(LandBase):
         notes = dict(notes or {})
         ticket = notes.pop(12, [])
         notes.setdefault(34, [])
+        reviews = reviews_at_head(reviews, self.fixture_branch_head)
         self.scenario(list(first) + comment_world(notes) + snapshot_calls(reviews)
                       + self.land_calls(reviews=reviews, commits=[pr_commit("a", at(7))], comments=ticket))
         return self.pr("land", "34", *flags, cwd=self.main)
@@ -191,7 +192,7 @@ class GateDismissals(LandBase):
     def assertLanded(self, p):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertNotIn("Traceback", p.stderr)
-        self.assertIn(["pr", "merge", "34", "-R", "o/r", "--squash", "--delete-branch"], self.gh_argv())
+        self.assertMergedAt(self.fixture_branch_head)
         self.assertFalse(os.path.exists(self.wt))
         self.assertIn(["close", "12", "--repo", self.main], self.stub_calls("harness-board"))
 

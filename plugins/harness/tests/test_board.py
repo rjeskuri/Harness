@@ -185,6 +185,7 @@ class BoardTest(unittest.TestCase):
         env = {k: v for k, v in os.environ.items()
                if k not in ("CLAUDE_PROJECT_DIR", "HARNESS_GH", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
                             "HARNESS_NOTIFY_APP", "HARNESS_NOTIFY_SOUND",
+                            "HARNESS_DRIVER", "HARNESS_DRIVER_FROM", "HARNESS_CODEX", "CODEX_THREAD_ID",
                             "HARNESS_SESSION_PROJECT") + ROUTING_KEYS}
         paths = [self.fakebin] + ([os.path.dirname(GIT)] if GIT else []) + ["/usr/bin", "/bin"]
         env.update(HOME=self.home, PATH=os.pathsep.join(paths), GIT_CEILING_DIRECTORIES=self.tmp,
@@ -1846,7 +1847,35 @@ class Tier(BoardTest):
                         "stdout_json": {"labels": [{"name": "refactor"}, {"name": "size:S"}, {"name": "risk:low"}]}}])
         p = self.ok("tier", "12", "--json")
         self.assertEqual(json.loads(p.stdout), {"number": 12, "tier": "sonnet", "source": "github", "stage": "code",
-                                                "from": "labels", "labels_tier": "sonnet", "effort": None})
+                                                "from": "labels", "labels_tier": "sonnet", "effort": None,
+                                                "provider": "claude"})
+
+
+class TierFixtureEnvironment(BoardTest):
+    OUTER_SESSION = {"HARNESS_DRIVER": "codex", "HARNESS_CODEX": "outer-session-codex",
+                     "CODEX_THREAD_ID": "outer-thread"}
+
+    def setUp(self):
+        outer_session = mock.patch.dict(os.environ, self.OUTER_SESSION)
+        outer_session.start()
+        self.addCleanup(outer_session.stop)
+        super().setUp()
+        self.put_cache(12, {"number": 12, "labels": ["task", "size:S", "risk:low"]})
+
+    def test_default_fixture_drops_outer_codex_session(self):
+        with self.subTest("tier"):
+            self.assertEqual(self.ok("tier", "12").stdout.strip(), "sonnet")
+        with self.subTest("environment"):
+            self.assertEqual(self.OUTER_SESSION.keys() & self.env().keys(), set())
+
+    def test_explicit_fixture_overrides_still_select_the_driver(self):
+        for driver, tier in (("codex", "gpt-6.2-sol"), ("claude", "sonnet")):
+            with self.subTest(driver=driver):
+                overrides = {"HARNESS_DRIVER": driver, "HARNESS_CODEX": "fixture-codex",
+                             "CODEX_THREAD_ID": "fixture-thread"}
+                env = self.env(**overrides)
+                self.assertEqual({key: env.get(key) for key in overrides}, overrides)
+                self.assertEqual(self.ok("tier", "12", **overrides).stdout.strip(), tier)
 
 
 # Ticket #67: reviews run on Opus 5.5. Ticket #239: `tier N --stage review` gives opus for every combination (a
@@ -1917,13 +1946,15 @@ class TierReviewStage(BoardTest):
         self.assertEqual(len(self.calls()), 1)
         p = self.ok("tier", "12", "--stage", "review", "--json")
         self.assertEqual(json.loads(p.stdout), {"number": 12, "tier": "opus", "source": "github", "stage": "review",
-                                                "from": "labels", "labels_tier": "opus", "effort": None})
+                                                "from": "labels", "labels_tier": "opus", "effort": None,
+                                                "provider": "claude"})
         before = len(self.calls())
         p = self.ok("tier", "12", "--json")
         # #239: a cached tier of fable without labels is a pre-#239 rubric answer (size:L or risk:high): it now
         # stands for opus at xhigh, never fable
         self.assertEqual(json.loads(p.stdout), {"number": 12, "tier": "opus", "source": "cache", "stage": "code",
-                                                "from": "labels", "labels_tier": "opus", "effort": "xhigh"})
+                                                "from": "labels", "labels_tier": "opus", "effort": "xhigh",
+                                                "provider": "claude"})
         self.assertEqual(len(self.calls()), before)                 # plain tier made no gh call
 
     def test_plain_tier_for_every_combination(self):
@@ -1949,7 +1980,7 @@ class TierReviewStage(BoardTest):
 # HARNESS_REVIEW_TIER replaces the review rule; `tier --json` says where the tier came from. Every expected tier here
 # is derived from docs/design.md's rubric sentence, never from the tool or the lib.
 ROUTING_TYPES = ("task", "bug", "chore", "refactor")
-TIER_KEYS = ["number", "tier", "source", "stage", "from", "labels_tier", "effort"]
+TIER_KEYS = ["number", "tier", "source", "stage", "from", "labels_tier", "effort", "provider"]   # #653: provider last
 SHOW_KEYS = {"number", "title", "url", "type", "status", "size", "risk", "flags", "labels", "tier", "parent",
              "blocked_by", "body", "sections", "comments", "fetched_at", "branch", "worktree", "started_at", "attempts"}
 
@@ -2015,11 +2046,11 @@ class TierRouting(BoardTest):
 
     def code(self, number, tier, labels_tier, source="cache", frm="labels", effort=None):
         return {"number": number, "tier": tier, "source": source, "stage": "code", "from": frm,
-                "labels_tier": labels_tier, "effort": effort}
+                "labels_tier": labels_tier, "effort": effort, "provider": "claude"}
 
     def review(self, number, tier, labels_tier, source="cache", frm="labels", effort=None):
         return {"number": number, "tier": tier, "source": source, "stage": "review", "from": frm,
-                "labels_tier": labels_tier, "effort": effort}
+                "labels_tier": labels_tier, "effort": effort, "provider": "claude"}
 
     def warnings(self, p):
         return [line for line in p.stderr.splitlines() if line.strip()]
@@ -2063,7 +2094,8 @@ class TierRouting(BoardTest):
         self.assertEqual(p.stderr, "")
         data = json.loads(p.stdout)
         self.assertEqual(data, {"number": 12, "tier": "opus", "source": "cache", "stage": "code",
-                                "from": "HARNESS_CODE_TIER", "labels_tier": "opus", "effort": "xhigh"})
+                                "from": "HARNESS_CODE_TIER", "labels_tier": "opus", "effort": "xhigh",
+                                "provider": "claude"})
         self.assertEqual(list(data), TIER_KEYS)                     # printed in this order
         self.assertEqual(self.tier_out(12), "opus\n")               # the text stays the one word
         # risk:high keeps its label but gets an Opus per-ticket review

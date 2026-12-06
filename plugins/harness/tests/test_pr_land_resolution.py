@@ -29,6 +29,7 @@ class LandResolution(LandBase):
         `no_sha`: GitHub reports no merge commit (True) or the read fails ("fail"), so the land knows no sha and
         comments `Landed in PR #N`."""
         pr, sha = str(fx["pr"]), fx["sha"]
+        head = self.fixture_branch_head
         if no_sha:
             fx, sha = dict(fx, sha=""), ""
         view = pr_data(dict(fx, files=fx["files"] if view_files is None else view_files))
@@ -39,13 +40,12 @@ class LandResolution(LandBase):
         rest = [{"body": c["body"], "user": {"login": c["author"]["login"]}, "created_at": c["createdAt"]}
                 for c in comments]
         # the review gate's reads: no harness review, so the gate lets the land through
-        gate = land_gate_calls(commits=[pr_commit("a", at(9))], pull=f"repos/o/r/pulls/{pr}")
+        gate = land_gate_calls(commits=[pr_commit("a", at(9))], pull=f"repos/o/r/pulls/{pr}", head=head)
+        error = "GraphQL: timeout\n" if no_sha == "fail" else None
         return gate + [
-                {"match": ["pr", "view", pr, "--json", "mergeCommit"],
-                 **({"stderr": "GraphQL: timeout\n", "exit": 1} if no_sha == "fail"
-                    else {"stdout_json": {"mergeCommit": {"oid": sha} if sha else None}})},
+                *land_merge_view_calls(pr, sha, head, error=error),
                 {"match": ["pr", "view", pr, "--json", LAND_FIELDS],
-                 "stdout_json": land_view(url=url, state=state)},
+                 "stdout_json": land_view(url=url, state=state, headRefOid=head)},
                 REPO_VIEW,
                 {"match": ["pr", "merge", pr], "stdout": ""},
                 {"match": ["pr", "view", pr], **(after or {"stdout_json": view})},

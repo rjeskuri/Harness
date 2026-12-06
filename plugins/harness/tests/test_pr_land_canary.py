@@ -26,7 +26,7 @@ import unittest
 
 from pr_support import *  # noqa: F401,F403
 
-# The head-check fixtures (#337: LAND_FIELDS, HEAD_SHA, land_view, land_gate_calls) are pr_support's (#348).
+# The head-check fixtures (#337: LAND_FIELDS, land_view, land_gate_calls) are pr_support's (#348).
 SMOKE = "scripts/smoke.sh"
 BUG = 40
 SLOW = 2            # seconds every slow canary takes before it exits
@@ -116,10 +116,11 @@ class LandCanary(WorktreeTest):
         after = {"number": 12, "state": "CLOSED", "labels": [{"name": "task"}], "comments": [],
                  "title": "Add the widget", "body": TICKET_12_BODY, "url": "https://github.com/o/r/issues/12"}
         merged = dict(pr_data(FIXTURE_A), mergeCommit={"oid": sha}, state="MERGED")
-        # the head checks: the head, HEAD_SHA, level with main and with no harness review, so the land proceeds
-        return land_gate_calls(commits=[pr_commit("a", at(9))]) + [
-            {"match": ["pr", "view", "34", "--json", "mergeCommit"], "stdout_json": {"mergeCommit": {"oid": sha}}},
-            {"match": ["pr", "view", "34", "--json", LAND_FIELDS], "stdout_json": land_view()},
+        head = self.git(self.main, "rev-parse", f"refs/heads/{BRANCH}")
+        # The PR is level with main and has no harness review, so the land proceeds.
+        return land_gate_calls(commits=[pr_commit("a", at(9))], head=head) + [
+            *land_merge_view_calls("34", sha, head),
+            {"match": ["pr", "view", "34", "--json", LAND_FIELDS], "stdout_json": land_view(headRefOid=head)},
             REPO_VIEW, {"match": ["pr", "merge", "34"], "stdout": ""},
             # #447: land's ticket read and status-label edit through REST; revert's gh issue calls below stay
             *fakegh.as_rest([{"match": ["issue", "view", "12", "--json", "state,labels,comments"],

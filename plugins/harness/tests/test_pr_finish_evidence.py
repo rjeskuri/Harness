@@ -529,6 +529,33 @@ class FinishTest(PrTest):
 
 
 class FinishLand(FinishTest):
+    def test_land_keeps_the_local_tip_when_github_merges_a_different_head(self):
+        """The PR head changes after the gate, and the squash leaves out the original tip."""
+        replacement = self.git(self.main, "commit-tree", f"{self.head0}^{{tree}}", "-p", self.head0,
+                               "-m", "Replace the PR head")
+        self.git(self.main, "push", "-q", "origin", f"{replacement}:refs/pull/34/head")
+        subject = "Save local work"
+        write(os.path.join(self.wt, "extra.py"), "EXTRA = 1\n")
+        self.git(self.wt, "add", "extra.py")
+        self.git(self.wt, "commit", "-q", "-m", subject)
+        tip = self.git(self.wt, "rev-parse", "HEAD")
+        self.git(self.wt, "push", "-q", "origin", BRANCH)
+        self.live(checks={tip: "green"}, nested=[
+            [GIT, "-C", self.origin, "update-ref", f"refs/heads/{BRANCH}", replacement, tip]])
+        self.conversation(reviewed=False)
+
+        p = self.pr("land", "34")
+
+        self.assertEqual(self.squashes(), 1)
+        self.assertEqual(self.live_state()["merged_head"], replacement)
+        report = p.stdout + p.stderr
+        self.assertNotEqual(p.returncode, 0, report)
+        self.assertNotIn("Traceback", report)
+        self.assertTrue(os.path.isdir(self.wt), report)
+        self.assertTrue(self.branch_exists(), report)
+        self.assertEqual(self.git(self.wt, "rev-parse", "HEAD"), tip)
+        self.assertRegex(report, rf"{tip[:7]}|{subject}")
+
     def test_json_land_reports_actual_catchup_evidence(self):
         """Behind main by 1: the land merges main in and pushes it (M), GitHub shows the old green head one view
         longer, then M's own checks run (pending, then green). Exit 0 and a landed document whose head and
