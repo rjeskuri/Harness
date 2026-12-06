@@ -18,10 +18,12 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from urllib.parse import unquote
 
 from harness_lib.backups import SETTING, SHA_RE, secret, sensitive_patterns
+from harness_lib.cli import Problem
 from harness_lib.secret_patterns import COMPILED
 from harness_lib.settings import glob_match, patterns as parse_patterns, setting_from, settings_env
 from harness_lib.text import parse_iso, write_text
@@ -329,6 +331,19 @@ def copy_discovery(bundle, repo, destination):
     receipt = saved["receipt"]
     validate_bundle(dict(receipt, bundle=str(folder)), destination=destination)
     return dict(receipt, receipt_sha256=digest(json_bytes(receipt)))
+
+
+def read_approved_brief(path, expected_sha256):
+    """Return the exact brief bytes checked against the discovery receipt."""
+    path = Path(os.path.abspath(path))
+    if sys.platform == "darwin" and path.parts[1:2] in (("tmp",), ("var",)):
+        path = Path("/private") / path.relative_to("/")
+    if path.parent.resolve() != path.parent:
+        raise Problem("--brief-file must not use symlinked directories")
+    brief = read_regular(path, BRIEF_LIMIT * 4)
+    if digest(brief) != expected_sha256:
+        raise Problem("--brief-file does not match the approved brief")
+    return brief
 
 
 def resolve_catalog(catalog, patterns, omit_private):

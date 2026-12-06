@@ -3431,14 +3431,7 @@ def start_bundle_role(repo, args):
         head = receipt["head"]
         if args.head is not None and args.head != head:
             raise Problem("requested head does not match the discovery receipt")
-        brief_path = Path(os.path.abspath(args.brief_file))
-        if sys.platform == "darwin" and brief_path.parts[1:2] in (("tmp",), ("var",)):
-            brief_path = Path("/private") / brief_path.relative_to("/")
-        if brief_path.parent.resolve() != brief_path.parent:
-            raise Problem("--brief-file must not use symlinked directories")
-        brief = snapshot.read_regular(brief_path, snapshot.BRIEF_LIMIT * 4)
-        if snapshot.digest(brief) != receipt["brief_sha256"]:
-            raise Problem("--brief-file does not match the approved brief")
+        brief = snapshot.read_approved_brief(args.brief_file, receipt["brief_sha256"])
         text = brief.decode("utf-8")
         base = None
         if args.ticket is not None:
