@@ -8,6 +8,11 @@ from harness_lib.text import home
 
 DRIVERS = ("claude", "codex")
 DEFAULT_DRIVER = "claude"
+# The builder and reviewer a stage preview selects (#652): Gemini is an optional builder, never a dispatch host.
+FAMILIES = ("claude", "codex", "gemini")
+REVIEW_CHOICES = ("auto",) + FAMILIES
+# HARNESS_REVIEW_DRIVER=auto: the families that may review each builder's work, in priority order.
+REVIEW_PRIORITY = {"claude": ("codex", "gemini"), "codex": ("claude", "gemini"), "gemini": ("claude", "codex")}
 # "fallback" in the environment of a Codex session the fallback launched (#574), beside its HARNESS_DRIVER=codex.
 FALLBACK_MARK = "HARNESS_DRIVER_FROM"
 # A project that sets either marker declares sensitive data: each outside provider then needs its own opt-in (#651).
@@ -54,6 +59,18 @@ def resolve_driver(main, owner=False):
         return {"driver": driver, "from": source, "value": raw, "problem": None}
     return {"driver": None, "from": source, "value": raw,
             "problem": f"HARNESS_DRIVER={raw!r} is not one of {', '.join(DRIVERS)}"}
+
+
+def resolve_choice(main, name, allowed):
+    """(value, source, problem) of setting `name`, read as HARNESS_DRIVER is (#652): (None, "default", None) when unset
+    or blank, (None, source, problem) when its value is not one of `allowed`."""
+    found = _selection(main, name)
+    if found is None:
+        return None, "default", None
+    source, raw, value = found
+    if value in allowed:
+        return value, source, None
+    return None, source, f"{name}={raw!r} is not one of {', '.join(allowed)}"
 
 
 def resolve_fallback(main):

@@ -149,3 +149,72 @@ def status(main, provider, purpose, hold):
             "consent": allowed, "availability": available, "capability": level, "hold": hold, "usage": usage,
             "details": {"consent": consent_detail, "availability": availability_detail,
                         "capability": capability_detail}}
+
+
+def builder_choice(main):
+    """(host, builder, builder's source, problem) as stage_preview resolves them (#652): the host is resolve_driver's
+    answer, the builder HARNESS_BUILD_DRIVER, else the host's driver; problem is the host's, else the builder's."""
+    host = drivers.resolve_driver(main)
+    builder, source, problem = drivers.resolve_choice(main, "HARNESS_BUILD_DRIVER", drivers.FAMILIES)
+    if source == "default":
+        builder = host["driver"]
+    return host, builder, source, host["problem"] or problem
+
+
+def route_refusal(provider, stage):
+    """None when `provider` may run `stage`, else why that stage has no route (#653): the provider is unknown, or its
+    capability for the stage's purpose (review for review, writer for every other stage) is not verified, as Gemini's
+    is not until #656."""
+    if provider not in PROVIDERS:
+        return f"{provider!r} is not one of {', '.join(PROVIDERS)}; the {stage} stage has no route"
+    level, detail = capability(provider, "review" if stage == "review" else "writer")
+    if level == "verified":
+        return None
+    return f"{detail}; the {stage} stage has no route, and no other family stands in"
+
+
+def stage_provider(main, stage, hold_of):
+    """(provider, problem): the provider that runs `stage` (#653), as `harness-work driver --stage` previews it: the
+    reviewer stage_preview selects for review (`hold_of` as there), the builder (builder_choice, no status probe) for
+    every other stage. A problem means the stage has no route: a setting that does not resolve, no independent
+    reviewer, or a provider route_refusal refuses; no other family is chosen instead."""
+    if stage == "review":
+        preview = stage_preview(main, hold_of)
+        provider, problem = preview["reviewer"], preview["problem"]
+    else:
+        _, provider, _, problem = builder_choice(main)
+    return provider, problem or route_refusal(provider, stage)
+
+
+def stage_preview(main, hold_of):
+    """The requested host, builder and reviewer (#652), policy only: never which provider or model actually ran.
+    The host is HARNESS_DRIVER as `driver` resolves it; the builder HARNESS_BUILD_DRIVER, else the host; the reviewer,
+    when HARNESS_REVIEW_DRIVER is unset, the builder's family. Any configured reviewer requires independence: the first
+    candidate (the one named, or REVIEW_PRIORITY's for `auto`) outside the builder's family that status() finds ready
+    for review, `hold_of(provider)` giving its budget's hold; none is a problem, never the builder's family instead."""
+    host, builder, builder_from, builder_problem = builder_choice(main)
+    review, review_from, review_problem = drivers.resolve_choice(main, "HARNESS_REVIEW_DRIVER",
+                                                                 drivers.REVIEW_CHOICES)
+    independent = review_from != "default"
+    problem = builder_problem or review_problem
+    reviewer, skipped = None, []
+    if problem is None and not independent:
+        reviewer = builder
+    elif problem is None:
+        for provider in drivers.REVIEW_PRIORITY[builder] if review == "auto" else (review,):
+            if provider == builder:
+                skipped.append({"provider": provider, "reason": f"{NAMES[provider]} is the builder's family"})
+                continue
+            state = status(main, provider, "review", hold_of(provider))
+            if state["ready"]:
+                reviewer = provider
+                break
+            skipped.append({"provider": provider, "reason": state["reason"]})
+        if reviewer is None:
+            problem = (f"no independent reviewer for a {builder} builder (HARNESS_REVIEW_DRIVER={review}): "
+                       + "; ".join(f"{s['provider']}: {s['reason']}" for s in skipped)
+                       + "; the builder's family never reviews instead")
+    return {"host": host["driver"], "builder": builder, "reviewer": reviewer,
+            "source": {"host": host["from"], "builder": builder_from, "reviewer": review_from},
+            "independent_required": independent, "satisfied": problem is None, "skipped": skipped,
+            "problem": problem}

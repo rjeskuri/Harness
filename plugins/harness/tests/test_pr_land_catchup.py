@@ -163,7 +163,6 @@ def tearDownModule():
 # The checks at a pushed merge that fail: two of them, among one that passes.
 RED_AT_MERGE = [check_run("unit-tests", conclusion="FAILURE"), check_run("lint"),
                 status_context("e2e/smoke", "FAILURE")]
-MERGE_CALL = ["pr", "merge", "34", "-R", "o/r", "--squash", "--delete-branch"]
 
 
 class CatchUpTest(PrTest):
@@ -311,9 +310,11 @@ class CatchUpTest(PrTest):
         return [a for a in self.gh_argv() if a[:2] == ["pr", "merge"]]
 
     def assertLanded(self, p):
+        """Exit 0, one squash merge pinned to the PR's head now (#551: after a catch-up, the merge of main it pushed
+        and waited on, not the head from before it), the worktree removed."""
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertNotIn("Traceback", p.stderr)
-        self.assertEqual(self.merged(), [MERGE_CALL])
+        self.assertMergedAt(self.pr_head())
         self.assertFalse(os.path.exists(self.wt), "the worktree should be removed")
 
     def assertNotLanded(self, p, code):

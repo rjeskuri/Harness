@@ -8,8 +8,8 @@ Usage:
     harness-work start N [--venue interactive|headless|bg|cloud]
     harness-work cloud N
     harness-work attempt N tests|breaker|code|review|fix|ci pass|fail [--tier sonnet|opus|fable]
-                         [--effort low|medium|high|xhigh|max]
-    harness-work stage N <stage> pass|fail [--tier T] [--effort E]
+                         [--effort low|medium|high|xhigh|max] [--run ID]
+    harness-work stage N <stage> pass|fail [--tier T] [--effort E] [--run ID]
     harness-work cost N [--pr P] [--json | --markdown]
     harness-work finish N --pr P [--json]
     harness-work dispatch [--max 10] [--venue headless|bg | --api] [--dry-run] [--only N[,N...] | --after N]
@@ -41,16 +41,23 @@ and .log (one dispatched run; a Claude launch's MCP config is its .mcp.json, nev
 no reset, is the open hold {"exhausted_until": null, "exhausted": true} until `budget reset gemini`), backups/<id>/
 (a snapshot, read by backup list and restore), dispatch/launchd.log (the LaunchAgent's output).
 
-attempt: appends {stage, tier, effort, result, at} to the ticket cache's attempts and prints the failure policy's
-answer. The tier is --tier, else the stage's route (harness_lib.routing: review_route for review, code_route for the
-other stages, from the cache's labels and the current settings), except that a coding stage keeps a cached sonnet or
-opus (a cached fable is the pre-#239 rubric's and yields to the route; a cache without labels routes from its tier
-as `harness-board tier` does, a cached fable reading as opus xhigh). The
-effort is --effort, else the route's effort when the attempt ran at the route's tier, else none (null). The second
-failure in a row escalates: sonnet prints `escalate opus`, opus with no effort or below xhigh `escalate opus xhigh`;
-a stage already at opus xhigh or max, or on an explicitly named fable, gets park instead. No escalation goes to
-fable. fix never escalates: retry, then park. A breaker failure answers done at any tier, however often (one
-round; its gaps go to the coder as requirements). --json adds effort, next_tier and next_effort.
+attempt: appends {stage, tier, effort, result, at, provider, observed_model} (and driver: codex on a Codex attempt)
+to the ticket cache's attempts and prints the failure policy's answer. The provider is the stage's (#653,
+harness_lib.providers.stage_provider, as `driver --stage` previews it): the builder for every stage but review, the
+reviewer for review; a Gemini stage has no route and is refused. A Codex stage takes the Codex route (Sol for code,
+Astra for review); a Claude stage's tier is --tier, else the stage's route (harness_lib.routing: review_route for
+review, code_route for the other stages, from the cache's labels and the current settings), except that a coding stage
+keeps a cached sonnet or opus (a cached fable is the pre-#239 rubric's and yields to the route; a cache without labels
+routes from its tier as `harness-board tier` does, a cached fable reading as opus xhigh). The
+effort is --effort, else the route's effort when the attempt ran at the route's tier, else none (null). --run ID
+takes the identity of a completed role run of this ticket and stage instead: its record's driver, model and effort,
+and its own nonblank observed_model (null otherwise: a requested model is never observed). The second
+failure in a row escalates on the ladder of the provider that ran it: sonnet prints `escalate opus`, opus with no
+effort or below xhigh `escalate opus xhigh`, a Codex model below xhigh that model at xhigh; a stage already at xhigh
+or max, or on an explicitly named fable, gets park instead. No escalation goes to fable. Failures count per stage,
+whichever provider ran each. fix never escalates: retry, then park. A breaker failure answers done at any tier,
+however often (one round; its gaps go to the coder as requirements). --json adds effort, provider, observed_model,
+next_tier and next_effort.
 
 stage: records as attempt does (the same code, store and answer), then prints `next: <step>` on a second line
 (--json: attempt's object plus "next"). retry and escalate repeat the stage; park names park; done
@@ -2411,54 +2418,111 @@ def ticket_cache(repo, n):
     return cache
 
 
-def record_attempt(repo, cache, args):
-    """Append args' attempt to ticket args.number's cache `cache`, write it and return the failure policy's answer
-    as attempt's --json object. attempt and stage both record through here."""
-    n = args.number
-    choice = drivers.resolve_driver(repo.main)
-    if choice["problem"]:
-        raise Problem(choice["problem"])
-    codex_driver = choice["driver"] == "codex"
-    allowed = (CODEX_CODER, CODEX_REVIEWER) if codex_driver else TIERS
+# The stages each supervised role's run may record with `attempt --run` (#653).
+ROLE_STAGES = {"test-author": ("tests",), "test-breaker": ("breaker",), "coder": ("code", "fix", "ci"),
+               "reviewer": ("review", "fix")}
+
+
+def run_identity(repo, n, stage, args):
+    """(provider, tier, effort, observed_model) of the completed role run `args.run` (#653), from its record
+    (roles.load_role): its `driver`, its requested `model` and `effort`, and its own nonblank `observed_model`, else
+    None. Problem, recording nothing, beside --tier or --effort, for a run that is missing, another ticket's, of a role
+    that does not run `stage`, of another stage, not ended, or of a provider with no route for `stage`."""
+    rid = args.run
+    if args.tier or args.effort:
+        raise Problem("--run takes the run's model and effort from its record; drop --tier and --effort")
+    record = roles.load_role(repo.key, rid)
+    if record.get("ticket") != n:
+        raise Problem(f"role run {rid} is for ticket {record.get('ticket')!r}, not #{n}")
+    role, own = record.get("role"), record.get("stage")
+    if stage not in ROLE_STAGES.get(role, ()):
+        raise Problem(f"role run {rid} is a {role} run; it does not record the {stage} stage")
+    if own and own != stage:
+        raise Problem(f"role run {rid} ran the {own} stage, not {stage}")
+    if not record.get("ended_at"):
+        raise Problem(f"role run {rid} has not ended; `harness-work role wait {rid}` first")
+    provider, tier = record.get("driver"), record.get("model")
+    refusal = providers.route_refusal(provider, stage)
+    if refusal:
+        raise Problem(refusal)
+    if not isinstance(tier, str) or not tier.strip():
+        raise Problem(f"role run {rid} records no model")
+    observed = record.get("observed_model")
+    observed = observed.strip() if isinstance(observed, str) and observed.strip() else None
+    return provider, tier, record.get("effort"), observed
+
+
+def routed_identity(repo, cache, args):
+    """(provider, tier, effort, None) of an attempt without --run: the stage's provider (providers.stage_provider:
+    the reviewer for review, the builder for every other stage) and its route, --tier and --effort overriding. A Codex
+    stage takes codex_ticket_route whatever the Claude settings say; a Claude one stage_route."""
+    provider, problem = providers.stage_provider(repo.main, args.stage, provider_hold)
+    if problem:
+        raise Problem(problem)
+    codex = provider == "codex"
+    allowed = (CODEX_CODER, CODEX_REVIEWER) if codex else TIERS
     if args.tier and args.tier not in allowed:
-        raise Problem(f"invalid tier {args.tier!r} for {choice['driver']}: choose from {', '.join(allowed)}")
-    if codex_driver:
+        raise Problem(f"invalid tier {args.tier!r} for {provider}: choose from {', '.join(allowed)}")
+    if codex:
         route = codex_ticket_route(cache, args.stage)
         route_tier = default_tier = route["tier"]
         route_effort = route["effort"]
     else:
         route_tier, route_effort, default_tier = stage_route(repo, cache, args.stage)
     tier = args.tier or default_tier
-    effort = args.effort or (route_effort if codex_driver or tier == route_tier else None)
+    return provider, tier, args.effort or (route_effort if codex or tier == route_tier else None), None
+
+
+def record_attempt(repo, cache, args):
+    """Append args' attempt to ticket args.number's cache `cache`, write it and return the failure policy's answer
+    as attempt's --json object. attempt and stage both record through here. The entry's identity is the role run's
+    with --run (run_identity), else the stage's route (routed_identity)."""
+    n = args.number
+    if getattr(args, "run", None):
+        provider, tier, effort, observed = run_identity(repo, n, args.stage, args)
+    else:
+        provider, tier, effort, observed = routed_identity(repo, cache, args)
     attempts = cache.get("attempts") if isinstance(cache.get("attempts"), list) else []
     entry = {"stage": args.stage, "tier": tier, "effort": effort, "result": args.result, "at": iso(now())}
-    if codex_driver:
+    if provider == "codex":
         entry["driver"] = "codex"
+    entry.update(provider=provider, observed_model=observed)
     if getattr(args, "observed", None):       # finish (#635): the completed CI result this attempt records
         entry["observed"] = args.observed
     attempts.append(entry)
     cache["attempts"] = attempts
     write_json(repo.ticket_path(n), cache)
-    return attempt_answer(n, attempts, choice["driver"])
+    return attempt_answer(n, attempts)
 
 
-def attempt_answer(n, attempts, driver):
+def entry_provider(entry):
+    """The provider an attempt entry records; an entry from before #653 is Codex's when it carries `driver: codex`,
+    else Claude's."""
+    if entry.get("provider") in providers.PROVIDERS:
+        return entry["provider"]
+    return "codex" if entry.get("driver") == "codex" else "claude"
+
+
+def attempt_answer(n, attempts):
     """attempt's --json answer for the last of `attempts`: the failure policy applied to its stage's run of
-    consecutive fails ending with it (fix: two rounds, never escalate; breaker: done)."""
+    consecutive fails ending with it, whichever provider ran each (fix: two rounds, never escalate; breaker: done),
+    an escalation on the ladder of the provider that ran it."""
     entry = attempts[-1]
     stage, result, tier, effort = entry.get("stage"), entry.get("result"), entry.get("tier"), entry.get("effort")
+    provider = entry_provider(entry)
     failures = 0
     for e in reversed([a for a in attempts if isinstance(a, dict) and a.get("stage") == stage]):
         if e.get("result") != "fail":
             break
         failures += 1
     action = cost.attempt_action(stage, result, failures)
-    nxt = next_attempt_route(tier, effort, driver) if action == "escalate" else None
+    nxt = next_attempt_route(tier, effort, provider) if action == "escalate" else None
     if action == "escalate" and nxt is None:
         action = "park"
     next_tier, next_effort = nxt or (None, None)
-    return {"number": n, "stage": stage, "result": result, "tier": tier, "effort": effort,
-            "failures": failures, "action": action, "next_tier": next_tier, "next_effort": next_effort}
+    return {"number": n, "stage": stage, "result": result, "tier": tier, "effort": effort, "provider": provider,
+            "observed_model": entry.get("observed_model"), "failures": failures, "action": action,
+            "next_tier": next_tier, "next_effort": next_effort}
 
 
 def answer_text(data):
@@ -2757,7 +2821,7 @@ class Finish:
         attempts = cache.get("attempts") if isinstance(cache.get("attempts"), list) else []
         for k, entry in enumerate(attempts):
             if isinstance(entry, dict) and entry.get("observed") == key:
-                return attempt_answer(self.n, attempts[:k + 1], entry.get("driver") or "claude")
+                return attempt_answer(self.n, attempts[:k + 1])
         return record_attempt(self.repo, cache, argparse.Namespace(number=self.n, stage="ci", result=result,
                                                                    tier=None, effort=None, observed=key))
 
@@ -3488,6 +3552,8 @@ def cmd_role(repo, args):
 
 
 def cmd_driver(repo, args):
+    if args.stage:
+        return stage_preview(repo, args)
     choice = drivers.resolve_driver(repo.main)
     if choice["problem"] and not args.json:
         raise Problem(choice["problem"])
@@ -3498,6 +3564,22 @@ def cmd_driver(repo, args):
         source += " ~/.claude/settings.json"
     emit(args.json, choice, f"driver: {choice['driver']} (from {source})")
     if choice["problem"]:
+        sys.exit(1)
+
+
+def stage_preview(repo, args):
+    """`driver --stage code|review` (#652): the requested host, builder and reviewer, never execution evidence."""
+    preview = {"stage": args.stage, "ticket": args.ticket, **providers.stage_preview(repo.main, provider_hold)}
+    if preview["problem"] and not args.json:
+        raise Problem(preview["problem"])
+    source = preview["source"]
+    lines = [f"host: {preview['host']} (from {source['host']})",
+             f"builder: {preview['builder']} (from {source['builder']})",
+             f"reviewer: {preview['reviewer']} (from {source['reviewer']}"
+             + ("; independent review required)" if preview["independent_required"] else ")")]
+    lines += [f"skipped {s['provider']}: {s['reason']}" for s in preview["skipped"]]
+    emit(args.json, preview, "\n".join(lines))
+    if preview["problem"]:
         sys.exit(1)
 
 
@@ -4671,9 +4753,6 @@ def parser():
     attempt.add_argument("number", type=issue_number, metavar="N")
     attempt.add_argument("stage", choices=STAGES)
     attempt.add_argument("result", choices=("pass", "fail"))
-    attempt.add_argument("--tier", choices=TIERS + (CODEX_CODER, CODEX_REVIEWER), help="the tier this attempt ran at (default: the stage's route)")
-    attempt.add_argument("--effort", choices=EFFORTS,
-                         help="the effort this attempt ran at (default: stage effort for Codex or the routed Claude tier)")
 
     stage = sub.add_parser("stage", parents=[with_repo, with_json],
                            help="record a stage's result as attempt does, then print the work loop's next step")
@@ -4682,9 +4761,17 @@ def parser():
     stage.add_argument("result", choices=("pass", "fail"))
     stage.add_argument("--breaker-required", action="store_true",
                        help="the high-risk change affects a hook decision or a data-destructive operation")
-    stage.add_argument("--tier", choices=TIERS + (CODEX_CODER, CODEX_REVIEWER), help="the tier this attempt ran at (default: the stage's route)")
-    stage.add_argument("--effort", choices=EFFORTS,
-                       help="the effort this attempt ran at (default: stage effort for Codex or the routed Claude tier)")
+    for recorder in (attempt, stage):     # #653: the stage's provider routes; --run records a role run's identity
+        recorder.add_argument("--tier", choices=TIERS + (CODEX_CODER, CODEX_REVIEWER),
+                              help="the tier this attempt ran at (default: the route of the stage's provider, the "
+                                   "builder's, or for review the reviewer's, as `driver --stage` previews them)")
+        recorder.add_argument("--effort", choices=EFFORTS,
+                              help="the effort this attempt ran at (default: the route's effort for Codex or the "
+                                   "routed Claude tier)")
+        recorder.add_argument("--run", metavar="ID",
+                              help="a completed role run of this ticket and stage (harness-work role): its record's "
+                                   "driver, model and effort are this attempt's provider, tier and effort, its "
+                                   "observed_model the entry's; not with --tier or --effort")
 
     cost_ = sub.add_parser("cost", parents=[with_repo],
                            help="a ticket's tokens and model time per stage and model, with its rounds; "
@@ -4702,7 +4789,12 @@ def parser():
     finish.add_argument("number", type=issue_number, metavar="N")
     finish.add_argument("--pr", type=issue_number, metavar="P", required=True, help="the ticket's pull request")
 
-    sub.add_parser("driver", parents=[with_repo, with_json], help="show the selected ticket driver and its source")
+    driver = sub.add_parser("driver", parents=[with_repo, with_json], help="show the selected ticket driver and its source")
+    driver.add_argument("--stage", choices=("code", "review"),
+                        help="preview the requested host, builder and reviewer for this stage (HARNESS_DRIVER, "
+                             "HARNESS_BUILD_DRIVER, HARNESS_REVIEW_DRIVER): selection policy, not proof of the "
+                             "provider or model that ran")
+    driver.add_argument("--ticket", type=issue_number, help="the ticket the preview is for, echoed in its output")
     pstatus = sub.add_parser("provider-status", parents=[with_repo, with_json],
                              help="a provider's consent, account availability, capability and budget hold for one "
                                   "purpose, each reported separately; probes local metadata only, never a prompt")

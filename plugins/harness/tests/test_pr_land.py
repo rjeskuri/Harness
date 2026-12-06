@@ -191,7 +191,7 @@ class Land(LandBase):
         self.scenario(self.land_calls(views=[dict(view, mergeable="UNKNOWN"), view]))
         p = self.ok("land", "34", cwd=self.wt)
         m = self.main
-        steps = [self.position("gh pr merge 34 -R o/r --squash --delete-branch"),
+        steps = [self.position("gh pr merge 34 "),                       # its argv: assertMergedAt (#551)
                  self.position(f"git -C {m} worktree remove {self.wt}"),
                  self.position(f"git -C {m} branch -D {BRANCH}"),
                  self.position(f"git -C {m} fetch --prune"),
@@ -212,6 +212,93 @@ class Land(LandBase):
         self.assertIn("fast-forwarded main", lines[2])
         self.assertEqual(lines[3], "Ticket: #12 closed, status labels removed, commented, "
                                    "epic check: #3: 1 of 2 tasks closed; left open.")
+
+    # ------------------------------------------------------------- the merge pinned to the checked head (#551)
+    def test_the_merge_is_pinned_to_the_head_its_gates_checked(self):
+        """#551: `gh pr merge` carries --match-head-commit with the head land_gate checked: the view's headRefOid; and
+        when GitHub had not worked out mergeability and a push landed before the view was fetched again, the head of
+        the view fetched again (the one the gates judged), not the first view's. Both heads are real commits holding
+        the local branch's tip, so #550's cleanup after the merge deletes the branch."""
+        tip = self.fixture_branch_head
+        for name in ("one view", "fetched again while mergeability was unknown"):
+            with self.subTest(name):
+                if name == "one view":
+                    views, checked = [land_view(headRefOid=tip)], tip
+                else:
+                    self.fresh_repos()
+                    moved = self.pushed_after(tip, "A push while GitHub worked out mergeability")
+                    views = [land_view(headRefOid=tip, mergeable="UNKNOWN"), land_view(headRefOid=moved)]
+                    checked = moved
+                self.scenario(self.land_calls(views=views, head=checked))
+                self.ok("land", "34", cwd=self.main)
+                self.assertMergedAt(checked)
+                self.assertFalse(os.path.exists(self.wt))
+
+    def pushed_after(self, parent, message):
+        """A commit on `parent` that only GitHub's view names, as a push from elsewhere makes it: written to the shared
+        repository with no ref moved (the local branch stays at `parent`, which the commit contains); its sha."""
+        return self.git(self.main, "commit-tree", f"{parent}^{{tree}}", "-p", parent, "-m", message)
+
+    def refused_merge_calls(self, refusal, now):
+        """The land conversation, its gates at the fixture branch's tip, with GitHub refusing the merge (gh exits 1,
+        `refusal` on stderr) and every later read of the PR showing it open, unmerged, at the head `now`."""
+        tip = self.fixture_branch_head
+        after = land_view(headRefOid=now, statusCheckRollup=GREEN if now == tip else PENDING)
+        calls = [{"match": ["pr", "merge", "34"], "stderr": refusal, "exit": 1}]
+        for call in self.land_calls(views=[land_view(headRefOid=tip), after]):
+            if call.get("match") == ["pr", "view", "34", "--json", "mergeCommit"]:
+                call = dict(call, stdout_json={"mergeCommit": None})
+            elif call.get("match") == ["pr", "view", "34", "--json", "mergeCommit,headRefOid"]:
+                call = dict(call, stdout_json={"mergeCommit": None, "headRefOid": now})
+            elif call.get("match") == ["pr", "view", "34"]:
+                call = dict(call, stdout_json=dict(call["stdout_json"], **after, mergeCommit=None, mergedAt=None))
+            calls.append(call)
+        return calls
+
+    def test_a_head_that_moved_after_the_gates_refuses_with_nothing_merged_or_cleaned_up(self):
+        """#551: GitHub refuses the pinned merge because the head moved after the gates checked it (gh exits 1, "Head
+        branch was modified"; the PR, read again, is open at the new head): exit 1 naming the checked head and the new
+        one and saying to review the head again; one merge asked for, pinned, never retried; no merge summary and no
+        cleanup: the worktree and the local branch kept, no fetch or pull of main, no ticket step, nothing dispatched.
+        Under --json the document is a refusal, merged false. A merge refused for another reason, the head where the
+        gates saw it, does not say the head moved."""
+        tip = self.fixture_branch_head
+        moved = hashlib.sha1(b"a push after the gates").hexdigest()
+        modified = "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)\n"
+        rows = [  # (name, the land's flags, gh's refusal of the merge, the head GitHub shows after it)
+            ("the head moved", (), modified, moved),
+            ("the head moved, --json", ("--json",), modified, moved),
+            ("refused for another reason", (), "GraphQL: Pull Request is not mergeable (mergePullRequest)\n", tip),
+        ]
+        for i, (name, flags, refusal, now) in enumerate(rows):
+            with self.subTest(name):
+                if i:
+                    self.fresh_repos()
+                self.scenario(self.refused_merge_calls(refusal, now))
+                p = self.pr("land", "34", *flags, cwd=self.main)
+                said = p.stdout + p.stderr
+                self.assertEqual(p.returncode, 1, said)
+                self.assertNotIn("Traceback", said)
+                self.assertMergedAt(tip)
+                self.assertNotIn("Merged PR #34", said)
+                order = self.order()
+                for step in ("worktree remove", "branch -D", "fetch --prune", "pull --ff-only"):
+                    self.assertFalse(any(step in line for line in order), step)
+                self.assertEqual(self.stub_calls("harness-board"), [])
+                self.assertEqual(self.dispatches(), [])
+                self.assertTrue(os.path.isdir(self.wt))
+                self.assertTrue(self.branch_exists())
+                reason = p.stderr
+                if "--json" in flags:
+                    doc = json.loads(p.stdout)
+                    self.assertEqual((doc["outcome"], doc["merged"]), ("refused", False), doc)
+                    reason = doc["reason"] or ""
+                if now == tip:
+                    self.assertIn("Pull Request is not mergeable", p.stderr)     # gh's own refusal, kept
+                    self.assertNotIn("review the head again", said.lower())
+                    continue
+                for needle in (tip[:7], now[:7], "review the head again"):
+                    self.assertIn(needle, reason.lower(), reason)
 
     # ------------------------------------------------------------- dispatching what the land unblocks (#390)
     def assertDispatchedOnce(self, ticket):
@@ -898,16 +985,10 @@ class LandManual(LandBase):
         self.scenario(self.land_calls(fx=self.FIXTURES[pr], behind=behind, **self.LABELLED[where]))
         return self.pr("land", str(pr), *flags, cwd=self.main)
 
-    def fresh_repos(self):
-        """The template's origin, main checkout and ticket worktree again, as before any land."""
-        for name in ("origin.git", "proj"):
-            shutil.rmtree(os.path.join(self.tmp, name))
-        self.make_repos()
-
     def assertLanded(self, p, pr):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertNotIn("Traceback", p.stderr)
-        self.assertIn(["pr", "merge", str(pr), "-R", "o/r", "--squash", "--delete-branch"], self.gh_argv())
+        self.assertMergedAt(self.fixture_branch_head, pr)
         self.assertFalse(os.path.exists(self.wt))
         self.assertFalse(self.branch_exists())
         self.assertIn(["close", "12", "--repo", self.main], self.stub_calls("harness-board"))
@@ -982,7 +1063,7 @@ class LandGate(GateAsserts, RowsInProcess, CopiedWorktree, WorktreeTest):
 
     def assertLanded(self, p):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn(["pr", "merge", "34", "-R", "o/r", "--squash", "--delete-branch"], self.gh_argv())
+        self.assertMergedAt(self.fixture_branch_head)
         self.assertFalse(os.path.exists(self.wt))
         self.assertIn(["close", "12", "--repo", self.main], self.stub_calls("harness-board"))
 
@@ -1109,7 +1190,7 @@ class LandAtHead(GateAsserts, BranchHistory, RowsInProcess, CopiedWorktree, Work
         review_of pair), None for no harness review, "clean" for one without findings of self.reviewed; `behind` what
         the compare of main with the head answers; `checks` the head's statusCheckRollup (green by default); `first`
         fakegh entries ahead of the rest (a failing read, or an answer about another commit)."""
-        head = self.branch_head()
+        head = self.landed_head = self.branch_head()          # the head the merge is pinned to (#551)
         if review == "clean":
             review = review_of(self.reviewed)
         view = land_view(headRefOid=head, mergeable=mergeable, statusCheckRollup=GREEN if checks is None else checks)
@@ -1133,7 +1214,7 @@ class LandAtHead(GateAsserts, BranchHistory, RowsInProcess, CopiedWorktree, Work
     def assertLanded(self, p):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertNotIn("Traceback", p.stderr)
-        self.assertIn(["pr", "merge", "34", "-R", "o/r", "--squash", "--delete-branch"], self.gh_argv())
+        self.assertMergedAt(self.landed_head)
         self.assertFalse(os.path.exists(self.wt))
         self.assertIn(["close", "12", "--repo", self.main], self.stub_calls("harness-board"))
 

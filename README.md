@@ -100,6 +100,7 @@ Hooks run outside the sandbox with your permissions. Point `CLAUDE_VERIFY_CMD` a
 | `harness-red` | Prove the branch's tests fail before the implementation; the breaker's scratch copy |
 | `harness-codex` | Install Codex guard hooks and check whether a project is ready for a writable Codex run |
 | `harness-pr` | Open, review, check, mark ready and land pull requests |
+| `harness-gpt` | Prepare source bundles with `discover` and `release`, or run read-only GPT consultations |
 | `harness-scaffold` | Set up a new or existing repo for the harness |
 | `harness-digest` | The daily digest across projects; installs its launchd job |
 | `harness-projects` | The project registry |
@@ -110,6 +111,8 @@ Hooks run outside the sandbox with your permissions. Point `CLAUDE_VERIFY_CMD` a
 Two `harness-pr` options let a script finish a PR. `harness-pr checks P --head H [--wait] [--json]` counts only the checks of commit `H`. If the PR's head moves to another commit, it stops with `head-changed` and exit 1, and never reports success or failure for `H`. `harness-pr land P --catch-up --loop --json` prints one JSON result on stdout and sends its progress to stderr. Its outcome is `landed`, `pending`, `ci-failure`, `uncovered-review`, `conflict`, `manual-land`, `refused` or `post-merge`, with land's usual exits. It keeps a receipt per PR, so running it again on a landed PR returns the same result without a second merge, cleanup, canary or dispatch. A land interrupted after the merge comes back as `post-merge`; finish it with a plain `harness-pr land P`.
 
 `harness-work finish N --pr P --json` runs the rest of a reviewed ticket's loop in one foreground command that launches no model: it waits for CI, checks that the latest harness review covers the head, readies the PR and lands it with `harness-pr land P --catch-up --loop`. It prints one JSON result whose `outcome` is `landed` (exit 0), `manual-land` (exit 9), or `ci-fix`, `review`, `conflict`, `owner-input`, `park`, `refused` or `post-merge` (exit 1), with the evidence and the next action. Its wait and land caps are kept per ticket, so running it again after a fix or a new review resumes without resetting them or repeating a ready or a land. It is how `/harness:work` finishes every ticket after review, under Claude and Codex alike: the session launches it once, waits for it to exit, and hands CI failures, uncovered heads and conflicts to fresh agents before running it again.
+
+`harness-gpt discover --repo R --head H --brief-stdin --sources-file S --json` builds a local planning bundle from a filtered brief and a JSON catalog of selected paths, supplied evidence, missing sources and relationships. Keep the receipt for validation and run `harness-gpt release --bundle B --json` to delete the bundle, including after its one-hour validity window. [Source catalog and commands](docs/guide.md#prepare-a-planning-source-bundle)
 
 ## Per-project settings
 

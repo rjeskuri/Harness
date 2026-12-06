@@ -192,7 +192,7 @@ class GateDismissals(LandBase):
     def assertLanded(self, p):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertNotIn("Traceback", p.stderr)
-        self.assertIn(["pr", "merge", "34", "-R", "o/r", "--squash", "--delete-branch"], self.gh_argv())
+        self.assertMergedAt(self.fixture_branch_head)
         self.assertFalse(os.path.exists(self.wt))
         self.assertIn(["close", "12", "--repo", self.main], self.stub_calls("harness-board"))
 

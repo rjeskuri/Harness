@@ -117,6 +117,8 @@ The PR body is laid out the same way every time:
 
 Run `harness-work driver` in a checkout to see which driver dispatch will use and where the selection came from. For example, `HARNESS_DRIVER=codex harness-work driver --json` previews a one-command override. To persist a choice, set `HARNESS_DRIVER` in the `env` object of the main checkout’s `.claude/settings.json` or your `~/.claude/settings.json`. Commit project settings on the main checkout for dispatch to pick them up. An exported value wins over both files, and the project wins over the machine setting. Blank values fall through to the next source.
 
+`HARNESS_DRIVER` picks the host session only. Two more settings, read from the same sources in the same order, say who builds and who reviews: `HARNESS_BUILD_DRIVER` (`claude`, `codex` or `gemini`; unset means the host) and `HARNESS_REVIEW_DRIVER` (`claude`, `codex`, `gemini` or `auto`; unset means the builder's own family reviews, as today). Neither switches the host: dispatch still launches the session `HARNESS_DRIVER` names. Any configured reviewer asks for an independent review, from a family other than the builder's, that is permitted for the project, signed in, verified for review and not held by its budget. `auto` tries the other families in a fixed order: Codex then Gemini for a Claude builder, Claude then Gemini for a Codex builder, Claude then Codex for a Gemini builder. When none qualifies, or the one you named is the builder's own family or unavailable, the requirement is reported as unsatisfied; it never quietly becomes a self-review. Gemini is not yet verified for review, so it is never chosen. Run `harness-work driver --stage review --json` to see the result: `host`, `builder`, `reviewer`, each one's `source`, `independent_required`, `satisfied`, the `skipped` candidates with their reasons, and any `problem` (exit 1). The preview is the requested policy, not evidence of the provider or model that actually ran: that evidence is the run and attempt records.
+
 To have dispatch fall back to Codex when the Claude subscription runs out, set `HARNESS_DRIVER_FALLBACK=codex` the same way. While `HARNESS_DRIVER` stays on Claude, a dispatch that a background session's usage-limit refusal holds then launches its tickets as Codex sessions instead, after the same checks as the Codex driver (`harness-codex check`, the `codex` budget, ops tickets skipped). A ticket that still has a live Claude session is skipped. Those run records carry `"driver_from": "fallback"`, and dispatch prints one line naming the hold. Only a refusal the sweep found counts: a hold you set with `harness-work budget exhaust subscription`, an auth or billing failure, or a crash still holds. Once the limit resets, new launches are Claude again, and the Codex runs already started finish under Codex. That includes the dispatch a fallback session runs itself when it lands or parks: the session carries `HARNESS_DRIVER_FROM=fallback`, so its dispatch reads your settings and the hold, not the session's own `HARNESS_DRIVER=codex`. The hourly `--all-projects` dispatch never falls back, and an explicit `--venue bg` holds as before.
 
 A reviewer reads the ticket’s cached worktree. A planner reads the main checkout and can take an optional ticket number. Write the brief outside the checkout, or use a committed file, so the checkout stays clean. Pass the full commit SHA with `--head` to require a specific revision.
@@ -248,6 +250,19 @@ The sandbox stays out of `projects.json`.
 | Fleet, console | `claude agents`: every session on the machine |
 | Handoff | `docs/agent/handoff.md`, the note a session writes so the next one can continue |
 
+
+### Prepare a planning source bundle
+
+Pass the filtered interview brief on stdin and supply the sources selected during code reading. For board and epic evidence, use the permitted fields of the host's `harness-board show N --json` captures. When `HARNESS_GPT_OMIT_PRIVATE` is enabled, leave out the raw issue body, private context and owner comments and answers.
+
+```sh
+harness-gpt discover --repo . --head "$head" --brief-stdin --sources-file sources.json --json < brief.txt
+harness-gpt release --bundle "$bundle" --json
+```
+
+The catalog has four optional arrays. `paths` lists exact repo-relative files. `evidence` holds records with `kind`, `source`, `captured_at` (ISO 8601) and `text`. Use `board`, `epic`, `decision`, `owner_comment`, `owner_answer` or `ticket_context` for supplied evidence. A `connector` entry reports unavailable evidence. `required` holds `kind`, `source` and `reason` for missing sources. `relationships` holds `kind`, `source` and `target` for `code_design`, `template_schema` and `generated_consumer` links. Each end selects a repo-relative path at the same commit. A record marked `private: true` is withheld.
+
+The catalog is capped at 4 MiB and 1,024 entries. Discovery uses local Git, the snapshot filters and the supplied text. Save the JSON receipt outside the bundle so its digests can be verified before use. Pass the receipt's `bundle` path to `release` when you finish. The bundle expires after one hour and remains on disk until released.
 
 ### Working without a Codex subscription
 
