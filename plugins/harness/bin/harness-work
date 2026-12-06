@@ -3417,6 +3417,8 @@ def cmd_role(repo, args):
 
 
 def cmd_driver(repo, args):
+    if args.stage:
+        return stage_preview(repo, args)
     choice = drivers.resolve_driver(repo.main)
     if choice["problem"] and not args.json:
         raise Problem(choice["problem"])
@@ -3427,6 +3429,22 @@ def cmd_driver(repo, args):
         source += " ~/.claude/settings.json"
     emit(args.json, choice, f"driver: {choice['driver']} (from {source})")
     if choice["problem"]:
+        sys.exit(1)
+
+
+def stage_preview(repo, args):
+    """`driver --stage code|review` (#652): the requested host, builder and reviewer, never execution evidence."""
+    preview = {"stage": args.stage, "ticket": args.ticket, **providers.stage_preview(repo.main, provider_hold)}
+    if preview["problem"] and not args.json:
+        raise Problem(preview["problem"])
+    source = preview["source"]
+    lines = [f"host: {preview['host']} (from {source['host']})",
+             f"builder: {preview['builder']} (from {source['builder']})",
+             f"reviewer: {preview['reviewer']} (from {source['reviewer']}"
+             + ("; independent review required)" if preview["independent_required"] else ")")]
+    lines += [f"skipped {s['provider']}: {s['reason']}" for s in preview["skipped"]]
+    emit(args.json, preview, "\n".join(lines))
+    if preview["problem"]:
         sys.exit(1)
 
 
@@ -4631,7 +4649,12 @@ def parser():
     finish.add_argument("number", type=issue_number, metavar="N")
     finish.add_argument("--pr", type=issue_number, metavar="P", required=True, help="the ticket's pull request")
 
-    sub.add_parser("driver", parents=[with_repo, with_json], help="show the selected ticket driver and its source")
+    driver = sub.add_parser("driver", parents=[with_repo, with_json], help="show the selected ticket driver and its source")
+    driver.add_argument("--stage", choices=("code", "review"),
+                        help="preview the requested host, builder and reviewer for this stage (HARNESS_DRIVER, "
+                             "HARNESS_BUILD_DRIVER, HARNESS_REVIEW_DRIVER): selection policy, not proof of the "
+                             "provider or model that ran")
+    driver.add_argument("--ticket", type=issue_number, help="the ticket the preview is for, echoed in its output")
     pstatus = sub.add_parser("provider-status", parents=[with_repo, with_json],
                              help="a provider's consent, account availability, capability and budget hold for one "
                                   "purpose, each reported separately; probes local metadata only, never a prompt")

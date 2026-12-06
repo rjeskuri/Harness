@@ -149,3 +149,40 @@ def status(main, provider, purpose, hold):
             "consent": allowed, "availability": available, "capability": level, "hold": hold, "usage": usage,
             "details": {"consent": consent_detail, "availability": availability_detail,
                         "capability": capability_detail}}
+
+
+def stage_preview(main, hold_of):
+    """The requested host, builder and reviewer (#652), policy only: never which provider or model actually ran.
+    The host is HARNESS_DRIVER as `driver` resolves it; the builder HARNESS_BUILD_DRIVER, else the host; the reviewer,
+    when HARNESS_REVIEW_DRIVER is unset, the builder's family. Any configured reviewer requires independence: the first
+    candidate (the one named, or REVIEW_PRIORITY's for `auto`) outside the builder's family that status() finds ready
+    for review, `hold_of(provider)` giving its budget's hold; none is a problem, never the builder's family instead."""
+    host = drivers.resolve_driver(main)
+    builder, builder_from, builder_problem = drivers.resolve_choice(main, "HARNESS_BUILD_DRIVER", drivers.FAMILIES)
+    if builder_from == "default":
+        builder = host["driver"]
+    review, review_from, review_problem = drivers.resolve_choice(main, "HARNESS_REVIEW_DRIVER",
+                                                                 drivers.REVIEW_CHOICES)
+    independent = review_from != "default"
+    problem = host["problem"] or builder_problem or review_problem
+    reviewer, skipped = None, []
+    if problem is None and not independent:
+        reviewer = builder
+    elif problem is None:
+        for provider in drivers.REVIEW_PRIORITY[builder] if review == "auto" else (review,):
+            if provider == builder:
+                skipped.append({"provider": provider, "reason": f"{NAMES[provider]} is the builder's family"})
+                continue
+            state = status(main, provider, "review", hold_of(provider))
+            if state["ready"]:
+                reviewer = provider
+                break
+            skipped.append({"provider": provider, "reason": state["reason"]})
+        if reviewer is None:
+            problem = (f"no independent reviewer for a {builder} builder (HARNESS_REVIEW_DRIVER={review}): "
+                       + "; ".join(f"{s['provider']}: {s['reason']}" for s in skipped)
+                       + "; the builder's family never reviews instead")
+    return {"host": host["driver"], "builder": builder, "reviewer": reviewer,
+            "source": {"host": host["from"], "builder": builder_from, "reviewer": review_from},
+            "independent_required": independent, "satisfied": problem is None, "skipped": skipped,
+            "problem": problem}
