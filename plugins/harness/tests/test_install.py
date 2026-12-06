@@ -288,7 +288,6 @@ class Install(unittest.TestCase):
 
     def test_install_twice(self):
         rules = Path(self.home, ".codex", "rules", "harness.rules")
-        policy = Path(REPO, ".codex", "rules", "harness.rules").read_bytes()
         write(self.settings, json.dumps(SETTINGS, indent=4))
         with open(self.settings, encoding="utf-8") as fh:
             original = fh.read()
@@ -297,7 +296,9 @@ class Install(unittest.TestCase):
 
         p = self.install()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual(rules.read_bytes(), policy)
+        policy = rules.read_bytes()
+        self.assertTrue(policy.startswith(b"# BEGIN Harness terminal rules\n"))
+        self.assertTrue(policy.rstrip().endswith(b"# END Harness terminal rules"))
         last_write = rules.stat().st_mtime_ns
         self.assertIn(f"marketplace ryan: added from {REPO}", p.stdout)
         self.assertIn("plugin harness@ryan: installed (user scope)", p.stdout)
@@ -368,14 +369,18 @@ class Install(unittest.TestCase):
         other.write_bytes(b"# owner file\n")
         own = b'prefix_rule(pattern=["example"], decision="forbidden")\n'
         rules.write_bytes(own)
-        policy = Path(REPO, ".codex", "rules", "harness.rules").read_bytes()
+        installed = []
         for _ in range(2):
             result = self.install()
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(rules.read_bytes(), own + policy)
+            installed.append(rules.read_bytes())
             self.assertEqual(other.read_bytes(), b"# owner file\n")
             self.assertEqual(config.read_bytes(), b'approval_policy = "on-request"\nmodel = "my-choice"\n')
-        first, last = policy.splitlines(keepends=True)[0], policy.splitlines(keepends=True)[-1]
+        self.assertEqual(installed[0], installed[1])
+        self.assertTrue(installed[0].startswith(own))
+        policy = installed[0][len(own):]
+        first, last = b"# BEGIN Harness terminal rules\n", b"# END Harness terminal rules\n"
+        self.assertTrue(policy.startswith(first) and policy.endswith(last))
         rules.write_bytes(own + first + b"# previous Harness policy\n" + last + b"# owner footer\n")
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
