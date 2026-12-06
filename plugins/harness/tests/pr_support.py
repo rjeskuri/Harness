@@ -255,6 +255,33 @@ class PrTest(unittest.TestCase):
         """Each gh call's argv, a REST issue write as the gh command it stands for (fakegh.gh_view)."""
         return fakegh.gh_view(self.gh_calls(), self.scenario_path)
 
+    def merges(self):
+        """#551: each `gh pr merge` call as (its argv less --match-head-commit and its value, the head it pins or
+        None), the flag given as two words or as --match-head-commit=SHA, anywhere after the number."""
+        out = []
+        for argv in self.gh_argv():
+            if argv[:2] != ["pr", "merge"]:
+                continue
+            rest, pin, i = [], None, 0
+            while i < len(argv):
+                word = argv[i]
+                if word == "--match-head-commit" and i + 1 < len(argv):
+                    pin, i = argv[i + 1], i + 2
+                    continue
+                if word.startswith("--match-head-commit="):
+                    pin = word.split("=", 1)[1]
+                else:
+                    rest.append(word)
+                i += 1
+            out.append((rest, pin))
+        return out
+
+    def assertMergedAt(self, head, pr=34):
+        """#551: the land asked for one merge, `gh pr merge P -R o/r --squash --delete-branch`, pinned with
+        --match-head-commit to `head` (the head its gates checked)."""
+        self.assertEqual(self.merges(), [(["pr", "merge", str(pr), "-R", "o/r", "--squash", "--delete-branch"], head)],
+                         self.gh_argv())
+
     def issue_reads(self):
         """The reads of issues (#447: REST GETs of repos/{o}/{r}/issues..., or a gh issue view or list)."""
         return [a for a in self.gh_argv() if fakegh.is_world_read(a) and (a[:1] == ["issue"] or (
@@ -1019,6 +1046,12 @@ class LandBase(RowsInProcess, CopiedWorktree, WorktreeTest):
     def branch_exists(self):
         return subprocess.run([GIT, "-C", self.main, "rev-parse", "--verify", "--quiet", f"refs/heads/{BRANCH}"],
                               capture_output=True, env=self.env()).returncode == 0
+
+    def fresh_repos(self):
+        """The template's origin, main checkout and ticket worktree again, as before any land."""
+        for name in ("origin.git", "proj"):
+            shutil.rmtree(os.path.join(self.tmp, name))
+        self.make_repos()
 
 
 # Everything above, underscored names included, for `from pr_support import *`.
