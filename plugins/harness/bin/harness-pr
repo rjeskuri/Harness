@@ -25,6 +25,10 @@ but this revert; fetched and fast-forwarded first): `git revert --no-edit` of it
 `git pull --rebase`), an incident bug under the ticket's epic, the ticket reopened and parked, a notification.
 A step an earlier run did is skipped. autoland, and land after a failed canary, call revert_landed() in-process.
 
+land pins its merge with --match-head-commit to the head its gates checked (#551); a head that moved after them, or
+GitHub refusing because the head branch was modified, exits 1 naming the checked head and the new one (read again from
+the PR) and saying to review the head again, nothing merged and nothing cleaned up.
+
 land, once it has pulled the main checkout, runs that checkout's scripts/smoke.sh there when it is an executable
 file, under HARNESS_SMOKE_TIMEOUT seconds (the environment, else the main checkout's .claude/settings.json `env`, else
 300), its whole process group killed at the limit. Exit 0 lands as before; 2 or the limit is one warning and a
@@ -3072,6 +3076,41 @@ def land_command(args):
     return LAND_EXITS.get(landing.doc["outcome"], 1)
 
 
+HEAD_MODIFIED = "head branch was modified"    # GitHub's refusal of a merge whose --match-head-commit is stale
+
+
+def merge_at(repo, number, slug, head, landing):
+    """gh pr merge, squash, pinned with --match-head-commit to `head`, the head the gates checked (#551). When gh
+    fails, the PR is read again: a head that moved on a PR not merged, or a refusal saying the head branch was
+    modified, refuses as before the merge (nothing merged) naming the checked head and the new one (when the read
+    gives it) and to review the head again; any other failure is gh's own Problem, at the merge."""
+    main = repo.main
+    try:
+        gh(["pr", "merge", str(number), "-R", slug, "--squash", "--delete-branch", "--match-head-commit", head], main,
+           timeout=120)
+        return
+    except Problem as err:
+        refused = err
+    seen, unread = {}, None
+    try:
+        seen = pr_view(repo, number, "headRefOid,state", main)
+    except Problem as again:
+        unread = one_line(again)
+    now = str(seen.get("headRefOid") or "")
+    if not now and unread is None:
+        unread = f"gh pr view {number} printed no headRefOid"
+    moved = bool(now) and now != head and str(seen.get("state") or "OPEN").upper() != "MERGED"
+    if not moved and HEAD_MODIFIED not in str(refused).lower():
+        raise refused
+    landing.phase = None                      # GitHub refused at the pin: nothing merged, a refusal like the gates'
+    if moved:
+        raise Problem(f"PR #{number}: its head moved from {head[:7]}, the head the gates checked, to {now[:7]}; "
+                      f"nothing merged: review the head again, then harness-pr land {number}") from None
+    raise Problem(f"PR #{number}: GitHub refused the merge pinned to {head[:7]}, the head the gates checked "
+                  f"({one_line(refused)}){f'; its new head could not be read ({unread})' if unread else ''}; "
+                  f"nothing merged: review the head again, then harness-pr land {number}") from None
+
+
 def cmd_land(args, repo, landing):
     """Merge and clean up; on a PR that is already merged (an earlier land stopped during cleanup, or it
     was merged on GitHub), skip the preconditions and the merge and finish the cleanup. Under --json a merged PR
@@ -3120,7 +3159,7 @@ def cmd_land(args, repo, landing):
     if not resume:
         slug = repo.slug()
         landing.record("merging")             # the irreversible boundary: recorded before it is crossed
-        gh(["pr", "merge", str(number), "-R", slug, "--squash", "--delete-branch"], main, timeout=120)
+        merge_at(repo, number, slug, str(view.get("headRefOid") or ""), landing)
     sha, merged_head = "", view.get("headRefOid") if resume else None
     try:
         after_merge = pr_view(repo, number, "mergeCommit" if resume else "mergeCommit,headRefOid", main)
