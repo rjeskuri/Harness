@@ -19,9 +19,8 @@ from pr_support import *  # noqa: F401,F403
 # LAND_FIELDS, HEAD_SHA, land_view, compare_calls and land_gate_calls are pr_support's (#348).
 
 
-def compare_failure(head=None):
-    """The compare of main with `head` (HEAD_SHA unless given) failing; placed first in a scenario so it wins."""
-    head = HEAD_SHA if head is None else head
+def compare_failure(head):
+    """The compare of main with `head` failing; placed first in a scenario so it wins."""
     return gate_failure({"contains": ["api", f"repos/o/r/compare/main...{head}"]})
 
 
@@ -188,7 +187,8 @@ class BranchHistory:
 
 class Land(LandBase):
     def test_land_merges_then_cleans_up_in_order(self):
-        self.scenario(self.land_calls(views=[land_view(mergeable="UNKNOWN"), land_view()]))
+        view = land_view(headRefOid=self.fixture_branch_head)
+        self.scenario(self.land_calls(views=[dict(view, mergeable="UNKNOWN"), view]))
         p = self.ok("land", "34", cwd=self.wt)
         m = self.main
         steps = [self.position("gh pr merge 34 -R o/r --squash --delete-branch"),
@@ -355,7 +355,8 @@ class Land(LandBase):
                 self.assertEqual([c for c in own if c.split(" ")[0] == "issue"], [], own)
 
     def test_land_without_a_closing_reference_warns_and_merges(self):
-        self.scenario(self.land_calls(views=[land_view(closingIssuesReferences=[])]))
+        view = land_view(headRefOid=self.fixture_branch_head, closingIssuesReferences=[])
+        self.scenario(self.land_calls(views=[view]))
         p = self.ok("land", "34", cwd=self.main)
         self.assertIn("closes no issue", p.stderr)
         self.position("gh pr merge 34")
@@ -370,7 +371,8 @@ class Land(LandBase):
         self.assertOneLineError(self.pr("land", "34", cwd=self.main), "cleanup stopped")
         self.position("gh pr merge 34")
         # Now GitHub reports the PR merged; its checks and mergeability no longer matter.
-        merged = land_view(state="MERGED", mergeable="UNKNOWN", statusCheckRollup=PENDING)
+        merged = land_view(headRefOid=self.fixture_branch_head, state="MERGED", mergeable="UNKNOWN",
+                           statusCheckRollup=PENDING)
         self.scenario(self.land_calls(views=[merged]))
         p = self.ok("land", "34", "--discard", cwd=self.main)
         self.assertFalse(any(a[:2] == ["pr", "merge"] for a in self.gh_argv()))
@@ -433,7 +435,8 @@ class Land(LandBase):
         # A cache without a parent asks too; a 404 means no epic, and the land still succeeds.
         write(self.state_path("tickets", "12.json"), json.dumps({"number": 12, "parent": None}))
         none = {"match": ["api", "repos/o/r/issues/12/parent"], "stderr": "gh: Not Found (HTTP 404)\n", "exit": 1}
-        self.scenario([none] + self.land_calls(views=[land_view(state="MERGED")], issue_state="CLOSED"))
+        merged = land_view(headRefOid=self.fixture_branch_head, state="MERGED")
+        self.scenario([none] + self.land_calls(views=[merged], issue_state="CLOSED"))
         p = self.ok("land", "34", cwd=self.main)
         self.assertIn(["api", "repos/o/r/issues/12/parent"], self.gh_argv())
         self.assertFalse(any(a[0] == "epic-check" for a in self.stub_calls("harness-board")))
@@ -441,7 +444,8 @@ class Land(LandBase):
 
     def test_land_on_a_merged_pr_does_not_repeat_the_landed_comment(self):
         landed = {"author": {"login": "rjeskuri"}, "body": f"Landed in {SHA}", "createdAt": "2026-10-13T10:00:00Z"}
-        self.scenario(self.land_calls(views=[land_view(state="MERGED")], issue_state="CLOSED", comments=[landed]))
+        merged = land_view(headRefOid=self.fixture_branch_head, state="MERGED")
+        self.scenario(self.land_calls(views=[merged], issue_state="CLOSED", comments=[landed]))
         p = self.ok("land", "34", cwd=self.main)
         self.assertEqual(p.stdout.splitlines()[0], "already merged, finishing cleanup")
         self.assertFalse(any(a[:2] == ["pr", "merge"] for a in self.gh_argv()))
@@ -629,8 +633,7 @@ class LandDirtyMain(RowsInProcess, CopiedWorktree, WorktreeTest):
         return self.git(clone, "rev-parse", "HEAD")
 
     def land(self, sha):
-        merge = {"match": ["pr", "view", "34", "--json", "mergeCommit"], "stdout_json": {"mergeCommit": {"oid": sha}}}
-        self.scenario([merge] + self.land_calls())
+        self.scenario(self.land_calls(merge_sha=sha))
         return self.pr("land", "34", cwd=self.main)
 
     def head(self):
@@ -958,7 +961,7 @@ class LandManual(LandBase):
 
 
 class LandGate(GateAsserts, RowsInProcess, CopiedWorktree, WorktreeTest):
-    """`harness-pr land P` refuses a PR whose latest harness review, at the head (HEAD_SHA here), has high or medium
+    """`harness-pr land P` refuses a PR whose latest harness review, at the head, has high or medium
     findings, unless --accept-findings; it lands the PR when that review is clean or has only low findings, or there
     is no harness review. A review of another commit than the head: LandAtHead."""
 
@@ -970,6 +973,7 @@ class LandGate(GateAsserts, RowsInProcess, CopiedWorktree, WorktreeTest):
 
     def land_case(self, name, *flags):
         reviews, commits, named, not_named = GATE_CASES[name]
+        reviews = reviews_at_head(reviews, self.fixture_branch_head)
         self.scenario(Land.land_calls(self, reviews=reviews, commits=commits))
         return self.pr("land", "34", *flags, cwd=self.main), named, not_named
 
@@ -1045,13 +1049,15 @@ class LandGate(GateAsserts, RowsInProcess, CopiedWorktree, WorktreeTest):
         # are read), so only the failed read can refuse it.
         reviews, commits, named, _ = GATE_CASES["only low findings and no commit since"]
         self.assertIsNone(named)
+        reviews = reviews_at_head(reviews, self.fixture_branch_head)
         self.scenario([failing] + Land.land_calls(self, reviews=reviews, commits=commits))
         return self.pr("land", "34", *flags, cwd=self.main)
 
     def test_land_fails_closed_when_a_gate_read_fails(self):
         # The compare of main with the head is a read of the gate now (#337). The PR's commits are not needed for a
         # review at the head; LandAtHead fails closed on them where they are.
-        failures = dict({k: v for k, v in GATE_READ_FAILURES.items() if k != "commits"}, compare=compare_failure())
+        failures = dict({k: v for k, v in GATE_READ_FAILURES.items() if k != "commits"},
+                        compare=compare_failure(self.fixture_branch_head))
         for what, failing in failures.items():
             with self.subTest(what):
                 p = self.failing_land(failing)
