@@ -618,7 +618,8 @@ class AttemptEffort(WorkTest):
 class Budget(WorkTest):
     def test_status_exhaust_and_reset(self):
         self.assertEqual(self.ok("budget").stdout.splitlines(),
-                         ["api: available", "cloud: available", "subscription: available", "codex: available"])
+                         ["api: available", "cloud: available", "subscription: available", "codex: available",
+                          "gemini: available"])
         p = self.ok("budget", "exhaust", "cloud", "--reason", "cloud sessions: out of credits", "--hours", "2")
         self.assertRegex(p.stdout.strip(), r"^cloud: exhausted until \S+Z \(cloud sessions: out of credits\)$")
         saved = self.read_json(self.budgets_path())
