@@ -18,22 +18,17 @@ whose origin is {"kind": "human"} is the /harness:land command whose <command-ar
 whitespace-separated word, read as harness-pr reads P, so `570` is not 57); else it is denied, the reason naming
 `/harness:land P`. A PR without the label gets no decision.
 
-`harness-work finish N --pr P` (#635; `--repo PATH` reads the labels in that project) readies PR P and runs
-`harness-pr land P --loop` in a process this hook never sees, so it is judged here like that land: the labels of PR P
-and of the tickets it closes, read as above; with `manual-land` on one of them a subagent's finish is denied (any
-agent_id, with or without agent_type, a Codex role's `codex-<role>` among them) and the main session's gets no
-decision (finish stops at ready for such a PR); labels that cannot be read deny it in any session (finish refuses them
-anyway). The main Codex session (#644: codex_pretool.py sends exactly agent_id `codex-main`) counts as the main
-session for finish only: its finish of a manual-land PR gets no decision, and its own land or merge of one is denied
-whatever the transcript says.
+`harness-work finish N --pr P` (#635; `--repo PATH` reads labels in that project) readies PR P and runs
+`harness-pr land P --loop`. Bound roles and native subagents are refused before label checks, as they are for role
+management, dispatch and provider launches. The main Claude and Codex sessions can finish a manual-land PR at ready.
+Unreadable labels deny finish. A direct land of a manual-land PR from `codex-main` is denied regardless of transcript.
 
 A part that starts a session (`claude` with --bg, -p or --print) whose prompt starts with /harness:land is denied,
 on any PR and in any session: dispatch only ever sends /harness:work N. Any of its arguments counts as the prompt,
 and so does what a heredoc, a here-string or the command piped into it puts on its stdin.
 
 A part whose command word is anything else (git commit -m "...", echo, gh pr create --body "...") lands nothing,
-whatever its text holds. A command naming none of harness-pr, harness-work, gh and claude is not walked, and gh runs
-only for a landing part.
+whatever its text holds. The walker runs for text naming a relevant tool, and gh runs only for a landing part.
 
 When the labels or the transcript cannot be read, a `harness-pr land ... --loop` (which refuses a manual-land PR
 anyway) is denied and anything else gets no decision, with one stderr line saying so, as the other hooks fail open.
@@ -54,6 +49,7 @@ _LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__))
 if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
+    from harness_lib import roles
     from harness_lib.cli import Problem
     from harness_lib.gh import gh_json
     from harness_lib.hookio import deny, hook_cwd, read_input, run_fail_open
@@ -64,7 +60,7 @@ except Exception as exc:  # fail open, like the __main__ wrapper below: one line
 MANUAL_LAND = "manual-land"
 LAND_COMMAND = "/harness:land"
 CODEX_MAIN = "codex-main"  # codex_pretool.py's agent_id for the main Codex session (a role is codex-<role>)
-LANDING_WORD = re.compile(r"(?<![\w-])(?:harness-pr|harness-work|gh|claude)(?![\w-])")  # else nothing can land
+LANDING_WORD = re.compile(r"(?<![\w-])(?:harness-pr|harness-work|gh|claude|codex|agy|gemini)(?![\w-])")
 FINISH_VALUES = {"--pr", "--repo"}  # harness-work finish's options that take a value
 BUDGET = 25.0  # seconds for every gh call together; hooks.json gives the hook 30
 GH_TIMEOUT = 10.0
@@ -152,6 +148,16 @@ def finishing(guard, name: str, args: list[str]):
         return None
     number = PR_NUMBER.match(guard.option_value(args, ("--pr",)) or "")
     return (number.group(1), guard.option_value(args, ("--repo",))) if number else None
+
+
+def role_refusal(guard, name, args):
+    if name == "harness-work":
+        words = guard.plain_args(args, FINISH_VALUES)
+        if words and words[0] in ("role", "dispatch", "finish"):
+            return f"Only the main session may run harness-work {words[0]}."
+    if name in ("claude", "codex", "agy", "gemini"):
+        return f"A subrole cannot launch another provider through {name}."
+    return None
 
 
 def starts_land(text: str) -> bool:
@@ -270,8 +276,14 @@ def refusal(data: dict, command: str, notes: list) -> str | None:
     cwd = hook_cwd(data)
     state = {"cwd": cwd}
     deadline = time.monotonic() + BUDGET
+    agent, agent_type = data.get("agent_id"), data.get("agent_type")
+    subrole = bool(agent_type or (agent and agent != CODEX_MAIN) or roles.bound_role())
     prompt, before = [], None  # prompt: the newest human entry's text, once read
     for part, name, args in guard.walk(state, command):
+        if subrole:
+            why = role_refusal(guard, name, args)
+            if why:
+                return why
         here = state["cwd"] if state["cwd"] and os.path.isdir(state["cwd"]) else cwd
         if name == "claude" and land_launch(args, part, before):
             return LAUNCH_REASON
@@ -290,15 +302,12 @@ def refusal(data: dict, command: str, notes: list) -> str | None:
             if not manual:
                 continue
             what = f"PR #{number}"
-            agent = data.get("agent_id")
-            if finish and agent == CODEX_MAIN:  # the main Codex session's finish, as the main session's below
+            if subrole:
+                return refused(number, f"this call comes from a subagent ({agent_type or 'unnamed'})")
+            if finish:  # the main session's finish readies a manual-land PR and stops there
                 continue
             if agent == CODEX_MAIN:
                 return refused(number, "this call comes from the main Codex session, which may only finish it")
-            if agent:
-                return refused(number, f"this call comes from a subagent ({data.get('agent_type') or 'unnamed'})")
-            if finish:  # the main session's finish readies a manual-land PR and stops there
-                continue
             if not prompt:
                 prompt.append(newest_human(data.get("transcript_path")))
         except Unread as err:

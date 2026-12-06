@@ -383,7 +383,8 @@ PID_SLACK = 120               # seconds: a process younger than its run record b
 # The dispatching session's own identity, which a detached run must not inherit.
 SESSION_ENV = ("CLAUDECODE", "CLAUDE_PROJECT_DIR", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_CHILD_SESSION",
                "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_MESSAGING_SOCKET",
-               "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_EXECPATH", "CLAUDE_PID", "CLAUDE_EFFORT")
+               "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_EXECPATH", "CLAUDE_PID", "CLAUDE_EFFORT",
+               "CLAUDE_JOB_DIR", "CODEX_THREAD_ID")
 # Credentials a launched session must not inherit: headless bills through apiKeyHelper, bg through the login.
 CREDENTIAL_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
 # A project's own commands: a session launched for another repository than the dispatching session's takes them from
@@ -946,11 +947,10 @@ def hold_open(name, reason):
     return True
 
 
-def mark_role_budget(key, record):
+def mark_role_budget(record):
     # Finalized role records are immutable except for this acknowledgement. A
     # repeated wait after an explicit budget reset must not replay the same refusal.
     with budget_lock():
-        record = roles.load_role(key, record["id"])
         if not record.get("budget_marked"):
             ticket = record.get("ticket")
             context = f"#{ticket}" if ticket is not None else "project"
@@ -964,9 +964,7 @@ def mark_role_budget(key, record):
                     reset = codex.read_events(record["log"])["reset"] if os.path.isfile(record["log"]) else None
                     until = codex.usage_reset(reset, at)
                 extend_budget(load_budgets(), "codex", until, f"Codex usage limit ({context} {record['role']})")
-            record["budget_marked"] = True
-            roles.save_role(key, record)
-        return record
+            return {"budget_marked": True}
 
 
 def mark_codex_limit(record, reset):
@@ -1029,12 +1027,16 @@ def runs_dir():
     return harness_home("runs")
 
 
-def load_runs(ticket=None):
+def load_runs(ticket=None, *, strict=False):
     folder = runs_dir()
     try:
         names = sorted(n for n in os.listdir(folder) if n.endswith(".json") and not n.startswith(".")
                        and not n.endswith(".mcp.json"))        # a launch's MCP config file (#603), not a record
+    except FileNotFoundError:
+        return []
     except OSError:
+        if strict:
+            raise
         return []
     records = []
     for name in names:
@@ -1044,6 +1046,8 @@ def load_runs(ticket=None):
         if isinstance(data, dict):
             data.setdefault("id", name[:-len(".json")])
             records.append(data)
+        elif strict:
+            raise Problem(f"cannot read dispatch record {name}")
     return records
 
 
@@ -1092,7 +1096,7 @@ def pid_alive(pid, launched=None):
     except PermissionError:
         pass
     except (OSError, OverflowError):
-        return False
+        return True                                      # cannot establish that the process exited
     ps = shutil.which("ps") or "/bin/ps"
     try:
         done = subprocess.run([ps, "-o", "stat=,etime=", "-p", str(pid)], capture_output=True, text=True,
@@ -1101,7 +1105,13 @@ def pid_alive(pid, launched=None):
         return True                                     # cannot tell better than kill did
     fields = done.stdout.split()
     if done.returncode != 0 or not fields:
-        return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            pass
+        return True                                      # failed probe, or insufficient evidence
     if fields[0].startswith("Z"):
         return False
     elapsed = elapsed_seconds(fields[1]) if len(fields) > 1 else None
@@ -1157,13 +1167,11 @@ def is_codex(record):
 
 
 def pid_unknown(record):
-    """Whether an unended Codex run past its reservation has no pid to check (#568): its dispatcher died between the
-    launch and the save, so nothing can tell whether its orchestrator still runs. It counts as live and the sweep
-    leaves it open. Not a reservation that never reached its launch (launch saves the worktree before the Popen; a
-    Codex ticket always has one), nor a Claude record without a pid."""
+    """A local launch with a saved worktree and no PID may have lost its dispatcher before it could save the PID."""
     pid = record.get("pid")
     has_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
-    return is_codex(record) and not has_pid and bool(record.get("worktree"))
+    local_launch = is_codex(record) or (record.get("venue") == "headless" and record.get("dispatch_pid"))
+    return bool(local_launch and not has_pid and record.get("worktree"))
 
 
 def run_live(record, agents):
@@ -2249,18 +2257,46 @@ def live_runs(records, agents):
     return live
 
 
-def role_block(repo, n):
-    """Why a new orchestrator for ticket n must wait for its role runs (#568), or None: a role run of this repository
-    (roles.roles_of) without `ended_at` whose pid is still the process it started. Role runs take no dispatch slot.
-    Role records that cannot be read block too: a writer may still run beside them."""
+def role_block(repo, n, *, worktree=None):
+    """Unsettled writers and live or uncertain roles block the next admission."""
     try:
-        records = roles.roles_of(repo.key, n)
+        records = roles.roles_of(repo.key, n, worktree=worktree)
+        for record in records:
+            if worktree is not None and record["role"] not in WRITER_ROLES:
+                continue
+            if "writer_owner" in record and not parse_iso(record.get("released_at")):
+                return f"unsettled writer {record['id']}"
+            if not parse_iso(record.get("ended_at")) and roles.role_live(record):
+                return f"live or uncertain role run {record['id']}"
     except (Problem, OSError, KeyError, TypeError, ValueError) as err:
         return f"role runs that cannot be read ({one_line(str(err))})"
-    for record in records:
-        if not record.get("ended_at") and pid_alive(record.get("pid"), parse_iso(record.get("started_at"))):
-            return f"live role run {record.get('id')}"
     return None
+
+
+def admit_writer(repo, n, worktree):
+    why = role_block(repo, n, worktree=worktree)
+    if why:
+        raise Problem(why)
+    agents = Agents()
+    thread = os.environ.get("CODEX_THREAD_ID")
+    for record in load_runs(n, strict=True):
+        if not of_repo(record, repo):
+            continue
+        if record.get("ticket") != n:
+            raise Problem(f"cannot identify dispatch record {record['id']} for ticket #{n}")
+        if not run_live(record, agents):
+            continue
+        if is_bg(record):
+            listing = agents.get()
+            entry = listing.get(str(record.get("bg_id"))) if listing is not None else None
+            own = (not thread and entry and entry.get("state") in LIVE_STATES
+                   and record.get("bg_id") in own_session_ids())
+        elif is_codex(record) and thread and not pid_unknown(record):
+            own = codex.read_events(record["log"])["thread_id"] == thread
+        else:
+            own = not thread and not is_cloud(record) and record.get("pid") == os.getsid(0)
+        if not own or os.path.realpath(record.get("worktree") or "") != worktree:
+            raise Problem(f"active or uncertain dispatch {record['id']} owns ticket #{n}")
 
 
 # --------------------------------------------------------------- commands
@@ -3201,11 +3237,13 @@ def writer_git_dir(repo, cwd):
     raise Problem(f"cannot find the git directory of {cwd} in {admin}")
 
 
-def host_git(record, *args, input=None):
+def host_git(record, *args, input=None, index=None):
     """git on a writer's worktree from outside its sandbox: bound to the git dir recorded at start, never the
     worktree's .git file, and running no hook or fsmonitor the worktree could have rewritten."""
     env = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION}
     env["GIT_TERMINAL_PROMPT"] = "0"
+    if index is not None:
+        env["GIT_INDEX_FILE"] = index
     done = run(["git", "--git-dir=" + record["git_dir"], "--work-tree=" + record["cwd"],
                 "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args],
                cwd=record["cwd"], input=input, env=env)
@@ -3274,10 +3312,21 @@ def writer_commit(repo, record):
             return {"commit": None}
         with open(record["output"], encoding="utf-8", errors="replace") as fh:
             subject = first_line(fh.read()) or f"Codex {record['role']} changes"
-        host_git(record, "--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul",
-                 input="\0".join(paths))
-        host_git(record, "commit", "--no-verify", "-q", "-F", "-",
-                 input=f"{subject}\n\nRole: {record['role']} (Codex {record['model']})\n")
+        index = Path(record["git_dir"]) / "index"
+        lock = index.with_suffix(".lock")
+        with lock.open("xb"):
+            try:
+                with tempfile.TemporaryDirectory(dir=index.parent) as directory:
+                    staged = os.path.join(directory, "index")
+                    if index.exists():
+                        shutil.copyfile(index, staged)
+                    host_git(record, "--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul",
+                             input="\0".join(paths), index=staged)
+                    host_git(record, "commit", "--no-verify", "-q", "-F", "-", index=staged,
+                             input=f"{subject}\n\nRole: {record['role']} (Codex {record['model']})\n")
+                    os.replace(staged, index)
+            finally:
+                lock.unlink()
         return {"commit": host_git(record, "rev-parse", "HEAD").strip()}
     except (Problem, OSError) as err:
         return {"commit": None, "outcome": "error", "error": one_line(f"nothing committed: {err}")}
@@ -3378,13 +3427,18 @@ def cmd_role(repo, args):
         refusal = drivers.codex_refusal(repo.main)   # before the HEAD check, so revoked consent is what it reports
         if refusal:
             raise Problem(refusal)
-        if writer and role_target(repo, args, ticket_cache(repo, args.ticket)) != (settings_tree, cwd, branch):
-            raise Problem("ticket worktree changed while checking writer readiness")
-        check_head(cwd, head)
-        if args.role in COMMITTING_ROLES:
-            # role wait commits with these, never with what the sandboxed run could leave in the worktree.
-            record.update(branch=branch, git_dir=writer_git_dir(repo, cwd))
-        with budget_lock():
+        with ExitStack() as locks:
+            if writer:
+                locks.enter_context(dispatch_lock())
+                if role_target(repo, args, ticket_cache(repo, args.ticket)) != (settings_tree, cwd, branch):
+                    raise Problem("ticket worktree changed while checking writer readiness")
+                worktree = os.path.realpath(settings_tree)
+                admit_writer(repo, args.ticket, worktree)
+                record.update(writer_owner=roles.host_identity(), worktree=worktree)
+            check_head(cwd, head)
+            if args.role in COMMITTING_ROLES:
+                record.update(branch=branch, git_dir=writer_git_dir(repo, cwd))
+            locks.enter_context(budget_lock())
             # The last policy check, beside the hold's and immediately before the prompt is sent (#651): consent
             # revoked or a hold set while discovery and readiness ran starts nothing.
             codex_hold()
@@ -3394,17 +3448,30 @@ def cmd_role(repo, args):
             roles.launch(repo.key, record, argv, env, prompt)
         print(json.dumps({key: record[key] for key in ("id", "role", "model", "effort", "pid", "log", "output")}))
         return
-    if args.action == "stop":
+    stop = args.action == "stop"
+    if stop:
         record = roles.stop_role(repo.key, args.id)
+        if record["outcome"] is None:
+            raise Problem(f"role {args.id} still has live or uncertain descendants")
+    else:
+        if not math.isfinite(args.timeout) or args.timeout < 0:
+            raise Problem("--timeout must be a finite nonnegative number of seconds")
+        record = roles.wait_role(repo.key, args.id, args.timeout)
+
+    def settle(found):
+        if found["outcome"] == "usage-limit":
+            return mark_role_budget(found)
+        if stop:
+            if "writer_owner" in found and found["outcome"] == "ok":
+                return {"outcome": "stopped", "error": "role stopped"}
+            return None
+        return writer_commit(repo, found)
+
+    if record["outcome"]:
+        record = roles.settle(repo.key, record["id"], settle)
+    if stop:
         emit(args.json, record, record["outcome"])
         return
-    if not math.isfinite(args.timeout) or args.timeout < 0:
-        raise Problem("--timeout must be a finite nonnegative number of seconds")
-    record = roles.wait_role(repo.key, args.id, args.timeout)
-    if record["outcome"] == "usage-limit":
-        record = mark_role_budget(repo.key, record)
-    elif record["outcome"] == "ok" and record["role"] in COMMITTING_ROLES:
-        record = roles.settle(repo.key, record["id"], lambda found: writer_commit(repo, found))
     if args.json:
         print(json.dumps(record))
     if record["outcome"] == "ok":
@@ -4772,6 +4839,8 @@ def main():
             args.max = ALL_PROJECTS_MAX if args.all_projects else DISPATCH_MAX
     try:
         now()  # an unreadable HARNESS_NOW stops here, before any command has written anything
+        if args.cmd in ("role", "dispatch", "finish") and roles.bound_role():
+            raise Problem(f"only the main session may run harness-work {args.cmd}")
         if args.cmd == "runs":
             cmd_runs(args)
         elif args.cmd == "budget":
