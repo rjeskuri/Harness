@@ -8,16 +8,23 @@ Standard library only; works with the python3 from Xcode's command line tools (3
 """
 from __future__ import annotations
 
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
+import tempfile
+from urllib.parse import unquote
 
-from harness_lib.backups import secret
+from harness_lib.backups import SETTING, SHA_RE, secret, sensitive_patterns
 from harness_lib.secret_patterns import COMPILED
-from harness_lib.settings import glob_match
-from harness_lib.text import write_text
+from harness_lib.settings import glob_match, patterns as parse_patterns, setting_from, settings_env
+from harness_lib.text import parse_iso, write_text
 
 FILE_LIMIT = 2 * 1024 * 1024
 TREE_LIMIT = 128 * 1024 * 1024
@@ -43,7 +50,8 @@ NAMES = {"Makefile", "Dockerfile", "CMakeLists.txt", "package.json", "tsconfig.j
 
 
 def git(repo, *args):
-    return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL, timeout=60)
+    env = dict(os.environ, GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+    return subprocess.check_output(["git", "-C", str(repo), *args], env=env, stderr=subprocess.DEVNULL, timeout=60)
 
 
 def common_dir(repo):
@@ -106,10 +114,11 @@ def content_category(content):
     return "secret_content" if has_secret(text) else None
 
 
-def collect(repo, sha, folder, patterns, wanted=None):
+def collect(repo, sha, folder, patterns, wanted=None, unavailable=None):
     """Copy `sha`'s eligible blobs (only the paths in `wanted`, when given) into `folder` at their paths. Returns
     the supplied files in tree order, each {path, mode, oid, size, reason}, and the omitted (path, category)
-    pairs. ValueError when the eligible blobs together exceed TREE_LIMIT."""
+    pairs. ValueError when the eligible blobs together exceed TREE_LIMIT. Discovery can collect unavailable blobs
+    in a set instead of failing the snapshot."""
     files, omitted, total = [], [], 0
     for entry in git(repo, "ls-tree", "-rlz", sha).split(b"\0"):
         if not entry:
@@ -119,12 +128,21 @@ def collect(repo, sha, folder, patterns, wanted=None):
         name = os.fsdecode(raw)
         if wanted is not None and name not in wanted:
             continue
-        category, why = classify(name, mode, kind, size, patterns)
+        category, why = classify(name, mode, kind, 0 if size == "BAD" and unavailable is not None else size, patterns)
         if category is None:
+            if size == "BAD" and unavailable is not None:
+                unavailable.add(name)
+                continue
             total += int(size)
             if total > TREE_LIMIT:
                 raise ValueError("eligible source exceeds the snapshot size limit")
-            content = git(repo, "cat-file", "blob", oid)
+            try:
+                content = git(repo, "cat-file", "blob", oid)
+            except subprocess.CalledProcessError:
+                if unavailable is None:
+                    raise
+                unavailable.add(name)
+                continue
             category = content_category(content)
         if category:
             omitted.append((name, category))
@@ -160,3 +178,252 @@ def supply(repo, revision, folder, patterns):
                prefix=".omitted-")
     (folder / "inventory.json").write_text(json.dumps(inventory(revision, files, omitted), indent=2) + "\n")
     return {f["path"]: f["mode"] for f in files}, len(omitted)
+
+
+CATALOG_LIMIT = 4 * 1024 * 1024
+BUNDLE_LIFETIME = timedelta(hours=1)
+RELATIONS = {"code_design": ("code", "design"), "template_schema": ("template", "schema"),
+             "generated_consumer": ("schema", "generated_consumer")}
+ATTACHMENTS = {"board", "epic", "decision", "owner_comment", "owner_answer", "ticket_context"}
+PRIVATE_FIELDS = {"body", "context", "ticket_context", "comments", "owner_comment", "owner_comments", "owner_answers"}
+PATH_TOKEN = re.compile(r"[\w.%~/+-]+")
+
+
+def read_regular(path, limit, dir_fd=None):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError("expected a bounded regular file")
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("file exceeds its bound")
+        return data
+
+
+def json_bytes(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def digest(content):
+    return hashlib.sha256(content).hexdigest()
+
+
+def text_exclusion(text, patterns, omit_private):
+    """Scan literal text and decoded JSON fields. Board captures may be serialized JSON."""
+    pending = [text]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if omit_private and any(k.lower() in PRIVATE_FIELDS and v for k, v in value.items()):
+                return "private_evidence"
+            if any(has_secret(f'{k}="{v}"') for k, v in value.items() if isinstance(v, str)):
+                return "secret_content"
+            pending.extend(value)
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str):
+            decoded = unquote(value)
+            category = content_category(decoded.encode("utf-8"))
+            if category:
+                return category
+            if any(path_category(token.strip("/").rstrip("."), patterns) for token in PATH_TOKEN.findall(decoded)
+                   if "/" in token or "." in token):
+                return "private_reference"
+            if value.lstrip().startswith(("{", "[")):
+                try:
+                    pending.append(json.loads(value))
+                except json.JSONDecodeError:
+                    pass
+    return None
+
+
+def bundle_store(create=False):
+    root = Path(tempfile.gettempdir()).resolve() / f"harness-gpt-bundles-{os.getuid()}"
+    if create:
+        root.mkdir(mode=0o700, exist_ok=True)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.getuid():
+        raise ValueError("invalid bundle store")
+    return root
+
+
+def bundle_identity(folder):
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise ValueError("invalid bundle directory")
+    return json_bytes([info.st_dev, info.st_ino, getattr(info, "st_birthtime", None)])
+
+
+def owned_bundle(bundle):
+    folder = Path(bundle)
+    if folder.parent != bundle_store() or not re.fullmatch(r"bundle-[a-z0-9_]{8}", folder.name):
+        raise ValueError("expected an owned bundle")
+    owner = folder.with_suffix(".owner")
+    if bundle_identity(folder) != read_regular(owner, 128):
+        raise ValueError("bundle ownership mismatch")
+    return folder, owner
+
+
+def release_bundle(bundle):
+    folder, owner = owned_bundle(bundle)
+    shutil.rmtree(folder)
+    owner.unlink()
+    return {"released": True}
+
+
+def validate_bundle(receipt):
+    """Check ownership, expiry and all bundle bytes against the caller's original discovery receipt."""
+    folder, _ = owned_bundle(receipt["bundle"])
+    raw = read_regular(folder / "manifest.json", CATALOG_LIMIT)
+    if digest(raw) != receipt["manifest_sha256"]:
+        raise ValueError("bundle manifest changed")
+    manifest = json.loads(raw)
+    created, expires = (parse_iso(manifest[k]) for k in ("created_at", "expires_at"))
+    if (manifest["head"] != receipt["head"] or not created <= datetime.now(timezone.utc) < expires
+            or expires - created != BUNDLE_LIFETIME):
+        raise ValueError("bundle revision or expiry mismatch")
+    expected = {"manifest.json": (receipt["manifest_sha256"], CATALOG_LIMIT),
+                "brief.txt": (receipt["brief_sha256"], BRIEF_LIMIT * 4),
+                "evidence.json": (receipt["evidence_sha256"], CATALOG_LIMIT)}
+    expected.update({"source/" + row["path"]: (row["sha256"], row["size"]) for row in manifest["files"]})
+    allowed_dirs = {p for name in expected for p in Path(name).parents}
+    for parent, dirs, names, fd in os.fwalk(folder):
+        relative = Path(parent).relative_to(folder)
+        if any(relative / d not in allowed_dirs or not stat.S_ISDIR(os.stat(d, dir_fd=fd, follow_symlinks=False).st_mode)
+               for d in dirs):
+            raise ValueError("unexpected or linked bundle directory")
+        for name in names:
+            check = expected.pop((relative / name).as_posix(), None)
+            if not check or digest(read_regular(name, check[1], fd)) != check[0]:
+                raise ValueError("bundle content changed")
+    if expected:
+        raise ValueError("bundle content missing")
+    return manifest
+
+
+def resolve_catalog(catalog, patterns, omit_private):
+    """Filter catalog metadata before it can become an omission diagnostic or source selector."""
+    fields = ("paths", "evidence", "required", "relationships")
+    if not isinstance(catalog, dict) or set(catalog) - set(fields):
+        raise ValueError("invalid source catalog")
+    paths, evidence, required, relationships = (catalog.get(k, []) for k in fields)
+    if any(not isinstance(catalog.get(k, []), list) for k in fields) or sum(map(len, catalog.values())) > 1024:
+        raise ValueError("invalid catalog arrays or too many entries")
+    excluded, missing, wanted, attachments, links = Counter(), [], set(), [], []
+
+    def visible(value, path=False):
+        if not isinstance(value, str) or not value.strip() or len(value.encode("utf-8")) > 4096:
+            return False
+        if path and any(p in ("", ".", "..") for p in value.split("/")):
+            return False
+        return not (path_category(value, patterns) or text_exclusion(value, patterns, omit_private))
+
+    for path in paths:
+        if visible(path, path=True):
+            wanted.add(path)
+        else:
+            excluded["path"] += 1
+    for is_capture, row in [(True, row) for row in evidence] + [(False, row) for row in required]:
+        if not isinstance(row, dict) or not all(visible(row.get(k)) for k in ("kind", "source")):
+            excluded["metadata"] += 1
+            continue
+        kind, source = row["kind"], row["source"]
+        if row.get("private") or (omit_private and (kind in {"owner_comment", "owner_answer", "ticket_context"}
+                                                     or "#issuecomment-" in source.lower())):
+            excluded["private_evidence"] += 1
+        elif kind == "connector" or source.lower().startswith("mcp:"):
+            missing.append({"kind": kind, "source": source, "reason": "connector unavailable in local discovery"})
+        elif not is_capture and visible(row.get("reason")):
+            missing.append({k: row[k] for k in ("kind", "source", "reason")})
+        elif (kind in ATTACHMENTS and is_capture and visible(row.get("captured_at")) and parse_iso(row["captured_at"])
+              and isinstance(row.get("text"), str) and len(row["text"].encode("utf-8")) <= FILE_LIMIT
+              and not text_exclusion(row["text"], patterns, omit_private)):
+            attachments.append({k: row[k] for k in ("kind", "source", "captured_at", "text")})
+        else:
+            excluded["evidence"] += 1
+    for row in relationships:
+        if not isinstance(row, dict) or not isinstance(row.get("kind"), str) or row["kind"] not in RELATIONS:
+            excluded["relationship"] += 1
+            continue
+        links.append(dict(kind=row["kind"], **{k: row[k] if visible(row.get(k), path=True) else None
+                                             for k in ("source", "target")}))
+        wanted.update(links[-1][k] for k in ("source", "target") if links[-1][k] is not None)
+    return wanted, attachments, links, missing, excluded
+
+
+def discover(repo, head, brief, catalog_file):
+    if not SHA_RE.fullmatch(head) or git(repo, "rev-parse", "--verify", f"{head}^{{commit}}").decode().strip() != head:
+        raise ValueError("expected a full local commit SHA")
+    main = str(common_dir(repo).parent)
+    committed = git(repo, "ls-tree", "-l", head, "--", ".claude/settings.json").split()
+    pinned = {}
+    if committed:
+        if committed[0].decode() not in REGULAR or int(committed[3]) > FILE_LIMIT:
+            raise ValueError("invalid pinned project settings")
+        settings = json.loads(git(repo, "cat-file", "blob", committed[2].decode()))
+        pinned = settings.get("env", {}) if isinstance(settings, dict) else None
+        if not isinstance(pinned, dict):
+            raise ValueError("invalid pinned project settings")
+    patterns = sensitive_patterns(main) + parse_patterns(setting_from(SETTING, pinned) or "")
+    privacy_setting = "HARNESS_GPT_OMIT_PRIVATE"
+    omit_private = any((v or "").strip().lower() in ("1", "true") for v in (
+        os.environ.get(privacy_setting), setting_from(privacy_setting, pinned),
+        setting_from(privacy_setting, settings_env(main, ("settings.json",)))))
+    if len(brief) > BRIEF_LIMIT or text_exclusion(brief, patterns, omit_private):
+        raise ValueError("brief exceeds its bound or contains excluded text")
+    catalog = json.loads(read_regular(catalog_file, CATALOG_LIMIT))
+    wanted, evidence, links, missing, excluded = resolve_catalog(catalog, patterns, omit_private)
+    folder = Path(tempfile.mkdtemp(prefix="bundle-", dir=bundle_store(create=True)))
+    owner = folder.with_suffix(".owner")
+    try:
+        owner.write_bytes(bundle_identity(folder))
+        unavailable = set()
+        files, omitted = collect(repo, head, folder / "source", patterns, wanted, unavailable)
+        hidden = dict(omitted)
+        excluded.update(hidden.values())
+        by_path = {row["path"]: row for row in files}
+        missing.extend({"kind": "path", "source": path, "reason": ("blob unavailable locally" if path in unavailable
+                                                                    else "not present at the pinned commit")}
+                       for path in sorted(wanted - by_path.keys() - hidden.keys()))
+        for row in files:
+            content = read_regular(folder / "source" / row["path"], row["size"])
+            git_hash = hashlib.sha1 if len(head) == 40 else hashlib.sha256
+            if git_hash(f"blob {len(content)}\0".encode() + content).hexdigest() != row["oid"]:
+                raise ValueError("source does not match the pinned Git blob")
+            row["sha256"] = digest(content)
+        covered = {row["kind"] for row in evidence}
+        for link in links:
+            endpoints = link["endpoints"] = {}
+            for key, category in zip(("source", "target"), RELATIONS[link["kind"]]):
+                path = link[key]
+                if path is None or path in hidden:
+                    link[key] = None
+                    endpoints[key] = {"reason": "source excluded"}
+                elif path in by_path:
+                    endpoints[key] = {k: by_path[path][k] for k in ("oid", "sha256")}
+                    covered.add(category)
+                else:
+                    endpoints[key] = {"reason": "source unavailable in the pinned selection"}
+        categories = {category for pair in RELATIONS.values() for category in pair} | {"board", "epic", "decision"}
+        missing.extend({"kind": kind, "source": kind, "reason": "no source identified for this category"}
+                       for kind in sorted(categories - covered - {row["kind"] for row in missing}))
+        now = datetime.now(timezone.utc)
+        manifest = dict(head=head, created_at=now.isoformat(), expires_at=(now + BUNDLE_LIFETIME).isoformat(),
+                        bounds=BOUNDS, files=files, missing=missing, excluded=dict(excluded), relationships=links,
+                        evidence=[dict(kind=e["kind"], source=e["source"], captured_at=e["captured_at"],
+                                       sha256=digest(e["text"].encode("utf-8"))) for e in evidence])
+        payload = {"brief": brief.encode("utf-8"), "evidence": json_bytes(evidence), "manifest": json_bytes(manifest)}
+        if (any(len(payload[k]) > CATALOG_LIMIT for k in ("manifest", "evidence"))
+                or sum(map(len, payload.values())) + sum(row["size"] for row in files) > TREE_LIMIT):
+            raise ValueError("bundle exceeds its aggregate bound")
+        for key, data in payload.items():
+            (folder / ("brief.txt" if key == "brief" else key + ".json")).write_bytes(data)
+        receipt = dict(bundle=str(folder), head=head, missing=missing, excluded=dict(excluded),
+                       **{k + "_sha256": digest(data) for k, data in payload.items()})
+        validate_bundle(receipt)
+        return receipt
+    except BaseException:
+        shutil.rmtree(folder)
+        owner.unlink(missing_ok=True)
+        raise

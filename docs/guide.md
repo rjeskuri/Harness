@@ -248,6 +248,19 @@ The sandbox stays out of `projects.json`.
 | Handoff | `docs/agent/handoff.md`, the note a session writes so the next one can continue |
 
 
+### Prepare a planning source bundle
+
+Pass the filtered interview brief on stdin and supply the sources selected during code reading. For board and epic evidence, use the permitted fields of the host's `harness-board show N --json` captures. When `HARNESS_GPT_OMIT_PRIVATE` is enabled, leave out the raw issue body, private context and owner comments and answers.
+
+```sh
+harness-gpt discover --repo . --head "$head" --brief-stdin --sources-file sources.json --json < brief.txt
+harness-gpt release --bundle "$bundle" --json
+```
+
+The catalog has four optional arrays. `paths` lists exact repo-relative files. `evidence` holds records with `kind`, `source`, `captured_at` (ISO 8601) and `text`. Use `board`, `epic`, `decision`, `owner_comment`, `owner_answer` or `ticket_context` for supplied evidence. A `connector` entry reports unavailable evidence. `required` holds `kind`, `source` and `reason` for missing sources. `relationships` holds `kind`, `source` and `target` for `code_design`, `template_schema` and `generated_consumer` links. Each end selects a repo-relative path at the same commit. A record marked `private: true` is withheld.
+
+The catalog is capped at 4 MiB and 1,024 entries. Discovery uses local Git, the snapshot filters and the supplied text. Save the JSON receipt outside the bundle so its digests can be verified before use. Pass the receipt's `bundle` path to `release` when you finish. The bundle expires after one hour and remains on disk until released.
+
 ### Working without a Codex subscription
 
 Set `HARNESS_GPT=off` in your shell or set `"env": {"HARNESS_GPT": "off"}` in `~/.claude/settings.json`. To choose for an entire project, commit the setting in its `.claude/settings.json`; this overrides the machine and shell. Run `harness-pr gpt-status --json` to see the effective choice and reason. The default `auto` uses Claude alone when Codex is unavailable. Choose `on` to require the independent GPT check.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a read-only OpenAI consultation over a filtered snapshot of a commit."""
+"""Prepare local source bundles or run a read-only OpenAI consultation."""
 from __future__ import annotations
 
 import json
@@ -21,7 +21,7 @@ from harness_lib.codex import exec_prefix
 from harness_lib.gpt import UNAVAILABLE, gpt_status
 from harness_lib.backups import SETTING, sensitive_patterns
 from harness_lib.settings import committed_env, patterns as parse_patterns, setting_from
-from harness_lib.snapshot import BRIEF_LIMIT, common_dir, git, has_secret, snapshot, supply
+from harness_lib.snapshot import BRIEF_LIMIT, common_dir, discover, git, has_secret, release_bundle, snapshot, supply
 
 ASTRA = "gpt-6-astra"
 SOL = "gpt-6.2-sol"
@@ -288,7 +288,28 @@ def main():
         if mode == "check":
             sub.add_argument("--head", required=True)
             sub.add_argument("--base", required=True)
+    local = subs.add_parser("discover", help="prepare an offline source bundle valid for one hour",
+                            description="Prepare a one-hour local bundle without contacting providers or connectors.")
+    local.add_argument("--repo", required=True, help="local Git repository")
+    local.add_argument("--head", required=True, help="full commit SHA")
+    local.add_argument("--brief-stdin", required=True, action="store_true", help="read the filtered interview brief")
+    local.add_argument("--sources-file", required=True, help="JSON catalog with paths (repo-relative files), "
+                       "evidence (kind, source, captured_at, text), required (kind, source, reason) and "
+                       "relationships (kind, source, target)")
+    local.add_argument("--json", action="store_true", help="print the bundle receipt (default)")
+    drop = subs.add_parser("release", help="delete an owned source bundle, including after expiry",
+                           description="Delete one owned discovery bundle. Expired bundles can still be released.")
+    drop.add_argument("--bundle", required=True, help="absolute bundle path from the discovery receipt")
+    drop.add_argument("--json", action="store_true", help="print the release result (default)")
     args = parser.parse_args()
+    if args.mode in {"discover", "release"}:
+        try:
+            result = (discover(args.repo, args.head, sys.stdin.read(BRIEF_LIMIT + 1), args.sources_file)
+                      if args.mode == "discover" else release_bundle(args.bundle))
+            print(json.dumps(result))
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+            parser.exit(1, f"harness-gpt: {args.mode} refused the bundle or its inputs\n")
+        return
     try:
         print(run(args))
     except ConnectionError as err:
