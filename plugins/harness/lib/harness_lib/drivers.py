@@ -1,4 +1,4 @@
-"""Resolve the ticket driver and the project data opt-in for Codex roles."""
+"""Resolve the ticket driver and each provider's project data opt-in (Codex, and Gemini since #651)."""
 from __future__ import annotations
 
 import os
@@ -10,6 +10,10 @@ DRIVERS = ("claude", "codex")
 DEFAULT_DRIVER = "claude"
 # "fallback" in the environment of a Codex session the fallback launched (#574), beside its HARNESS_DRIVER=codex.
 FALLBACK_MARK = "HARNESS_DRIVER_FROM"
+# A project that sets either marker declares sensitive data: each outside provider then needs its own opt-in (#651).
+SENSITIVE_MARKERS = ("HARNESS_SENSITIVE_PATHS", "HARNESS_GPT_OMIT_PRIVATE")
+DATA_OPT_INS = {"codex": "HARNESS_CODEX_DATA", "gemini": "HARNESS_GEMINI_DATA"}
+PROVIDER_NAMES = {"codex": "Codex", "gemini": "Gemini"}
 
 
 def _driver_sources(main):
@@ -65,12 +69,21 @@ def resolve_fallback(main):
     return {"fallback": None, "from": source, "value": raw, "problem": f"HARNESS_DRIVER_FALLBACK={raw!r} is not codex"}
 
 
+def data_refusal(main, provider):
+    """None when `provider` (codex or gemini) may receive this project's data, else the reason naming its opt-in. A
+    project that declares sensitive data requires that provider's own `allow`: consent to one provider never authorizes
+    another. Each name is read from the environment, then the settings committed at the main checkout's HEAD, so an
+    uncommitted settings file never authorizes."""
+    project = committed_env(main, "HEAD")
+    opt_in = DATA_OPT_INS[provider]
+    if setting(opt_in, project) == "allow":
+        return None
+    for name in SENSITIVE_MARKERS:
+        if setting(name, project):
+            return f"{name} is set; using {PROVIDER_NAMES[provider]} in this project requires {opt_in}=allow"
+    return None
+
+
 def codex_refusal(main):
     """A project that declares sensitive data requires explicit consent to use Codex."""
-    project = committed_env(main, "HEAD")
-    if setting("HARNESS_CODEX_DATA", project) == "allow":
-        return None
-    for name in ("HARNESS_SENSITIVE_PATHS", "HARNESS_GPT_OMIT_PRIVATE"):
-        if setting(name, project):
-            return f"{name} is set; using Codex in this project requires HARNESS_CODEX_DATA=allow"
-    return None
+    return data_refusal(main, "codex")

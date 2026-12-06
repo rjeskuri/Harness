@@ -131,6 +131,8 @@ Run `harness-work driver` to see the primary driver for dispatch. `HARNESS_DRIVE
 
 Launch a fresh read-only Codex review with `harness-work role start reviewer --ticket N --brief-file FILE`. For a plan in the main checkout, use `harness-work role start planner --brief-file FILE`. Both run in the Codex read-only sandbox and print a run ID. Use `harness-work role wait ID` for the output path or `harness-work role stop ID` to end the run.
 
+Run `harness-work provider-status claude|codex|gemini --purpose planning|review|writer` to see, separately, whether project data may go to a provider (consent), whether its account is signed in (availability), whether Harness has a verified path for it (capability) and whether its budget is held. A project that sets `HARNESS_SENSITIVE_PATHS` or `HARNESS_GPT_OMIT_PRIVATE` needs `HARNESS_CODEX_DATA=allow` for Codex and `HARNESS_GEMINI_DATA=allow` for Gemini, each in the environment or the committed `.claude/settings.json`; consent to one never authorizes the other. `HARNESS_GPT=off` declines Codex for planning and review consultations. Gemini stays unverified, so `role start --provider gemini` is refused with its reason and nothing is sent. The status checks read local login and quota metadata only, never send a prompt, and ignore API keys.
+
 ## Budgets
 
 | Work | Bills to |
@@ -143,6 +145,8 @@ Launch a fresh read-only Codex review with `harness-work role start reviewer --t
 When a headless run fails on billing or auth, the API budget is marked exhausted for 24 hours, and until then `--api` and `--venue headless` are refused; dispatch without them still runs on the subscription. `harness-work budget status` shows the state; `harness-work budget reset api` clears it after a top-up.
 
 A Codex role that reports a usage limit on `harness-work role wait` holds new Codex roles until the provider’s reset, or for five hours after the run ended when no reset is available. Claude dispatch uses its own budget. Use `harness-work budget status` to see both holds and `harness-work budget reset codex` to clear the Codex hold.
+
+The `gemini` budget holds Gemini alone. A Gemini usage limit names no reset time, so it holds until `harness-work budget reset gemini`, and `budget status` shows it exhausted with no time rather than a guessed one. A Gemini sign-in failure is not a usage limit and sets no hold.
 
 ## Troubleshooting
 

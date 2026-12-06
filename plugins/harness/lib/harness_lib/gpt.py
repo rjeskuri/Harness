@@ -24,15 +24,21 @@ def codex_login(executable="codex"):
     return "Codex login unavailable" if login.returncode else None
 
 
-@lru_cache(maxsize=None)
-def gpt_status(repo):
+def gpt_mode(main):
+    """HARNESS_GPT for the main checkout `main` (None outside one): the setting committed at its HEAD, then the
+    environment, then the machine settings; auto by default."""
     key = "HARNESS_GPT"
-    main = main_checkout(repo)
     project = committed_env(main, "HEAD") if main else {}
     mode = (setting_from(key, project)
             or setting(key, settings_env(os.path.expanduser("~"), ("settings.json",))) or "auto").lower()
     if mode not in ("off", "auto", "on"):
         raise Problem("HARNESS_GPT must be auto, on or off")
+    return mode
+
+
+@lru_cache(maxsize=None)
+def gpt_status(repo):
+    mode = gpt_mode(main_checkout(repo))
     reason = "HARNESS_GPT=off" if mode == "off" else None
     if not reason:
         reason = codex_login()
