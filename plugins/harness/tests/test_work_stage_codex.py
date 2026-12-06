@@ -36,11 +36,13 @@ class CodexStages(CopiedProject, WorkTest):
                     result = self.tier(*args, HARNESS_DRIVER="codex", HARNESS_CODE_TIER="fable",
                                        HARNESS_CODE_EFFORT="low", HARNESS_REVIEW_TIER="sonnet")
                     self.assertEqual(result, {"number": 12, "tier": model, "source": "cache", "stage": stage,
-                                              "from": "labels", "labels_tier": model, "effort": effort, "driver": "codex"})
+                                              "from": "labels", "labels_tier": model, "effort": effort, "driver": "codex",
+                                              "provider": "codex"})
 
     def test_board_tier_under_claude_unchanged(self):
         self.assertEqual(self.tier(HARNESS_DRIVER="claude"), {"number": 12, "tier": "sonnet", "source": "cache",
-                         "stage": "code", "from": "labels", "labels_tier": "sonnet", "effort": None})
+                         "stage": "code", "from": "labels", "labels_tier": "sonnet", "effort": None,
+                         "provider": "claude"})
 
     def test_stage_escalation_ladder_under_codex(self):
         for extra, answer in (([], "retry"), ([], "escalate " + SOL + " xhigh"),
