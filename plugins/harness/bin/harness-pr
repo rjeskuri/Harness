@@ -98,6 +98,12 @@ number on the notes line; a failed create is a warning, and the next round with 
 receipt and stops at a `triage` result naming the candidates file, posting and recording nothing; --gpt-triage V
 then takes the reviewer's verdicts on them, publishes the accepted ones beside the Claude findings and records the
 round, the set-aside ones and the overridden calls in notes.md under Set aside.
+--review-run ID (#566, #657) publishes a completed reviewer run as the primary review, with no Sol call: a Claude,
+Codex or Gemini bundle run whose record binds this ticket, --head, the round's review base, its receipt, its manifest
+copy (runs/<ID>/manifest.json) and its output (runs/<ID>/output.txt, output_sha256), the manifest covering every path
+changed since that base, else the Codex checkout run of #566. The round's `primary` and notes.md name the run, its
+family and provider, the observed model (else unknown), the requested model and effort, and `independent`; with any
+HARNESS_REVIEW_DRIVER a run not proven independent of the builder's family is refused before anything is published.
 
 learn lists the PRs merged since `since` (--since, else `last_run` in ~/.claude/harness/repos/<key>/learn.json, else
 7 days ago), each with its ticket (t/N- branch), its review rounds' findings and its conversation without the
@@ -157,8 +163,9 @@ try:
     from harness_lib.owner_comments import answer_rounds, fetch as fetch_owner_comments
     from harness_lib.reviews import (add_rulings, add_ticket, dismissed as round_dismissed, finding_key, latest_round,
                                      load_rounds, load_rulings, load_tickets, reviews_dir, save_round, text_sha256)
-    from harness_lib.drivers import resolve_driver
-    from harness_lib.roles import load_role
+    from harness_lib.drivers import FAMILIES, REVIEW_CHOICES, resolve_choice, resolve_driver
+    from harness_lib.roles import OUTPUT_LIMIT, load_role
+    from harness_lib.snapshot import CATALOG_LIMIT, digest, json_bytes, read_regular
     from harness_lib.gpt import gpt_status, UNAVAILABLE
     from harness_lib.settings import setting, settings_env
 except Exception as exc:  # no state key can be guessed without the lib: one line, exit 1
@@ -197,6 +204,10 @@ PUSH_TIMEOUT = 180
 TOOL_TIMEOUT = 180
 DEFAULT_CHECKED = "the diff against the ticket's definition of done"
 DEFAULT_MODEL = "opus"       # findings' reviewer without --model
+VENDORS = {"claude": "anthropic", "codex": "openai", "gemini": "google"}   # a primary reviewer family's provider
+WRITING_STAGES = ("tests", "code", "fix", "ci")       # the attempts whose provider built the branch (#653)
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+ABSENT_AT_HEAD = "not present at the pinned commit"   # snapshot.discover's reason for a path its head lacks
 LAND_FIELDS = ("isDraft,mergeable,headRefName,headRefOid,closingIssuesReferences,statusCheckRollup,title,url,state,"
                "labels")
 TICKET_FIELDS = "state,labels,comments"   # what land reads of each ticket the PR closes
@@ -491,10 +502,10 @@ def normal_severity(value):
     return sev if sev in SEVERITIES else "low"
 
 
-def load_findings(path, *, require_array=False):
+def load_findings(path, *, require_array=False, text=None):
     """The reviewer's findings: a JSON list (or {"findings": [...]}, or one object per line), normalized to
-    {"path", "line", "severity", "body"}."""
-    text = read_text(path, "findings file")
+    {"path", "line", "severity", "body"}. `text`, when given, is the file's content already read and checked."""
+    text = read_text(path, "findings file") if text is None else text
     try:
         data = json.loads(text)
     except ValueError:
@@ -550,23 +561,117 @@ def load_findings(path, *, require_array=False):
 
 
 def role_findings(repo, args):
+    """(primary, findings) of the completed reviewer run --review-run names, or Problem before anything is published.
+    The run is this ticket's successful reviewer of --head: a bundle run of a supported family (#657, bundle_review),
+    or the Codex checkout run of #566 (legacy, never independent evidence). `primary` records the family, its
+    provider, the model the run observed (null when it reported none: a requested model is never the actual one),
+    the requested model and effort, and `independent`: true only for a bundle run whose family is none of the
+    executed builder families (builder_families). Any HARNESS_REVIEW_DRIVER (#652) requires that independence."""
     run_id = args.review_run
     record = load_role(repo.key, run_id)
-    if (not isinstance(record, dict) or record.get("id") != run_id or record.get("driver") != "codex"
-            or record.get("role") != "reviewer" or record.get("ticket") != args.number
-            or record.get("head") != args.head or record.get("outcome") != "ok"
+    bundle = "receipt_sha256" in record
+    driver = record.get("driver")
+    if (record.get("id") != run_id or driver not in (FAMILIES if bundle else ("codex",))
+            or record.get("role") != "reviewer" or type(record.get("ticket")) is not int
+            or record["ticket"] != args.number or record.get("head") != args.head or record.get("outcome") != "ok"
             or type(record.get("exit")) is not int or record["exit"] != 0 or not record.get("ended_at")):
-        raise Problem(f"{run_id} is not a successful Codex reviewer run for this ticket and head")
-    if "receipt_sha256" in record:
-        raise Problem(f"{run_id} is a bundle consultation. Primary review requires a checkout reviewer run")
+        raise Problem(f"{run_id} is not a successful reviewer run of a supported provider for this ticket and head")
     model, effort = record.get("model"), record.get("effort")
-    if model != "gpt-6-astra" or not isinstance(effort, str) or not effort.strip():
-        raise Problem(f"{run_id} lacks the Astra primary review model or effort")
     output = Path(harness_home("runs", run_id, "output.txt"))
-    if record.get("output") != str(output) or output.is_symlink() or not output.is_file():
-        raise Problem(f"{run_id} has no recorded review output")
-    primary = {"model": model, "effort": effort, "provider": "openai", "driver": "codex", "run": run_id}
-    return primary, load_findings(output, require_array=True)
+    if bundle:
+        if not isinstance(model, str) or not model.strip() or not (effort is None or isinstance(effort, str)):
+            raise Problem(f"{run_id} lacks its requested model or effort")
+        text = bundle_review(repo, args.number, record)
+    else:
+        if model != "gpt-6-astra" or not isinstance(effort, str) or not effort.strip():
+            raise Problem(f"{run_id} lacks the Astra primary review model or effort")
+        if record.get("output") != str(output) or output.is_symlink() or not output.is_file():
+            raise Problem(f"{run_id} has no recorded review output")
+        text = None
+    findings = load_findings(output, require_array=True, text=text)
+    builders = builder_families(repo, args.number)
+    independent = bool(bundle and builders and driver not in builders)
+    if resolve_choice(repo.main, "HARNESS_REVIEW_DRIVER", REVIEW_CHOICES)[1] != "default" and not independent:
+        why = ("a checkout run without an output digest is never independent evidence" if not bundle
+               else "no attempt names the provider that built this branch" if not builders
+               else f"{driver} also built this branch")
+        raise Problem(f"HARNESS_REVIEW_DRIVER requires a review independent of the builder's family: {why}; "
+                      f"{run_id} is not published")
+    observed = record.get("observed_model")
+    primary = {"run": run_id, "driver": driver, "family": driver, "provider": VENDORS[driver],
+               "model": observed.strip() if isinstance(observed, str) and observed.strip() else None,
+               "requested_model": model, "effort": effort, "independent": independent}
+    if bundle:
+        primary.update(output_sha256=record["output_sha256"], receipt_sha256=record["receipt_sha256"])
+    return primary, findings
+
+
+def bundle_review(repo, number, record):
+    """The review text of a bundle reviewer run (#657), once its evidence holds: the receipt recomputes from the
+    record's head, brief, evidence and manifest digests; its base is the round's review base (the previous round's
+    head, else the merge-base; or the merge-base for a full review); runs/<ID>/manifest.json hashes to manifest_sha256
+    and names this head; runs/<ID>/output.txt is the recorded output and hashes to output_sha256; and the manifest's
+    files hold every path `git diff <base> <head>` changes (a path the head deletes may instead be one the manifest
+    lists missing as absent at the head). Problem otherwise: a stale, substituted or incomplete review."""
+    run_id, head, base = record["id"], record["head"], record.get("base")
+    digests = ("brief_sha256", "evidence_sha256", "manifest_sha256", "receipt_sha256", "output_sha256")
+    if record.get("stage") not in ("review", "fix") or not all(
+            isinstance(record.get(name), str) and SHA256_HEX.fullmatch(record[name]) for name in digests):
+        raise Problem(f"{run_id} is not a completed bundle review: its stage or evidence digests are missing")
+    binding = {"head": head, **{name: record[name] for name in digests[:3]}}
+    if digest(json_bytes(binding)) != record["receipt_sha256"]:
+        raise Problem(f"{run_id}'s receipt does not bind its head, brief, evidence and manifest")
+    fork = merge_base(repo.root)
+    rounds = load_rounds(repo.key, number)
+    earlier = rounds[:-1] if rounds and rounds[-1].get("head") == head else rounds
+    bases = {earlier[-1].get("head") if earlier else fork} | ({fork} if record["stage"] == "review" else set())
+    if not isinstance(base, str) or base not in bases:
+        raise Problem(f"{run_id} reviewed the changes since {str(base)[:7] or 'no base'}, not since this round's "
+                      f"review base; review this head again")
+    folder = Path(harness_home("runs", run_id))
+    recorded = Path(str(record.get("output") or ""))
+    if recorded.name != "output.txt" or os.path.realpath(recorded.parent) != os.path.realpath(folder):
+        raise Problem(f"{run_id} records review output outside its own run folder")
+    try:
+        manifest_bytes = read_regular(folder / "manifest.json", CATALOG_LIMIT)
+        output = read_regular(folder / "output.txt", OUTPUT_LIMIT)
+    except (OSError, ValueError):
+        raise Problem(f"{run_id} has no recorded review output and manifest") from None
+    if digest(manifest_bytes) != record["manifest_sha256"]:
+        raise Problem(f"{run_id}'s manifest copy is not the manifest its receipt binds")
+    if digest(output) != record["output_sha256"]:
+        raise Problem(f"{run_id}'s review output is not the output the run recorded")
+    try:
+        manifest = json.loads(manifest_bytes)
+        seen = {row["path"] for row in manifest["files"]}
+        absent = {row["source"] for row in manifest["missing"]
+                  if row.get("kind") == "path" and row.get("reason") == ABSENT_AT_HEAD}
+        text = output.decode("utf-8")
+        if manifest["head"] != head:
+            raise ValueError()
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise Problem(f"{run_id}'s manifest copy or output is unreadable or of another head") from None
+    status = nul_fields(git_ok(repo.root, "diff", "--name-status", "--no-renames", "-z", base, head))
+    changed = list(zip(status[::2], status[1::2]))
+    uncovered = [path for kind, path in changed if path not in seen and not (kind == "D" and path in absent)]
+    if uncovered:
+        raise Problem(f"{run_id}'s bundle lacks {plural(len(uncovered), 'changed path')} ("
+                      f"{', '.join(uncovered[:5])}{', ...' if len(uncovered) > 5 else ''}); an incomplete review "
+                      "authorizes nothing")
+    return text
+
+
+def builder_families(repo, number):
+    """The families that built the ticket's branch: the `provider` of each writing-stage attempt in the ticket cache
+    (#653). None, never independent, when no such attempt is recorded or one names no known family (an entry from
+    before #653 is not taken for Claude)."""
+    cache = read_json(repo.state("tickets", f"{number}.json"))
+    attempts = cache.get("attempts") if isinstance(cache, dict) else None
+    providers = [a.get("provider") for a in attempts if isinstance(a, dict) and a.get("stage") in WRITING_STAGES] \
+        if isinstance(attempts, list) else []
+    if not providers or not all(isinstance(p, str) and p in FAMILIES for p in providers):
+        return None
+    return set(providers)
 
 
 def severity_counts(findings):
@@ -943,9 +1048,9 @@ def set_aside_line(f):
 
 
 def notes_text(rounds, rulings, tickets=()):
-    """notes.md from every round and every ruling: Low findings, Out of scope, Dismissed, Set aside, Rulings, each once
-    and each left out when empty. An out-of-scope line whose finding was ticketed ends in ` -> #<n>`; a dismissed one
-    ends in `(dismissed: <why>)`."""
+    """notes.md from every round and every ruling: Low findings, Out of scope, Dismissed, Set aside, Rulings, Primary
+    review, each once and each left out when empty. An out-of-scope line whose finding was ticketed ends in ` -> #<n>`;
+    a dismissed one ends in `(dismissed: <why>)`."""
     numbers = {tuple(t["key"]): t["number"] for t in tickets}
     low, out_of_scope, gone, aside = [], [], [], []
     for rnd in rounds:
@@ -959,13 +1064,42 @@ def notes_text(rounds, rulings, tickets=()):
             out_of_scope.append(notes_line(f, True) + (f" -> #{n}" if n else ""))
         gone += [f"{notes_line(f, False)} (dismissed: {one_line(f.get('why') or '')})" for f in round_dismissed(rnd)]
     sections = [("Low findings", low), ("Out of scope", out_of_scope), ("Dismissed", gone), ("Set aside", aside),
-                ("Rulings", [f"- {r}" for r in rulings])]
+                ("Rulings", [f"- {r}" for r in rulings]),
+                ("Primary review", [primary_line(rnd) for rnd in rounds if isinstance(rnd.get("primary"), dict)])]
     parts = [f"### {name}\n" + "\n".join(dict.fromkeys(lines)) for name, lines in sections if lines]
     parts.extend(dict.fromkeys(f"GPT review: off ({rnd['gpt_off']})" for rnd in rounds if rnd.get("gpt_off")))
-    if any(rnd.get("primary", {}).get("driver") == "codex" for rnd in rounds):
+    if any(rnd.get("primary", {}).get("driver") == "codex" and not rnd["primary"].get("receipt_sha256")
+           for rnd in rounds):    # the Codex checkout run of #566
         parts.append("The Codex primary review ran in a fresh process. Its configured pairing uses a different model "
                      "for coding (Sol) and review (Astra), from the same provider (OpenAI).\nSol check: not run (Codex driver)")
     return "\n\n".join(parts) + "\n" if parts else ""
+
+
+def primary_line(rnd):
+    """A notes line for a round's primary review (#657): its run, family and provider, the model it ran (unknown
+    unless the run observed one; a round from before #657 recorded only the requested one), the requested model
+    and effort, and whether it is proven independent of the builder's family."""
+    p = rnd["primary"]
+    requested = p.get("requested_model") if "requested_model" in p else p.get("model")
+    actual = p.get("model") if "requested_model" in p else None
+    effort = f", effort {one_line(str(p['effort']))}" if p.get("effort") else ""
+    return (f"- Round {rnd.get('round')}: run {one_line(str(p.get('run')))}, "
+            f"{one_line(str(p.get('family') or p.get('driver') or 'unknown family'))} "
+            f"({one_line(str(p.get('provider') or 'unknown provider'))}), "
+            f"model {one_line(str(actual)) if actual else 'unknown'} "
+            f"(requested {one_line(str(requested)) if requested else 'unknown'}{effort}); "
+            + ("independent of the builder's family" if p.get("independent") is True
+               else "independence from the builder's family not established"))
+
+
+def primary_label(primary):
+    """The reviewer named in a primary review's counts line: the requested model via Codex for the checkout run of
+    #566 (as before #657), else the observed model via its family, or the family with the model unknown."""
+    if not primary.get("receipt_sha256"):
+        return f"{primary['requested_model']} via Codex"
+    family = str(primary["family"]).capitalize()
+    model = re.sub(r"[()]", "", one_line(primary["model"])) if primary.get("model") else ""
+    return f"{model} via {family}" if model else f"{family}, model unknown"
 
 
 def round_text(number, rnd):
@@ -1675,7 +1809,7 @@ def record_findings(args, repo=None, fallback=None, fallback_pr=None):
             receipt.update(posted=True, review_id=review_id, published=published, inline=inline)
         write_json(receipt_path, receipt, prefix=".gpt-")
     elif primary:
-        model = f"{primary['model']} via Codex"
+        model = primary_label(primary)
         # Recover an interrupted post by this run, on this exact head, with these
         # findings after dismissals, before rebuilding the local record.
         digest = text_sha256(json.dumps(published, sort_keys=True))
@@ -3673,7 +3807,10 @@ def parser():
     fd.add_argument("number", type=number_arg, metavar="N", help="the ticket")
     fd.add_argument("--worktree", metavar="PATH", help="the ticket worktree (default: the cwd)")
     fd.add_argument("--head", help="require a clean worktree and open PR at the reviewed commit; pin the review to it")
-    fd.add_argument("--review-run", metavar="ID", help="publish the completed Codex reviewer run at --head")
+    fd.add_argument("--review-run", metavar="ID",
+                    help="publish the completed reviewer run at --head as the primary review: a Claude, Codex or "
+                         "Gemini bundle run bound to this head, the round's review base and its manifest and output "
+                         "digests, covering every changed path, or a Codex checkout run")
     fd.add_argument("--review", metavar="F", help="the reviewer's output: its findings array, then the verdict")
     fd.add_argument("--rulings", metavar="R", help="a file whose `Ruling:` lines go in the notes")
     fd.add_argument("--model", metavar="NAME",

@@ -258,6 +258,10 @@ class BundleRoles(RowsInProcess, RoleFixture):
                 self.assertEqual(record["manifest_sha256"], digest(before["manifest.json"]))
                 self.assertEqual(record["brief_sha256"], digest(Path(self.brief).read_bytes()))
                 self.assertEqual(Path(record["output"]).read_text().strip(), reply.strip())
+                if role == "reviewer":       # #657: what harness-pr findings --review-run validates
+                    self.assertEqual(record.get("output_sha256"), digest(Path(record["output"]).read_bytes()))
+                    manifest = Path(record["output"]).with_name("manifest.json")
+                    self.assertEqual(manifest.read_bytes() if manifest.is_file() else None, before["manifest.json"])
                 self.assertIn(Path(self.brief).read_text().strip(), call["prompt"])
                 visible = call["prompt"] + "\n" + "\n".join(call["files"].values())
                 self.assertIn(SOURCE.strip(), visible)
