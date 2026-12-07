@@ -132,7 +132,7 @@ Under `env` in the project's `.claude/settings.json`; `.claude/settings.local.js
 
 Machine settings live under `env` in `~/.claude/settings.json`. `HARNESS_MACHINE_MAX` defaults to `2` local ticket workers across all checkouts. The same file holds `HARNESS_API_KEY_CMD` (which defaults to reading the keychain entry above), `HARNESS_NOTIFY_APP`, `HARNESS_NOTIFY_SOUND`, `HARNESS_SECRET_SCAN` and `CLAUDE_VERIFY_TIMEOUT`.
 
-For a heavy repository, set `"HARNESS_DISPATCH_MAX": "1"` under `env` in its main checkout's `.claude/settings.json` or `.claude/settings.local.json`. This allows one local ticket worker there even when another checkout or the hourly dispatch starts it. `--max` can reduce the available slots for an invocation. A capacity hold leaves the ticket available, and a held post-land successor is rechecked automatically for up to ten minutes.
+For a heavy repository, set `"HARNESS_DISPATCH_MAX": "1"` under `env` in its main checkout's `.claude/settings.json` or `.claude/settings.local.json`. This allows one local ticket worker there even when another checkout or the hourly dispatch starts it. `--max` can reduce the available slots for an invocation. A capacity hold leaves the ticket available. The post-land waiter polls for up to ten minutes, and the saved successor remains available for a later dispatch or `harness-work dispatch --after N` from the repository, where `N` is the landed ticket.
 
 Run `harness-work driver` to see the primary driver for dispatch. `HARNESS_DRIVER` defaults to `claude`. Selecting `codex` currently stops dispatch until the Codex launcher is available.
 
