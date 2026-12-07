@@ -25,6 +25,8 @@ Usage:
     harness-compute watchdog --install-launchd | --uninstall-launchd | --print-systemd
     harness-compute sync --repo PATH [--from PATH] [--to PATH] [--pull] [--exclude PAT ...] [--dry-run] [--json]
     harness-compute exec --repo PATH [--ticket N] [--ttl MIN] [--sync] [--pull REMOTE:LOCAL ...] [--workdir SUB] [--force] -- <command...>
+    harness-compute bootstrap [--repo-url URL] [--ref main] [--install-systemd] [--ensure-up] [--force] [--dry-run] [--json]
+    harness-compute dispatch --repo PATH_OR_NAME [--only N[,N...]] [--after N] [--max M] [--driver codex|claude] [--sync] [--dry-run] [--force] [--json]
     harness-compute ssh [-- <command...>]
 """
 from __future__ import annotations
@@ -42,8 +44,9 @@ if _LIB not in sys.path:
 try:
     from harness_lib.azure_compute import AzureCompute, redact
     from harness_lib.cli import Parser, Problem, emit, issue_number, run_main, warn
-    from harness_lib.compute import (DEFAULT_LEASE_TTL_MIN, acquire_lease, active_hold, active_leases,
-                                     board_compute_work, clear_hold, compute_budget, compute_lock, compute_repos,
+    from harness_lib.compute import (DEFAULT_HARNESS_REF, DEFAULT_HARNESS_REPO_URL, DEFAULT_LEASE_TTL_MIN,
+                                     acquire_lease, active_hold, active_leases, board_compute_work,
+                                     build_bootstrap_script, clear_hold, compute_budget, compute_lock, compute_repos,
                                      evaluate_and_notify, hourly_rate, live_compute_runs, load_config, load_state,
                                      now_utc, now_utc_iso, reconcile_budget, record_interval_start,
                                      record_interval_stop, release_lease, renew_lease, repo_remote_name, safe_subpath,
@@ -198,6 +201,148 @@ def cmd_exec(args):
         rc = done.returncode
         for r_rel, l_dst in pulls:
             _run_rsync(cfg, ip, repo_path=repo_path, pull=True, src_override=r_rel, dst_override=l_dst)
+    finally:
+        with compute_lock():
+            release_lease(lease["id"])
+    sys.exit(rc)
+
+
+def cmd_bootstrap(args):
+    cfg = load_config(_overrides(args))
+    remote_dir = f"{cfg['data_mount'].rstrip('/')}/harness"
+    script = build_bootstrap_script(
+        data_mount=cfg["data_mount"],
+        repo_url=args.repo_url,
+        ref=args.ref,
+        install_systemd=args.install_systemd,
+    )
+    next_steps = [
+        "harness-compute ssh",
+        "gh auth login",
+        "codex login && harness-codex install   # for Codex driver",
+        "claude auth login                      # optional, for Claude driver",
+        f"git clone <repo-url> {cfg['data_mount'].rstrip('/')}/repos/<repo-name>",
+    ]
+    if args.dry_run:
+        info = {
+            "action": "bootstrap",
+            "dry_run": True,
+            "remote_harness_dir": remote_dir,
+            "repo_url": args.repo_url,
+            "ref": args.ref,
+            "install_systemd": bool(args.install_systemd),
+            "script": script,
+            "next_steps": next_steps,
+        }
+        text = (f"[dry-run] harness-compute bootstrap -> {remote_dir} ({args.repo_url}@{args.ref})\n"
+                "Next one-time logins on the VM (never copied from Mac):\n  " + "\n  ".join(next_steps))
+        emit(args.json, info, text)
+        return
+
+    ssh = _ssh_binary()
+    if not ssh:
+        raise Problem("ssh not found on PATH")
+    az = AzureCompute(cfg["resource_group"])
+    with compute_lock():
+        if args.ensure_up:
+            _ensure_up_locked(cfg, az, force=args.force, dry_run=False)
+        lease = acquire_lease(
+            os.getcwd(),
+            ttl_minutes=30,
+            pid=os.getpid(),
+            reason="bootstrap",
+        )
+    try:
+        ip = az.address(cfg["vm_name"])
+        ssh_argv = [
+            ssh,
+            "-i", cfg["ssh_key"],
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ServerAliveInterval=30",
+            f"{cfg['remote_user']}@{ip}",
+            f"bash -lc {shlex.quote(script)}",
+        ]
+        done = subprocess.run(ssh_argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              stdin=subprocess.DEVNULL, check=False)
+        if done.returncode != 0:
+            raise Problem(f"remote bootstrap failed (exit {done.returncode}): {redact(first_line(done.stderr) or first_line(done.stdout))}")
+    finally:
+        with compute_lock():
+            release_lease(lease["id"])
+
+    info = {
+        "action": "bootstrapped",
+        "dry_run": False,
+        "remote_harness_dir": remote_dir,
+        "repo_url": args.repo_url,
+        "ref": args.ref,
+        "install_systemd": bool(args.install_systemd),
+        "output": redact(done.stdout),
+        "next_steps": next_steps,
+    }
+    text = (f"harness-compute: bootstrapped Harness at {remote_dir}\n"
+            + (redact(done.stdout).rstrip() + "\n" if done.stdout.strip() else "")
+            + "Next one-time logins on the VM (never copied from Mac):\n  " + "\n  ".join(next_steps))
+    emit(args.json, info, text)
+
+
+def cmd_dispatch(args):
+    cfg = load_config(_overrides(args))
+    ssh = _ssh_binary()
+    if not ssh:
+        raise Problem("ssh not found on PATH")
+    raw_repo = args.repo or os.getcwd()
+    expanded = os.path.abspath(os.path.expanduser(raw_repo))
+    local_dir = expanded if os.path.isdir(expanded) else None
+    if args.sync and local_dir is None:
+        raise Problem(f"--sync requires an existing local repository path, not {raw_repo!r}")
+    rname = repo_remote_name(local_dir) if local_dir else repo_remote_name(raw_repo)
+
+    hw_bin = f"{cfg['data_mount'].rstrip('/')}/harness/plugins/harness/bin/harness-work"
+    remote_dir = f"{cfg['data_mount'].rstrip('/')}/repos/{rname}"
+    hw_args = [hw_bin, "dispatch", "--skip-local"]
+    if args.only:
+        hw_args += ["--only", args.only]
+    if args.after is not None:
+        hw_args += ["--after", str(args.after)]
+    if args.max is not None:
+        hw_args += ["--max", str(args.max)]
+    if args.dry_run:
+        hw_args.append("--dry-run")
+    if args.json:
+        hw_args.append("--json")
+
+    env_prefix = ["HARNESS_SKIP_LOCAL=1"]
+    if args.driver:
+        env_prefix.append(f"HARNESS_DRIVER={shlex.quote(args.driver)}")
+    inner = f"cd {shlex.quote(remote_dir)} && {' '.join(env_prefix)} {shlex.join(hw_args)}"
+
+    az = AzureCompute(cfg["resource_group"])
+    with compute_lock():
+        _ensure_up_locked(cfg, az, force=args.force, dry_run=False)
+        lease = acquire_lease(
+            local_dir or raw_repo,
+            ttl_minutes=args.ttl,
+            pid=os.getpid(),
+            reason=f"remote-dispatch: {rname}",
+        )
+    rc = 1
+    try:
+        ip = az.address(cfg["vm_name"])
+        if args.sync and local_dir:
+            _run_rsync(cfg, ip, repo_path=local_dir, pull=False)
+        ssh_argv = [
+            ssh,
+            "-i", cfg["ssh_key"],
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ServerAliveInterval=30",
+            f"{cfg['remote_user']}@{ip}",
+            inner,
+        ]
+        done = subprocess.run(ssh_argv, check=False)
+        rc = done.returncode
     finally:
         with compute_lock():
             release_lease(lease["id"])
@@ -713,6 +858,30 @@ def build_parser():
     p_exec.add_argument("--force", action="store_true", help="Override the $5 credit floor if starting the VM")
     p_exec.add_argument("command", nargs="*", help="Remote command to execute (prefix with --)")
     p_exec.set_defaults(func=cmd_exec)
+
+    p_boot = sub.add_parser("bootstrap", parents=[common],
+                            help="Idempotently install Harness, PATH and HARNESS_SKIP_LOCAL=1 on the Azure Linux VM")
+    p_boot.add_argument("--repo-url", default=DEFAULT_HARNESS_REPO_URL, help="Harness git repository URL")
+    p_boot.add_argument("--ref", default=DEFAULT_HARNESS_REF, help="Harness git branch or tag (default: main)")
+    p_boot.add_argument("--install-systemd", action="store_true",
+                        help="Install user-level systemd 5-minute idle-check timer on the VM")
+    p_boot.add_argument("--ensure-up", action="store_true", help="Start the VM first if deallocated")
+    p_boot.add_argument("--force", action="store_true", help="Override the $5 credit floor with --ensure-up")
+    p_boot.add_argument("--dry-run", action="store_true", help="Preview the bootstrap script without calling SSH")
+    p_boot.set_defaults(func=cmd_bootstrap)
+
+    p_disp = sub.add_parser("dispatch", parents=[common],
+                            help="Launch `harness-work dispatch --skip-local` remotely on the Azure Linux VM")
+    p_disp.add_argument("--repo", help="Local repository path or remote repo folder name under /data/repos/")
+    p_disp.add_argument("--only", help="Comma-separated ticket numbers to pass to harness-work dispatch --only")
+    p_disp.add_argument("--after", type=issue_number, help="Ticket number to pass to harness-work dispatch --after")
+    p_disp.add_argument("--max", type=int, help="Max live runs on the VM")
+    p_disp.add_argument("--driver", choices=("codex", "claude"), help="Explicitly set HARNESS_DRIVER on the VM")
+    p_disp.add_argument("--ttl", type=float, default=30, help="Dispatch handshake lease TTL in minutes")
+    p_disp.add_argument("--sync", action="store_true", help="Sync local repo files to /data/repos/<name> first")
+    p_disp.add_argument("--dry-run", action="store_true", help="Pass --dry-run to remote harness-work dispatch")
+    p_disp.add_argument("--force", action="store_true", help="Override the $5 credit floor if starting the VM")
+    p_disp.set_defaults(func=cmd_dispatch)
 
     return ap
 
