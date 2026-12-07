@@ -23,12 +23,15 @@ Usage:
     harness-compute unhold [--json]
     harness-compute idle-check [--dry-run] [--no-board] [--enforce-floor] [--json]
     harness-compute watchdog --install-launchd | --uninstall-launchd | --print-systemd
+    harness-compute sync --repo PATH [--from PATH] [--to PATH] [--pull] [--exclude PAT ...] [--dry-run] [--json]
+    harness-compute exec --repo PATH [--ticket N] [--ttl MIN] [--sync] [--pull REMOTE:LOCAL ...] [--workdir SUB] [--force] -- <command...>
     harness-compute ssh [-- <command...>]
 """
 from __future__ import annotations
 
 import os
 import plistlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -37,14 +40,14 @@ _LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__))
 if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
-    from harness_lib.azure_compute import AzureCompute
+    from harness_lib.azure_compute import AzureCompute, redact
     from harness_lib.cli import Parser, Problem, emit, issue_number, run_main, warn
     from harness_lib.compute import (DEFAULT_LEASE_TTL_MIN, acquire_lease, active_hold, active_leases,
                                      board_compute_work, clear_hold, compute_budget, compute_lock, compute_repos,
                                      evaluate_and_notify, hourly_rate, live_compute_runs, load_config, load_state,
                                      now_utc, now_utc_iso, reconcile_budget, record_interval_start,
-                                     record_interval_stop, release_lease, renew_lease, save_state, set_hold,
-                                     touch_active)
+                                     record_interval_stop, release_lease, renew_lease, repo_remote_name, safe_subpath,
+                                     save_state, set_hold, sync_excludes, touch_active)
     from harness_lib.text import first_line, home, parse_iso
 except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
     sys.exit(f"harness-compute: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
@@ -58,6 +61,147 @@ def _ssh_binary():
     if os.path.sep in exe:
         return exe if os.access(exe, os.X_OK) else None
     return shutil.which(exe)
+
+
+def _rsync_binary():
+    exe = os.environ.get("HARNESS_RSYNC") or "rsync"
+    if os.path.sep in exe:
+        return exe if os.access(exe, os.X_OK) else None
+    return shutil.which(exe)
+
+
+def _ssh_rsh(cfg):
+    ssh = _ssh_binary()
+    if not ssh:
+        raise Problem("ssh not found on PATH")
+    return shlex.join([
+        ssh, "-i", cfg["ssh_key"],
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ServerAliveInterval=30",
+    ])
+
+
+def _run_rsync(cfg, ip, *, repo_path, pull=False, src_override=None, dst_override=None, excludes=(), dry_run=False):
+    rsync = _rsync_binary()
+    if not rsync:
+        raise Problem("rsync not found on PATH")
+    rname = repo_remote_name(repo_path)
+    remote_root = f"{cfg['data_mount'].rstrip('/')}/repos/{rname}"
+    argv = [rsync, "-az", "--partial", "-e", _ssh_rsh(cfg)]
+    if dry_run:
+        argv.append("--dry-run")
+
+    if pull:
+        rel = safe_subpath(src_override or "")
+        trailing = "/" if (src_override or "").endswith("/") else ""
+        remote_path = f"{remote_root}/{rel}{trailing}" if rel else f"{remote_root}/"
+        local_dst = os.path.abspath(os.path.expanduser(dst_override or repo_path))
+        if not dry_run:
+            target_dir = local_dst if (local_dst.endswith("/") or trailing) else os.path.dirname(local_dst)
+            if target_dir:
+                os.makedirs(target_dir, exist_ok=True)
+        argv += [f"{cfg['remote_user']}@{ip}:{remote_path}", local_dst]
+        direction = "pull"
+    else:
+        for pat in sync_excludes(repo_path, excludes):
+            argv.append(f"--exclude={pat}")
+        local_src = os.path.abspath(os.path.expanduser(src_override or repo_path))
+        if os.path.isdir(local_src) and not local_src.endswith("/"):
+            local_src += "/"
+        rel = safe_subpath(dst_override or "")
+        remote_path = f"{remote_root}/{rel}/" if rel else f"{remote_root}/"
+        remote_dir = remote_path.rstrip("/")
+        argv += [f"--rsync-path=mkdir -p {shlex.quote(remote_dir)} && rsync", local_src,
+                 f"{cfg['remote_user']}@{ip}:{remote_path}"]
+        direction = "push"
+
+    done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          stdin=subprocess.DEVNULL, check=False)
+    if done.returncode != 0:
+        raise Problem(f"rsync {direction} failed (exit {done.returncode}): {redact(first_line(done.stderr))}")
+    return {"direction": direction, "repo": rname, "remote_path": remote_path, "dry_run": dry_run}
+
+
+def cmd_sync(args):
+    cfg = load_config(_overrides(args))
+    repo_path = os.path.abspath(os.path.expanduser(args.repo or os.getcwd()))
+    if not os.path.isdir(repo_path):
+        raise Problem(f"repository path not found: {repo_path}")
+    az = AzureCompute(cfg["resource_group"])
+    ip = az.address(cfg["vm_name"])
+    info = _run_rsync(
+        cfg, ip, repo_path=repo_path, pull=args.pull,
+        src_override=args.src, dst_override=args.dst,
+        excludes=args.exclude or (), dry_run=args.dry_run,
+    )
+    if not args.dry_run:
+        with compute_lock():
+            touch_active()
+    text = f"harness-compute: rsync {info['direction']} {info['repo']} ({info['remote_path']})"
+    if args.dry_run:
+        text = f"[dry-run] {text}"
+    emit(args.json, info, text)
+
+
+def cmd_exec(args):
+    remote_cmd = list(args.command or [])
+    if remote_cmd and remote_cmd[0] == "--":
+        remote_cmd = remote_cmd[1:]
+    if not remote_cmd:
+        raise Problem("exec requires a remote command after `--`")
+    repo_path = os.path.abspath(os.path.expanduser(args.repo or os.getcwd()))
+    if not os.path.isdir(repo_path):
+        raise Problem(f"repository path not found: {repo_path}")
+    ssh = _ssh_binary()
+    if not ssh:
+        raise Problem("ssh not found on PATH")
+
+    pulls = []
+    for spec in args.pull or ():
+        if ":" not in spec:
+            raise Problem(f"--pull expects REMOTE:LOCAL, not {spec!r}")
+        r_rel, l_dst = spec.split(":", 1)
+        pulls.append((r_rel, l_dst))
+
+    cfg = load_config(_overrides(args))
+    az = AzureCompute(cfg["resource_group"])
+    with compute_lock():
+        _ensure_up_locked(cfg, az, force=args.force, dry_run=False)
+        lease = acquire_lease(
+            repo_path,
+            ticket=args.ticket,
+            ttl_minutes=args.ttl,
+            pid=os.getpid(),
+            reason=f"exec: {' '.join(remote_cmd)[:80]}",
+        )
+
+    rc = 1
+    try:
+        ip = az.address(cfg["vm_name"])
+        if args.sync:
+            _run_rsync(cfg, ip, repo_path=repo_path, pull=False, excludes=args.exclude or ())
+        rname = repo_remote_name(repo_path)
+        sub = safe_subpath(args.workdir or "")
+        remote_dir = f"{cfg['data_mount'].rstrip('/')}/repos/{rname}" + (f"/{sub}" if sub else "")
+        inner = f"mkdir -p {shlex.quote(remote_dir)} && cd {shlex.quote(remote_dir)} && {shlex.join(remote_cmd)}"
+        ssh_argv = [
+            ssh,
+            "-i", cfg["ssh_key"],
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ServerAliveInterval=30",
+            f"{cfg['remote_user']}@{ip}",
+            inner,
+        ]
+        done = subprocess.run(ssh_argv, check=False)
+        rc = done.returncode
+        for r_rel, l_dst in pulls:
+            _run_rsync(cfg, ip, repo_path=repo_path, pull=True, src_override=r_rel, dst_override=l_dst)
+    finally:
+        with compute_lock():
+            release_lease(lease["id"])
+    sys.exit(rc)
 
 
 def _overrides(args):
@@ -548,6 +692,27 @@ def build_parser():
     wd_grp.add_argument("--uninstall-launchd", action="store_true", help="Remove macOS LaunchAgent")
     wd_grp.add_argument("--print-systemd", action="store_true", help="Print Linux systemd service and timer units")
     p_wd.set_defaults(func=cmd_watchdog)
+
+    p_sync = sub.add_parser("sync", parents=[common], help="Sync repository files or outputs to/from the compute VM")
+    p_sync.add_argument("--repo", help="Repository path (default: cwd)")
+    p_sync.add_argument("--from", dest="src", help="Source path (local on push, remote subpath on --pull)")
+    p_sync.add_argument("--to", dest="dst", help="Destination path (remote subpath on push, local path on --pull)")
+    p_sync.add_argument("--pull", action="store_true", help="Pull from the VM instead of pushing")
+    p_sync.add_argument("--exclude", action="append", help="Additional rsync exclude pattern (repeatable)")
+    p_sync.add_argument("--dry-run", action="store_true", help="Pass --dry-run to rsync")
+    p_sync.set_defaults(func=cmd_sync)
+
+    p_exec = sub.add_parser("exec", parents=[common], help="Acquire a lease, run a command over SSH, release lease")
+    p_exec.add_argument("--repo", help="Repository path (default: cwd)")
+    p_exec.add_argument("--ticket", type=issue_number, help="Optional ticket number for the lease")
+    p_exec.add_argument("--ttl", type=float, default=DEFAULT_LEASE_TTL_MIN, help="Lease TTL in minutes")
+    p_exec.add_argument("--sync", action="store_true", help="Sync repository files to the VM before running")
+    p_exec.add_argument("--exclude", action="append", help="Additional rsync exclude pattern with --sync")
+    p_exec.add_argument("--pull", action="append", metavar="REMOTE:LOCAL", help="Pull REMOTE subpath to LOCAL after run")
+    p_exec.add_argument("--workdir", default="", help="Subdirectory inside the remote repo workspace")
+    p_exec.add_argument("--force", action="store_true", help="Override the $5 credit floor if starting the VM")
+    p_exec.add_argument("command", nargs="*", help="Remote command to execute (prefix with --)")
+    p_exec.set_defaults(func=cmd_exec)
 
     return ap
 

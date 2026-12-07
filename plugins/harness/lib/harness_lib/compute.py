@@ -817,3 +817,66 @@ def board_compute_work(repos, *, timeout=6):
             if "status:in-progress" in labels or ("status:ready" in labels and "compute" in labels):
                 queued.append(f"{p.name}#{num}")
     return queued, errors
+
+
+# --------------------------------------------------------------- sync exclusions & remote paths (#712)
+DEFAULT_SYNC_EXCLUDES = (
+    ".git/",
+    ".venv/",
+    "__pycache__/",
+    ".pytest_cache/",
+    ".ruff_cache/",
+    ".env",
+    ".env.*",
+    "credentials/",
+    "*.pem",
+    "*.key",
+)
+
+
+def repo_remote_name(repo_path):
+    canon = canonical_path(os.path.abspath(os.path.expanduser(repo_path)))
+    base = os.path.basename(canon) or "repo"
+    safe = re.sub(r"[^A-Za-z0-9._-]", "-", base).strip(".-")
+    return safe or "repo"
+
+
+def safe_subpath(subpath):
+    """Validate a relative path inside the remote repo workspace (never escapes with '..')."""
+    if not subpath:
+        return ""
+    norm = os.path.normpath(str(subpath)).replace("\\", "/")
+    if norm in (".", ""):
+        return ""
+    if norm.startswith("/") or norm == ".." or norm.startswith("../"):
+        raise Problem(f"remote subpath must stay inside the repo workspace, not {subpath!r}")
+    return norm
+
+
+def sync_excludes(repo_path, extra=()):
+    """Collect default secret/venv exclusions, .computeignore entries, HARNESS_COMPUTE_EXCLUDE and CLI extras."""
+    out = list(DEFAULT_SYNC_EXCLUDES)
+    seen = set(out)
+    ignore_file = os.path.join(os.path.abspath(os.path.expanduser(repo_path)), ".computeignore")
+    if os.path.isfile(ignore_file):
+        try:
+            with open(ignore_file, encoding="utf-8") as fh:
+                for raw in fh:
+                    line = raw.strip()
+                    if line and not line.startswith("#") and line not in seen:
+                        out.append(line)
+                        seen.add(line)
+        except OSError:
+            pass
+    env_excl = setting("HARNESS_COMPUTE_EXCLUDE", settings_env(repo_path))
+    if env_excl:
+        for pat in (p.strip() for p in env_excl.split(",") if p.strip()):
+            if pat not in seen:
+                out.append(pat)
+                seen.add(pat)
+    for pat in extra or ():
+        pat = str(pat).strip()
+        if pat and pat not in seen:
+            out.append(pat)
+            seen.add(pat)
+    return out
