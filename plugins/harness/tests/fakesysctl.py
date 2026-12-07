@@ -11,7 +11,9 @@ file of one answer is a constant level. Unset, or the file missing: always "1" (
 - an integer: that level (1 normal, 2 warning, 4 critical), printed;
 - "lots": a malformed value, printed;
 - "unsupported": no such oid on this host, exit 1;
-- "slow": sleeps 60 seconds before printing 4 (critical), for the probe's timeout.
+- "slow": sleeps 60 seconds before printing 4 (critical), for the probe's timeout;
+- "<answer>@held": that answer while the dispatch lock is held by another process (the dispatcher reading under
+  it), else "1": a reading taken outside the lock is normal, one taken under it is not.
 Each call appends a JSON line to <FAKESYSCTL_LEVELS>.calls before answering: its argv, its answer, and whether
 the dispatch lock (~/.claude/harness/dispatch.lock) was held by another process at that moment ("held", "free",
 or "none" when the lock file does not exist)."""
@@ -55,8 +57,11 @@ def main(argv):
             done = 0
         if answers:
             answer = answers[min(done, len(answers) - 1)]
+        lock = lock_state()
+        if answer.endswith("@held"):
+            answer = answer[: -len("@held")] if lock == "held" else "1"
         with open(levels + ".calls", "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"argv": argv, "answer": answer, "lock": lock_state()}) + "\n")
+            fh.write(json.dumps({"argv": argv, "answer": answer, "lock": lock}) + "\n")
     names = [a for a in argv if not a.startswith("-")]
     if names != [OID] or answer == "unsupported":
         bad = names[0] if names else ""
