@@ -228,8 +228,7 @@ class FallbackDispatch(CodexDispatchFixture):
                                  (None, until))
 
         # the setting from the machine's settings reads as the environment's
-        write(os.path.join(self.home, ".claude", "settings.json"),
-              json.dumps({"env": {"HARNESS_DRIVER_FALLBACK": "codex"}}))
+        self.machine_settings(HARNESS_DRIVER_FALLBACK="codex")
         machine = self.claude_env(**states)
         data = self.ok_json("dispatch", "--dry-run", "--json", env=machine)
         self.assertEqual(data["venue"], "codex", data)

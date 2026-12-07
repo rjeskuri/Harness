@@ -432,14 +432,14 @@ def pid_gone(pid):
 
 
 class WorkTest(unittest.TestCase):
-    # Existing dispatch tests exercise --max and launch behavior with up to ten workers. Capacity tests
-    # unset this fixture override when exercising the owner's settings or the machine default.
+    # Existing dispatch tests exercise --max and launch behavior with up to ten workers.
+    # Capacity tests can omit this setting to exercise the machine default.
     machine_max = "16"
 
     def setUp(self):
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="harness-work-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.home = self.mk("home")
+        self.setup_home()
         self.scenario_path = os.path.join(self.tmp, "scenario.json")
         self.gh_log = os.path.join(self.tmp, "gh.log")
         self.claude_log = os.path.join(self.tmp, "claude.log")
@@ -464,6 +464,23 @@ class WorkTest(unittest.TestCase):
         os.makedirs(path, exist_ok=True)
         return path
 
+    def setup_home(self):
+        self.home = self.mk("home")
+        if self.machine_max is not None:
+            self.machine_settings(HARNESS_MACHINE_MAX=self.machine_max)
+
+    def machine_settings(self, **env):
+        path = Path(self.home) / ".claude" / "settings.json"
+        settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        settings.setdefault("env", {}).update(env)
+        write(path, json.dumps(settings))
+
+    def commit_settings(self, env):
+        write(os.path.join(self.repo, ".claude", "settings.json"), json.dumps({"env": env}))
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-q", "-m", "Settings")
+        self.git(self.repo, "push", "-q", "origin", "main")
+
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("CLAUDE", "HARNESS_", "GIT_", "FAKEGH_", "FAKECLAUDE_"))}
@@ -476,8 +493,6 @@ class WorkTest(unittest.TestCase):
                    HARNESS_CLAUDE=os.path.join(BINS["fakebin"], "claude"),
                    FAKEGH_SCENARIO=self.scenario_path, FAKEGH_LOG=self.gh_log, FAKECLAUDE_LOG=self.claude_log,
                    HARNESS_START_WAIT="10")     # #367: seconds a launch waits for its session's "Started on"
-        if self.machine_max is not None:
-            env["HARNESS_MACHINE_MAX"] = self.machine_max
         env.update(extra)
         return env
 
@@ -826,12 +841,6 @@ class CloudTest(WorkTest):
     def cloud_calls(self):
         return [c for c in self.claude_calls() if "--cloud" in c["argv"]]
 
-    def commit_settings(self, env):
-        write(os.path.join(self.repo, ".claude", "settings.json"), json.dumps({"env": env}))
-        self.git(self.repo, "add", "-A")
-        self.git(self.repo, "commit", "-q", "-m", "Settings")
-        self.git(self.repo, "push", "-q", "origin", "main")
-
     def cloud_run(self, n, started_at, **fields):
         sid = f"session_0{n}SweptAbc"
         return self.write_run(n, venue="cloud", cloud_id=sid, url=f"https://claude.ai/code/{sid}?from=cli&m=0",
@@ -942,7 +951,7 @@ class ProjectsTest(WorkTest):
     def setUp(self):
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="harness-work-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.home = self.mk("home")
+        self.setup_home()
         self.scenario_path = os.path.join(self.tmp, "scenario.json")
         self.gh_log = os.path.join(self.tmp, "gh.log")
         self.claude_log = os.path.join(self.tmp, "claude.log")
@@ -1284,7 +1293,7 @@ class CopiedProject:
     def setUp(self):
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="harness-work-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.home = self.mk("home")
+        self.setup_home()
         self.scenario_path = os.path.join(self.tmp, "scenario.json")
         self.gh_log = os.path.join(self.tmp, "gh.log")
         self.claude_log = os.path.join(self.tmp, "claude.log")

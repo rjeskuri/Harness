@@ -76,8 +76,7 @@ class DispatchCapacity(ProjectsTest):
                 self.commit_settings("alpha-app", {AUTODISPATCH: "1", "HARNESS_DISPATCH_MAX": "1"})
                 self.commit_settings("beta-app", {AUTODISPATCH: "1", "HARNESS_DISPATCH_MAX": "2"})
                 if machine is not None:
-                    write(os.path.join(self.home, ".claude", "settings.json"),
-                          json.dumps({"env": {"HARNESS_MACHINE_MAX": str(machine)}}))
+                    self.machine_settings(HARNESS_MACHINE_MAX=str(machine))
                 self.board("alpha-app", ready=(21, 22))
                 self.board("beta-app", ready=(31, 32, 33))
 
@@ -94,6 +93,54 @@ class DispatchCapacity(ProjectsTest):
                 expected = [("alpha-app", 21)] + [("beta-app", n) for n in beta_tickets]
                 self.assertEqual(self.launches(), expected)
                 self.assertCountEqual([(self.project_of(r["repo"]), r["ticket"]) for r in self.run_records()], expected)
+
+    def test_only_owner_can_raise_the_machine_ceiling(self):
+        for source in ("flag", "repository settings", "injected environment"):
+            with self.subTest(source=source):
+                self.setUp()
+                self.machine_settings(HARNESS_MACHINE_MAX="1")
+                self.board("alpha-app", live=(40,))
+                self.board("beta-app", ready=(21,))
+                self.live_run("alpha-app", 40, "live40")
+                settings = {AUTODISPATCH: "1", "HARNESS_DISPATCH_MAX": "9"}
+                extra = {"HARNESS_SESSION_PROJECT": self.projects["beta-app"]}
+                if source == "repository settings":
+                    settings["HARNESS_MACHINE_MAX"] = "9"
+                if source == "injected environment":
+                    extra["HARNESS_MACHINE_MAX"] = "9"
+                self.commit_settings("beta-app", settings)
+                env = self.env(FAKECLAUDE_AGENTS=self.agents({"live40": "working"}), **extra, **CREDENTIALS)
+                before = self.runs_snapshot()
+                flags = ("--max", "9", "--json")
+                preview = json.loads(self.dispatch("beta-app", *flags, "--dry-run", env=env).stdout)
+                self.assertEqual(preview["plan"], [], preview)
+                self.assertEqual([r["number"] for r in preview["skipped"]], [21], preview)
+                self.assertEqual(self.runs_snapshot(), before)
+                actual = json.loads(self.dispatch("beta-app", *flags, env=env).stdout)
+                self.assertEqual(actual["launched"], [], actual)
+                self.assertEqual(actual["failed"], [], actual)
+                self.assertEqual(self.launches(), [])
+                self.assertEqual(self.started_in("beta-app"), [])
+                self.assertEqual(self.runs_snapshot(), before)
+
+    def test_lower_invocation_limit_counts_live_workers_in_the_target_project(self):
+        self.machine_settings(HARNESS_MACHINE_MAX="3")
+        self.commit_settings("beta-app", {AUTODISPATCH: "1", "HARNESS_DISPATCH_MAX": "2"})
+        self.board("beta-app", ready=(21, 22), live=(40,))
+        self.live_run("beta-app", 40, "live40")
+        env = self.env(FAKECLAUDE_AGENTS=self.agents({"live40": "working"}), **CREDENTIALS)
+        before = self.runs_snapshot()
+        held = json.loads(self.dispatch("beta-app", "--max", "1", "--json", env=env).stdout)
+        self.assertEqual(held["launched"], [], held)
+        self.assertEqual(held["failed"], [], held)
+        self.assertEqual(self.started_in("beta-app"), [])
+        self.assertEqual(self.launches(), [])
+        self.assertEqual(self.runs_snapshot(), before)
+
+        room = json.loads(self.dispatch("beta-app", "--max", "2", "--json", env=env).stdout)
+        self.assertEqual(room["failed"], [], room)
+        self.assertEqual([r["ticket"] for r in room["launched"]], [21], room)
+        self.assertEqual(self.launches(), [("beta-app", 21)])
 
     def test_tick_at_capacity_counts_equal_issue_numbers_in_different_repositories(self):
         for project in self.projects:
@@ -124,8 +171,11 @@ class DispatchCapacity(ProjectsTest):
                 self.setUp()
                 other = self.run_in(project, ticket, **worker)
                 self.board("beta-app", ready=(21,))
-                limit = {"HARNESS_DISPATCH_MAX": "1"} if project == "beta-app" else {"HARNESS_MACHINE_MAX": "1"}
-                env = self.env(FAKECLAUDE_AGENTS=self.agents({"live21": "working"}), **limit, **CREDENTIALS)
+                if project == "beta-app":
+                    self.commit_settings("beta-app", {AUTODISPATCH: "1", "HARNESS_DISPATCH_MAX": "1"})
+                else:
+                    self.machine_settings(HARNESS_MACHINE_MAX="1")
+                env = self.env(FAKECLAUDE_AGENTS=self.agents({"live21": "working"}), **CREDENTIALS)
                 flags = ("--only", "21", "--sweep-ticket", "21", "--api", "--max", "9", "--json")
                 before = self.runs_snapshot()
                 plan = json.loads(self.dispatch("beta-app", *flags, "--dry-run", env=env).stdout)
@@ -147,7 +197,9 @@ class DispatchCapacity(ProjectsTest):
     def test_cloud_worker_keeps_its_ticket_and_leaves_local_capacity(self):
         self.board("alpha-app", ready=(21, 22))
         cloud = self.run_in("alpha-app", 21, venue="cloud", cloud_id="session_FakeCloud21")
-        env = self.env(HARNESS_MACHINE_MAX="1", HARNESS_DISPATCH_MAX="1", **CREDENTIALS)
+        self.machine_settings(HARNESS_MACHINE_MAX="1")
+        self.commit_settings("alpha-app", {AUTODISPATCH: "1", "HARNESS_DISPATCH_MAX": "1"})
+        env = self.env(**CREDENTIALS)
         flags = ("--only", "21,22", "--max", "9", "--json")
         plan = json.loads(self.dispatch("alpha-app", *flags, "--dry-run", env=env).stdout)
         self.assertEqual([r["number"] for r in plan["plan"]], [22], plan)

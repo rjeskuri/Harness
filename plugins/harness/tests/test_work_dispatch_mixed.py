@@ -262,27 +262,31 @@ class MixedDispatch(CodexDispatchFixture):
 
         # a role run takes no slot of its own: beside #40's live coder, --max 1 still plans the ready #12
         self.reset_runs()
+        self.machine_settings(HARNESS_MACHINE_MAX="1")
+        self.commit_settings({"HARNESS_DISPATCH_MAX": "1"})
         self.scenario(issues=[issue(12), issue(40, labels=IN_PROGRESS, title="Elsewhere")], ready=[ready_row(12)])
         self.role_run(40, "live")
         for driver in DRIVERS:
             with self.subTest(driver=driver, role="live, another ticket"):
-                planned, _, _ = self.plan(driver, "--max", "1", HARNESS_MACHINE_MAX="1", HARNESS_DISPATCH_MAX="1")
+                planned, _, _ = self.plan(driver, "--max", "1")
                 self.assertEqual(planned, [12])
 
     def test_codex_dispatch_counts_local_workers_against_both_caps(self):
-        for scope, limit in (("machine", {"HARNESS_MACHINE_MAX": "1"}),
-                             ("repo", {"HARNESS_DISPATCH_MAX": "1"})):
+        for scope in ("machine", "repo"):
             with self.subTest(scope=scope):
                 self.setUp()
                 checkout = self.repo
                 if scope == "machine":
+                    self.machine_settings(HARNESS_MACHINE_MAX="1")
                     checkout = self.mk("other-project")
                     self.git(checkout, "init", "-q", "-b", "main")
+                else:
+                    self.commit_settings({"HARNESS_DISPATCH_MAX": "1"})
                 self.scenario(issues=[issue(12), issue(40, labels=IN_PROGRESS)], ready=[ready_row(12)])
                 worker = self.write_run(40, repo=checkout, id=f"{sha12(checkout)}-40-20261204100000",
                                         pid=os.getpid())
                 flags = ("--only", "12", "--sweep-ticket", "12", "--max", "9")
-                data = self.real("codex", *flags, **limit)
+                data = self.real("codex", *flags)
                 self.assertEqual(data["failed"], [])
                 self.assertEqual([r["ticket"] for r in data["launched"]], [], data)
                 self.assertEqual(self.exec_calls(), [])
@@ -290,7 +294,7 @@ class MixedDispatch(CodexDispatchFixture):
                 self.assertEqual(self.run_records(), [worker])
                 write(os.path.join(self.runs_dir(), worker["id"] + ".json"),
                       json.dumps(dict(worker, ended_at=iso_ago(), outcome="ok")))
-                data = self.real("codex", *flags, **limit)
+                data = self.real("codex", *flags)
                 self.assertEqual([r["ticket"] for r in data["launched"]], [12], data)
                 self.assertEqual(self.launched_tickets(), [12])
 

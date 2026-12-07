@@ -225,13 +225,12 @@ class Start(WorkTest):
         harness-board's status change during start swaps the labels, makes no `gh project` call and adds nothing
         to start's stderr."""
         url = "https://ghe.example.com/o/r/issues/12"
-        settings = os.path.join(self.home, ".claude", "settings.json")
         for source, project in (("environment", "acme-org/23"), ("settings", "other-owner/5"),
                                 ("both", "acme-org/31"), ("environment", "not-a-board")):
             with self.subTest(source=source, project=project):
                 self.scenario(issues=[dict(issue(), url=url)])
                 if source in ("settings", "both"):
-                    write(settings, json.dumps({"env": {OLD_SETTING: project}}))
+                    self.machine_settings(**{OLD_SETTING: project})
                 env = self.env(**{OLD_SETTING: project}) if source in ("environment", "both") else self.env()
                 p = self.ok("start", "12", "--json", env=env)
                 self.assertEqual(json.loads(p.stdout)["previous_status"], "ready")
