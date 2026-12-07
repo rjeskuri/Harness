@@ -293,7 +293,7 @@ try:
     from harness_lib.registry import load_registry
     from harness_lib.cli import Parser, Problem, emit, issue_number, run_main, table
     from harness_lib import autoland, backups, codex, codex_config, cost, dismissals, drivers, redproof, reviews
-    from harness_lib import claude_role, independence, providers, roles, snapshot, timeline, waves
+    from harness_lib import claude_role, gemini_role, independence, providers, roles, snapshot, timeline, waves
     from harness_lib.driver_materials import render_role, render_skill
     from harness_lib.text import age_text as ago_text
     from harness_lib.text import first_line, harness_home, last_line, one_line, parse_iso, parse_iso_seconds
@@ -948,6 +948,12 @@ def codex_hold():
     if until:
         raise Problem(f"the codex budget is exhausted until {iso(until)}; "
                       "nothing started. Use `harness-work budget reset codex` after the limit resets")
+
+
+def gemini_hold():
+    hold = provider_hold("gemini")
+    if hold["exhausted"]:
+        raise Problem(f"{providers.hold_text(hold)}; nothing started")
 
 
 def hold_open(name, reason):
@@ -3477,7 +3483,8 @@ def role_target(repo, args, cache):
 
 
 def gemini_role_refusal(repo, role):
-    """Check consent, hold and availability before refusing the unavailable Gemini launch path."""
+    """Check consent, hold and availability before refusing a Gemini role without a bundle: only a verified bundle
+    reviewer or researcher has a launch path (#656)."""
     purpose = "writer" if role in WRITER_ROLES else {"planner": "planning", "reviewer": "review"}.get(role)
     if purpose is None:
         raise Problem(f"unsupported read-only role: {role}")
@@ -3514,7 +3521,10 @@ def start_bundle_role(repo, args):
     purpose = "review" if args.role == "reviewer" else "planning"
     driver = args.provider
     native = driver == "claude"
-    hold = subscription_hold if native else codex_hold
+    gemini = driver == "gemini"
+    hold = subscription_hold if native else gemini_hold if gemini else codex_hold
+    if gemini and args.effort is not None:
+        raise Problem(f"Gemini {args.role} not started: --effort is unverified; the verified model fixes the effort")
     allowed, detail = providers.consent(repo.main, driver, purpose)
     if not allowed:
         raise Problem(detail)
@@ -3526,6 +3536,8 @@ def start_bundle_role(repo, args):
         if model != tier:
             effort = REVIEW_FABLE_EFFORT if model == "fable" else None
         binary = claude_role.executable()
+    elif gemini:
+        model = effort = binary = None   # the verified execution tuple's, read immediately before launch
     else:
         route = codex_ticket_route(cache, "review" if args.role == "reviewer" else "planner")
         model, effort = args.model or route["tier"], route["effort"]
@@ -3574,6 +3586,12 @@ def start_bundle_role(repo, args):
             shutil.rmtree(cwd)
             cwd = root / "session"
             cwd.mkdir(mode=0o700)
+        execution = None
+        if gemini:
+            # A fresh host check for this start (#656): no earlier observation or run authorizes this tuple.
+            execution = gemini_role.authorize(Path(HERE) / "harness-gemini", repo.root, args.role, purpose, now(),
+                                              args.model, root)
+            model, binary = execution["model"], execution["executable"]
         record = dict(id=rid, ticket=args.ticket, role=args.role, stage=args.stage, driver=driver, base=base,
                       model=model, effort=args.effort or effort, observed_model=None,
                       sandbox="read-only", cwd=str(cwd), private_identity=snapshot.bundle_identity(root.lstat()),
@@ -3581,7 +3599,10 @@ def start_bundle_role(repo, args):
                       started_at=iso(now()), ended_at=None, exit=None, outcome=None, error=None, **receipt)
         if native:
             record.update(observed_effort=None, observed_session_id=None)
-        env = {name: os.environ[name] for name in ("HOME", "TZ", "HARNESS_NOW", "CODEX_HOME") if name in os.environ}
+        if gemini:
+            record["execution_tuple"] = execution
+        names = ("HOME", "TZ", "HARNESS_NOW", "CODEX_HOME") + (gemini_role.PASSED if gemini else ())
+        env = {name: os.environ[name] for name in names if name in os.environ}
         with budget_lock():
             hold()
             allowed, detail = providers.consent(repo.main, driver, purpose)
@@ -3602,8 +3623,10 @@ def print_role_start(record):
 def cmd_role(repo, args):
     if args.action == "start":
         if args.provider == "gemini":
-            raise Problem(gemini_role_refusal(repo, args.role))
-        if args.provider == "claude":
+            if args.bundle is None:
+                raise Problem(gemini_role_refusal(repo, args.role))
+            gemini_hold()
+        elif args.provider == "claude":
             if args.bundle is None:
                 raise Problem("--driver claude requires a reviewer or researcher discovery bundle")
             subscription_hold()
@@ -5233,14 +5256,18 @@ def parser():
     rstart.add_argument("--run-timeout", type=float, metavar="SECONDS",
                         help="bundle turn deadline (default 480), separate from role wait --timeout")
     select_provider = rstart.add_mutually_exclusive_group()
-    select_provider.add_argument("--driver", dest="provider", choices=("codex", "claude"), default=argparse.SUPPRESS,
+    select_provider.add_argument("--driver", dest="provider", choices=("codex", "claude", "gemini"),
+                                 default=argparse.SUPPRESS,
                                  help=f"bundle driver for reviewer or researcher. Claude Code {claude_role.VERSION} "
                                       "requires a verified first-party subscription login and a zero-inference tool and "
                                       "connector check in the receiving process. HARNESS_CLAUDE overrides native "
-                                      "executable selection")
+                                      "executable selection. gemini runs agy (HARNESS_AGY, else PATH) in plan mode on "
+                                      "the model of the execution tuple the installed harness-gemini check verifies "
+                                      "for review or planning, with Gemini consent, hold and sign-in; the run's model "
+                                      "is agy's log label. Gemini writers and stage routing stay unavailable")
     select_provider.add_argument("--provider", choices=("codex", "gemini"), default="codex",
-                                 help="default codex; gemini checks consent, budget and sign-in, then refuses the "
-                                      "unavailable Gemini launch path")
+                                 help="default codex; gemini with --bundle is --driver gemini, and without it checks "
+                                      "consent, budget and sign-in, then refuses the unavailable Gemini launch path")
     for name in ("wait", "stop"):
         action = actions.add_parser(name, parents=[with_repo, with_json])
         action.add_argument("id")
