@@ -107,7 +107,7 @@ Hooks run outside the sandbox with your permissions. Point `CLAUDE_VERIFY_CMD` a
 | `harness-standup` | The cross-project standup behind `/harness:standup` |
 | `harness-worklog` | Hours from session transcripts for invoicing |
 | `harness-runner` | Self-hosted CI runners on the Mac for private projects: add, list, upgrade, remove |
-| `harness-compute` | Shared Azure Linux compute box across repositories: Osaka quota check, VM lifecycle (`up`, `down`, `destroy`, `status`, `ssh`) |
+| `harness-compute` | Shared Azure Linux compute box across repositories: Osaka quota check, VM lifecycle (`up`, `down`, `destroy`, `status`, `ssh`), and credit ledger (`budget` with $20 warning / $5 start floor) |
 
 Two `harness-pr` options let a script finish a PR. `harness-pr checks P --head H [--wait] [--json]` counts only the checks of commit `H`. If the PR's head moves to another commit, it stops with `head-changed` and exit 1, and never reports success or failure for `H`. `harness-pr land P --catch-up --loop --json` prints one JSON result on stdout and sends its progress to stderr. Its outcome is `landed`, `pending`, `ci-failure`, `uncovered-review`, `conflict`, `manual-land`, `refused` or `post-merge`, with land's usual exits. It keeps a receipt per PR, so running it again on a landed PR returns the same result without a second merge, cleanup, canary or dispatch. A land interrupted after the merge comes back as `post-merge`; finish it with a plain `harness-pr land P`.
 

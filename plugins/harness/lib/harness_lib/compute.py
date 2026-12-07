@@ -18,6 +18,7 @@ import re
 import time
 
 from harness_lib.cli import Problem
+from harness_lib.notify import notify
 from harness_lib.settings import setting, settings_env
 from harness_lib.text import harness_home, home, now_iso, parse_iso, read_json, write_json
 
@@ -33,6 +34,9 @@ DEFAULT_AUTOSHUTDOWN_JST = "0200"
 DEFAULT_REMOTE_USER = "harness"
 DEFAULT_DATA_MOUNT = "/data"
 DEFAULT_SSH_KEY = "~/.ssh/id_ed25519"
+DEFAULT_CREDIT_USD = 180.0
+DEFAULT_WARN_USD = 20.0
+DEFAULT_FLOOR_USD = 5.0
 
 VALID_PRIORITIES = ("Regular", "Spot")
 VALID_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
@@ -281,5 +285,277 @@ def load_config(overrides=None):
         "ssh_key": ssh_key,
         "remote_user": remote_user,
         "data_mount": data_mount,
+        "credit_usd": _nonneg_float(pick("credit_usd", "HARNESS_COMPUTE_CREDIT_USD", DEFAULT_CREDIT_USD), "credit_usd"),
+        "warn_usd": _nonneg_float(pick("warn_usd", "HARNESS_COMPUTE_WARN_USD", DEFAULT_WARN_USD), "warn_usd"),
+        "floor_usd": _nonneg_float(pick("floor_usd", "HARNESS_COMPUTE_FLOOR_USD", DEFAULT_FLOOR_USD), "floor_usd"),
+        "custom_rate_usd_hr": _optional_float(pick("custom_rate_usd_hr", "HARNESS_COMPUTE_RATE_USD_HR", None),
+                                              "HARNESS_COMPUTE_RATE_USD_HR"),
         "updated_at": now_iso(),
+    }
+
+
+def _nonneg_float(raw, name):
+    try:
+        val = float(str(raw).strip())
+    except ValueError:
+        raise Problem(f"{name} must be a non-negative number, not {raw!r}") from None
+    if val < 0:
+        raise Problem(f"{name} must be a non-negative number, not {raw!r}")
+    return val
+
+
+def _optional_float(raw, name):
+    if raw is None or str(raw).strip() == "":
+        return None
+    return _nonneg_float(raw, name)
+
+
+# --------------------------------------------------------------- spend ledger & budget (#710)
+def load_budget():
+    data = read_json(budget_path())
+    return data if isinstance(data, dict) else {}
+
+
+def save_budget(data):
+    try:
+        write_json(budget_path(), data, prefix=".compute-budget-")
+    except OSError as err:
+        raise Problem(f"cannot write compute budget: {err}") from None
+
+
+def load_ledger():
+    path = ledger_path()
+    if not os.path.isfile(path):
+        return []
+    rows = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = __import__("json").loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    rows.append(obj)
+    except OSError:
+        return []
+    return rows
+
+
+def _append_ledger(entry):
+    path = ledger_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(__import__("json").dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as err:
+        raise Problem(f"cannot write compute ledger: {err}") from None
+
+
+def record_interval_start(cfg, *, at=None):
+    when = at or now_utc_iso()
+    rate = hourly_rate(cfg["size"], cfg["priority"], custom_rate=cfg.get("custom_rate_usd_hr"))
+    d_rate = disk_hourly_rate(cfg["disk_gb"], cfg["disk_sku"])
+    _append_ledger({
+        "event": "start",
+        "at": when,
+        "size": cfg["size"],
+        "location": cfg["location"],
+        "priority": cfg["priority"],
+        "hourly_rate_usd": round(rate, 6),
+        "disk_gb": cfg["disk_gb"],
+        "disk_sku": cfg["disk_sku"],
+        "disk_rate_usd_hr": round(d_rate, 6),
+    })
+
+
+def record_interval_stop(*, at=None, destroyed=False):
+    when = at or now_utc_iso()
+    _append_ledger({
+        "event": "destroy" if destroyed else "stop",
+        "at": when,
+    })
+
+
+def reconcile_budget(cfg, *, remaining=None, credit=None, note="", at=None):
+    """Set a new remaining-credit anchor (or starting credit) and reset cleared warnings."""
+    if remaining is None and credit is None:
+        raise Problem("budget set requires --remaining or --credit")
+    when = at or now_utc_iso()
+    data = load_budget()
+    if credit is not None:
+        credit_val = _nonneg_float(credit, "credit")
+        data["credit_usd"] = round(credit_val, 4)
+        if remaining is None:
+            remaining = credit_val
+    else:
+        data.setdefault("credit_usd", cfg["credit_usd"])
+
+    rem_val = _nonneg_float(remaining, "remaining")
+    data["anchor_remaining_usd"] = round(rem_val, 4)
+    data["anchor_at"] = when
+    if note:
+        data["note"] = str(note)
+    if rem_val > cfg["warn_usd"]:
+        data["warn_notified_at"] = None
+        data["floor_notified_at"] = None
+    elif rem_val > cfg["floor_usd"]:
+        data["floor_notified_at"] = None
+    save_budget(data)
+    return compute_budget(cfg)
+
+
+def compute_budget(cfg=None, *, now=None):
+    """Calculate spend from ledger events since the anchor plus any currently running VM/disk."""
+    cfg = cfg or load_config()
+    now_dt = now if isinstance(now, dt.datetime) else now_utc()
+    bdata = load_budget()
+    credit_usd = float(bdata.get("credit_usd", cfg["credit_usd"]))
+    anchor_rem = float(bdata.get("anchor_remaining_usd", credit_usd))
+    anchor_dt = parse_iso(bdata.get("anchor_at")) if bdata.get("anchor_at") else None
+
+    events = load_ledger()
+    running = False
+    run_start = None
+    run_rate = 0.0
+    disk_present = False
+    disk_start = None
+    disk_rate = 0.0
+    vm_spent = 0.0
+    disk_spent = 0.0
+
+    def _overlap_hours(start_dt, end_dt):
+        if start_dt is None or end_dt <= start_dt:
+            return 0.0
+        eff_start = max(start_dt, anchor_dt) if anchor_dt is not None else start_dt
+        if end_dt <= eff_start:
+            return 0.0
+        return (end_dt - eff_start).total_seconds() / 3600.0
+
+    for ev in events:
+        ev_dt = parse_iso(ev.get("at"))
+        if ev_dt is None:
+            continue
+        kind = ev.get("event")
+        if kind == "start":
+            if running and run_start is not None:
+                vm_spent += _overlap_hours(run_start, ev_dt) * run_rate
+            running = True
+            run_start = ev_dt
+            run_rate = float(ev.get("hourly_rate_usd") or 0.0)
+            if not disk_present:
+                disk_present = True
+                disk_start = ev_dt
+                disk_rate = float(ev.get("disk_rate_usd_hr") or 0.0)
+        elif kind == "stop":
+            if running and run_start is not None:
+                vm_spent += _overlap_hours(run_start, ev_dt) * run_rate
+            running = False
+            run_start = None
+        elif kind == "destroy":
+            if running and run_start is not None:
+                vm_spent += _overlap_hours(run_start, ev_dt) * run_rate
+            if disk_present and disk_start is not None:
+                disk_spent += _overlap_hours(disk_start, ev_dt) * disk_rate
+            running = False
+            run_start = None
+            disk_present = False
+            disk_start = None
+
+    if running and run_start is not None:
+        vm_spent += _overlap_hours(run_start, now_dt) * run_rate
+    if disk_present and disk_start is not None:
+        disk_spent += _overlap_hours(disk_start, now_dt) * disk_rate
+
+    spent_since_anchor = vm_spent + disk_spent
+    remaining = max(0.0, anchor_rem - spent_since_anchor)
+    total_spent = max(0.0, credit_usd - remaining)
+    burn_rate = (run_rate if running else 0.0) + (disk_rate if disk_present else 0.0)
+    hours_left = round(remaining / burn_rate, 2) if burn_rate > 0 else None
+
+    warn_usd = float(cfg["warn_usd"])
+    floor_usd = float(cfg["floor_usd"])
+    if remaining <= floor_usd:
+        status = "floor"
+    elif remaining <= warn_usd:
+        status = "warn"
+    else:
+        status = "ok"
+
+    return {
+        "credit_usd": round(credit_usd, 2),
+        "anchor_remaining_usd": round(anchor_rem, 2),
+        "anchor_at": bdata.get("anchor_at"),
+        "spent_since_anchor_usd": round(spent_since_anchor, 4),
+        "spent_usd": round(total_spent, 2),
+        "remaining_usd": round(remaining, 2),
+        "warn_usd": round(warn_usd, 2),
+        "floor_usd": round(floor_usd, 2),
+        "status": status,
+        "burn_rate_usd_hr": round(burn_rate, 4),
+        "hours_remaining": hours_left,
+        "vm_running": running,
+        "disk_present": disk_present,
+    }
+
+
+def evaluate_and_notify(cfg=None, *, now=None):
+    """Evaluate budget thresholds and send a deduplicated macOS notification on warn/floor."""
+    cfg = cfg or load_config()
+    info = compute_budget(cfg, now=now)
+    bdata = load_budget()
+    notified = False
+    when = (now.strftime("%Y-%m-%dT%H:%M:%SZ") if isinstance(now, dt.datetime) else now_utc_iso())
+
+    if info["status"] == "floor" and not bdata.get("floor_notified_at"):
+        notify(
+            f"Azure compute credit at ${info['remaining_usd']:.2f} (<= ${info['floor_usd']:.2f} floor); "
+            f"new starts blocked without --force",
+            "harness-compute-budget",
+            title="Harness Compute",
+        )
+        bdata["floor_notified_at"] = when
+        bdata.setdefault("warn_notified_at", when)
+        save_budget(bdata)
+        notified = True
+    elif info["status"] == "warn" and not bdata.get("warn_notified_at"):
+        notify(
+            f"Azure compute credit low: ${info['remaining_usd']:.2f} remaining (<= ${info['warn_usd']:.2f} warning)",
+            "harness-compute-budget",
+            title="Harness Compute",
+        )
+        bdata["warn_notified_at"] = when
+        save_budget(bdata)
+        notified = True
+
+    info["notified"] = notified
+    return info
+
+
+def local_summary(now=None):
+    """Read-only local compute summary for harness-standup and harness-digest (zero az calls).
+    Returns None if harness-compute has never been initialized on this machine."""
+    if not any(os.path.isfile(p) for p in (state_path(), budget_path(), ledger_path())):
+        return None
+    try:
+        cfg = load_config()
+        state = load_state()
+        b = compute_budget(cfg, now=now)
+    except Problem:
+        return None
+    return {
+        "vm_name": state.get("vm_name") or cfg["vm_name"],
+        "location": state.get("location") or cfg["location"],
+        "size": state.get("size") or cfg["size"],
+        "power_state": state.get("power_state") or ("running" if b["vm_running"] else "absent"),
+        "remaining_usd": b["remaining_usd"],
+        "spent_usd": b["spent_usd"],
+        "credit_usd": b["credit_usd"],
+        "warn_usd": b["warn_usd"],
+        "floor_usd": b["floor_usd"],
+        "status": b["status"],
+        "burn_rate_usd_hr": b["burn_rate_usd_hr"],
     }

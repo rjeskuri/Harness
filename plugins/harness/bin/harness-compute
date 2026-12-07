@@ -8,10 +8,13 @@ CLI overrides if the subscription is upgraded to Pay-As-You-Go.
 
 Usage:
     harness-compute quota [--location LOC] [--size SIZE] [--priority Regular|Spot] [--json]
-    harness-compute up [--location LOC] [--zone Z] [--size SIZE] [--priority Regular|Spot] [--dry-run] [--json]
+    harness-compute up [--location LOC] [--zone Z] [--size SIZE] [--priority Regular|Spot] [--force] [--dry-run] [--json]
     harness-compute down [--dry-run] [--json]
     harness-compute destroy --yes [--dry-run] [--json]
     harness-compute status [--json]
+    harness-compute budget [--json]
+    harness-compute budget set (--remaining USD | --credit USD) [--note TEXT] [--json]
+    harness-compute budget check [--json]
     harness-compute ssh [-- <command...>]
 """
 from __future__ import annotations
@@ -26,8 +29,10 @@ if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
     from harness_lib.azure_compute import AzureCompute
-    from harness_lib.cli import Parser, Problem, emit, run_main
-    from harness_lib.compute import (compute_lock, hourly_rate, load_config, load_state, now_utc_iso, save_state)
+    from harness_lib.cli import Parser, Problem, emit, run_main, warn
+    from harness_lib.compute import (compute_budget, compute_lock, evaluate_and_notify, hourly_rate, load_config,
+                                     load_state, now_utc_iso, reconcile_budget, record_interval_start,
+                                     record_interval_stop, save_state)
 except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
     sys.exit(f"harness-compute: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
 
@@ -76,6 +81,19 @@ def cmd_up(args):
     cfg = load_config(_overrides(args))
     az = AzureCompute(cfg["resource_group"])
     with compute_lock():
+        budget = evaluate_and_notify(cfg) if not args.dry_run else compute_budget(cfg)
+        if budget["status"] == "floor":
+            if not getattr(args, "force", False):
+                raise Problem(
+                    f"compute credit remaining is ${budget['remaining_usd']:.2f} "
+                    f"(<= ${budget['floor_usd']:.2f} floor); refusing to start VM without --force"
+                )
+            warn(PROG, f"starting VM under --force with ${budget['remaining_usd']:.2f} remaining "
+                       f"(<= ${budget['floor_usd']:.2f} floor)")
+        elif budget["status"] == "warn":
+            warn(PROG, f"compute credit low: ${budget['remaining_usd']:.2f} remaining "
+                       f"(<= ${budget['warn_usd']:.2f} warning)")
+
         res = az.ensure_up(cfg, dry_run=args.dry_run)
         if not args.dry_run:
             state = load_state()
@@ -95,10 +113,13 @@ def cmd_up(args):
             })
             if res["action"] in ("created", "started"):
                 state["started_at"] = now
+                record_interval_start(cfg, at=now)
             save_state(state)
+        res["budget"] = compute_budget(cfg)
     text = (f"harness-compute: {res['action']} {cfg['vm_name']} "
             f"({res['location']}{('/z' + res['zone']) if res.get('zone') else ''}, "
-            f"{res['size']}, {res['priority']}, {res['power_state']})")
+            f"{res['size']}, {res['priority']}, {res['power_state']}, "
+            f"credit ${res['budget']['remaining_usd']:.2f} left)")
     if args.dry_run:
         text = f"[dry-run] {text}"
     emit(args.json, res, text)
@@ -113,6 +134,8 @@ def cmd_down(args):
             state = load_state()
             now = now_utc_iso()
             state.update({"power_state": res["power_state"], "stopped_at": now, "updated_at": now})
+            if res["action"] == "deallocated":
+                record_interval_stop(at=now, destroyed=False)
             save_state(state)
     text = f"harness-compute: {res['action']} {cfg['vm_name']} ({res['power_state']})"
     if args.dry_run:
@@ -131,6 +154,7 @@ def cmd_destroy(args):
             state = load_state()
             now = now_utc_iso()
             state.update({"power_state": "absent", "stopped_at": now, "destroyed_at": now, "updated_at": now})
+            record_interval_stop(at=now, destroyed=True)
             save_state(state)
     text = f"harness-compute: {res['action']} {cfg['vm_name']} in {cfg['resource_group']}"
     if args.dry_run:
@@ -143,12 +167,39 @@ def cmd_status(args):
     az = AzureCompute(cfg["resource_group"])
     info = az.status(cfg)
     local = load_state()
+    budget = compute_budget(cfg)
     info["last_active_at"] = local.get("last_active_at")
     info["estimated_usd_hr"] = hourly_rate(info["size"], info["priority"])
+    info["budget"] = budget
+    if budget["status"] in ("warn", "floor"):
+        warn(PROG, f"compute credit {budget['status']}: ${budget['remaining_usd']:.2f} remaining")
     zone_txt = f"/z{info['zone']}" if info.get("zone") else ""
     text = (f"{info['vm_name']} ({info['resource_group']}, {info['location']}{zone_txt}): "
-            f"{info['power_state']} | {info['size']} ({info['priority']}, ~${info['estimated_usd_hr']:.3f}/hr)")
+            f"{info['power_state']} | {info['size']} ({info['priority']}, ~${info['estimated_usd_hr']:.3f}/hr) | "
+            f"credit ${budget['remaining_usd']:.2f} left ({budget['status']})")
     emit(args.json, info, text)
+
+
+def _budget_text(b):
+    hrs = f", ~{b['hours_remaining']:.1f}h left at ${b['burn_rate_usd_hr']:.3f}/hr" if b["hours_remaining"] is not None else ""
+    return (f"Compute budget [{b['status'].upper()}]: ${b['remaining_usd']:.2f} remaining "
+            f"(spent ${b['spent_usd']:.2f} of ${b['credit_usd']:.2f}; warn <= ${b['warn_usd']:.2f}, "
+            f"floor <= ${b['floor_usd']:.2f}{hrs})")
+
+
+def cmd_budget(args):
+    cfg = load_config(_overrides(args))
+    action = getattr(args, "budget_cmd", None)
+    with compute_lock():
+        if action == "set":
+            info = reconcile_budget(cfg, remaining=args.remaining, credit=args.credit, note=args.note or "")
+        elif action == "check":
+            info = evaluate_and_notify(cfg)
+        else:
+            info = compute_budget(cfg)
+    if info["status"] in ("warn", "floor"):
+        warn(PROG, f"compute credit {info['status']}: ${info['remaining_usd']:.2f} remaining")
+    emit(args.json, info, _budget_text(info))
 
 
 def cmd_ssh(args):
@@ -189,6 +240,7 @@ def build_parser():
     p_quota.set_defaults(func=cmd_quota)
 
     p_up = sub.add_parser("up", parents=[common], help="Create or start the shared compute VM")
+    p_up.add_argument("--force", action="store_true", help="Override the $5 remaining credit floor")
     p_up.add_argument("--dry-run", action="store_true", help="Preview action without calling mutating az commands")
     p_up.set_defaults(func=cmd_up)
 
@@ -203,6 +255,17 @@ def build_parser():
 
     p_status = sub.add_parser("status", parents=[common], help="Show current VM status")
     p_status.set_defaults(func=cmd_status)
+
+    p_budget = sub.add_parser("budget", parents=[common], help="Inspect or reconcile Azure compute credit budget")
+    p_budget.set_defaults(func=cmd_budget, budget_cmd=None)
+    b_sub = p_budget.add_subparsers(dest="budget_cmd")
+    b_set = b_sub.add_parser("set", parents=[common], help="Reconcile remaining credit or starting credit balance")
+    b_set.add_argument("--remaining", type=float, help="Current remaining credit in USD")
+    b_set.add_argument("--credit", type=float, help="Starting credit balance in USD")
+    b_set.add_argument("--note", default="", help="Optional reconciliation note")
+    b_set.set_defaults(func=cmd_budget)
+    b_chk = b_sub.add_parser("check", parents=[common], help="Evaluate thresholds and send deduplicated alerts")
+    b_chk.set_defaults(func=cmd_budget)
 
     p_ssh = sub.add_parser("ssh", parents=[common], help="SSH into the running compute VM")
     p_ssh.add_argument("command", nargs="*", help="Optional remote command (prefix with --)")
