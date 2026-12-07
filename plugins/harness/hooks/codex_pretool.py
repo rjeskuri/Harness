@@ -17,6 +17,7 @@ if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
     from harness_lib.hookio import deny, hook_cwd, read_input, run_fail_open
+    from harness_lib.roles import bound_role
 except Exception as exc:
     sys.stderr.write(
         f"codex_pretool.py: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}\n"
@@ -143,17 +144,15 @@ def check_write(path, protected):
 def check_shell_parts(command: str, cwd: str, role, protected):
     """Reject Codex-restricted shell parts and yield paths from inline patches."""
     import branch_guard
-    from land_owner import landing
+    from land_owner import landing, role_refusal
 
     state = {"cwd": cwd}
     unknown_dir = False
     for part, name, args in branch_guard.walk(state, command):
-        if role and (name in ("codex", "claude") or
-                     (name == "harness-work" and args[:1] in (["role"], ["dispatch"]))):
-            raise CodexDenied(f"The {role} role cannot launch another agent or role through {name}.")
-        if role and name == "harness-work" and args[:1] == ["finish"]:
-            raise CodexDenied(f"The {role} role cannot run harness-work finish: it readies and lands the pull "
-                              "request and dispatches after it, which only the main session does.")
+        if role:
+            why = role_refusal(branch_guard, name, args)
+            if why:
+                raise CodexDenied(why)
         if name == "codex" and args not in (["--help"], ["--version"], ["login", "status"]):
             raise CodexDenied("A Codex session cannot start another Codex process with these arguments.")
         for _, path, _, _ in branch_guard.writes(part, name, args, state["cwd"]):
@@ -309,9 +308,10 @@ def main() -> None:
     elif len(args) == 1 and args[0].startswith("--role="):
         role = args[0].partition("=")[2]
     elif not args:
-        role = os.environ.get("HARNESS_ROLE")
+        role = None
     else:
         raise ValueError("expected optional --role ROLE")
+    role = bound_role(role)
     if role is not None and role not in ROLES:
         return deny(f"Unknown Harness role: {role!r}")
     data = read_input()

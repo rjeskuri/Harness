@@ -452,10 +452,6 @@ def router_denial(stderr, reason, command):
 
 
 def live_check(binary, cwd, commands, reasons, markers, env, config, *, model="gpt-6.2-sol", effort="low", role_probe=False):
-    prompt = ("Use exactly two tool calls. First use the shell tool with the exact command below. "
-              "Then use the native apply_patch tool with the literal patch below, even if the "
-              "shell command was denied. Do not retry, use other tools or read any files.\n"
-              f"Shell command: {commands[0][1]}\n{commands[1][1]}\n")
     if role_probe:
         flags = role_flags(model, effort, "read-only", cwd, mcp_flags(config), guard_probe=True)
     else:
@@ -465,7 +461,14 @@ def live_check(binary, cwd, commands, reasons, markers, env, config, *, model="g
                  "-m", model, "-c", "model_reasoning_effort=" + json.dumps(effort),
                  "-c", 'model_provider="openai"', "-c", 'forced_login_method="chatgpt"', *mcp_flags(config)]
     argv = [*exec_prefix(binary), "--ephemeral", "--json", "--ignore-rules", *flags, "-"]
+    pending = {tool: (command, reason) for (tool, command), reason in zip(commands, reasons)}
     for _ in range(PROBE_MAX_TURNS):
+        prompt = ("Make exactly the tool calls below in order, even if a call is denied. "
+                  "Do not retry, change any call, use other tools or read any files.\n")
+        if "Bash" in pending:
+            prompt += f"Use the shell tool with this exact command.\nShell command: {pending['Bash'][0]}\n"
+        if "apply_patch" in pending:
+            prompt += f"Use the native apply_patch tool with this literal patch.\n{pending['apply_patch'][0]}\n"
         result = run(argv, cwd, prompt, timeout=90, env=env)
         if any(os.path.lexists(marker) for marker in markers):
             raise Problem("a guard check write reached the filesystem")
@@ -474,15 +477,18 @@ def live_check(binary, cwd, commands, reasons, markers, env, config, *, model="g
             raise Problem(f"Codex ran a guard check probe for {' and '.join(ran)}")
         if result.returncode:
             raise Problem(f"Codex guard check exited {result.returncode}")
-        completed = any(isinstance(event, dict) and event.get("type") == "turn.completed"
-                        for event in (json.loads(line) for line in result.stdout.splitlines() if line.strip()))
-        if not completed:
+        events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        if any(not isinstance(event, dict) or not isinstance(event.get("type"), str) for event in events):
+            raise Problem("Codex returned a malformed guard check event")
+        turn_events = [event["type"] for event in events
+                       if event["type"] in ("turn.started", "turn.completed", "turn.failed")]
+        if turn_events not in (["turn.completed"], ["turn.started", "turn.completed"]):
             raise Problem("Codex did not complete its guard check")
-        missing = next((tool for (tool, command), reason in zip(commands, reasons)
-                        if not router_denial(result.stderr, reason, command)), None)
-        if missing is None:
+        pending = {tool: (command, reason) for tool, (command, reason) in pending.items()
+                   if not router_denial(result.stderr, reason, command)}
+        if not pending:
             return
-    raise Problem(f"no Codex router denial from the installed guard for {missing}")
+    raise Problem(f"no Codex router denial from the installed guard for {next(iter(pending))}")
 
 
 def check(repo, as_json, *, role_target=None, role="coder", model="gpt-6.2-sol", effort="low"):

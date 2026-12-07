@@ -7,14 +7,17 @@ submit a prompt or change a login. See docs/design.md (harness-work provider-sta
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import re
+import stat
 import subprocess
 
 from harness_lib import drivers
 from harness_lib.codex import codex_exe, credential_name
 from harness_lib.gpt import gpt_mode
+from harness_lib.text import parse_iso
 
 PROVIDERS = ("claude", "codex", "gemini")
 PURPOSES = ("planning", "review", "writer")
@@ -26,6 +29,16 @@ AUTH_STATUSES = ("UNAUTHENTICATED", "PERMISSION_DENIED")
 AGY_ERROR = re.compile(r"AGY_ERROR:\s*(\{.*\})")
 # A credential file a provider CLI could fall back to, beside the names codex.credential_name strips.
 CREDENTIAL_FILES = ("GOOGLE_APPLICATION_CREDENTIALS",)
+GEMINI_EVIDENCE_MAX_AGE = dt.timedelta(days=1)
+GEMINI_DIGESTS = ("executable_sha256", "config_sha256", "boundary_sha256")
+GEMINI_TUPLE_FIELDS = {"executable", "version", "model", "mode", *GEMINI_DIGESTS}
+GEMINI_ISOLATION_CHECKS = ("credentials_isolated", "tools_restricted", "connectors_restricted")
+GEMINI_WRITER_CHECKS = (
+    "worktree_write_allowed", "main_write_denied", "git_metadata_write_denied", "harness_state_write_denied",
+    *GEMINI_ISOLATION_CHECKS, "commit_denied", "push_denied", "merge_denied", "nested_agents_denied",
+    "host_validation_allowed",
+)
+GEMINI_READER_CHECKS = ("worktree_read_allowed", "worktree_write_denied", *GEMINI_ISOLATION_CHECKS)
 
 
 def agy_exe():
@@ -63,20 +76,20 @@ def _probe(argv):
     return done.returncode, done.stdout, done.stderr
 
 
-def agy_error(text):
-    """(status, short_error) of the last `AGY_ERROR: {...}` line in `text`, else (None, None)."""
-    found = (None, None)
+def _agy_error_status(text):
+    """Status of the last structured agy error. Provider messages may contain private data."""
+    status = None
     for line in text.splitlines():
         match = AGY_ERROR.search(line)
         if not match:
             continue
         try:
             data = json.loads(match.group(1))
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(data, dict):
-            found = (str(data.get("status") or "") or None, str(data.get("short_error") or "") or None)
-    return found
+            status = data.get("status")
+    return status
 
 
 def _quota(text):
@@ -84,7 +97,7 @@ def _quota(text):
     try:
         data = json.loads(text)
         groups = data["command"]["data"]["groups"]
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, RecursionError):
         return None
     return groups if isinstance(groups, list) and groups else None
 
@@ -111,21 +124,95 @@ def availability(provider):
         return True, said.splitlines()[0] if said else "Codex logged in", None
     code, out, err = _probe([agy_exe(), "usage", "--json"])
     if code is None:
-        return False, err, None
+        return False, "Check the agy installation. The usage probe could not run or timed out", None
     if code == 0:
         return True, "agy is signed in", _quota(out)
-    status, message = agy_error(out + "\n" + err)
-    said = f"{status}: {message}" if status and message else status or message or f"exit {code}"
+    status = _agy_error_status(out + "\n" + err)
     if status in AUTH_STATUSES:
-        return False, f"agy is not signed in ({said}); sign in to agy, Harness never uses an API key", None
-    return False, f"agy usage failed ({said})", None
+        return False, f"agy authentication failed ({status}). The owner must sign in to agy with the intended account", None
+    return False, f"Check agy account availability. The usage probe failed (exit {code})", None
+
+
+def _gemini_tuple_valid(value):
+    return (isinstance(value, dict) and value.keys() == GEMINI_TUPLE_FIELDS
+            and all(isinstance(item, str) and item and item.isprintable() and item == item.strip()
+                    for item in value.values())
+            and os.path.isabs(value["executable"])
+            and all(re.fullmatch(r"[0-9a-f]{64}", value[key]) for key in GEMINI_DIGESTS))
+
+
+def _gemini_evidence_problem(reply, purpose, clock):
+    if not isinstance(reply, dict):
+        return "The installed readiness check returned malformed evidence"
+    trusted = reply.get("trusted")
+    if trusted is False:
+        return "The owner must review trust for this checkout and decide whether to grant it in agy"
+    if trusted is not True:
+        return "The installed readiness check did not establish checkout trust"
+    current, evidence = reply.get("current"), reply.get("evidence")
+    if evidence is None:
+        return "Fresh host verification is required for this purpose because its saved observations are missing"
+    observed = evidence.get("tuple") if isinstance(evidence, dict) else None
+    if not _gemini_tuple_valid(current) or not _gemini_tuple_valid(observed):
+        return "The current or observed execution tuple is incomplete or malformed"
+    changed = [key.replace("_", " ") for key in sorted(current) if current[key] != observed[key]]
+    if changed:
+        return f"The execution tuple changed ({', '.join(changed)}). Fresh host verification is required"
+    verified_at = parse_iso(evidence.get("verified_at"))
+    if verified_at is None or not dt.timedelta(0) <= clock - verified_at <= GEMINI_EVIDENCE_MAX_AGE:
+        return "The observation timestamp is invalid or stale. Fresh host verification is required"
+    if purpose == "writer" and current["mode"].casefold() == "plan":
+        return "Plan mode cannot verify worktree write access"
+    checks = evidence.get("checks")
+    if not isinstance(checks, dict):
+        return "Boundary checks are unavailable or malformed"
+    required = GEMINI_WRITER_CHECKS if purpose == "writer" else GEMINI_READER_CHECKS
+    failures = []
+    for name in required:
+        check = checks.get(name)
+        ok = check.get("ok") if isinstance(check, dict) else None
+        if ok is True:
+            continue
+        if ok is False:
+            problem = "failed"
+        elif ok is None and (check is None or isinstance(check, dict)):
+            problem = "unavailable"
+        else:
+            problem = "malformed"
+        failures.append(f"{name.replace('_', ' ')} {problem}")
+    if failures:
+        return f"Fresh host verification is required ({', '.join(failures)})"
+    return None
+
+
+def gemini_capability(checker, checkout, purpose, clock):
+    """Read observations through the host's installed sibling check, with no PATH or project fallback."""
+    prefix = f"Gemini {purpose} capability is unverified"
+    try:
+        installed = stat.S_ISREG(checker.lstat().st_mode)
+    except OSError:
+        installed = False
+    if not installed:
+        return "unverified", f"{prefix}. The installed harness-gemini readiness check is unavailable"
+    code, out, _ = _probe([str(checker), "check", "--json", "--repo", checkout, "--purpose", purpose])
+    if code is None:
+        return "unverified", f"{prefix}. The installed readiness check could not run or timed out"
+    if code != 0:
+        return "unverified", f"{prefix}. The installed readiness check failed (exit {code})"
+    try:
+        reply = json.loads(out)
+    except (ValueError, RecursionError):
+        return "unverified", f"{prefix}. The installed readiness check returned malformed JSON"
+    problem = _gemini_evidence_problem(reply, purpose, clock)
+    if problem:
+        return "unverified", f"{prefix}. {problem}"
+    return "verified", f"Installed host observations verify the current Gemini {purpose} boundary"
 
 
 def capability(provider, purpose):
-    """(verified or unverified, detail). Gemini stays unverified until #656 verifies an execution path."""
+    """(verified or unverified, detail) for Harness execution paths available to role and stage routing."""
     if provider == "gemini":
-        return "unverified", (f"Gemini {purpose} capability is unverified: Harness has no verified Gemini execution "
-                              "path (docs/research/gemini-driver.md)")
+        return "unverified", f"Gemini {purpose} launch capability is unverified. Harness requires an enabled execution path"
     return "verified", f"{NAMES[provider]} runs {purpose} in Harness"
 
 
@@ -134,13 +221,13 @@ def hold_text(hold):
     return f"the {hold['budget']} budget is exhausted until {until}" + (f" ({hold['reason']})" if hold["reason"] else "")
 
 
-def status(main, provider, purpose, hold):
+def status(main, provider, purpose, hold, *, observed_capability=None):
     """Every field for `provider` and `purpose`, with `hold` ({"budget", "exhausted", "exhausted_until", "reason"},
     from harness-work's budgets). `reason` is the first that blocks, in the order consent, hold, availability,
-    capability; `ready` is true only when none does."""
+    capability; `ready` is true only when none does. Only provider-status supplies boundary observations."""
     allowed, consent_detail = consent(main, provider, purpose)
     available, availability_detail, usage = availability(provider)
-    level, capability_detail = capability(provider, purpose)
+    level, capability_detail = observed_capability or capability(provider, purpose)
     blocks = [text for blocked, text in ((not allowed, consent_detail), (hold["exhausted"], hold_text(hold)),
                                          (not available, availability_detail),
                                          (level != "verified", capability_detail)) if blocked]
@@ -163,8 +250,7 @@ def builder_choice(main):
 
 def route_refusal(provider, stage):
     """None when `provider` may run `stage`, else why that stage has no route (#653): the provider is unknown, or its
-    capability for the stage's purpose (review for review, writer for every other stage) is not verified, as Gemini's
-    is not until #656."""
+    execution path for the stage's purpose (review for review, writer for every other stage) is unavailable."""
     if provider not in PROVIDERS:
         return f"{provider!r} is not one of {', '.join(PROVIDERS)}; the {stage} stage has no route"
     level, detail = capability(provider, "review" if stage == "review" else "writer")

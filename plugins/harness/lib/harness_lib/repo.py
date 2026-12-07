@@ -11,8 +11,12 @@ Standard library only; works with the python3 from Xcode's command line tools (3
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+import tempfile
 import time
+from contextlib import contextmanager
+from pathlib import Path
 from typing import NamedTuple, Optional
 
 from harness_lib.paths import adopt_old_state, canonical_path
@@ -95,6 +99,26 @@ def worktree_entries(main, git):
         elif key in ("bare", "locked", "prunable"):
             current[key] = True
     return [Worktree(**entry) for entry in entries]
+
+
+@contextmanager
+def git_index_transaction(git_dir):
+    """Hold Git's index lock and yield a temporary index path for GIT_INDEX_FILE.
+
+    Install the temporary index on successful exit. A staging or commit error leaves the original index in place.
+    """
+    index = Path(git_dir) / "index"
+    lock = index.with_suffix(".lock")
+    with lock.open("xb"):
+        try:
+            with tempfile.TemporaryDirectory(dir=index.parent) as directory:
+                staged = os.path.join(directory, "index")
+                if index.exists():
+                    shutil.copyfile(index, staged)
+                yield staged
+                os.replace(staged, index)
+        finally:
+            lock.unlink()
 
 
 def main_checkout(path, timeout=TIMEOUT, raise_timeout=False):

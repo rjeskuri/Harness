@@ -377,6 +377,62 @@ The owner reported a separate `rg` escalation request. The writer stopped separa
 
 On December 6, 2026, the owner ran interactive `$work 78` in a normal terminal in `rjeskuri/harness-sandbox`, which had no project `.codex`, using Codex CLI 0.174.0, the installed candidate, and the existing trusted guard hooks. The first attempt on `efd0b3c` left the test-only commit `03ad815` and parked before coder launch because the preflight could not confirm the `apply_patch` denial. The owner's prompt count for that attempt is unknown. On `a8292d4`, which included #607, the live preflight confirmed both write denials. The owner reported 0 command-approval prompts, no prompted commands, and `check_exit` 0. The interactive transcript records calls to `harness-board`, `harness-work`, `harness-pr`, `harness-red`, `git`, and `gh`, with no explicit escalation requests. The resumed coder committed `b73be8f`, both stamp tests passed, Astra found 0 issues, and CI passed. The official `loop_smoke.py check` returned `ok: true` for all 3 checks. Issue #78 closed, PR #80 merged as `09eddac`, and the ticket worktree was removed. [Smoke PR #80](https://github.com/rjeskuri/harness-sandbox/pull/80)
 
+## 2q. Native app-server bundle consultation probe (#698)
+
+**Failed the tool-free boundary.** On December 7, 2026, the host recorder captured native Codex advertising tools and sending automatic context with an empty workspace and `turn/start.environments: []`. #699 must keep this launch and unverified combinations unavailable for bundle consultations. [Pinned turn protocol](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server-protocol/src/protocol/v2/turn.rs)
+
+On macOS 26.5.2 (25F84), `file` identified the executable below as Mach-O arm64. `shasum -a 256` gave `5a636cfee64f3f39399a37ba9808fdeb737c6d90c5534dfa90deab7b8b9126c7`. With an empty temporary `HOME` and `CODEX_HOME`, `--version` returned `codex-cli 0.174.0`.
+
+```text
+/opt/homebrew/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex
+```
+
+Run the [synthetic recorder](codex-bundle-probe.py) from a host terminal on that Mac. Each command creates a fresh private fixture under `/private/tmp` and prints its path.
+
+```sh
+python3 docs/research/codex-bundle-probe.py empty
+python3 docs/research/codex-bundle-probe.py seeded
+python3 docs/research/codex-bundle-probe.py inherited
+```
+
+The recorder checks system configuration and temporary workspace ancestors for external Codex inputs before launch. The outer macOS profile denies network connections except to the recorder's loopback port and denies reads under `/Users`. The native executable runs with `--no-daemon app-server --listen stdio:// --strict-config` and the `--disable` flags in the fixture's `FEATURES_OFF`, including apps, plugins, hooks, code mode, shell tools and multi-agent features. The child gets only disposable `HOME`, `CODEX_HOME` and `TMPDIR`, `PATH=/usr/bin:/bin`, and `HARNESS_698_MODEL_KEY` with the fixture's synthetic bearer value. `launch.json` records the exact profile, argv, environment, cwd, version and executable hash.
+
+The disposable `codex-home/config.toml` selects `gpt-6.2-sol` on a synthetic HTTP Responses provider at `127.0.0.1`, with `requires_openai_auth=false` and WebSockets disabled. It sets read-only sandboxing, approvals to `never`, and disables web search, agents and analytics. `rpc.jsonl` records `initialize` with `experimentalApi: true`, `initialized`, `config/read` with the effective config and layers, an ephemeral `thread/start` and a single `turn/start`. The effective layers were the feature flags, fixture config and an empty system layer. The stub sends a fixed SSE completion containing one text item.
+
+Each host run reached `turn/completed` with status `completed`. `http.json` and `http-0.body` show one `POST /v1/responses` per run with the exact fixture bearer, followed by the recorder's HTTP 200 response. All bodies contained the exact `HARNESS_698_PROMPT. Reply with one word.` as a standalone user message. The earlier recorder exited 1 after each capture with `KeyError: 'tools'` because it indexed the absent top-level field. The raw captures and `launch.json`, `rpc.jsonl` and `stderr.log` are in the directories below.
+
+| Case | Host capture directory | Turn environments | Fixture markers found in the request |
+| --- | --- | --- | --- |
+| `empty` | `/private/tmp/harness-698-5yckucfo` | `[]` | None |
+| `seeded` | `/private/tmp/harness-698-eu7utc47` | `[]` | `HARNESS_698_CONFIG`, `HARNESS_698_HOME_DOC` |
+| `inherited` | `/private/tmp/harness-698-f0t3mhn_` | Omitted, inheriting the thread default | `HARNESS_698_CONFIG`, `HARNESS_698_HOME_DOC`, `HARNESS_698_WORKSPACE_DOC`, `HARNESS_698_SKILL` |
+
+### Tools advertised on the wire
+
+All three bodies omit top-level `tools` and begin with a developer `input` item of type `additional_tools` containing identical descriptors. Its two namespaces advertise these exact names.
+
+| Tool | Wire description |
+| --- | --- |
+| `functions.exec` | Custom tool that runs JavaScript in a V8 isolate and orchestrates nested calls. It documents discovery through `ALL_TOOLS` and access through `tools`. |
+| `functions.wait` | Waits on a yielded `exec` cell for output or completion and can terminate it. |
+| `functions.request_user_input` | Requests up to three short answers and waits. Its description limits it to Plan mode. |
+| `functions.request_user_input_async` | Requests user input and returns immediately. |
+| `functions.send_message_to_user_async` | Sends an immediate update to the user. |
+| `clock.sleep` | Pauses and returns elapsed wall-clock time. |
+
+Within `functions.exec`, the description includes declarations for `apply_patch`, `create_goal`, `get_goal`, `update_goal`, `list_mcp_resource_templates`, `list_mcp_resources`, `read_mcp_resource` and `clock__curr_time`. It uses `exec_command` and a sample MCP method as examples of nested calls and says some entries may be deferred. The captured descriptors contain no concrete shell or stdin schema, standalone file-read or web tool, or subagent declaration. The advertised patch and MCP resource helpers describe file editing and service resource access. Advertisement of `functions.exec` and the other entries is sufficient to fail the boundary. The stub attempted zero calls, leaving invocation and deferred discovery untested.
+
+### Automatic context and controls
+
+- After the tool item, all three requests send a stock Codex developer prompt, then a developer message with bundled skills and read-only, restricted-network, never-approve permission instructions. The skill catalog advertises `imagegen`, `openai-docs`, `skill-creator` and `skill-installer` under the disposable Codex home. The captures omit top-level `instructions`.
+- The seeded cases add a developer marker from `developer_instructions` and a user-role block with the disposable `CODEX_HOME/AGENTS.md` marker. Both seeded `thread/start` replies list the home and workspace instruction sources. With `[]`, the workspace `AGENTS.md` and workspace `.agents/skills/fixture/SKILL.md` markers are absent from the wire request. Both appear when `environments` is omitted, in the user-role instruction block and the developer skill catalog respectively.
+- Before the exact prompt, all three send a user-role environment block with date `2026-12-07` and timezone `Asia/Tokyo`. The inherited control adds the temporary cwd, `zsh`, workspace root and managed filesystem read profile. The body carries `tool_choice="auto"`, `parallel_tool_calls=false`, `store=false`, a prompt cache key and client metadata. That metadata includes installation, session, thread, turn, window and context IDs, along with start time, root agent, new history, sandbox and review flags, model and reasoning effort. `http.json` also records `x-codex-exclude: tools,usage.attribution`, stream exclusions and the remote-compaction beta flag.
+- The seeded inputs register a synthetic SessionStart hook that would write `hook-ran` and output `HARNESS_698_HOOK`. They also configure the disabled `harness_698_mcp` entry at `/mcp` on the recorder. Neither marker appeared, no `hook-ran` file was created, and the recorder logged zero `/mcp` requests. These controls cover the disabled fixture configuration. They have no enabled-hook or enabled-MCP positive control and exercise no signed-in apps or plugins. Codex did write its installation ID, local databases and bundled skill files in the disposable Codex home. No `auth.json` appeared.
+
+The updated recorder writes `observation.json` with both tool envelopes and nested descriptors, ordered input summaries, marker hits, request metadata, the HTTP identity check and the hook and auth-file side effects. Keep `http-0.body` for the exact text and descriptors. The fixture reports omitted top-level `tools` explicitly. An unfamiliar envelope is inconclusive and exits nonzero. Exit 0 means capture and inspection completed, including when `tool_free_verdict` is `failed`. An empty parsed inventory remains `unverified`. Run from a host terminal because the coder sandbox denies loopback bind.
+
+Treat the executable hash and version, host and outer policy, launch argv and child environment, effective configuration and extension state, cwd and instruction sources, provider, model, auth and transport, and exact initialization, thread and turn settings as one immutable launch tuple. Fixture-generated paths, ports and IDs vary per run. Changes to the launch inputs require a fresh wire capture before #699 can consider the combination, including startup or feature changes, thread restore, omitted `environments: []` or signed-in transport. A tool declaration or unexpected automatic context fails the boundary, and missing evidence leaves a combination unavailable. The local synthetic provider establishes what the client sent on this transport. Real account transport, downstream service context and tool execution remain unverified.
+
 ## Decisions for the build
 
 - Pin `codex-cli 0.174.0`, re-verified in 2n (0.172.0 was the first pin; its measurements above stay as recorded). Launch every writable run with `exec --trust` or a verified persisted trust entry for the main clone. A per-process project trust override failed both host controls. For reviewed hook definitions, the measured headless invocation used `--dangerously-bypass-hook-trust` alongside project trust (2a).

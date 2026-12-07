@@ -41,9 +41,13 @@ SEVERITY = re.compile(r"\[(\w+)\] ?(.*)", re.S)
 SEVERITIES = ("high", "medium", "low")
 CONTINUED = "  "                             # harness-pr's indented(): a body's further lines
 INLINE_TRAILER = "\n\n" + REVIEW_MARKER       # what post_review appends to an inline comment's `[sev] body`
-# a harness review body's end: the marker paragraph, then the GPT receipt (harness-pr's `harness-gpt-{uuid4()}`) or not
-TRAILER = re.compile(re.escape(INLINE_TRAILER)
-                     + r"(?:\n\n<!-- harness-gpt-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} -->)?\Z")
+# Review bodies may end with a GPT or native Codex receipt after the marker paragraph.
+# Native Codex receipts carry the reviewer run ID from roles.new_role_id and a SHA-256 digest.
+TRAILER = re.compile(
+    re.escape(INLINE_TRAILER)
+    + r"(?:\n\n(?:<!-- harness-gpt-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} -->"
+    + r"|<!-- harness-codex-review: [0-9]{8}T[0-9]{6}Z-[1-9][0-9]*-reviewer-[0-9a-f]{16} [0-9a-f]{64} -->))?\Z"
+)
 
 
 def parse(comments, login, source):
@@ -220,8 +224,8 @@ def _harness_review(r, login):
 
 def github_snapshots(cwd, pr, reviews=None):
     """One {"at", "findings"} per harness review on PR `pr`, oldest first by submitted_at: by the authenticated
-    account, its body ending with the marker (then the GPT receipt or not), any other review left out: `reviews`
-    when given, else the PR's, each one's findings read with its inline comments from the PR's pulls/{n}/comments
+    account, its body ending with the marker and an optional GPT or native Codex receipt. Use `reviews` when given,
+    else the PR's, and read each one's findings with its inline comments from the PR's pulls/{n}/comments
     (read once, when a harness review has findings). Problem on a failed read, the login's included."""
     login = _login(cwd)
     rest = Rest(cwd, pick=first_line)
