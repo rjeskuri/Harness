@@ -217,8 +217,11 @@ def completed(observed, record, applied, init):
         raise Problem("Claude produced no completed answer for the session")
     model = model or identity(init.get("model")) or identity(applied.get("model"))
     check_model(record["model"], model)
-    return dict(outcome="ok", answer=answer, observed_model=model, observed_session_id=next(iter(sessions), None),
+    done = dict(outcome="ok", answer=answer, observed_model=model, observed_session_id=next(iter(sessions), None),
                 observed_effort=identity(init.get("effort")) or identity(applied.get("effort")))
+    if isinstance(result.get("usage"), dict):
+        done["usage"] = result["usage"]        # the result event's token counts, when Claude reports them (#663)
+    return done
 
 
 def exchange(argv, env, record, subscription):

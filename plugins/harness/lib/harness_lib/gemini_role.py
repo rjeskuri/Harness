@@ -89,6 +89,8 @@ def normalize(code, out, err, log, model, labels):
     if not isinstance(result, dict):
         result = None
     fields = dict(observed_model=None)
+    if isinstance((result or {}).get("usage"), dict):
+        fields["usage"] = result["usage"]      # agy's token counts, which the council reports (#663)
     conversation = (result or {}).get("conversation_id")
     if isinstance(conversation, str) and conversation.strip():
         fields["conversation_id"] = conversation.strip()
@@ -157,6 +159,8 @@ def role_result(record, exit_code):
     fields = dict(observed_model=observed if isinstance(observed, str) else None)
     if isinstance(result.get("conversation_id"), str):
         fields["conversation_id"] = result["conversation_id"]
+    if isinstance(result.get("usage"), dict):
+        fields["usage"] = result["usage"]
     outcome, answer = result.get("outcome"), result.get("answer")
     if exit_code or outcome != "ok" or not isinstance(answer, str) or not answer.strip():
         return dict(fields, outcome=outcome if outcome in FAILURES else "invalid",

@@ -282,6 +282,20 @@ The catalog has four optional arrays. `paths` lists exact repo-relative files. `
 
 The catalog is capped at 4 MiB and 1,024 entries. Discovery uses local Git, the snapshot filters and the supplied text. Save the JSON receipt outside the bundle so its digests can be verified before use. Pass the receipt's `bundle` path to `release` when you finish. The bundle expires after one hour and remains on disk until released.
 
+### Run a planning council
+
+To get independent advice on a bundle from several model families at once, name the members:
+
+```sh
+harness-gpt council --bundle "$bundle" --members claude,codex,gemini --json
+```
+
+The council runs one blind round, the default and only round. `claude` is Claude Fable, `codex` is Codex `gpt-6-astra` and `gemini` is the model the installed Gemini check verified for planning. Only the members you name take part, so no tier setting or ticket size brings in Fable. Each member is checked with `harness-work provider-status M --purpose planning` first. One that is not ready, or whose start is refused, is listed under `skipped` with the reason and is sent nothing.
+
+Every participant gets the same brief and the same reduced copy of the bundle, as a supervised researcher run, and none sees another's answer. The brief opens with a council header that asks for advice on the simplest design, integration points, companion contracts and consumers, risks, missing sources, scope cuts and owner decisions. When the bundle is larger than the smallest input limit among the participants, files are left out in manifest order and listed under `omitted`. Set `HARNESS_COUNCIL_INPUT_LIMITS` to a JSON object such as `{"gemini": 400000}` to change a member's limit in bytes.
+
+The report lists `participants` with their run IDs, each member's `advice` text, `input_digests` of the common input, `timing` and `usage`. Usage is null when the provider reported none. A round where only some members, or none, took part still exits 0. Ctrl-C stops every member and prints what was collected. The council never releases your bundle, so release it yourself afterwards.
+
 ### Working without a Codex subscription
 
 Set `HARNESS_GPT=off` in your shell or set `"env": {"HARNESS_GPT": "off"}` in `~/.claude/settings.json`. To choose for an entire project, commit the setting in its `.claude/settings.json`; this overrides the machine and shell. Run `harness-pr gpt-status --json` to see the effective choice and reason. The default `auto` uses Claude alone when Codex is unavailable. Choose `on` to require the independent GPT check.

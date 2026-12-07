@@ -463,16 +463,73 @@ def discover(repo, head, brief, catalog_file):
         if (any(len(payload[k]) > CATALOG_LIMIT for k in ("manifest", "evidence"))
                 or sum(map(len, payload.values())) + sum(row["size"] for row in files) > TREE_LIMIT):
             raise ValueError("bundle exceeds its aggregate bound")
-        for key, data in payload.items():
-            (folder / ("brief.txt" if key == "brief" else key + ".json")).write_bytes(data)
-        binding = dict(head=head, **{k + "_sha256": digest(data) for k, data in payload.items()})
-        receipt = dict(binding, bundle=str(folder), missing=missing, excluded=dict(excluded))
-        with owner.open("xb") as stream:
-            stream.write(json_bytes(dict(identity=bundle_identity(folder.lstat()), repository=str(common_dir(repo)),
-                                         receipt=binding)))
-        validate_bundle(receipt)
-        return receipt
+        binding = seal(folder, repo, head, payload)
+        return dict(binding, bundle=str(folder), missing=missing, excluded=dict(excluded))
     except BaseException:
         shutil.rmtree(folder)
         owner.unlink(missing_ok=True)
         raise
+
+
+def seal(folder, repo, head, payload):
+    """Write a bundle's brief.txt, evidence.json and manifest.json from `payload` and its ownership record beside
+    it, then validate the whole bundle. Returns the binding: head and the three digests."""
+    for key, data in payload.items():
+        (folder / ("brief.txt" if key == "brief" else key + ".json")).write_bytes(data)
+    binding = dict(head=head, **{k + "_sha256": digest(data) for k, data in payload.items()})
+    with folder.with_suffix(".owner").open("xb") as stream:
+        stream.write(json_bytes(dict(identity=bundle_identity(folder.lstat()), repository=str(common_dir(repo)),
+                                     receipt=binding)))
+    validate_bundle(dict(binding, bundle=str(folder)))
+    return binding
+
+
+def council_bundle(bundle, repo, header, limit):
+    """The one common bundle of a council round (#663), derived once from the owned discovery `bundle`, which is
+    only read: `header` then the approved brief, the evidence unchanged, and the manifest's source files kept in
+    manifest order while brief, manifest, evidence and sources together stay within `limit` bytes. A file left out
+    becomes a missing path of the manifest and its relationship ends lose their digests. Returns the receipt with
+    `bundle` and the [(path, reason)] left out; ValueError when the brief and evidence alone exceed `limit`."""
+    store = bundle_store()
+    with tempfile.TemporaryDirectory(prefix="council-", dir=store) as tmp:
+        copy = Path(tmp)
+        receipt = copy_discovery(bundle, repo, copy)
+        manifest = json.loads((copy / "manifest.json").read_bytes())
+        brief = header.encode("utf-8") + (copy / "brief.txt").read_bytes()
+        evidence = (copy / "evidence.json").read_bytes()
+        why = f"left out to fit the smallest participating council input limit ({limit} bytes)"
+
+        def draft(kept):
+            names = {row["path"] for row in kept}
+            dropped = [row["path"] for row in manifest["files"] if row["path"] not in names]
+            gone = set(dropped)
+            links = [dict(link, endpoints={end: {"reason": why} if link.get(end) in gone else value
+                                           for end, value in link["endpoints"].items()})
+                     for link in manifest["relationships"]]
+            data = json_bytes(dict(manifest, files=kept, relationships=links, missing=manifest["missing"] + [
+                {"kind": "path", "source": path, "reason": why} for path in dropped]))
+            return data, dropped, len(brief) + len(evidence) + len(data) + sum(row["size"] for row in kept)
+
+        kept = []
+        data, dropped, size = draft(kept)
+        if size > limit:
+            raise ValueError(f"the brief and evidence exceed the smallest participating input limit ({limit} bytes)")
+        for row in manifest["files"]:
+            if size + row["size"] > limit:
+                continue
+            trial = draft(kept + [row])
+            if trial[2] <= limit:
+                kept.append(row)
+                data, dropped, size = trial
+        folder = Path(tempfile.mkdtemp(prefix="bundle-", dir=store))
+        try:
+            for row in kept:
+                target = folder / "source" / row["path"]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((copy / "source" / row["path"]).read_bytes())
+            binding = seal(folder, repo, receipt["head"], {"brief": brief, "evidence": evidence, "manifest": data})
+        except BaseException:
+            shutil.rmtree(folder)
+            folder.with_suffix(".owner").unlink(missing_ok=True)
+            raise
+    return dict(binding, bundle=str(folder)), [(path, why) for path in dropped]

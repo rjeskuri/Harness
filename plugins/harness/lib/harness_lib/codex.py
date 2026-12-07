@@ -206,16 +206,18 @@ def iter_events(log):
 
 def read_events(log):
     """Mixed stdout/stderr JSONL. Only provider error events can signal a usage limit. `completed`: the last turn
-    event was turn.completed."""
-    result = dict(thread_id=None, final=None, usage_limit=False, reset=None, error=None, completed=False)
+    event was turn.completed; `usage`: that event's usage object, else None."""
+    result = dict(thread_id=None, final=None, usage_limit=False, reset=None, error=None, completed=False, usage=None)
     for event in iter_events(log):
         kind = event.get("type")
         if kind == "thread.started":
             result["thread_id"] = event.get("thread_id")
         if kind == "turn.started":
-            result.update(completed=False, final=None)
+            result.update(completed=False, final=None, usage=None)
         if kind in ("turn.completed", "turn.failed"):
             result["completed"] = kind == "turn.completed"
+            usage = event.get("usage")
+            result["usage"] = usage if result["completed"] and isinstance(usage, dict) else None
         item = event.get("item")
         if kind == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
             result["final"] = item.get("text")
@@ -251,7 +253,7 @@ def role_result(record, exit_code):
                 stream.write(data)
         except (OSError, ValueError):
             return dict(outcome="invalid", error="cannot read or publish the completed Codex answer")
-        return dict(outcome="ok", error=None)
+        return dict(outcome="ok", error=None, usage=events["usage"])
     if exit_code:
         return dict(outcome="failed", error=error or f"codex exited {exit_code}")
     output = Path(record["output"])
