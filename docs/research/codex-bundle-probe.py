@@ -1,4 +1,8 @@
-"""Run the #698 macOS recording fixture with synthetic inputs only."""
+"""Run the #698 macOS recording fixture with synthetic inputs only, or re-inspect a saved capture offline.
+
+`toolfree` is the verified tool-free launch tuple (#701, docs/research/codex-driver.md 2r); `empty`, `seeded` and
+`inherited` are the #698 cases (2q). `classify DIR` reads a capture directory back without launching anything.
+"""
 from __future__ import annotations
 
 import argparse
@@ -17,9 +21,14 @@ import threading
 NATIVE = Path("/opt/homebrew/lib/node_modules/@openai/codex/node_modules/"
               "@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex")
 SHA256 = "5a636cfee64f3f39399a37ba9808fdeb737c6d90c5534dfa90deab7b8b9126c7"
+VERSION = "codex-cli 0.174.0"
 MODEL = "gpt-6.2-sol"
 KEY = "harness-698-synthetic-key"
 PROMPT = "HARNESS_698_PROMPT. Reply with one word."
+BRIEF = "HARNESS_701_BRIEF. Answer using only the user message."
+# Each case's approved Responses input, in order: one (role, texts) per message.
+APPROVED = {"toolfree": [("developer", [BRIEF]), ("user", [PROMPT])], "empty": [("user", [PROMPT])],
+            "seeded": [("user", [PROMPT])], "inherited": [("user", [PROMPT])]}
 MARKERS = ("HARNESS_698_WORKSPACE_DOC", "HARNESS_698_HOME_DOC", "HARNESS_698_SKILL",
            "HARNESS_698_CONFIG", "HARNESS_698_HOOK", "harness_698_mcp")
 FEATURES_OFF = ("apps", "plugins", "remote_plugin", "hooks", "code_mode", "memories",
@@ -27,18 +36,56 @@ FEATURES_OFF = ("apps", "plugins", "remote_plugin", "hooks", "code_mode", "memor
                 "multi_agent", "multi_agent_v2", "view_image", "image_generation",
                 "browser_use", "computer_use", "skill_mcp_dependency_install",
                 "enable_request_compression")
+# `toolfree` only, on top of FEATURES_OFF: the rest of the features Codex 0.174.0 disables for its own read-only
+# temporary structured thread.
+TOOLFREE_FEATURES_OFF = ("code_mode_only", "context_management", "current_time_reminder", "deferred_executor",
+                         "enable_fanout", "goals", "request_permissions_tool", "standalone_web_search",
+                         "token_budget", "tool_suggest")
+TOOLFREE_TOP = """include_permissions_instructions = false
+include_environment_context = false
+include_apps_instructions = false
+include_collaboration_mode_instructions = false
+"""
+TOOLFREE_TABLES = """
+[tools.experimental_request_user_input]
+enabled = false
+
+[tools.update_plan]
+enabled = false
+
+[skills]
+include_instructions = false
+"""
+# The bundled catalog's MODEL entry keeps everything but these: no code mode, patch, multi-agent, experimental or
+# search tools, and the full request rather than the lite one.
+CATALOG_OVERRIDES = {"tool_mode": None, "apply_patch_tool_type": None, "multi_agent_version": None,
+                     "experimental_supported_tools": [], "supports_search_tool": False, "use_responses_lite": False}
 
 
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
 
-def setup(root, port, case):
+def read_json(path, lines=False):
+    """The JSON value at path (a list of values for JSON Lines); a missing or malformed file is inconclusive."""
+    try:
+        text = path.read_text(encoding="utf-8")
+        return [json.loads(line) for line in text.splitlines() if line.strip()] if lines else json.loads(text)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"inconclusive: cannot read {path.name}: {error}")
+
+
+def setup(root, port, case, outer):
+    """The disposable directories, child environment and Codex home for case; returns cwd, env and launch facts."""
     home, codex, work, tmp = (root / name for name in ("home", "codex-home", "workspace", "tmp"))
     for directory in (home, codex, work, tmp):
         directory.mkdir()
     env = {"HOME": str(home), "CODEX_HOME": str(codex), "TMPDIR": str(tmp),
            "PATH": "/usr/bin:/bin", "HARNESS_698_MODEL_KEY": KEY}
+    version = subprocess.check_output([*outer, "--version"], cwd=work, env=env, text=True).strip()
+    if version != VERSION:
+        raise SystemExit(f"expected {VERSION}, saw {version}")
+    launch = {"case": case, "version": version}
     config = f"""model = "{MODEL}"
 model_provider = "harness_recording"
 approval_policy = "never"
@@ -46,7 +93,8 @@ sandbox_mode = "read-only"
 web_search = "disabled"
 cli_auth_credentials_store = "file"
 check_for_update_on_startup = false
-
+"""
+    tables = f"""
 [analytics]
 enabled = false
 
@@ -63,7 +111,18 @@ supports_websockets = false
 request_max_retries = 0
 stream_max_retries = 0
 """
-    if case != "empty":
+    if case == "toolfree":
+        # Before config.toml exists, so strict config never sees a catalog path that is not there yet.
+        bundled = json.loads(subprocess.check_output([*outer, "debug", "models", "--bundled"], cwd=work, env=env))
+        entries = [entry for entry in bundled["models"] if entry.get("slug") == MODEL]
+        if len(entries) != 1:
+            raise SystemExit(f"expected one bundled {MODEL} catalog entry, saw {len(entries)}")
+        catalog = codex / "catalog.json"
+        write_json(catalog, {"models": [dict(entries[0], **CATALOG_OVERRIDES)]})
+        launch["catalog_sha256"] = hashlib.sha256(catalog.read_bytes()).hexdigest()
+        config += f"model_catalog_json = {json.dumps(str(catalog))}\n" + TOOLFREE_TOP
+        tables = TOOLFREE_TABLES + tables
+    elif case != "empty":
         workspace_doc, home_doc, skill, instruction, hook, mcp = MARKERS
         for path, marker in ((work / "AGENTS.md", workspace_doc), (codex / "AGENTS.md", home_doc)):
             path.write_text(marker + "\n", encoding="utf-8")
@@ -78,9 +137,9 @@ stream_max_retries = 0
             "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": command}]}]},
         })
         config = f'developer_instructions = "{instruction}"\n' + config
-        config += f'\n[mcp_servers.{mcp}]\nenabled = false\nurl = "http://127.0.0.1:{port}/mcp"\n'
-    (codex / "config.toml").write_text(config, encoding="utf-8")
-    return work, env
+        tables += f'\n[mcp_servers.{mcp}]\nenabled = false\nurl = "http://127.0.0.1:{port}/mcp"\n'
+    (codex / "config.toml").write_text(config + tables, encoding="utf-8")
+    return work, env, launch
 
 
 class Recorder(BaseHTTPRequestHandler):
@@ -157,7 +216,10 @@ async def run_turn(root, argv, work, env, case):
             for name, layer in (config.get("mcp_servers") or {}).items():
                 if name != MARKERS[-1] or layer.get("enabled") is not False:
                     raise RuntimeError("unexpected effective MCP configuration")
-            thread = await rpc("thread/start", {"cwd": str(work), "ephemeral": True}, 3)
+            start = {"cwd": str(work), "ephemeral": True}
+            if case == "toolfree":
+                start["baseInstructions"] = BRIEF
+            thread = await rpc("thread/start", start, 3)
             if thread["modelProvider"] != "harness_recording" or thread["model"] != MODEL:
                 raise RuntimeError("thread model or provider changed")
             params = {"threadId": thread["thread"]["id"], "input": [{"type": "text", "text": PROMPT}]}
@@ -199,14 +261,18 @@ def tool_names(tools, location, prefix=""):
     return names
 
 
-def observe(root, status, exchanges):
+def observe(root, case, status, exchanges):
+    """Inspect one capture, live or saved: the tool envelopes, the input against the case's approved material, the
+    side effects. The verdict passes only with no tool, no top-level instructions and exactly the approved input."""
+    if case not in APPROVED:
+        raise SystemExit(f"inconclusive: unknown case {case!r}")
     if status != "completed" or len(exchanges) != 1:
         raise SystemExit(f"inconclusive: turn={status}, HTTP exchanges={len(exchanges)}")
     exchange = exchanges[0]
-    if (exchange["method"] != "POST" or exchange["path"] != "/v1/responses"
-            or exchange["body_file"] != "http-0.body" or exchange["fixture_bearer"] is not True):
+    if (not isinstance(exchange, dict) or exchange.get("method") != "POST" or exchange.get("path") != "/v1/responses"
+            or exchange.get("body_file") != "http-0.body" or exchange.get("fixture_bearer") is not True):
         raise SystemExit("inconclusive: expected one authenticated synthetic Responses POST")
-    body = json.loads((root / exchange["body_file"]).read_bytes())
+    body = read_json(root / exchange["body_file"])
     if not isinstance(body, dict) or body.get("model") != MODEL or not isinstance(body.get("input"), list):
         raise SystemExit("inconclusive: model or Responses input envelope did not match")
 
@@ -215,7 +281,7 @@ def observe(root, status, exchanges):
     if top["present"]:
         top["tools"] = body["tools"]
         names = tool_names(top["tools"], "tools")
-    inline, inputs = [], []
+    inline, inputs, material = [], [], []
     prompt_seen = False
     for index, item in enumerate(body["input"]):
         location = f"input[{index}]"
@@ -227,6 +293,7 @@ def observe(root, status, exchanges):
             tools = item.get("tools")
             names.extend(tool_names(tools, f"{location}.tools"))
             inline.append({"input_index": index, "tools": tools})
+            material.append((kind, None))
         elif kind == "message" and role in ("developer", "user") and "tools" not in item:
             content = item.get("content")
             if not isinstance(content, list) or any(
@@ -240,6 +307,7 @@ def observe(root, status, exchanges):
                  "markers": [marker for marker in MARKERS if marker in text]} for text in texts
             ]
             prompt_seen = prompt_seen or (role == "user" and texts == [PROMPT])
+            material.append((role, texts))
         else:
             raise SystemExit(f"inconclusive: unexpected item at {location}: type={kind!r}, role={role!r}")
         inputs.append(summary)
@@ -247,20 +315,49 @@ def observe(root, status, exchanges):
         raise SystemExit("inconclusive: exact synthetic prompt missing as a user message")
 
     markers = [marker for marker in MARKERS if marker in json.dumps(body)]
-    advertised = bool(top.get("tools")) or any(item["tools"] for item in inline)
-    verdict = "failed" if advertised else "unverified"
-    return {"turn_status": status, "tool_free_verdict": verdict, "tool_names": names,
-            "top_level_tools": top, "inline_tools": inline, "input": inputs, "markers": markers,
+    checks = {"no_tools": not top.get("tools") and not inline, "no_instructions": "instructions" not in body,
+              "approved_input": material == APPROVED[case]}
+    verdict = "passed" if all(checks.values()) else "failed"
+    return {"case": case, "turn_status": status, "tool_free_verdict": verdict, "checks": checks,
+            "tool_names": names, "top_level_tools": top, "inline_tools": inline, "input": inputs, "markers": markers,
             "request_fields": {key: value for key, value in body.items() if key not in ("tools", "input")},
             "http": exchange, "hook_ran": (root / "hook-ran").exists(),
             "auth_file_created": (root / "codex-home" / "auth.json").exists()}
 
 
+def classify(root):
+    """Re-inspect a saved capture directory: no launch, no native executable, no host checks."""
+    launch = read_json(root / "launch.json")
+    completed = [line for line in read_json(root / "rpc.jsonl", lines=True)
+                 if isinstance(line, dict) and line.get("from") == "server" and line.get("method") == "turn/completed"]
+    try:
+        status = completed[-1]["params"]["turn"]["status"] if completed else None
+    except (KeyError, TypeError):
+        status = None
+    exchanges = read_json(root / "http.json")
+    if not isinstance(launch, dict) or not isinstance(exchanges, list):
+        raise SystemExit("inconclusive: launch.json or http.json has an unexpected shape")
+    return observe(root, launch.get("case"), status, exchanges)
+
+
+def report(root, observation):
+    write_json(root / "observation.json", observation)
+    print(f"recorded: turn={observation['turn_status']}, tool-free={observation['tool_free_verdict']}, "
+          f"tools={observation['tool_names']}, context markers={observation['markers']}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=("empty", "seeded", "inherited"))
-    parser.add_argument("--native", type=Path, default=NATIVE)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for case in APPROVED:
+        commands.add_parser(case, help=f"record one live {case} turn").add_argument(
+            "--native", type=Path, default=NATIVE)
+    commands.add_parser("classify", help="re-inspect a saved capture directory offline").add_argument(
+        "directory", type=Path)
     args = parser.parse_args()
+    if args.command == "classify":
+        report(args.directory, classify(args.directory))
+        return
     native = args.native.resolve(strict=True)
     with native.open("rb") as binary:
         if binary.read(4) != b"\xcf\xfa\xed\xfe":
@@ -284,28 +381,21 @@ def main():
     with HTTPServer(("127.0.0.1", 0), Recorder) as recorder:
         recorder.root, recorder.exchanges = root, []
         port = recorder.server_port
-        work, env = setup(root, port, args.case)
         profile = ('(version 1) (allow default) (deny network*) '
                    f'(allow network-outbound (remote ip "localhost:{port}")) '
                    '(deny file-read* (subpath "/Users"))')
         outer = ["/usr/bin/sandbox-exec", "-p", profile, str(native)]
-        version = subprocess.check_output([*outer, "--version"], cwd=work, env=env, text=True).strip()
-        if version != "codex-cli 0.174.0":
-            parser.error(f"expected codex-cli 0.174.0, saw {version}")
+        work, env, launch = setup(root, port, args.command, outer)
         argv = [*outer, "--no-daemon", "app-server", "--listen", "stdio://", "--strict-config"]
-        for feature in FEATURES_OFF:
+        for feature in FEATURES_OFF + (TOOLFREE_FEATURES_OFF if args.command == "toolfree" else ()):
             argv.extend(("--disable", feature))
-        write_json(root / "launch.json", {"case": args.case, "version": version, "sha256": digest.hexdigest(),
-                                         "argv": argv, "cwd": str(work), "env": env})
+        write_json(root / "launch.json", dict(launch, sha256=digest.hexdigest(), argv=argv, cwd=str(work), env=env))
         threading.Thread(target=recorder.serve_forever, daemon=True).start()
         try:
-            status = asyncio.run(run_turn(root, argv, work, env, args.case))
+            status = asyncio.run(run_turn(root, argv, work, env, args.command))
         finally:
             recorder.shutdown()
-        observation = observe(root, status, recorder.exchanges)
-        write_json(root / "observation.json", observation)
-        print(f"recorded: turn={status}, tool-free={observation['tool_free_verdict']}, "
-              f"tools={observation['tool_names']}, context markers={observation['markers']}")
+        report(root, observe(root, args.command, status, recorder.exchanges))
 
 
 if __name__ == "__main__":

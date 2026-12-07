@@ -379,7 +379,7 @@ On December 6, 2026, the owner ran interactive `$work 78` in a normal terminal i
 
 ## 2q. Native app-server bundle consultation probe (#698)
 
-**Failed the tool-free boundary.** On December 7, 2026, the host recorder captured native Codex advertising tools and sending automatic context with an empty workspace and `turn/start.environments: []`. #699 must keep this launch and unverified combinations unavailable for bundle consultations. [Pinned turn protocol](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server-protocol/src/protocol/v2/turn.rs)
+**Failed the tool-free boundary.** On December 7, 2026, the host recorder captured native Codex advertising tools and sending automatic context with an empty workspace and `turn/start.environments: []`. #699 must keep this launch and unverified combinations unavailable for bundle consultations. The tuple #699 may use is the one verified in 2r. [Pinned turn protocol](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server-protocol/src/protocol/v2/turn.rs)
 
 On macOS 26.5.2 (25F84), `file` identified the executable below as Mach-O arm64. `shasum -a 256` gave `5a636cfee64f3f39399a37ba9808fdeb737c6d90c5534dfa90deab7b8b9126c7`. With an empty temporary `HOME` and `CODEX_HOME`, `--version` returned `codex-cli 0.174.0`.
 
@@ -429,9 +429,66 @@ Within `functions.exec`, the description includes declarations for `apply_patch`
 - Before the exact prompt, all three send a user-role environment block with date `2026-12-07` and timezone `Asia/Tokyo`. The inherited control adds the temporary cwd, `zsh`, workspace root and managed filesystem read profile. The body carries `tool_choice="auto"`, `parallel_tool_calls=false`, `store=false`, a prompt cache key and client metadata. That metadata includes installation, session, thread, turn, window and context IDs, along with start time, root agent, new history, sandbox and review flags, model and reasoning effort. `http.json` also records `x-codex-exclude: tools,usage.attribution`, stream exclusions and the remote-compaction beta flag.
 - The seeded inputs register a synthetic SessionStart hook that would write `hook-ran` and output `HARNESS_698_HOOK`. They also configure the disabled `harness_698_mcp` entry at `/mcp` on the recorder. Neither marker appeared, no `hook-ran` file was created, and the recorder logged zero `/mcp` requests. These controls cover the disabled fixture configuration. They have no enabled-hook or enabled-MCP positive control and exercise no signed-in apps or plugins. Codex did write its installation ID, local databases and bundled skill files in the disposable Codex home. No `auth.json` appeared.
 
-The updated recorder writes `observation.json` with both tool envelopes and nested descriptors, ordered input summaries, marker hits, request metadata, the HTTP identity check and the hook and auth-file side effects. Keep `http-0.body` for the exact text and descriptors. The fixture reports omitted top-level `tools` explicitly. An unfamiliar envelope is inconclusive and exits nonzero. Exit 0 means capture and inspection completed, including when `tool_free_verdict` is `failed`. An empty parsed inventory remains `unverified`. Run from a host terminal because the coder sandbox denies loopback bind.
+The updated recorder writes `observation.json` with both tool envelopes and nested descriptors, ordered input summaries, marker hits, request metadata, the HTTP identity check and the hook and auth-file side effects. Keep `http-0.body` for the exact text and descriptors. The fixture reports omitted top-level `tools` explicitly. An unfamiliar envelope is inconclusive and exits nonzero. Exit 0 means capture and inspection completed, including when `tool_free_verdict` is `failed`. Since #701, an empty parsed inventory alone no longer decides the verdict. It is `passed` only with no advertised tool, no top-level `instructions` and exactly the case's approved input, and `failed` otherwise (2r). Read back with `classify`, the `empty` capture above fails with the six tools in the table. Run from a host terminal because the coder sandbox denies loopback bind.
 
-Treat the executable hash and version, host and outer policy, launch argv and child environment, effective configuration and extension state, cwd and instruction sources, provider, model, auth and transport, and exact initialization, thread and turn settings as one immutable launch tuple. Fixture-generated paths, ports and IDs vary per run. Changes to the launch inputs require a fresh wire capture before #699 can consider the combination, including startup or feature changes, thread restore, omitted `environments: []` or signed-in transport. A tool declaration or unexpected automatic context fails the boundary, and missing evidence leaves a combination unavailable. The local synthetic provider establishes what the client sent on this transport. Real account transport, downstream service context and tool execution remain unverified.
+Treat the executable hash and version, host and outer policy, launch argv and child environment, effective configuration and extension state, cwd and instruction sources, provider, model, auth and transport, and exact initialization, thread and turn settings as one immutable launch tuple. Fixture-generated paths, ports and IDs vary per run. Changes to the launch inputs require a fresh wire capture before #699 can consider the combination, including startup or feature changes, thread restore, omitted `environments: []` or signed-in transport. A tool declaration or unexpected automatic context fails the boundary, and missing evidence leaves a combination unavailable. The local synthetic provider establishes what the client sent on this transport. Real account transport, downstream service context and tool execution remain unverified. This section's launch stays unavailable; 2r records the one tuple that passed.
+
+## 2r. Tool-free native launch for bundle consultations (#701)
+
+**Passed the tool-free boundary.** On December 7, 2026, the host recorder captured the 2q executable (same SHA-256, `codex-cli 0.174.0`) under the `toolfree` tuple below. The request had `tools: []`, no top-level `instructions` and exactly two `input` items. The first was a developer message whose single `input_text` is `HARNESS_701_BRIEF. Answer using only the user message.` (the probe's `BRIEF`). The second was the user message `HARNESS_698_PROMPT. Reply with one word.`. This is the only launch #699 may use for bundle consultations.
+
+```sh
+python3 docs/research/codex-bundle-probe.py toolfree
+python3 docs/research/codex-bundle-probe.py empty
+python3 docs/research/codex-bundle-probe.py classify /private/tmp/harness-698-1h6f8le4
+```
+
+| Case | Host capture directory | `recorded:` line |
+| --- | --- | --- |
+| `toolfree` | `/private/tmp/harness-698-1h6f8le4` | `turn=completed, tool-free=passed, tools=[], context markers=[]` |
+| `empty` | `/private/tmp/harness-698-mcswf29e` | `turn=completed, tool-free=failed, tools=['functions.exec', 'functions.wait', 'functions.request_user_input', 'functions.request_user_input_async', 'functions.send_message_to_user_async', 'clock.sleep'], context markers=[]` |
+
+`classify` on each directory printed the same line, exited 0 and rewrote a byte-identical `observation.json`. On the 2q `empty` capture `/private/tmp/harness-698-5yckucfo` it reports `failed` with the same six tools. In the `toolfree` capture `rpc.jsonl` shows `thread/start` with `baseInstructions` set to the brief and `turn/start` with `environments: []`. No `hook-ran` or `auth.json` appeared, and one fixture-bearer `POST /v1/responses` was the only exchange. The body still carries the 2q client metadata and `x-codex-*` headers, and `parallel_tool_calls` is now `true`, with nothing to call.
+
+### The tuple
+
+`toolfree` is the 2q `empty` fixture, with the same executable, outer profile, child environment, synthetic provider configuration, `--no-daemon app-server --listen stdio:// --strict-config`, `FEATURES_OFF` and no workspace or home inputs. It adds the following.
+
+1. `--disable` for `code_mode_only context_management current_time_reminder deferred_executor enable_fanout goals request_permissions_tool standalone_web_search token_budget tool_suggest` (the probe's `TOOLFREE_FEATURES_OFF`). Together with `FEATURES_OFF`, this covers the features Codex 0.174.0 disables for its own read-only "temporary structured thread". The executable's strings tie that thread to the message `temporary structured threads cannot request tools or user interaction`.
+2. Top-level `config.toml` keys, before the first table: `model_catalog_json = "<codex-home>/catalog.json"`, plus `include_permissions_instructions`, `include_environment_context`, `include_apps_instructions` and `include_collaboration_mode_instructions` all `false`. Tables: `[tools.experimental_request_user_input] enabled = false`, `[tools.update_plan] enabled = false` and `[skills] include_instructions = false`.
+3. `catalog.json` is generated from the `codex debug models --bundled` output under the same outer profile and child environment, before `config.toml` exists. The probe keeps only the `gpt-6.2-sol` entry. It sets `tool_mode`, `apply_patch_tool_type` and `multi_agent_version` to null, `experimental_supported_tools` to `[]`, and `supports_search_tool` and `use_responses_lite` to false. It then writes `{"models": [entry]}`. `launch.json` records the file's SHA-256 as `catalog_sha256` (`47905f080d6cec91f254ed990e0f31a88308da905debb375658934658b82672d` here), and the file stays in `codex-home/catalog.json`. Its content matched the scratch generation from earlier that day.
+4. `thread/start` is `{cwd, ephemeral: true, baseInstructions: BRIEF}`, and `turn/start` carries `environments: []`.
+
+`--disable code_mode` alone does not remove code mode. The bundled catalog sets `tool_mode: "code_mode_only"` for `gpt-6.2-sol`, which is why 2q still saw `functions.exec`.
+
+### What each override removed
+
+Scratch copies of the probe the same day traced these removals, adding the overrides one at a time to the same fixture.
+
+- Catalog `tool_mode: null` removed `functions.exec` and `functions.wait`, the forced code mode.
+- Catalog `experimental_supported_tools: []` removed `send_message_to_user_async`, `request_user_input_async` and `clock.*`.
+- Catalog `apply_patch_tool_type: null` removed `apply_patch`.
+- `--disable goals` removed `get_goal`, `create_goal` and `update_goal`.
+- `tools.experimental_request_user_input.enabled = false` removed `request_user_input`.
+- Catalog `use_responses_lite: false` removed a duplicated base-instructions developer message.
+- The `include_*` keys removed the permissions block and the environment-context block.
+- `baseInstructions`, with `skills.include_instructions = false`, replaced the 26,000-character stock "You are Codex" developer prompt and removed the skills-catalog developer message.
+
+The bisect attributed no separate removal to the remaining overrides. They stay because the verified capture includes them.
+
+### Negative control
+
+Scratch launches the same day also ran the full tuple with the 2q `seeded` inputs and a scratch brief. `/private/tmp/harness-698-cbtihj66` was one of these. `/private/tmp/harness-698-opwkt137` also set `project_doc_max_bytes = 0`. Both kept `tools: []`. Between the brief and the prompt, both still sent `developer_instructions` as a developer message and the disposable `CODEX_HOME/AGENTS.md` as a user-role instruction block. `project_doc_max_bytes = 0` did not drop the home file. The workspace `AGENTS.md` and workspace skill stayed absent with `environments: []`, and the SessionStart hook did not run. The launch therefore needs a disposable `CODEX_HOME` without `developer_instructions` or `AGENTS.md`. `classify` fails a capture that carries either, because its input is no longer exactly the approved material.
+
+### Read-back
+
+`classify DIR` re-inspects a saved capture with no launch, no native executable, no SHA-256 check and no host-path checks, so it runs on CI's Linux runner. It reads the `case` from `launch.json`, the turn status from the last server `turn/completed` line in `rpc.jsonl`, `http.json` and `http-0.body`. It runs the same inspection as the live path, writes `observation.json` and prints the live `recorded:` line. The verdict is `passed` only under three conditions. First, no tool is advertised: top-level `tools` is absent or `[]`, and no `additional_tools` item appears. Second, there is no top-level `instructions`. Third, `input` is exactly the case's approved material in order. For `toolfree` that is the brief and then the prompt, each a single `input_text`. For `empty`, `seeded` and `inherited` it is the prompt alone. Any other familiar envelope is `failed`, and `observation.json` records the three checks. `classify` exits 0 for either verdict. Inconclusive captures exit nonzero with `inconclusive:` and write no observation. These include an unfamiliar input item or tool envelope, a turn that did not complete, another model, an unauthenticated or extra exchange, or a missing exact prompt.
+
+### Unverified and invalidation
+
+Signed-in transport is unverified. So is the real backend's acceptance of this request shape, with `tools: []`, no `instructions` and a developer brief in place of the stock prompt. The synthetic provider shows only what the client sent. With no tool advertised, there is no invocation path to test.
+
+The 2q immutable-tuple rule applies to this tuple. It also covers the catalog entry and its overrides (`catalog_sha256`), the `TOOLFREE_FEATURES_OFF` flags, the extra `config.toml` keys and tables, and `baseInstructions`. A change to any of them needs a fresh live `toolfree` capture that `classify` passes before #699 relies on the launch. So do a new executable hash or Codex pin, thread restore, omitted `environments: []` or signed-in transport. A new pin regenerates the catalog from that version's bundled entry.
 
 ## Decisions for the build
 
@@ -440,5 +497,6 @@ Treat the executable hash and version, host and outer policy, launch argv and ch
 - Match the canonical hook names `Bash` and `apply_patch` and read `tool_input.command`. Inspect Add, Update, Move-to and Delete paths, including both paths in a move. A shell-invoked patch arrives as Bash. Guard native spawn by the exact name `collaborationspawn_agent`. Its encrypted message cannot establish a role.
 - Set `web_search="disabled"`, pass `--disable apps`, set `mcp_servers.<name>.enabled=false` for each configured server and set `agents.enabled=false` for native spawn. Verify the effective tools for the launch. A per-run `--disable unified_exec` still exposed interactive stdin. Writers therefore run in the workspace-write sandbox (2m), which confines interactive shells too, so no managed one-shot configuration is needed. Harness commits a writer's changes from outside the sandbox when the role finishes.
 - Bind the role through launcher-set `HARNESS_ROLE` and scrub inherited secrets before starting Codex. Use the model/effort pairs verified in 2g. Detect limits from the error and failed-turn messages in 2h and retain available reset information.
+- Bundle consultations (#699) use only the 2r tool-free tuple. A live `toolfree` capture on the pinned executable, passed by `classify`, re-verifies it. Without that capture, bundle delivery stays unavailable, and the 2q launch never qualifies.
 - Track each detached role until it finishes or Harness stops it. Its parent `codex exec` can exit while the role is still running.
 - For the initial install, use a Codex-specific adapter hook and separately installed, uniquely named role skills. The current Claude marketplace also registers its Claude hook declarations. A dedicated Codex manifest with explicit hook and skill paths is a verified packaging alternative. Enable the writer only once its required tool restrictions and command lifetime have been verified for the launch profile.
