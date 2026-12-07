@@ -230,6 +230,32 @@ class GateDismissals(LandBase):
         return out + [f"{route} read {n} times" for route, n in reviews.items() if n > 1]
 
     # ------------------------------------------------------------------ tests
+    def test_ready_and_land_honor_owner_dismissals_of_native_codex_findings(self):
+        reviews = [codex_review(101, at(10), inline=[FROBS], body_only=[STALE])]
+        pr_notes = {34: [owner_dismissal(FROBS)]}
+        all_notes = {**pr_notes, 12: [owner_dismissal(STALE, 12, hour=12)]}
+        for gate, run, refused, passed in (("ready", self.ready, self.assertNotReady, self.assertReady),
+                                           ("land", self.land, self.assertNotLanded, self.assertLanded)):
+            with self.subTest(gate=gate, dismissed="inline only"):
+                p = run(reviews, pr_notes)
+                refused(p)
+                self.assertBlocking(p, [STALE], [FROBS])
+            with self.subTest(gate=gate, dismissed="both"):
+                passed(run(reviews, all_notes))
+
+    def test_receipt_without_harness_marker_cannot_supply_a_dismissed_finding(self):
+        ordinary, comments = codex_review(101, at(9), body_only=[FROBS])
+        _, listing, _, receipt = ordinary["body"].split("\n\n")
+        latest = harness_review(102, at(11), inline=[FROBS])
+        notes = {34: [owner_dismissal(FROBS, hour=10)]}
+        for name, intro in (("no marker", "Notes from a manual review."),
+                            ("quoted marker", f"I saw this marker:\n\n{MARKER}\n\nNotes from a manual review.")):
+            with self.subTest(name):
+                body = "\n\n".join([intro, listing, receipt])
+                p = self.ready([(dict(ordinary, body=body), comments), latest], notes)
+                self.assertNotReady(p)
+                self.assertBlocking(p, [FROBS])
+
     def test_ready_passes_once_every_listed_blocker_is_dismissed(self):
         """Every high and medium finding the latest harness review lists, dismissed by the owner on the PR or the
         ticket after it: ready marks the PR ready, sets the ticket in review and notifies; the same PR without the
