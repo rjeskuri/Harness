@@ -317,6 +317,7 @@ MACHINE_MAX = 2               # local ticket workers, across every checkout (#70
 PRESSURE_OID = "kern.memorystatus_vm_pressure_level"    # macOS's memory pressure level (#704)
 PRESSURE_LEVELS = {1: "normal", 2: "warning", 4: "critical"}
 PRESSURE_SECONDS = 2          # the pressure probe's bound; a slower answer is unknown
+LOCK_RECHECKS = 3             # waits for a busy dispatch lock that read the pressure level again (#704)
 PRESSURE_WARNED = []          # an unknown level warns once per process
 HANDOFF_SECONDS = 600         # how long the detached waiter polls for post-land capacity
 AUTODISPATCH = "HARNESS_AUTODISPATCH"   # "1" in a project's committed settings opts it into --all-projects
@@ -3683,8 +3684,14 @@ def stage_preview(repo, args):
         sys.exit(1)
 
 
+class LockWaited(Exception):
+    """The dispatch lock was busy: it was waited for and released again, so readings taken before it are stale."""
+
+
 @contextmanager
-def dispatch_lock():
+def dispatch_lock(recheck=False):
+    """The machine's dispatch lock, waited for up to five seconds. With `recheck`, a busy lock is waited for,
+    released and LockWaited raised, so the caller reads again outside it before taking it (#704)."""
     path = harness_home("dispatch.lock")
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -3692,7 +3699,7 @@ def dispatch_lock():
     except OSError as err:
         raise Problem(f"cannot open dispatch lock {path}: {err}") from None
     with lock:
-        deadline = time.monotonic() + 5
+        deadline, waited = time.monotonic() + 5, False
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3700,9 +3707,12 @@ def dispatch_lock():
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise Problem(f"timed out waiting for dispatch lock {path}") from None
+                waited = True
                 time.sleep(0.05)
             except OSError as err:
                 raise Problem(f"cannot lock {path}: {err}") from None
+        if waited and recheck:
+            raise LockWaited            # closing the file releases the lock
         yield
 
 
@@ -4004,12 +4014,12 @@ def capacity_hold(capacity, added=0, dry_run=False):
     return ". ".join(reasons)
 
 
-def reserve_run(repo, n, venue, args, env_limit, observed, inactive, driver_from=None):
+def reserve_run(repo, n, venue, args, env_limit, observed, inactive, driver_from=None, recheck=False):
     """Recheck durable records against the swept plan, then admit one ticket under the machine lock.
-    Liveness was probed before taking the lock. A new unended record holds its slot without another driver query;
+    Liveness was probed before taking the lock; with `recheck`, a wait for the lock raises LockWaited (#704). A new unended record holds its slot without another driver query;
     an unended record of either driver keeps the ticket, and so does a live role run of it (role_block, #568), which
     takes no slot. A Codex record of the fallback (#574) keeps `driver_from`; its recheck is the codex budget's."""
-    with dispatch_lock():
+    with dispatch_lock(recheck):
         request = read_handoff(handoff_path(repo, args.after)) if args.after is not None else None
         if request is not None and n != request["ticket"]:
             return None, f"post-land dispatch is saved for #{request['ticket']}", None
@@ -4232,7 +4242,23 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
     observed = {r["id"]: r for r in records}
     for index, row in enumerate(plan):
         n = row["number"]
-        pressure = extra["pressure"] = memory_pressure()     # a fresh read, outside reserve_run's lock
+        try:
+            for attempt in range(LOCK_RECHECKS + 1):
+                # a fresh read outside reserve_run's lock, after any wait for it; the last attempt just waits (#704)
+                pressure = extra["pressure"] = memory_pressure()
+                if pressure_hold(pressure):
+                    break
+                try:
+                    record, reason, current = reserve_run(repo, n, venue, args, env_limit, observed, inactive,
+                                                          driver_from, recheck=attempt < LOCK_RECHECKS)
+                    break
+                except LockWaited:
+                    continue
+        except Problem as err:
+            if not pending:
+                raise
+            outcomes.append((n, None, one_line(err)))
+            break                       # confirm earlier launches even when admission now fails
         if pressure_hold(pressure):
             numbers = [r["number"] for r in plan[index:]]
             capacity_held.extend(numbers)
@@ -4241,13 +4267,6 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
                 if not args.json:
                     print(f"skip #{number}: {pressure_hold(pressure)}", flush=True)
             break
-        try:
-            record, reason, current = reserve_run(repo, n, venue, args, env_limit, observed, inactive, driver_from)
-        except Problem as err:
-            if not pending:
-                raise
-            outcomes.append((n, None, one_line(err)))
-            break                       # confirm earlier launches even when admission now fails
         if reason:
             numbers = [n]
             if current is not None:

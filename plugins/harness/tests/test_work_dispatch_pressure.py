@@ -5,14 +5,18 @@ The probe is HARNESS_SYSCTL, an executable read as `sysctl [-n] kern.memorystatu
 switch is HARNESS_MEM_GUARD=off in ~/.claude/settings.json; it turns off only the pressure gate."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import subprocess
+import sys
 import time
 from typing import ClassVar
 
 from work_support import (
     AUTODISPATCH,
     CREDENTIALS,
+    TOOL,
     ProjectsTest,
     setUpModule,  # noqa: F401 - unittest module fixture
     tearDownModule,  # noqa: F401 - unittest module fixture
@@ -122,6 +126,36 @@ class DispatchPressure(ProjectsTest):
                     self.assertCountEqual(data["capacity_held"], [21, 22], data)
                 else:
                     self.assertRegex(p.stdout, r"(?im)^.*#21\b.*\bpressure\b", p.stdout)
+
+    def test_pressure_rising_while_waiting_for_the_lock_admits_nothing(self):
+        """A reading taken before a wait for the dispatch lock does not admit: pressure that rises while another
+        process holds the lock holds the ticket once the lock is free (review finding on 195b634)."""
+        self.board("alpha-app", ready=(21,))
+        self.pressure("1")
+        lock_path = write(os.path.join(self.home, ".claude", "harness", "dispatch.lock"), "")
+        with open(lock_path) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            proc = subprocess.Popen([sys.executable, TOOL, "dispatch", "--max", "9", "--json"],
+                                    cwd=self.projects["alpha-app"], env=self.env(), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                # Both normal readings taken (the plan's and the recheck before reservation), then the dispatcher
+                # waits on the lock, with the lock file open.
+                read = wait_for(lambda: len(self.probes()) >= 2 or proc.poll() is not None, timeout=20)
+                self.assertTrue(read and proc.poll() is None, "dispatch never read the pressure level")
+                waiting = wait_for(lambda: proc.poll() is not None or os.path.realpath(lock_path) in subprocess.run(
+                    ["lsof", "-a", "-p", str(proc.pid), "-Fn"], capture_output=True, text=True).stdout, timeout=3)
+                self.assertTrue(waiting and proc.poll() is None, "dispatch is not waiting for the dispatch lock")
+                write(os.path.join(self.tmp, "pressure"), "2\n")     # every later reading: warning
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            out, err = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, out + err)
+        data = json.loads(out)
+        self.assertEqual((data["launched"], data["failed"]), ([], []), data)
+        self.assertEqual(data["capacity_held"], [21], data)
+        self.assertPressureHold(data, [21], "2")
+        self.assertNothingStarted({})
 
     # ----------------------------------------------------------- recovery of a held post-land dispatch
     def test_held_after_request_resumes_once_after_recovery(self):
