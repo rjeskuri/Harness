@@ -86,15 +86,17 @@ def resolve_fallback(main):
     return {"fallback": None, "from": source, "value": raw, "problem": f"HARNESS_DRIVER_FALLBACK={raw!r} is not codex"}
 
 
-def data_refusal(main, provider):
+def data_refusal(main, provider, *, private=False):
     """None when `provider` (codex or gemini) may receive this project's data, else the reason naming its opt-in. A
     project that declares sensitive data requires that provider's own `allow`: consent to one provider never authorizes
-    another. Each name is read from the environment, then the settings committed at the main checkout's HEAD, so an
-    uncommitted settings file never authorizes."""
+    another. Explicit private attachments require the same opt-in even without a project marker. Each name is read
+    from the environment, then the settings committed at the main checkout's HEAD."""
     project = committed_env(main, "HEAD")
     opt_in = DATA_OPT_INS[provider]
     if setting(opt_in, project) == "allow":
         return None
+    if private:
+        return f"private attachments for {PROVIDER_NAMES[provider]} require {opt_in}=allow"
     for name in SENSITIVE_MARKERS:
         if setting(name, project):
             return f"{name} is set; using {PROVIDER_NAMES[provider]} in this project requires {opt_in}=allow"
