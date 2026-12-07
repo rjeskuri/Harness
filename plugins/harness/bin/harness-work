@@ -314,6 +314,10 @@ OPEN_HOLDS = ("gemini",)      # budgets a provider limit with no known reset hol
 DISPATCH_MAX = 10             # dispatch --max: live runs of this repository
 ALL_PROJECTS_MAX = 8          # dispatch --all-projects --max: live runs across every project (#164)
 MACHINE_MAX = 2               # local ticket workers, across every checkout (#703)
+PRESSURE_OID = "kern.memorystatus_vm_pressure_level"    # macOS's memory pressure level (#704)
+PRESSURE_LEVELS = {1: "normal", 2: "warning", 4: "critical"}
+PRESSURE_SECONDS = 2          # the pressure probe's bound; a slower answer is unknown
+PRESSURE_WARNED = []          # an unknown level warns once per process
 HANDOFF_SECONDS = 600         # how long the detached waiter polls for post-land capacity
 AUTODISPATCH = "HARNESS_AUTODISPATCH"   # "1" in a project's committed settings opts it into --all-projects
 LAUNCHD_LABEL = "com.ryaneskuri.harness-dispatch"
@@ -3811,7 +3815,8 @@ def recheck_handoffs(pending, limit, *, all_projects=False, deadline=None):
             retry = argparse.Namespace(after=parent, sweep_ticket=parent, max=limit, all_projects=all_projects,
                                        only=None, api=False, venue=None, dry_run=False, json=True, driver_from=None,
                                        defer_after=False, handoff_deadline=deadline)
-            full = capacity_hold(dispatch_capacity(repo, retry, active, request["env_limit"]))
+            full = (capacity_hold(dispatch_capacity(repo, retry, active, request["env_limit"]))
+                    or pressure_hold(memory_pressure()))
             if not full or served_successor(request, successor_runs(repo, request, records)):
                 cmd_dispatch(repo, retry, recheck=True)
         except (OSError, Problem) as err:
@@ -3949,6 +3954,41 @@ def dispatch_capacity(repo, args, active, env_limit, preview=0):
                            "scope": "machine" if args.all_projects else "project"}}
 
 
+def memory_pressure():
+    """macOS's memory pressure level now (#704): normal, warning, critical or unknown, or off when the machine's
+    ~/.claude/settings.json sets HARNESS_MEM_GUARD=off. A passive, bounded read of HARNESS_SYSCTL (default
+    /usr/sbin/sysctl) -n kern.memorystatus_vm_pressure_level, fresh on every call and never under the dispatch lock.
+    An unknown level warns once per process; only the numeric caps then apply."""
+    guard = setting_from("HARNESS_MEM_GUARD", settings_env(os.path.expanduser("~"), ("settings.json",)))
+    if (guard or "").lower() == "off":
+        return "off"
+    exe = os.environ.get("HARNESS_SYSCTL") or "/usr/sbin/sysctl"
+    try:
+        done = subprocess.run([exe, "-n", PRESSURE_OID], capture_output=True, text=True, errors="replace",
+                              stdin=subprocess.DEVNULL, timeout=PRESSURE_SECONDS)
+        level = PRESSURE_LEVELS.get(int(done.stdout.strip())) if done.returncode == 0 else None
+        problem = (f"unexpected value {done.stdout.strip()!r}" if done.returncode == 0 else
+                   one_line(done.stderr) or f"exit {done.returncode}")
+    except subprocess.TimeoutExpired:
+        level, problem = None, f"no answer in {PRESSURE_SECONDS}s"
+    except ValueError:
+        level, problem = None, f"unexpected value {done.stdout.strip()!r}"
+    except OSError as err:
+        level, problem = None, str(err)
+    if level:
+        return level
+    if not PRESSURE_WARNED:
+        PRESSURE_WARNED.append(problem)
+        warn(f"memory pressure unknown ({exe} {PRESSURE_OID}: {problem}); only the numeric caps apply")
+    return "unknown"
+
+
+def pressure_hold(level):
+    if level not in ("warning", "critical"):
+        return ""
+    return f"macOS memory pressure {level}: no new local worker until it is normal"
+
+
 def capacity_hold(capacity, added=0, dry_run=False):
     reasons = []
     for scope, counts in capacity.items():
@@ -4026,6 +4066,7 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
     binding = min(reversed(capacity.values()), key=lambda c: (c["max"] - c["live"]) if c["max"] else math.inf)
     slots = binding["max"] - binding["live"]
     capacity_held = []
+    pressure = memory_pressure()    # before the lock, and read again before each reservation (#704)
 
     def done(data, text):
         if not args.json:
@@ -4107,7 +4148,7 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
                 skipped.append(held[-1])
                 continue
             added = len(plan) if args.dry_run else 0
-            reason = capacity_hold(capacity, added, args.dry_run)
+            reason = ". ".join(filter(None, (pressure_hold(pressure), capacity_hold(capacity, added, args.dry_run))))
             if reason:
                 capacity_held.append(row["number"])
                 skipped.append({"number": row["number"], "why": reason})
@@ -4124,7 +4165,7 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
 
     wave_tier = routing["wave_tier"]
     extra = {"wave": None} if wave_tier else {}     # without HARNESS_WAVE_REVIEW the output is as before #180
-    extra.update(capacity=capacity, capacity_held=capacity_held)
+    extra.update(capacity=capacity, capacity_held=capacity_held, pressure=pressure)
     if after is not None:
         extra["after"] = after
     driver_from = args.driver_from if venue == "codex" else None
@@ -4165,7 +4206,9 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
     if capacity_held and not plan:
         invocation = capacity["invocation"]
         summary = (f"{invocation['live']} live runs; --max {args.max} reached, nothing launched."
-                   if invocation['live'] >= args.max else "Capacity hold; nothing launched.")
+                   if invocation['live'] >= args.max else
+                   f"Memory pressure {pressure}; nothing launched." if pressure_hold(pressure) else
+                   "Capacity hold; nothing launched.")
         return done(dict({"venue": venue, "effort": effort, "launched": [], "failed": [], "skipped": skipped},
                          **extra),
                     summary)
@@ -4189,6 +4232,15 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
     observed = {r["id"]: r for r in records}
     for index, row in enumerate(plan):
         n = row["number"]
+        pressure = extra["pressure"] = memory_pressure()     # a fresh read, outside reserve_run's lock
+        if pressure_hold(pressure):
+            numbers = [r["number"] for r in plan[index:]]
+            capacity_held.extend(numbers)
+            for number in numbers:
+                skipped.append({"number": number, "why": pressure_hold(pressure)})
+                if not args.json:
+                    print(f"skip #{number}: {pressure_hold(pressure)}", flush=True)
+            break
         try:
             record, reason, current = reserve_run(repo, n, venue, args, env_limit, observed, inactive, driver_from)
         except Problem as err:

@@ -130,9 +130,11 @@ Under `env` in the project's `.claude/settings.json`; `.claude/settings.local.js
 | `HARNESS_TEST_TIMEOUT` | Seconds for a red run, or for each module of a parallel `harness-red run` | 300 |
 | `HARNESS_TEST_JOBS` | Test modules all `harness-red run`s on the machine run at once (detected unittest command) | the CPU count |
 
-Machine settings live under `env` in `~/.claude/settings.json`. `HARNESS_MACHINE_MAX` defaults to `2` local ticket workers across all checkouts. The same file holds `HARNESS_API_KEY_CMD` (which defaults to reading the keychain entry above), `HARNESS_NOTIFY_APP`, `HARNESS_NOTIFY_SOUND`, `HARNESS_SECRET_SCAN` and `CLAUDE_VERIFY_TIMEOUT`.
+Machine settings live under `env` in `~/.claude/settings.json`. `HARNESS_MACHINE_MAX` defaults to `2` local ticket workers across all checkouts. `HARNESS_MEM_GUARD=off` turns off the memory pressure hold (the caps stay). The same file holds `HARNESS_API_KEY_CMD` (which defaults to reading the keychain entry above), `HARNESS_NOTIFY_APP`, `HARNESS_NOTIFY_SOUND`, `HARNESS_SECRET_SCAN` and `CLAUDE_VERIFY_TIMEOUT`.
 
 For a heavy repository, set `"HARNESS_DISPATCH_MAX": "1"` under `env` in its main checkout's `.claude/settings.json` or `.claude/settings.local.json`. This allows one local ticket worker there even when another checkout or the hourly dispatch starts it. `--max` can reduce the available slots for an invocation. A capacity hold leaves the ticket available. The post-land waiter polls for up to ten minutes, and the saved successor remains available for a later dispatch or `harness-work dispatch --after N` from the repository, where `N` is the landed ticket.
+
+Dispatch also holds new local ticket workers while macOS reports warning or critical memory pressure (`sysctl kern.memorystatus_vm_pressure_level`, which counts interactive sessions and other apps too). It reads the level when planning and again before each launch; running workers finish, held tickets stay available, and a held post-land successor launches once the level is back to normal. When the level cannot be read (another OS, a slow or failed probe), dispatch warns and only the numeric caps apply.
 
 Run `harness-work driver` to see the primary driver for dispatch. `HARNESS_DRIVER` defaults to `claude`. Selecting `codex` currently stops dispatch until the Codex launcher is available.
 
