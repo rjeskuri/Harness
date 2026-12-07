@@ -60,7 +60,7 @@ def config(flag):
 
 def record(stdin, **extra):
     with (root / "native.calls").open("a", encoding="utf-8") as out:
-        print(json.dumps(dict(args=args, stdin=stdin, cwd=cwd, env=dict(os.environ), **extra),
+        print(json.dumps(dict(pid=os.getpid(), args=args, stdin=stdin, cwd=cwd, env=dict(os.environ), **extra),
                          ensure_ascii=False), file=out)
 
 
@@ -74,37 +74,14 @@ if args == ["--version"]:
     sys.exit(0)
 if args[:2] == ["auth", "status"]:
     record("")
-    emit({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"})
+    account = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}
+    if unsafe != "subscription-status":
+        account["subscriptionType"] = "max"
+    emit(account)
     sys.exit(0)
 if not ({"-p", "--print"} & set(args)) or option("--output-format") != "stream-json":
     record("")
     sys.exit("expected native print with stream-json output")
-
-cli_config = {"settings": config("--settings"), "mcp_config": config("--mcp-config")}
-if option("--input-format") == "stream-json":
-    prompt = ""
-    for line in sys.stdin:
-        msg = json.loads(line)
-        if msg["type"] == "user":
-            blocks = msg["message"]["content"]
-            prompt = blocks if isinstance(blocks, str) else "\n".join(b["text"] for b in blocks if b["type"] == "text")
-            break
-        if msg["type"] != "control_request":
-            continue
-        request = msg["request"]["subtype"]
-        response = {
-            "initialize": {"commands": [], "agents": [], "models": [], "account": {"tokenSource": "claude.ai"}},
-            "get_settings": {"effective": settings, "sources": [], "applied": {
-                "model": fixture["model"], "effort": fixture["effort"], "apiProvider": "firstParty"}},
-            "mcp_status": {"mcpServers": servers},
-        }.get(request, {})
-        emit({"type": "control_response", "response": {
-            "request_id": msg["request_id"], "subtype": "success", "response": response}})
-    else:
-        record("", **cli_config)
-        sys.exit(0)
-else:
-    prompt = sys.stdin.read()
 
 init = dict(type="system", subtype="init", cwd=cwd, tools=tools, mcp_servers=servers, claude_code_version="2.1.337",
             permissionMode="dontAsk", apiKeySource="apiKeyHelper" if settings else "none",
@@ -112,8 +89,50 @@ init = dict(type="system", subtype="init", cwd=cwd, tools=tools, mcp_servers=ser
 for key in ("model", "effort", "session_id"):
     if fixture[key] is not None:
         init[key] = fixture[key]
-record(prompt, **cli_config)
-emit(init)
+
+
+def report_inventory():
+    emit(init)
+    record("", inventory=init)
+
+
+cli_config = {"settings": config("--settings"), "mcp_config": config("--mcp-config")}
+inventory_reported = False
+if option("--input-format") == "stream-json":
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if msg["type"] == "user":
+            blocks = msg["message"]["content"]
+            prompt = blocks if isinstance(blocks, str) else "\n".join(b["text"] for b in blocks if b["type"] == "text")
+            query = msg.get("shouldQuery", True)
+            record(prompt, query=query, **cli_config)
+            if query:
+                break
+            if not inventory_reported:
+                report_inventory()
+                inventory_reported = True
+            continue
+        if msg["type"] != "control_request":
+            continue
+        request = msg["request"]["subtype"]
+        record(line, control=request)
+        account = {} if unsafe == "subscription-session" else {"tokenSource": "claude.ai"}
+        response = {
+            "initialize": {"commands": [], "agents": [], "models": [], "account": account},
+            "get_settings": {"effective": settings, "sources": [], "applied": {
+                "model": fixture["model"], "effort": fixture["effort"], "apiProvider": "firstParty"}},
+            "mcp_status": {"mcpServers": servers},
+        }.get(request, {})
+        emit({"type": "control_response", "response": {
+            "request_id": msg["request_id"], "subtype": "success", "response": response}})
+    else:
+        sys.exit(0)
+else:
+    prompt = sys.stdin.read()
+    record(prompt, query=True, **cli_config)
+
+if not inventory_reported:
+    report_inventory()
 payload = any(mark in prompt or any(mark in arg for arg in args) for mark in fixture["payload"])
 reply = fixture["reply"] if payload else "Ready."
 mode = fixture["mode"] if payload else "ok"
@@ -264,6 +283,67 @@ class ClaudeRoles(RowsInProcess, RoleFixture):
             self.assertIn(content, self.input_to(call))
         self.assertFalse(Path(call["cwd"]).exists(), "completed role's private evidence copy remains")
         self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+    def test_receiving_claude_reports_empty_inventory_before_bundle(self):
+        receipt = self.discover()
+        self.provider()
+        record = self.wait(self.started(self.launch(receipt)))
+        self.assertEqual(record["outcome"], "ok")
+        self.assertEqual(Path(record["output"]).read_text().strip(), REVIEW)
+
+        delivery = self.received()
+        calls = self.invocations()
+        before_delivery = calls[:calls.index(delivery)]
+        inventory_reports = [call["inventory"] for call in before_delivery
+                             if call["pid"] == delivery["pid"] and "inventory" in call]
+        self.assertTrue(inventory_reports, "the receiving PID got the bundle before reporting its inventory")
+        for field in ("tools", "mcp_servers", "plugins", "skills", "slash_commands"):
+            self.assertEqual(inventory_reports[-1][field], [], field)
+        self.assertTrue(any(call.get("query") is False and call["pid"] == delivery["pid"]
+                            for call in before_delivery), "no inert placeholder reached the receiving PID")
+        for content in (QUESTION, SOURCE, EVIDENCE):
+            self.assertIn(content, self.input_to(delivery))
+            for call in before_delivery:
+                self.assertNotIn(content, self.input_to(call))
+
+    def test_default_claude_resolves_past_cmux_shim_before_scrubbing_environment(self):
+        shim_bin = self.root / "Applications/cmux.app/Contents/Resources/bin"
+        native_bin = self.root / "native-bin"
+        native_bin.mkdir()
+        native = native_bin / "claude"
+        native.symlink_to(self.environment.pop("HARNESS_CLAUDE"))
+        executable(str(shim_bin / "claude"), f"#!{sys.executable} -IS\n" + f"""
+import os, sys
+from pathlib import Path
+
+native = Path({str(native)!r})
+if str(native.parent) not in os.get_exec_path():
+    sys.exit(127)
+os.execv(str(native), [str(native), *sys.argv[1:]])
+""")
+        self.environment.update(PATH=os.pathsep.join((str(shim_bin), str(native_bin), self.environment["PATH"])),
+                                CMUX_SURFACE_ID="surface:fixture", ANTHROPIC_API_KEY=AMBIENT)
+        receipt = self.discover()
+        self.provider()
+        record = self.wait(self.started(self.launch(receipt)))
+        self.assertEqual(record["outcome"], "ok")
+        self.assertIn(SOURCE, self.input_to(self.received()))
+        for call in self.invocations():
+            env = call["env"]
+            self.assertFalse({str(shim_bin), str(native_bin)} & set(env.get("PATH", "").split(os.pathsep)))
+            self.assertNotIn("CMUX_SURFACE_ID", env)
+            self.assertNotIn("ANTHROPIC_API_KEY", env)
+
+    def test_claude_withholds_bundle_without_subscription_proof(self):
+        receipt = self.discover()
+        for unsafe in ("subscription-status", "subscription-session"):
+            with self.subTest(unsafe=unsafe):
+                self.provider(unsafe=unsafe)
+                run = self.started(self.launch(receipt))
+                record = self.wait(run, code=1)
+                self.assertNotEqual(record["outcome"], "ok")
+                self.assertFalse(Path(record["output"]).exists())
+                self.assert_no_bundle_input()
 
     def test_claude_rejects_changed_approval_before_upload(self):
         receipt = self.discover()
