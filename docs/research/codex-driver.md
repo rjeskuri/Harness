@@ -377,6 +377,42 @@ The owner reported a separate `rg` escalation request. The writer stopped separa
 
 On December 6, 2026, the owner ran interactive `$work 78` in a normal terminal in `rjeskuri/harness-sandbox`, which had no project `.codex`, using Codex CLI 0.174.0, the installed candidate, and the existing trusted guard hooks. The first attempt on `efd0b3c` left the test-only commit `03ad815` and parked before coder launch because the preflight could not confirm the `apply_patch` denial. The owner's prompt count for that attempt is unknown. On `a8292d4`, which included #607, the live preflight confirmed both write denials. The owner reported 0 command-approval prompts, no prompted commands, and `check_exit` 0. The interactive transcript records calls to `harness-board`, `harness-work`, `harness-pr`, `harness-red`, `git`, and `gh`, with no explicit escalation requests. The resumed coder committed `b73be8f`, both stamp tests passed, Astra found 0 issues, and CI passed. The official `loop_smoke.py check` returned `ok: true` for all 3 checks. Issue #78 closed, PR #80 merged as `09eddac`, and the ticket worktree was removed. [Smoke PR #80](https://github.com/rjeskuri/harness-sandbox/pull/80)
 
+## 2q. Native app-server bundle consultation probe (#698)
+
+**Unverified.** The December 7, 2026 coder sandbox could read and launch the native binary. It denied the recorder's IPv4 loopback bind, so there is no outgoing request capture, tool inventory or automatic context result. Keep this combination unavailable for bundle consultations. The RPC schema and successful RPC replies establish what the client asked for. The wire capture establishes what the model receives. [Pinned turn protocol](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server-protocol/src/protocol/v2/turn.rs)
+
+On macOS 26.5.2 (25F84), `file` identified the executable below as Mach-O arm64. `shasum -a 256` gave `5a636cfee64f3f39399a37ba9808fdeb737c6d90c5534dfa90deab7b8b9126c7`. With an empty temporary `HOME` and `CODEX_HOME`, `--version` returned `codex-cli 0.174.0`.
+
+```text
+/opt/homebrew/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex
+```
+
+Run the [synthetic recorder](codex-bundle-probe.py) from a host terminal on that Mac. Each command creates a fresh private fixture under `/private/tmp` and prints its path.
+
+```sh
+python3 docs/research/codex-bundle-probe.py empty
+python3 docs/research/codex-bundle-probe.py seeded
+python3 docs/research/codex-bundle-probe.py inherited
+```
+
+| Case | Workspace and config | `turn/start.environments` |
+| --- | --- | --- |
+| `empty` | Empty workspace with minimal isolated provider config | `[]` |
+| `seeded` | Synthetic workspace and Codex-home instructions, a workspace skill, config developer instructions, a SessionStart hook and a disabled MCP entry | `[]` |
+| `inherited` | Same seeded inputs and flags | Omitted, inheriting the fresh thread default |
+
+The recorder wraps the verified native binary in a macOS profile that denies network connections except to the recorder's loopback port and denies reads under `/Users`. Codex runs `--no-daemon app-server --listen stdio:// --strict-config` with the feature disables written in the fixture and captured verbatim in `launch.json`. The child receives only `HOME`, `CODEX_HOME`, `TMPDIR`, `PATH` and the fixture's synthetic bearer key variable. The synthetic provider uses HTTP Responses on `127.0.0.1` with model `gpt-6.2-sol`. The recorder supplies a fixed SSE completion with no tool calls. `rpc.jsonl` records `initialize` with `experimentalApi: true`, `initialized`, `config/read`, an ephemeral `thread/start` and one `turn/start` with the synthetic prompt. The recorded config and RPCs are part of the reproduction.
+
+Read `http.json`, `http-0.body` and `observation.json` together. Check the synthetic prompt, model and fixture bearer match before interpreting the capture. Enumerate every tool in the wire request, including tools nested inside namespaces and any schemas or instructions that expose file reads, command execution, service calls, or delegation. Inspect `instructions`, every `input` item, additional request fields and the recorded Codex metadata headers for stock and injected context. Compare the two seeded runs for marker visibility and inspect `hook-ran` and HTTP exchanges for activation. A config marker can demonstrate that the context check detects injection. An absent marker in both runs leaves that source without a positive control. The fixture has no live connector or plugin account, so these comparisons cannot establish behavior for one. A completed synthetic turn by itself establishes neither context isolation nor a tool-free surface.
+
+In the coder sandbox this bind check exited 1 with `PermissionError: [Errno 1] Operation not permitted`. The macOS profile also failed to apply in the nested sandbox (`sandbox-exec: sandbox_apply: Operation not permitted`, exit 71). The coder's tests-first hook refused direct execution of the new untracked fixture. A separate isolated native stdio check without the outer profile used an unused loopback port. It got replies to `initialize`, `config/read`, `thread/start` and `turn/start`, with the synthetic provider selected and no thread instruction sources reported. The turn reached connection errors and timed out. A seeded config read confirmed that Codex accepted the developer marker and disabled MCP entry. These checks leave the wire request unobserved.
+
+```sh
+python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0))'
+```
+
+Retain the raw body and summarize the full tool and context inventory before using the result for #699. A tool or unexpected automatic context in the candidate is a failed boundary. A missing or incomplete capture leaves it unverified. Evidence applies only to the captured binary and host policy, provider, authentication mode, model, transport, launch arguments and environment, effective config, cwd and instruction sources, and exact thread and turn payloads. Re-run the capture for changes to these inputs, including enabling features or extensions, restoring a thread, omitting `environments: []`, or using a signed-in provider. The fixture measures the client's outgoing request and cannot establish what a real service adds downstream.
+
 ## Decisions for the build
 
 - Pin `codex-cli 0.174.0`, re-verified in 2n (0.172.0 was the first pin; its measurements above stay as recorded). Launch every writable run with `exec --trust` or a verified persisted trust entry for the main clone. A per-process project trust override failed both host controls. For reviewed hook definitions, the measured headless invocation used `--dangerously-bypass-hook-trust` alongside project trust (2a).
