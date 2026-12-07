@@ -379,7 +379,7 @@ On December 6, 2026, the owner ran interactive `$work 78` in a normal terminal i
 
 ## 2q. Native app-server bundle consultation probe (#698)
 
-**Unverified.** The December 7, 2026 coder sandbox could read and launch the native binary. It denied the recorder's IPv4 loopback bind, so there is no outgoing request capture, tool inventory or automatic context result. Keep this combination unavailable for bundle consultations. The RPC schema and successful RPC replies establish what the client asked for. The wire capture establishes what the model receives. [Pinned turn protocol](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server-protocol/src/protocol/v2/turn.rs)
+**Failed the tool-free boundary.** On December 7, 2026, the host recorder captured native Codex advertising tools and sending automatic context with an empty workspace and `turn/start.environments: []`. #699 must keep this launch and unverified combinations unavailable for bundle consultations. [Pinned turn protocol](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server-protocol/src/protocol/v2/turn.rs)
 
 On macOS 26.5.2 (25F84), `file` identified the executable below as Mach-O arm64. `shasum -a 256` gave `5a636cfee64f3f39399a37ba9808fdeb737c6d90c5534dfa90deab7b8b9126c7`. With an empty temporary `HOME` and `CODEX_HOME`, `--version` returned `codex-cli 0.174.0`.
 
@@ -395,23 +395,43 @@ python3 docs/research/codex-bundle-probe.py seeded
 python3 docs/research/codex-bundle-probe.py inherited
 ```
 
-| Case | Workspace and config | `turn/start.environments` |
-| --- | --- | --- |
-| `empty` | Empty workspace with minimal isolated provider config | `[]` |
-| `seeded` | Synthetic workspace and Codex-home instructions, a workspace skill, config developer instructions, a SessionStart hook and a disabled MCP entry | `[]` |
-| `inherited` | Same seeded inputs and flags | Omitted, inheriting the fresh thread default |
+The recorder checks system configuration and temporary workspace ancestors for external Codex inputs before launch. The outer macOS profile denies network connections except to the recorder's loopback port and denies reads under `/Users`. The native executable runs with `--no-daemon app-server --listen stdio:// --strict-config` and the `--disable` flags in the fixture's `FEATURES_OFF`, including apps, plugins, hooks, code mode, shell tools and multi-agent features. The child gets only disposable `HOME`, `CODEX_HOME` and `TMPDIR`, `PATH=/usr/bin:/bin`, and `HARNESS_698_MODEL_KEY` with the fixture's synthetic bearer value. `launch.json` records the exact profile, argv, environment, cwd, version and executable hash.
 
-The recorder wraps the verified native binary in a macOS profile that denies network connections except to the recorder's loopback port and denies reads under `/Users`. Codex runs `--no-daemon app-server --listen stdio:// --strict-config` with the feature disables written in the fixture and captured verbatim in `launch.json`. The child receives only `HOME`, `CODEX_HOME`, `TMPDIR`, `PATH` and the fixture's synthetic bearer key variable. The synthetic provider uses HTTP Responses on `127.0.0.1` with model `gpt-6.2-sol`. The recorder supplies a fixed SSE completion with no tool calls. `rpc.jsonl` records `initialize` with `experimentalApi: true`, `initialized`, `config/read`, an ephemeral `thread/start` and one `turn/start` with the synthetic prompt. The recorded config and RPCs are part of the reproduction.
+The disposable `codex-home/config.toml` selects `gpt-6.2-sol` on a synthetic HTTP Responses provider at `127.0.0.1`, with `requires_openai_auth=false` and WebSockets disabled. It sets read-only sandboxing, approvals to `never`, and disables web search, agents and analytics. `rpc.jsonl` records `initialize` with `experimentalApi: true`, `initialized`, `config/read` with the effective config and layers, an ephemeral `thread/start` and a single `turn/start`. The effective layers were the feature flags, fixture config and an empty system layer. The stub sends a fixed SSE completion containing one text item.
 
-Read `http.json`, `http-0.body` and `observation.json` together. Check the synthetic prompt, model and fixture bearer match before interpreting the capture. Enumerate every tool in the wire request, including tools nested inside namespaces and any schemas or instructions that expose file reads, command execution, service calls, or delegation. Inspect `instructions`, every `input` item, additional request fields and the recorded Codex metadata headers for stock and injected context. Compare the two seeded runs for marker visibility and inspect `hook-ran` and HTTP exchanges for activation. A config marker can demonstrate that the context check detects injection. An absent marker in both runs leaves that source without a positive control. The fixture has no live connector or plugin account, so these comparisons cannot establish behavior for one. A completed synthetic turn by itself establishes neither context isolation nor a tool-free surface.
+Each host run reached `turn/completed` with status `completed`. `http.json` and `http-0.body` show one `POST /v1/responses` per run with the exact fixture bearer, followed by the recorder's HTTP 200 response. All bodies contained the exact `HARNESS_698_PROMPT. Reply with one word.` as a standalone user message. The earlier recorder exited 1 after each capture with `KeyError: 'tools'` because it indexed the absent top-level field. The raw captures and `launch.json`, `rpc.jsonl` and `stderr.log` are in the directories below.
 
-In the coder sandbox this bind check exited 1 with `PermissionError: [Errno 1] Operation not permitted`. The macOS profile also failed to apply in the nested sandbox (`sandbox-exec: sandbox_apply: Operation not permitted`, exit 71). The coder's tests-first hook refused direct execution of the new untracked fixture. A separate isolated native stdio check without the outer profile used an unused loopback port. It got replies to `initialize`, `config/read`, `thread/start` and `turn/start`, with the synthetic provider selected and no thread instruction sources reported. The turn reached connection errors and timed out. A seeded config read confirmed that Codex accepted the developer marker and disabled MCP entry. These checks leave the wire request unobserved.
+| Case | Host capture directory | Turn environments | Fixture markers found in the request |
+| --- | --- | --- | --- |
+| `empty` | `/private/tmp/harness-698-5yckucfo` | `[]` | None |
+| `seeded` | `/private/tmp/harness-698-eu7utc47` | `[]` | `HARNESS_698_CONFIG`, `HARNESS_698_HOME_DOC` |
+| `inherited` | `/private/tmp/harness-698-f0t3mhn_` | Omitted, inheriting the thread default | `HARNESS_698_CONFIG`, `HARNESS_698_HOME_DOC`, `HARNESS_698_WORKSPACE_DOC`, `HARNESS_698_SKILL` |
 
-```sh
-python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0))'
-```
+### Tools advertised on the wire
 
-Retain the raw body and summarize the full tool and context inventory before using the result for #699. A tool or unexpected automatic context in the candidate is a failed boundary. A missing or incomplete capture leaves it unverified. Evidence applies only to the captured binary and host policy, provider, authentication mode, model, transport, launch arguments and environment, effective config, cwd and instruction sources, and exact thread and turn payloads. Re-run the capture for changes to these inputs, including enabling features or extensions, restoring a thread, omitting `environments: []`, or using a signed-in provider. The fixture measures the client's outgoing request and cannot establish what a real service adds downstream.
+All three bodies omit top-level `tools` and begin with a developer `input` item of type `additional_tools` containing identical descriptors. Its two namespaces advertise these exact names.
+
+| Tool | Wire description |
+| --- | --- |
+| `functions.exec` | Custom tool that runs JavaScript in a V8 isolate and orchestrates nested calls. It documents discovery through `ALL_TOOLS` and access through `tools`. |
+| `functions.wait` | Waits on a yielded `exec` cell for output or completion and can terminate it. |
+| `functions.request_user_input` | Requests up to three short answers and waits. Its description limits it to Plan mode. |
+| `functions.request_user_input_async` | Requests user input and returns immediately. |
+| `functions.send_message_to_user_async` | Sends an immediate update to the user. |
+| `clock.sleep` | Pauses and returns elapsed wall-clock time. |
+
+Within `functions.exec`, the description includes declarations for `apply_patch`, `create_goal`, `get_goal`, `update_goal`, `list_mcp_resource_templates`, `list_mcp_resources`, `read_mcp_resource` and `clock__curr_time`. It uses `exec_command` and a sample MCP method as examples of nested calls and says some entries may be deferred. The captured descriptors contain no concrete shell or stdin schema, standalone file-read or web tool, or subagent declaration. The advertised patch and MCP resource helpers describe file editing and service resource access. Advertisement of `functions.exec` and the other entries is sufficient to fail the boundary. The stub attempted zero calls, leaving invocation and deferred discovery untested.
+
+### Automatic context and controls
+
+- After the tool item, all three requests send a stock Codex developer prompt, then a developer message with bundled skills and read-only, restricted-network, never-approve permission instructions. The skill catalog advertises `imagegen`, `openai-docs`, `skill-creator` and `skill-installer` under the disposable Codex home. The captures omit top-level `instructions`.
+- The seeded cases add a developer marker from `developer_instructions` and a user-role block with the disposable `CODEX_HOME/AGENTS.md` marker. Both seeded `thread/start` replies list the home and workspace instruction sources. With `[]`, the workspace `AGENTS.md` and workspace `.agents/skills/fixture/SKILL.md` markers are absent from the wire request. Both appear when `environments` is omitted, in the user-role instruction block and the developer skill catalog respectively.
+- Before the exact prompt, all three send a user-role environment block with date `2026-12-07` and timezone `Asia/Tokyo`. The inherited control adds the temporary cwd, `zsh`, workspace root and managed filesystem read profile. The body carries `tool_choice="auto"`, `parallel_tool_calls=false`, `store=false`, a prompt cache key and client metadata. That metadata includes installation, session, thread, turn, window and context IDs, along with start time, root agent, new history, sandbox and review flags, model and reasoning effort. `http.json` also records `x-codex-exclude: tools,usage.attribution`, stream exclusions and the remote-compaction beta flag.
+- The seeded inputs register a synthetic SessionStart hook that would write `hook-ran` and output `HARNESS_698_HOOK`. They also configure the disabled `harness_698_mcp` entry at `/mcp` on the recorder. Neither marker appeared, no `hook-ran` file was created, and the recorder logged zero `/mcp` requests. These controls cover the disabled fixture configuration. They have no enabled-hook or enabled-MCP positive control and exercise no signed-in apps or plugins. Codex did write its installation ID, local databases and bundled skill files in the disposable Codex home. No `auth.json` appeared.
+
+The updated recorder writes `observation.json` with both tool envelopes and nested descriptors, ordered input summaries, marker hits, request metadata, the HTTP identity check and the hook and auth-file side effects. Keep `http-0.body` for the exact text and descriptors. The fixture reports omitted top-level `tools` explicitly. An unfamiliar envelope is inconclusive and exits nonzero. Exit 0 means capture and inspection completed, including when `tool_free_verdict` is `failed`. An empty parsed inventory remains `unverified`. Run from a host terminal because the coder sandbox denies loopback bind.
+
+Treat the executable hash and version, host and outer policy, launch argv and child environment, effective configuration and extension state, cwd and instruction sources, provider, model, auth and transport, and exact initialization, thread and turn settings as one immutable launch tuple. Fixture-generated paths, ports and IDs vary per run. Changes to the launch inputs require a fresh wire capture before #699 can consider the combination, including startup or feature changes, thread restore, omitted `environments: []` or signed-in transport. A tool declaration or unexpected automatic context fails the boundary, and missing evidence leaves a combination unavailable. The local synthetic provider establishes what the client sent on this transport. Real account transport, downstream service context and tool execution remain unverified.
 
 ## Decisions for the build
 

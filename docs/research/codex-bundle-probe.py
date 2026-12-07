@@ -182,6 +182,80 @@ async def run_turn(root, argv, work, env, case):
             await child.communicate()
 
 
+def tool_names(tools, location, prefix=""):
+    if not isinstance(tools, list):
+        raise SystemExit(f"inconclusive: expected a tool array at {location}")
+    names = []
+    for tool in tools:
+        if not isinstance(tool, dict) or not tool.get("name") or not isinstance(tool["name"], str):
+            raise SystemExit(f"inconclusive: unexpected tool descriptor at {location}")
+        name = prefix + tool["name"]
+        if tool.get("type") == "namespace":
+            names.extend(tool_names(tool.get("tools"), location, prefix=f"{name}."))
+        elif tool.get("type") in ("function", "custom") and "tools" not in tool:
+            names.append(name)
+        else:
+            raise SystemExit(f"inconclusive: unexpected tool type at {location} for {name}")
+    return names
+
+
+def observe(root, status, exchanges):
+    if status != "completed" or len(exchanges) != 1:
+        raise SystemExit(f"inconclusive: turn={status}, HTTP exchanges={len(exchanges)}")
+    exchange = exchanges[0]
+    if (exchange["method"] != "POST" or exchange["path"] != "/v1/responses"
+            or exchange["body_file"] != "http-0.body" or exchange["fixture_bearer"] is not True):
+        raise SystemExit("inconclusive: expected one authenticated synthetic Responses POST")
+    body = json.loads((root / exchange["body_file"]).read_bytes())
+    if not isinstance(body, dict) or body.get("model") != MODEL or not isinstance(body.get("input"), list):
+        raise SystemExit("inconclusive: model or Responses input envelope did not match")
+
+    top = {"present": "tools" in body}
+    names = []
+    if top["present"]:
+        top["tools"] = body["tools"]
+        names = tool_names(top["tools"], "tools")
+    inline, inputs = [], []
+    prompt_seen = False
+    for index, item in enumerate(body["input"]):
+        location = f"input[{index}]"
+        if not isinstance(item, dict):
+            raise SystemExit(f"inconclusive: unexpected item at {location}")
+        kind, role = item.get("type"), item.get("role")
+        summary = {"type": kind, "role": role}
+        if kind == "additional_tools" and role == "developer":
+            tools = item.get("tools")
+            names.extend(tool_names(tools, f"{location}.tools"))
+            inline.append({"input_index": index, "tools": tools})
+        elif kind == "message" and role in ("developer", "user") and "tools" not in item:
+            content = item.get("content")
+            if not isinstance(content, list) or any(
+                not isinstance(part, dict) or part.get("type") != "input_text"
+                or not isinstance(part.get("text"), str) for part in content
+            ):
+                raise SystemExit(f"inconclusive: unexpected message content at {location}")
+            texts = [part["text"] for part in content]
+            summary["content"] = [
+                {"first_line": text.partition("\n")[0], "characters": len(text),
+                 "markers": [marker for marker in MARKERS if marker in text]} for text in texts
+            ]
+            prompt_seen = prompt_seen or (role == "user" and texts == [PROMPT])
+        else:
+            raise SystemExit(f"inconclusive: unexpected item at {location}: type={kind!r}, role={role!r}")
+        inputs.append(summary)
+    if not prompt_seen:
+        raise SystemExit("inconclusive: exact synthetic prompt missing as a user message")
+
+    markers = [marker for marker in MARKERS if marker in json.dumps(body)]
+    advertised = bool(top.get("tools")) or any(item["tools"] for item in inline)
+    verdict = "failed" if advertised else "unverified"
+    return {"turn_status": status, "tool_free_verdict": verdict, "tool_names": names,
+            "top_level_tools": top, "inline_tools": inline, "input": inputs, "markers": markers,
+            "request_fields": {key: value for key, value in body.items() if key not in ("tools", "input")},
+            "http": exchange, "hook_ran": (root / "hook-ran").exists(),
+            "auth_file_created": (root / "codex-home" / "auth.json").exists()}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=("empty", "seeded", "inherited"))
@@ -228,18 +302,10 @@ def main():
             status = asyncio.run(run_turn(root, argv, work, env, args.case))
         finally:
             recorder.shutdown()
-        if status != "completed" or len(recorder.exchanges) != 1:
-            raise SystemExit(f"inconclusive: turn={status}, HTTP exchanges={len(recorder.exchanges)}")
-        body = json.loads((root / "http-0.body").read_bytes())
-        exchange = recorder.exchanges[0]
-        if (exchange["path"] != "/v1/responses" or not exchange["fixture_bearer"]
-                or body.get("model") != MODEL or PROMPT not in json.dumps(body["input"])):
-            raise SystemExit("inconclusive: model, prompt, or synthetic request identity did not match")
-        tools = body["tools"]
-        markers = [marker for marker in MARKERS if marker in json.dumps(body)]
-        write_json(root / "observation.json", {"tools": tools, "markers": markers,
-                                               "hook_ran": (root / "hook-ran").exists()})
-        print(f"recorded: turn={status}, tools={len(tools)}, context markers={markers}")
+        observation = observe(root, status, recorder.exchanges)
+        write_json(root / "observation.json", observation)
+        print(f"recorded: turn={status}, tool-free={observation['tool_free_verdict']}, "
+              f"tools={observation['tool_names']}, context markers={observation['markers']}")
 
 
 if __name__ == "__main__":
