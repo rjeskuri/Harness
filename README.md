@@ -107,6 +107,7 @@ Hooks run outside the sandbox with your permissions. Point `CLAUDE_VERIFY_CMD` a
 | `harness-standup` | The cross-project standup behind `/harness:standup` |
 | `harness-worklog` | Hours from session transcripts for invoicing |
 | `harness-runner` | Self-hosted CI runners on the Mac for private projects: add, list, upgrade, remove |
+| `harness-compute` | Shared Azure Linux compute box across repositories: Osaka quota check, VM lifecycle (`up`, `down`, `destroy`, `status`, `ssh`) |
 
 Two `harness-pr` options let a script finish a PR. `harness-pr checks P --head H [--wait] [--json]` counts only the checks of commit `H`. If the PR's head moves to another commit, it stops with `head-changed` and exit 1, and never reports success or failure for `H`. `harness-pr land P --catch-up --loop --json` prints one JSON result on stdout and sends its progress to stderr. Its outcome is `landed`, `pending`, `ci-failure`, `uncovered-review`, `conflict`, `manual-land`, `refused` or `post-merge`, with land's usual exits. It keeps a receipt per PR, so running it again on a landed PR returns the same result without a second merge, cleanup, canary or dispatch. A land interrupted after the merge comes back as `post-merge`; finish it with a plain `harness-pr land P`.
 
@@ -130,7 +131,7 @@ Under `env` in the project's `.claude/settings.json`; `.claude/settings.local.js
 | `HARNESS_TEST_TIMEOUT` | Seconds for a red run, or for each module of a parallel `harness-red run` | 300 |
 | `HARNESS_TEST_JOBS` | Test modules all `harness-red run`s on the machine run at once (detected unittest command) | the CPU count |
 
-Machine settings live under `env` in `~/.claude/settings.json`. `HARNESS_MACHINE_MAX` defaults to `2` local ticket workers across all checkouts. The same file holds `HARNESS_API_KEY_CMD` (which defaults to reading the keychain entry above), `HARNESS_NOTIFY_APP`, `HARNESS_NOTIFY_SOUND`, `HARNESS_SECRET_SCAN` and `CLAUDE_VERIFY_TIMEOUT`.
+Machine settings live under `env` in `~/.claude/settings.json`. `HARNESS_MACHINE_MAX` defaults to `2` local ticket workers across all checkouts. The same file holds `HARNESS_API_KEY_CMD` (which defaults to reading the keychain entry above), `HARNESS_NOTIFY_APP`, `HARNESS_NOTIFY_SOUND`, `HARNESS_SECRET_SCAN`, `CLAUDE_VERIFY_TIMEOUT`, and optional shared Azure compute overrides (`HARNESS_COMPUTE_LOCATION`, `HARNESS_COMPUTE_ZONE`, `HARNESS_COMPUTE_SIZE`, `HARNESS_COMPUTE_PRIORITY`, `HARNESS_COMPUTE_RG`, `HARNESS_COMPUTE_VM`, `HARNESS_COMPUTE_DISK_GB`, `HARNESS_COMPUTE_AUTOSHUTDOWN`, `HARNESS_COMPUTE_SSH_KEY`).
 
 For a heavy repository, set `"HARNESS_DISPATCH_MAX": "1"` under `env` in its main checkout's `.claude/settings.json` or `.claude/settings.local.json`. This allows one local ticket worker there even when another checkout or the hourly dispatch starts it. `--max` can reduce the available slots for an invocation. A capacity hold leaves the ticket available. The post-land waiter polls for up to ten minutes, and the saved successor remains available for a later dispatch or `harness-work dispatch --after N` from the repository, where `N` is the landed ticket.
 

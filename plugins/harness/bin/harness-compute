@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""
+Shared Azure Linux compute box for cross-repo heavy workloads (epic #706).
+
+Defaults to Osaka (`japanwest`, Zone 3, `Standard_E4as_v5`: 4 vCPU / 32 GB RAM) to stay
+within Azure Free Trial regional quota separate from `japaneast`, with clean config and
+CLI overrides if the subscription is upgraded to Pay-As-You-Go.
+
+Usage:
+    harness-compute quota [--location LOC] [--size SIZE] [--priority Regular|Spot] [--json]
+    harness-compute up [--location LOC] [--zone Z] [--size SIZE] [--priority Regular|Spot] [--dry-run] [--json]
+    harness-compute down [--dry-run] [--json]
+    harness-compute destroy --yes [--dry-run] [--json]
+    harness-compute status [--json]
+    harness-compute ssh [-- <command...>]
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+
+_LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+try:
+    from harness_lib.azure_compute import AzureCompute
+    from harness_lib.cli import Parser, Problem, emit, run_main
+    from harness_lib.compute import (compute_lock, hourly_rate, load_config, load_state, now_utc_iso, save_state)
+except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
+    sys.exit(f"harness-compute: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
+
+PROG = "harness-compute"
+
+
+def _ssh_binary():
+    exe = os.environ.get("HARNESS_SSH") or "ssh"
+    if os.path.sep in exe:
+        return exe if os.access(exe, os.X_OK) else None
+    return shutil.which(exe)
+
+
+def _overrides(args):
+    return {
+        "location": getattr(args, "location", None),
+        "zone": getattr(args, "zone", None),
+        "size": getattr(args, "size", None),
+        "priority": getattr(args, "priority", None),
+        "resource_group": getattr(args, "resource_group", None),
+    }
+
+
+def cmd_quota(args):
+    cfg = load_config(_overrides(args))
+    az = AzureCompute(cfg["resource_group"])
+    info = az.check_quota(cfg["location"], cfg["size"], cfg["priority"])
+    info["estimated_usd_hr"] = hourly_rate(cfg["size"], cfg["priority"])
+    verdict = "AVAILABLE" if info["available"] else "UNAVAILABLE"
+    lines = [
+        f"Quota ({info['location']}, {info['size']}, {info['priority']}): {verdict}",
+        f"  Required: {info['required_vcpus']} vCPU / {info['ram_gb']} GB RAM (~${info['estimated_usd_hr']:.3f}/hr)",
+        f"  Regional: {info['regional_free']} free ({info['regional_used']}/{info['regional_limit']})",
+    ]
+    if info["family_limit"] is not None:
+        lines.append(f"  Family ({info['family_name']}): {info['family_free']} free "
+                     f"({info['family_used']}/{info['family_limit']})")
+    for r in info["reasons"]:
+        lines.append(f"  Blocker: {r}")
+    for g in info["guidance"]:
+        lines.append(f"  Next: {g}")
+    emit(args.json, info, "\n".join(lines))
+
+
+def cmd_up(args):
+    cfg = load_config(_overrides(args))
+    az = AzureCompute(cfg["resource_group"])
+    with compute_lock():
+        res = az.ensure_up(cfg, dry_run=args.dry_run)
+        if not args.dry_run:
+            state = load_state()
+            now = now_utc_iso()
+            state.update({
+                "resource_group": cfg["resource_group"],
+                "vm_name": cfg["vm_name"],
+                "location": res["location"],
+                "zone": res["zone"],
+                "size": res["size"],
+                "priority": res["priority"],
+                "disk_gb": cfg["disk_gb"],
+                "disk_sku": cfg["disk_sku"],
+                "power_state": res["power_state"],
+                "last_active_at": now,
+                "updated_at": now,
+            })
+            if res["action"] in ("created", "started"):
+                state["started_at"] = now
+            save_state(state)
+    text = (f"harness-compute: {res['action']} {cfg['vm_name']} "
+            f"({res['location']}{('/z' + res['zone']) if res.get('zone') else ''}, "
+            f"{res['size']}, {res['priority']}, {res['power_state']})")
+    if args.dry_run:
+        text = f"[dry-run] {text}"
+    emit(args.json, res, text)
+
+
+def cmd_down(args):
+    cfg = load_config(_overrides(args))
+    az = AzureCompute(cfg["resource_group"])
+    with compute_lock():
+        res = az.deallocate(cfg, dry_run=args.dry_run)
+        if not args.dry_run:
+            state = load_state()
+            now = now_utc_iso()
+            state.update({"power_state": res["power_state"], "stopped_at": now, "updated_at": now})
+            save_state(state)
+    text = f"harness-compute: {res['action']} {cfg['vm_name']} ({res['power_state']})"
+    if args.dry_run:
+        text = f"[dry-run] {text}"
+    emit(args.json, res, text)
+
+
+def cmd_destroy(args):
+    if not args.yes and not args.dry_run:
+        raise Problem("destroy deletes the VM and its /data disk permanently; pass --yes to confirm")
+    cfg = load_config(_overrides(args))
+    az = AzureCompute(cfg["resource_group"])
+    with compute_lock():
+        res = az.destroy(cfg, dry_run=args.dry_run)
+        if not args.dry_run:
+            state = load_state()
+            now = now_utc_iso()
+            state.update({"power_state": "absent", "stopped_at": now, "destroyed_at": now, "updated_at": now})
+            save_state(state)
+    text = f"harness-compute: {res['action']} {cfg['vm_name']} in {cfg['resource_group']}"
+    if args.dry_run:
+        text = f"[dry-run] {text}"
+    emit(args.json, res, text)
+
+
+def cmd_status(args):
+    cfg = load_config(_overrides(args))
+    az = AzureCompute(cfg["resource_group"])
+    info = az.status(cfg)
+    local = load_state()
+    info["last_active_at"] = local.get("last_active_at")
+    info["estimated_usd_hr"] = hourly_rate(info["size"], info["priority"])
+    zone_txt = f"/z{info['zone']}" if info.get("zone") else ""
+    text = (f"{info['vm_name']} ({info['resource_group']}, {info['location']}{zone_txt}): "
+            f"{info['power_state']} | {info['size']} ({info['priority']}, ~${info['estimated_usd_hr']:.3f}/hr)")
+    emit(args.json, info, text)
+
+
+def cmd_ssh(args):
+    cfg = load_config(_overrides(args))
+    ssh = _ssh_binary()
+    if not ssh:
+        raise Problem("ssh not found on PATH")
+    az = AzureCompute(cfg["resource_group"])
+    ip = az.address(cfg["vm_name"])
+    remote_cmd = list(args.command or [])
+    if remote_cmd and remote_cmd[0] == "--":
+        remote_cmd = remote_cmd[1:]
+    argv = [
+        ssh,
+        "-i", cfg["ssh_key"],
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ServerAliveInterval=30",
+        f"{cfg['remote_user']}@{ip}",
+        *remote_cmd,
+    ]
+    done = subprocess.run(argv, check=False)
+    sys.exit(done.returncode)
+
+
+def build_parser():
+    ap = Parser(prog=PROG, description="Manage the shared Harness Azure Linux compute box.")
+    common = Parser(add_help=False)
+    common.add_argument("--location", help="Azure region (default: japanwest / Osaka)")
+    common.add_argument("--zone", help="Availability zone (default: 3 in japanwest)")
+    common.add_argument("--size", help="Azure VM size (default: Standard_E4as_v5)")
+    common.add_argument("--priority", help="VM priority: Regular or Spot (default: Regular)")
+    common.add_argument("--resource-group", dest="resource_group", help="Azure resource group (default: harness-compute)")
+    common.add_argument("--json", action="store_true", help="Print JSON output")
+
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_quota = sub.add_parser("quota", parents=[common], help="Check Azure vCPU quota for the target region and VM size")
+    p_quota.set_defaults(func=cmd_quota)
+
+    p_up = sub.add_parser("up", parents=[common], help="Create or start the shared compute VM")
+    p_up.add_argument("--dry-run", action="store_true", help="Preview action without calling mutating az commands")
+    p_up.set_defaults(func=cmd_up)
+
+    p_down = sub.add_parser("down", parents=[common], help="Deallocate the compute VM (preserves OS and /data disk)")
+    p_down.add_argument("--dry-run", action="store_true", help="Preview action without calling az")
+    p_down.set_defaults(func=cmd_down)
+
+    p_destroy = sub.add_parser("destroy", parents=[common], help="Permanently delete the VM, network and disks")
+    p_destroy.add_argument("--yes", action="store_true", help="Confirm permanent deletion")
+    p_destroy.add_argument("--dry-run", action="store_true", help="Preview deletion without calling az")
+    p_destroy.set_defaults(func=cmd_destroy)
+
+    p_status = sub.add_parser("status", parents=[common], help="Show current VM status")
+    p_status.set_defaults(func=cmd_status)
+
+    p_ssh = sub.add_parser("ssh", parents=[common], help="SSH into the running compute VM")
+    p_ssh.add_argument("command", nargs="*", help="Optional remote command (prefix with --)")
+    p_ssh.set_defaults(func=cmd_ssh)
+
+    return ap
+
+
+def main():
+    args = build_parser().parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    run_main(PROG, main)
