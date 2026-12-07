@@ -217,6 +217,23 @@ class IndependentReview(FinishFixture):
                              p.stdout + p.stderr)
             self.assertEqual((len(self.readies()), len(self.merges())), (1, 1))
 
+    def test_claude_host_lands_a_codex_built_branch(self):
+        """#660: a Claude host (HARNESS_DRIVER unset) with a Codex builder and the independent Claude reviewer it
+        selected: tests and code recorded as Codex's, the head reviewed by an independent Claude bundle run. finish
+        lands it, and the CI result it records takes no role run and is the Codex builder's attempt, never the
+        host's."""
+        self.built_by("codex")
+        self.evidence("independent claude")
+        self.live()
+        self.conversation()
+        data = self.result(self.finish(HARNESS_BUILD_DRIVER="codex", HARNESS_REVIEW_DRIVER="claude"), 0, "landed")
+        self.assertEqual(data["reviewed_head"], self.head0, data)
+        self.assertEqual(self.effects(), self.ONE_LAND)
+        self.assertEqual(self.model_calls(), [])
+        with open(self.state_path("tickets", "12.json"), encoding="utf-8") as fh:
+            attempts = json.load(fh)["attempts"]
+        self.assertEqual([(a["result"], a.get("provider")) for a in attempts if a["stage"] == "ci"], [("pass", "codex")])
+
     def test_unset_and_gpt_off_keep_legacy_finish(self):
         """Without the requirement finish is today's: unset with a legacy round and attempts that name no builder,
         HARNESS_GPT=off with a Claude-only round of a Claude-built branch, and a blank HARNESS_REVIEW_DRIVER with a

@@ -16,6 +16,11 @@ whatever the Claude settings say; a Gemini stage no route while its capability i
 work_support.escalation_of for Claude, a Codex model to the same model at xhigh, never fable. The failure count is
 per stage, whichever provider ran each attempt.
 
+#660: a stage whose provider is not the host's family (HARNESS_DRIVER, Claude when unset) records only through
+`--run`, and a run records only the stage its own provider was selected for; test_work_mixed_execution pins both.
+So a mixed stage's attempt here is a run launched at the board's route, and a Codex run records under a Codex
+builder.
+
 Choices the rulings left open, fixed here:
 - `--run` beside `--tier` or `--effort` is refused like a bad run, exit 1 (harness_lib.cli.Parser's usage exit
   included); nothing is recorded.
@@ -156,8 +161,23 @@ class ProviderRouting(RowsInProcess, CopiedProject, WorkTest):
                 board_code, board_review = self.tier(env=env), self.tier("--stage", "review", env=env)
                 self.assertEqual(route(board_code), code)
                 self.assertEqual(route(board_review), review)
-                staged = self.answer("stage", "12", "code", "pass", env=env)
-                reviewed = self.answer("attempt", "12", "review", "pass", env=env)
+                # the host's own family records its route; another family's stage only a run of it at that route (#660)
+                answers = []
+                for verb, stage, role, expected in (("stage", "code", "coder", code),
+                                                    ("attempt", "review", "reviewer", review)):
+                    args = [verb, "12", stage, "pass"]
+                    if expected[0] != drivers["HARNESS_DRIVER"]:
+                        before = self.attempts()
+                        p = self.work(*args, "--json", env=env)
+                        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                        self.assertEqual(self.attempts(), before)
+                        provider, tier, effort = expected
+                        tag = f"{len(self.attempts())}-{row.split(',')[0].replace(' ', '-')}-{stage}"
+                        args += ["--run", self.role_run(tag, role=role, stage=stage, driver=provider, model=tier,
+                                                        effort=effort, sandbox="read-only" if role == "reviewer"
+                                                        else "workspace-write")]
+                    answers.append(self.answer(*args, env=env))
+                staged, reviewed = answers
                 self.assertEqual(route(staged), code)
                 self.assertEqual(staged["next"], "review")
                 self.assertEqual(route(reviewed), review)
@@ -202,12 +222,15 @@ class ProviderRouting(RowsInProcess, CopiedProject, WorkTest):
         self.assertNotIn("fable", json.dumps(answers))
 
     def test_attempt_uses_run_identity_and_keeps_caps(self):
-        env = self.env()       # a Claude host and builder: only the run's record says Codex
+        env = self.env()       # a Claude host and builder
+        # the builder switched to Codex: its stages record through its runs (#660), the run's record saying which
+        # Codex model and effort ran
+        to_codex = self.env(HARNESS_BUILD_DRIVER="codex")
         self.put_ticket("task", "S", "low")
         claude = self.answer("attempt", "12", "code", "fail", env=env)
         self.assertEqual((route(claude), claude["action"]), (("claude", "sonnet", None), "retry"))
         # the run's identity, and its ladder, decide the second failure; the count runs on across the provider change
-        codex = self.answer("stage", "12", "code", "fail", "--run", self.role_run("a1"), env=env)
+        codex = self.answer("stage", "12", "code", "fail", "--run", self.role_run("a1"), env=to_codex)
         self.assertEqual((route(codex), codex["failures"], codex["action"], codex["next_tier"], codex["next_effort"],
                           codex["next"]), (("codex", SOL, "high"), 2, "escalate", SOL, "xhigh", "code"))
         entries = self.attempts()
@@ -228,11 +251,11 @@ class ProviderRouting(RowsInProcess, CopiedProject, WorkTest):
             ("--run with --effort", good, ["--effort", "low"]),
         ):
             with self.subTest(row=row):
-                p = self.work("attempt", "12", "code", "fail", "--run", rid, *extra, "--json", env=env)
+                p = self.work("attempt", "12", "code", "fail", "--run", rid, *extra, "--json", env=to_codex)
                 self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
                 self.assertEqual(self.attempts(), entries)
         with self.subTest(row="control: the valid run records"):
-            self.assertEqual(route(self.answer("attempt", "12", "code", "pass", "--run", good, env=env)),
+            self.assertEqual(route(self.answer("attempt", "12", "code", "pass", "--run", good, env=to_codex)),
                              ("codex", SOL, "high"))
 
         # the fix cap (retry, then park) holds across a provider change in separate processes
@@ -242,7 +265,7 @@ class ProviderRouting(RowsInProcess, CopiedProject, WorkTest):
         first = Keys(json.loads(p.stdout))
         self.assertEqual((first["provider"], first["failures"], first["action"]), ("claude", 1, "retry"))
         p = WorkTest.work(self, "attempt", "12", "fix", "fail", "--run", self.role_run("f1", stage="fix"), "--json",
-                          env=env)
+                          env=to_codex)
         self.assertEqual(p.returncode, 0, p.stderr)
         second = Keys(json.loads(p.stdout))
         self.assertEqual((route(second), second["failures"], second["action"], second["next_tier"]),
@@ -252,16 +275,18 @@ class ProviderRouting(RowsInProcess, CopiedProject, WorkTest):
         # observed_model is runtime evidence only: never the --tier asked for, the run's requested model or a route
         self.settings({"HARNESS_CODE_TIER": "opus"})
         self.put_ticket("task", "S", "low", tier="opus")
-        for row, args, tier, observed in (
-            ("a routed attempt", [], "opus", None),
-            ("an explicit --tier", ["--tier", "sonnet", "--effort", "high"], "sonnet", None),
-            ("a run without runtime evidence", ["--run", self.role_run("plain")], SOL, None),
-            ("a run with a blank observed model", ["--run", self.role_run("blank", observed_model=" ")], SOL, None),
-            ("a run that observed its model", ["--run", self.role_run("seen", observed_model="gpt-6.2-sol-2026-11")],
-             SOL, "gpt-6.2-sol-2026-11"),
+        codex = {"HARNESS_BUILD_DRIVER": "codex"}      # a Codex run records under a Codex builder (#660)
+        for row, drivers, args, tier, observed in (
+            ("a routed attempt", {}, [], "opus", None),
+            ("an explicit --tier", {}, ["--tier", "sonnet", "--effort", "high"], "sonnet", None),
+            ("a run without runtime evidence", codex, ["--run", self.role_run("plain")], SOL, None),
+            ("a run with a blank observed model", codex, ["--run", self.role_run("blank", observed_model=" ")], SOL,
+             None),
+            ("a run that observed its model", codex,
+             ["--run", self.role_run("seen", observed_model="gpt-6.2-sol-2026-11")], SOL, "gpt-6.2-sol-2026-11"),
         ):
             with self.subTest(row=row):
-                data = self.answer("attempt", "12", "code", "pass", *args)
+                data = self.answer("attempt", "12", "code", "pass", *args, env=self.env(**drivers))
                 entry = self.attempts()[-1]
                 self.assertEqual((data["tier"], data["observed_model"]), (tier, observed))
                 self.assertEqual((entry["tier"], entry["observed_model"]), (tier, observed))
