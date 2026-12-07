@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare local source bundles or run a read-only OpenAI consultation."""
+"""Prepare local source bundles, run a read-only OpenAI consultation, or run one blind planning council round."""
 from __future__ import annotations
 
 import json
@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 LIB = Path(__file__).resolve().parents[1] / "lib"
@@ -20,10 +21,34 @@ from harness_lib.cli import Parser, Problem
 from harness_lib.codex import exec_prefix
 from harness_lib.gpt import UNAVAILABLE, gpt_status
 from harness_lib.backups import SETTING, sensitive_patterns
+from harness_lib.roles import OUTPUT_LIMIT
 from harness_lib.settings import committed_env, patterns as parse_patterns, setting_from
-from harness_lib.snapshot import BRIEF_LIMIT, common_dir, discover, git, has_secret, release_bundle, snapshot, supply
+from harness_lib.snapshot import (BRIEF_LIMIT, common_dir, copy_discovery, council_bundle, digest, discover, git,
+                                  has_secret, read_regular, release_bundle, snapshot, supply)
 
 ASTRA = "gpt-6-astra"
+WORK = Path(__file__).resolve().parent / "harness-work"
+# Council members (#663) and the model each one's researcher run requests: only an explicit --members names a member,
+# and Gemini's model is the one its verified planning execution tuple names (None: harness-work reads it at start).
+COUNCIL = {"claude": "fable", "codex": ASTRA, "gemini": None}
+# Conservative default bytes of brief, manifest, evidence and sources per member; HARNESS_COUNCIL_INPUT_LIMITS
+# (a JSON object, member -> bytes) overrides them. The round uses the smallest among the members that take part.
+INPUT_LIMITS = {"claude": 1600000, "codex": 800000, "gemini": 800000}
+COUNCIL_WAIT = 540        # role wait --timeout: the researcher turn's 480 s deadline and the supervisor's finish
+DIGESTS = ("brief_sha256", "manifest_sha256", "evidence_sha256")
+COUNCIL_BRIEF = (
+    "Planning council, round one. You are one of several independent advisers. Each receives this same brief and "
+    "evidence, and no adviser sees another's answer. Give advice, not a plan: no epic or task JSON and no vote. "
+    "Cover, citing the supplied paths:\n"
+    "1. The simplest design that meets the request.\n"
+    "2. Integration points in the existing code.\n"
+    "3. Companion contracts and consumers that must change with it: docs, schemas, templates, callers, generated "
+    "files.\n"
+    "4. Risks.\n"
+    "5. Missing sources: what the manifest lists as missing or left out, and what else you would need.\n"
+    "6. Scope cuts.\n"
+    "7. Decisions only the owner can make.\n\n"
+    "The owner's request follows.\n\n")
 SOL = "gpt-6.2-sol"
 MAX_FINDINGS = 5          # Sol's glaring problems, unrated (#534): the Claude reviewer triages each one
 PROMPTS = {
@@ -274,6 +299,165 @@ def run(args):
             shutil.rmtree(folder)
 
 
+def work(repo, *args):
+    """Start `harness-work <args> --repo <repo>` in its own session, so a terminal's signals reach only the
+    council, which stops what it started. Output goes to unlinked temporary files."""
+    out, err = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+    try:
+        proc = subprocess.Popen([sys.executable, str(WORK), *args, "--repo", str(repo)], cwd=repo,
+                                stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+    except BaseException:
+        out.close()
+        err.close()
+        raise
+    proc.streams = (out, err)
+    return proc
+
+
+def outcome(proc):
+    """(exit code, stdout's JSON object or None, stderr's last line) of an ended harness-work call."""
+    out, err = proc.streams
+    with out, err:
+        out.seek(0)
+        err.seek(0)
+        text, problem = out.read().decode("utf-8", "replace"), err.read().decode("utf-8", "replace")
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    lines = [line.strip() for line in problem.splitlines() if line.strip()]
+    reason = lines[-1].removeprefix("harness-work: ") if lines else f"harness-work exited {proc.returncode}"
+    return proc.returncode, data if isinstance(data, dict) else None, reason
+
+
+def settle(procs, cancelled=None):
+    """Poll until every process has exited or, with `cancelled`, a signal arrived; kill what still runs. Returns
+    {proc: (exit code, JSON or None, reason, monotonic time it was seen to exit or None when killed)}."""
+    procs, seen = list(procs), {}
+    while True:
+        for proc in procs:
+            if proc not in seen and proc.poll() is not None:
+                seen[proc] = time.monotonic()
+        if len(seen) == len(procs) or cancelled:
+            break
+        time.sleep(0.05)
+    for proc in procs:
+        if proc not in seen:
+            proc.kill()
+            proc.wait()
+    return {proc: (*outcome(proc), seen.get(proc)) for proc in procs}
+
+
+def input_limits():
+    limits = dict(INPUT_LIMITS)
+    raw = os.environ.get("HARNESS_COUNCIL_INPUT_LIMITS", "").strip()
+    if raw:
+        try:
+            given = json.loads(raw)
+        except ValueError:
+            given = None
+        if not isinstance(given, dict) or any(key not in COUNCIL or type(value) is not int or value <= 0
+                                              for key, value in given.items()):
+            raise Problem("HARNESS_COUNCIL_INPUT_LIMITS must be a JSON object of member to a positive byte count")
+        limits.update(given)
+    return limits
+
+
+def council(args, parser):
+    """One blind round (#663): readiness before any prompt, one reduced bundle for every member, concurrent
+    researcher runs, then advice and provenance. A signal stops every run and prints the partial report."""
+    members = [member.strip() for member in args.members.split(",")]
+    if any(member not in COUNCIL for member in members) or len(set(members)) != len(members):
+        parser.error("council: --members takes claude, codex and gemini, comma-separated, each at most once")
+    limits = input_limits()
+    repo = Path(os.fsdecode(git(Path(args.repo).expanduser().resolve(), "rev-parse", "--show-toplevel")).strip())
+    try:
+        receipt = copy_discovery(args.bundle, repo, None)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as err:
+        raise Problem("council refused the bundle: it is not a valid discovery bundle of this repository") from err
+    cancelled = []
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda signum, frame: cancelled.append(signum))
+    clock = time.monotonic()
+    report = dict(run="council-" + uuid.uuid4().hex[:16], head=receipt["head"], input_digests=None, participants=[],
+                  skipped=[], advice=[], omitted=[], timing={}, usage={})
+    began, final, latency, own = {}, {}, {}, None
+    try:
+        probes = {member: work(repo, "provider-status", member, "--purpose", "planning", "--json")
+                  for member in members}
+        results, ready = settle(probes.values(), cancelled), []
+        for member, proc in probes.items():
+            code, state, reason, seen = results[proc]
+            if seen is None:
+                continue                         # the signal arrived first: no decision for this member
+            if code == 0 and state and state.get("ready") is True:
+                ready.append(member)
+            else:
+                report["skipped"].append({"member": member, "reason": (state or {}).get("reason") or reason})
+        if ready and not cancelled:
+            own, omitted = council_bundle(args.bundle, repo, COUNCIL_BRIEF, min(limits[m] for m in ready))
+            report["input_digests"] = {key: own[key] for key in DIGESTS}
+            report["omitted"] = [{"path": path, "reason": why} for path, why in omitted]
+        if own and not cancelled:
+            starts = {}
+            for member in ready:
+                model = ["--model", COUNCIL[member]] if COUNCIL[member] else []
+                began[member] = time.monotonic()
+                starts[member] = work(repo, "role", "start", "researcher", "--driver", member, "--bundle",
+                                      own["bundle"], "--brief-file", str(Path(own["bundle"]) / "brief.txt"), *model)
+            results = settle(starts.values())    # every start finishes, so a launched run can always be stopped
+            for member, proc in starts.items():
+                code, started, reason, _ = results[proc]
+                if code == 0 and started and started.get("id"):
+                    report["participants"].append({"member": member, "model": started.get("model"),
+                                                   "run": started["id"]})
+                else:
+                    report["skipped"].append({"member": member, "reason": reason})
+        if report["participants"] and not cancelled:
+            waits = {row["member"]: work(repo, "role", "wait", row["run"], "--timeout", str(COUNCIL_WAIT), "--json")
+                     for row in report["participants"]}
+            results = settle(waits.values(), cancelled)
+            for member, proc in waits.items():
+                _, record, _, seen = results[proc]
+                if seen is not None and record and record.get("outcome"):
+                    final[member] = record
+                    latency[member] = round(seen - began[member], 3)
+    finally:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        # Every run without a final record is stopped: a cancelled round, or a wait that timed out or failed.
+        stops = {row["member"]: work(repo, "role", "stop", row["run"], "--json")
+                 for row in report["participants"] if row["member"] not in final}
+        results = settle(stops.values())
+        for member, proc in stops.items():
+            final[member] = results[proc][1] or {"outcome": None, "error": "the run could not be confirmed stopped"}
+        if own:
+            release_bundle(own["bundle"])
+    for row in report["participants"]:
+        record = final[row["member"]]
+        row.update(observed_model=record.get("observed_model"), outcome=record.get("outcome"),
+                   error=None if record.get("outcome") == "ok" else record.get("error"))
+        usage = record.get("usage")
+        report["usage"][row["member"]] = usage if isinstance(usage, dict) else None
+        if record.get("outcome") == "ok":
+            try:
+                answer = read_regular(record["output"], OUTPUT_LIMIT)
+            except (OSError, ValueError):
+                answer = None
+            if answer is not None and digest(answer) == record.get("output_sha256"):
+                report["advice"].append(dict(member=row["member"], model=row["model"], run=row["run"],
+                                             text=answer.decode("utf-8", "replace")))
+            else:
+                row.update(outcome="invalid", error="the published answer cannot be read back or changed")
+    named = {row["member"] for row in report["participants"] + report["skipped"]}
+    report["skipped"] += [{"member": member, "reason": "the council was cancelled before this member started"}
+                          for member in members if member not in named]
+    report["timing"] = {"seconds": round(time.monotonic() - clock, 3), "latency_seconds": latency}
+    print(json.dumps(report))
+    if cancelled:
+        sys.exit(128 + cancelled[0])
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "_chat":
         chat(sys.argv[2])
@@ -307,7 +491,30 @@ def main():
                            description="Delete one owned discovery bundle. Expired bundles can still be released.")
     drop.add_argument("--bundle", required=True, help="absolute bundle path from the discovery receipt")
     drop.add_argument("--json", action="store_true", help="print the release result (default)")
+    meet = subs.add_parser(
+        "council", help="one blind planning council round over a discovery bundle (the single-round default)",
+        description="Run one blind advisory round, the single-round default: every named member that is consented, "
+                    "available and not held gets the same reduced copy of the bundle and the same brief at once, as "
+                    "a supervised researcher run (harness-work role), and none sees another's answer. Prints run, "
+                    "head, input_digests, participants, skipped, advice, omitted, timing and usage as JSON: advice "
+                    "and provenance, never a plan, vote or consensus. A member that is not ready gets no prompt. "
+                    "HARNESS_COUNCIL_INPUT_LIMITS (JSON, member to bytes) overrides the per-member input limits; "
+                    "the smallest among the participating members bounds the common copy. SIGINT or SIGTERM stops "
+                    "every member, prints the partial report and exits nonzero. No cmux pane opens.")
+    meet.add_argument("--repo", default=".", help="the bundle's repository (default: the current one)")
+    meet.add_argument("--bundle", required=True, help="absolute bundle path from the discovery receipt; the council "
+                      "only reads it, so release it yourself")
+    meet.add_argument("--members", required=True, help="comma-separated, each at most once: claude (Claude Fable), "
+                      "codex (Codex gpt-6-astra), gemini (the verified Gemini planning model); no setting, task size "
+                      "or escalation adds a member")
+    meet.add_argument("--json", action="store_true", help="print the report (default)")
     args = parser.parse_args()
+    if args.mode == "council":
+        try:
+            council(args, parser)
+        except (Problem, OSError, ValueError, RecursionError, subprocess.SubprocessError) as err:
+            parser.exit(1, f"harness-gpt: council: {err}\n")
+        return
     if args.mode in {"discover", "release"}:
         try:
             result = (discover(args.repo, args.head, sys.stdin.read(BRIEF_LIMIT + 1), args.sources_file)
