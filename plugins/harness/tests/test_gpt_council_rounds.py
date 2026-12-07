@@ -277,6 +277,11 @@ class CouncilRounds(CouncilFixture):
              dict(valid, excerpts=[{"run": runs["codex"], "quote": steps[:2500]}])),
             ("a question over the bound", first["run"],
              dict(valid, questions=["Why " + "does the ledger export need this step " * 90 + "?"])),
+            ("a question naming a participant's provider", first["run"],
+             dict(valid, questions=["Codex proposes a rewrite behind a versioned schema; is that smaller than "
+                                    "extending in place?"])),
+            ("a question quoting a round-one run", first["run"],
+             dict(valid, questions=[f"Does the advice of {runs['claude']} still need the in-place extension?"])),
             ("an unknown council run", "council-00000000deadbeef", valid),
         )
         for name, run, fields in rows:

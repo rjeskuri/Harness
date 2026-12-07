@@ -526,6 +526,13 @@ def council(args, parser):
         sys.exit(128 + cancelled[0])
 
 
+def names_adviser(text, row):
+    """Whether `text` names the adviser of a round's participant or advice `row`: its member's IDENTITY words or
+    its recorded model, each at a word start, ignoring case."""
+    names = IDENTITY[row["member"]] + ((row.get("model") or "").lower(),)
+    return any(re.search(r"(?<![a-z0-9])" + re.escape(name), text.lower()) for name in names if name)
+
+
 def cross_request(path, record):
     """The validated cross-examination request (#664) of the questions file at `path` against round `record`:
     {trigger, reason, questions, excerpts [{run, quote}]}. Problem for anything else."""
@@ -546,6 +553,10 @@ def cross_request(path, record):
     if (not isinstance(questions, list) or not 1 <= len(questions) <= CROSS_ITEMS
             or any(not isinstance(q, str) or not q.strip() or len(q) > CROSS_TEXT for q in questions)):
         raise Problem(f"questions takes 1 to {CROSS_ITEMS} non-empty strings of at most {CROSS_TEXT} characters")
+    for row in record["participants"]:
+        if any(names_adviser(q, row) or row["run"].lower() in q.lower() for q in questions):
+            raise Problem("a question names a round-one participant (its member, provider or model) or run; refer "
+                          "to the advice only through the excerpts, by their labels")
     if not isinstance(excerpts, list) or len(excerpts) > CROSS_ITEMS:
         raise Problem(f"excerpts takes at most {CROSS_ITEMS} entries")
     advice = {row["run"]: row for row in record["advice"]}
@@ -559,8 +570,7 @@ def cross_request(path, record):
             raise Problem(f"excerpt run {row['run']} is no participant with advice in council {record['run']}")
         if quote not in source["text"]:
             raise Problem(f"an excerpt of {row['run']} is not a verbatim part of that run's advice")
-        names = IDENTITY[source["member"]] + ((source.get("model") or "").lower(),)
-        if any(re.search(r"(?<![a-z0-9])" + re.escape(name), quote.lower()) for name in names if name):
+        if names_adviser(quote, source):
             raise Problem(f"an excerpt of {row['run']} names its own adviser; quote a part that does not")
     return dict(trigger=trigger, reason=reason, questions=list(questions),
                 excerpts=[dict(run=row["run"], quote=row["quote"]) for row in excerpts])
@@ -719,7 +729,9 @@ def main():
                     "No task size, risk or disagreement starts a second round. With --run ID --cross-examine "
                     "--questions-file Q, a completed round gets at most one short anonymous cross-examination: Q is "
                     "JSON with trigger (material_disagreement or explicit_request, the host's or the owner's call), "
-                    "reason (kept local), questions (1 to 5, at most 1000 characters each) and excerpts (at most 5 "
+                    "reason (kept local), questions (1 to 5, at most 1000 characters each, naming no participant's "
+                    "member, provider or model and none of its runs: refer to excerpts by their labels) and excerpts "
+                    "(at most 5 "
                     "{run, quote}: a verbatim quote, at most 1000 characters, of one of this round's participants' "
                     "advice that does not name its adviser). Anything else exits 1 and starts nothing. Every "
                     "round-one participant is rechecked first; an excerpt that now holds a secret-shaped value or "
