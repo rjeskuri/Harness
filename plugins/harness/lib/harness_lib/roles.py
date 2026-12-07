@@ -46,18 +46,26 @@ def save_role(key, record):
 
 def load_role(key, role_id):
     record = read_json(_path(key, role_id))
-    if not record:
+    if not isinstance(record, dict) or record.get("id") != role_id:
         raise Problem(f"role run {role_id} not found")
     return record
 
 
-def roles_of(key, ticket, *, strict=True):
+def roles_of(key, ticket, *, strict=True, worktree=None):
     """Read the ticket's role records. Dispatch requires every record to be readable."""
     records = []
-    for path in sorted(_path(key, "index").parent.glob("[!.]*.json")):
+    folder = _path(key, "index").parent
+    try:
+        names = sorted(os.listdir(folder))
+    except FileNotFoundError:
+        return records
+    for name in names:
+        if name.startswith(".") or not name.endswith(".json"):
+            continue
         try:
-            record = load_role(key, path.stem)
-            if record["ticket"] == ticket:
+            record = load_role(key, name[:-5])
+            target = record.get("worktree") or record.get("cwd")
+            if record["ticket"] == ticket or (worktree and target and os.path.realpath(target) == worktree):
                 records.append(record)
         except (Problem, KeyError, TypeError):
             if strict:
@@ -65,10 +73,35 @@ def roles_of(key, ticket, *, strict=True):
     return records
 
 
+def host_identity():
+    """The calling host's identity, independent of the chosen execution provider."""
+    names = ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_JOB_DIR")
+    return {name: os.environ[name] for name in names if os.environ.get(name)} or {"session": os.getsid(0)}
+
+
+def bound_role(fallback=None):
+    """Recover a launched role by its OS session, even if its environment changed."""
+    sid = os.getsid(0)
+    for path in Path(harness_home("repos")).glob("*/roles/[!.]*.json"):
+        record = read_json(path)
+        if isinstance(record, dict) and not record.get("ended_at") and record.get("pid") == sid:
+            return record["role"]
+    return fallback if fallback is not None else os.environ.get("HARNESS_ROLE")
+
+
+def require_owner(record):
+    if ("writer_owner" in record or record.get("sandbox") == "workspace-write") and (
+        record.get("writer_owner") != host_identity()
+    ):
+        raise Problem(f"only the launching host may wait for or stop writer {record['id']}")
+
+
 @contextmanager
-def _locked(log, blocking=True):
-    # The log inode stays in place when the JSON record is atomically replaced.
-    with open(log, "ab") as lock:
+def _locked(record, blocking=True):
+    # New runs reserve the log inode as a lease inherited by the provider tree.
+    log = Path(record["log"])
+    path = log.with_name("state.lock") if record.get("tree_lease") else log
+    with open(path, "ab") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -81,13 +114,15 @@ def launch(key, record, argv, env, prompt):
     folder = Path(record["log"]).parent
     folder.mkdir(parents=True, mode=0o700)
     try:
-        with tempfile.TemporaryFile() as brief, open(folder / "alive", "xb") as alive, _locked(record["log"]):
+        record["tree_lease"] = True
+        with tempfile.TemporaryFile() as brief, open(folder / "alive", "xb") as alive, _locked(record):
             brief.write(prompt.encode("utf-8"))
             brief.seek(0)
             # Only the supervisor inherits this lease. A later wait/stop can distinguish its
             # death from a recycled process-group ID without comparing wall clocks.
             fcntl.flock(alive, fcntl.LOCK_EX)
             with open(record["log"], "ab") as log:
+                fcntl.flock(log, fcntl.LOCK_EX)
                 child = subprocess.Popen([sys.executable, "-I", __file__, key, record["id"], *argv],
                                          cwd=record["cwd"], env=env, stdin=brief, stdout=log, stderr=log,
                                          start_new_session=True, pass_fds=(alive.fileno(),))
@@ -107,7 +142,10 @@ def launch(key, record, argv, env, prompt):
 
 def supervise(key, role_id, argv):
     log = Path(harness_home("runs", role_id, "events.jsonl"))
-    with _locked(log):  # Launch publishes the record before the first model turn.
+    # Keep the group ID bound through stop's TERM grace. Exec resets this handler for the provider.
+    signal.signal(signal.SIGTERM, lambda *_: None)
+    # Launch publishes the record before the first model turn.
+    with _locked({"log": log, "tree_lease": True}):
         record = load_role(key, role_id)
         if record["outcome"]:
             return
@@ -128,7 +166,8 @@ def supervise(key, role_id, argv):
     # Keep the group leader alive until a process outside its group has killed any
     # remaining descendants. Its PID therefore cannot be reused during finalization.
     subprocess.run([sys.executable, "-I", __file__, "--finish", key, role_id, result],
-                   start_new_session=True, stdin=subprocess.DEVNULL, check=True)
+                   start_new_session=True,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 
 
 def _bundle_permissions_match(permissions, home):
@@ -194,19 +233,24 @@ def cleanup(record):
 
 def finish(key, role_id, result):
     record = load_role(key, role_id)
-    log = record["log"]
-    with _locked(log):
+    with _locked(record):
         record = load_role(key, role_id)
         if record["outcome"] or not _alive(record):
             return
         _signal_group(record["pid"], signal.SIGKILL)
-        while _alive(record):
+        deadline = time.monotonic() + 5
+        while role_live(record):
+            if time.monotonic() >= deadline:
+                return
             time.sleep(0.01)
         record["ended_at"] = timestamp()
         if result == "timed-out":
             record.update(outcome=result, error="role deadline expired")
         elif result == "startup":
-            record["outcome"] = "unavailable" if "receipt_sha256" in record else "failed"
+            if "receipt_sha256" in record:
+                record["outcome"] = "unavailable"
+            else:
+                record.update(outcome="failed", exit=1)
         else:
             record["exit"] = int(result)
             record.update(ROLE_RESULTS[record.get("driver", "codex")](record, record["exit"]))
@@ -214,13 +258,41 @@ def finish(key, role_id, result):
         save_role(key, record)
 
 
-def _alive(record):
-    with open(Path(record["log"]).parent / "alive", "rb") as lease:
+def _held(path):
+    with open(path, "rb") as lease:
         try:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return True
         return False
+
+
+def _alive(record):
+    return _held(Path(record["log"]).parent / "alive")
+
+
+def role_live(record):
+    """No release until the supervisor, inherited log lease and process group are gone."""
+    pid = record.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return True
+    try:
+        if _alive(record) or (record.get("tree_lease") and _held(record["log"])):
+            return True
+        if not _signal_group(pid, 0):
+            return False
+        # Some systems keep an orphaned zombie in its group until init reaps it.
+        listing = subprocess.run(["/bin/ps", "-ax", "-o", "pgid=,stat="], capture_output=True,
+                                 text=True, check=True, timeout=2)
+        rows = [row.split() for row in listing.stdout.splitlines() if row.strip()]
+        if not rows or any(len(row) != 2 or not row[0].isdigit() for row in rows):
+            return True
+        group_states = [state for group, state in rows if int(group) == pid]
+        if not group_states:
+            return _signal_group(pid, 0)
+        return any(not state.startswith("Z") for state in group_states)
+    except (OSError, OverflowError, subprocess.SubprocessError):
+        return True
 
 
 def _signal_group(pid, sig):
@@ -233,28 +305,34 @@ def _signal_group(pid, sig):
 
 def _refresh(key, role_id, stop=False):
     initial = load_role(key, role_id)
-    if initial["outcome"] or (not stop and _alive(initial)):
+    require_owner(initial)
+    if initial["outcome"] or (not stop and role_live(initial)):
         return initial
-    with _locked(initial["log"], blocking=stop) as locked:
+    with _locked(initial, blocking=stop) as locked:
         if not locked:
             return initial
         record = load_role(key, role_id)
         if record["outcome"]:
             return record
-        if not _alive(record):
-            record.update(outcome="failed", error="role supervisor exited without a result")
-        elif stop:
+        if stop and _alive(record):
             pid = record["pid"]
             _signal_group(pid, signal.SIGTERM)
-            deadline = time.monotonic() + 10
-            while _signal_group(pid, 0):
+            deadline = time.monotonic() + 2
+            while role_live(record):
                 if time.monotonic() >= deadline:
-                    _signal_group(pid, signal.SIGKILL)
+                    if _alive(record):
+                        _signal_group(pid, signal.SIGKILL)
                     break
                 time.sleep(0.05)
+            deadline = time.monotonic() + 3
+            while role_live(record) and time.monotonic() < deadline:
+                time.sleep(0.05)
+        if role_live(record):
+            return record
+        if stop:
             record.update(outcome="stopped", error="role stopped")
         else:
-            return record
+            record.update(outcome="failed", error="role supervisor exited without a result")
         record["ended_at"] = timestamp()
         cleanup(record)
         save_role(key, record)
@@ -279,9 +357,17 @@ def settle(key, role_id, step):
     """`step(record)` on the run under its lock; the fields it returns (None for none) are saved before the lock
     goes, so a step that records its own result runs once however many waits race."""
     record = load_role(key, role_id)
-    with _locked(record["log"]):
+    require_owner(record)
+    with _locked(record):
         record = load_role(key, role_id)
-        fields = step(record)
+        if record.get("released_at") or not record.get("outcome"):
+            return record
+        writer = "writer_owner" in record
+        if writer and role_live(record):
+            raise Problem(f"writer {role_id} still has live or uncertain descendants")
+        fields = step(record) or {}
+        if writer:
+            fields["released_at"] = timestamp()
         if fields:
             record.update(fields)
             save_role(key, record)
