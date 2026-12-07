@@ -897,3 +897,104 @@ def sync_excludes(repo_path, extra=()):
             out.append(pat)
             seen.add(pat)
     return out
+
+
+# --------------------------------------------------------------- remote Harness bootstrap (#713)
+DEFAULT_HARNESS_REPO_URL = "https://github.com/rjeskuri/Harness.git"
+DEFAULT_HARNESS_REF = "main"
+
+
+def build_bootstrap_script(*, data_mount=DEFAULT_DATA_MOUNT, repo_url=DEFAULT_HARNESS_REPO_URL,
+                           ref=DEFAULT_HARNESS_REF, install_systemd=False):
+    """Build an idempotent Linux setup script for bootstrapping the agnostic Harness on the VM.
+    Never reads or transfers any local Mac keychain, .env, or auth files."""
+    if any(ch in repo_url for ch in ("'", '"', "\n", "\r", ";", "&", "|", "`", "$")):
+        raise Problem(f"invalid --repo-url: {repo_url!r}")
+    if not re.fullmatch(r"[A-Za-z0-9._/@+-]{1,80}", str(ref or "")):
+        raise Problem(f"invalid --ref: {ref!r}")
+    harness_dir = f"{data_mount.rstrip('/')}/harness"
+    bin_dir = f"{harness_dir}/plugins/harness/bin"
+
+    lines = [
+        "set -euo pipefail",
+        'export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"',
+        f"mkdir -p {data_mount.rstrip('/')}/repos {data_mount.rstrip('/')}/shared",
+        "command -v python3 >/dev/null 2>&1 || { echo 'python3 missing' >&2; exit 1; }",
+        "command -v git >/dev/null 2>&1 || { echo 'git missing' >&2; exit 1; }",
+        "if ! command -v gh >/dev/null 2>&1; then",
+        "  if command -v apt-get >/dev/null 2>&1; then",
+        "    sudo mkdir -p -m 755 /etc/apt/keyrings",
+        "    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null",
+        "    sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg",
+        '    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null',
+        "    sudo apt-get update -qq && sudo apt-get install -y -qq gh || echo 'warning: could not auto-install gh' >&2",
+        "  fi",
+        "fi",
+        f"if [ -d '{harness_dir}/.git' ]; then",
+        f"  git -C '{harness_dir}' fetch origin",
+        f"  git -C '{harness_dir}' checkout '{ref}'",
+        f"  git -C '{harness_dir}' pull --ff-only origin '{ref}'",
+        "else",
+        f"  git clone --branch '{ref}' '{repo_url}' '{harness_dir}'",
+        "fi",
+        "python3 - <<'PY'",
+        "import json, os, pathlib",
+        "home = pathlib.Path.home()",
+        f"block = '# harness-compute:begin\\nexport PATH=\"{bin_dir}:/usr/local/bin:$HOME/.local/bin:$PATH\"\\nexport HARNESS_SKIP_LOCAL=1\\n# harness-compute:end\\n'",
+        "for rc in (home / '.bashrc', home / '.profile'):",
+        "    text = rc.read_text(encoding='utf-8') if rc.exists() else ''",
+        "    start = text.find('# harness-compute:begin')",
+        "    end = text.find('# harness-compute:end')",
+        "    if start != -1 and end != -1:",
+        "        end = text.find('\\n', end) + 1 or len(text)",
+        "        text = text[:start] + block + text[end:]",
+        "    else:",
+        "        if text and not text.endswith('\\n'):",
+        "            text += '\\n'",
+        "        text += block",
+        "    rc.write_text(text, encoding='utf-8')",
+        "cfg_path = home / '.claude' / 'settings.json'",
+        "cfg_path.parent.mkdir(parents=True, exist_ok=True)",
+        "try:",
+        "    cfg = json.loads(cfg_path.read_text(encoding='utf-8')) if cfg_path.exists() else {}",
+        "except ValueError:",
+        "    cfg = {}",
+        "if not isinstance(cfg, dict):",
+        "    cfg = {}",
+        "env = cfg.setdefault('env', {})",
+        "if isinstance(env, dict):",
+        "    env['HARNESS_SKIP_LOCAL'] = '1'",
+        "cfg_path.write_text(json.dumps(cfg, indent=2) + '\\n', encoding='utf-8')",
+        "PY",
+    ]
+
+    if install_systemd:
+        lines += [
+            "mkdir -p \"$HOME/.config/systemd/user\"",
+            f"cat > \"$HOME/.config/systemd/user/harness-compute-watchdog.service\" <<'UNIT'\n"
+            "[Unit]\n"
+            "Description=Harness shared compute idle-check watchdog\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            f"ExecStart=/usr/bin/env python3 {bin_dir}/harness-compute idle-check\n"
+            "UNIT",
+            "cat > \"$HOME/.config/systemd/user/harness-compute-watchdog.timer\" <<'UNIT'\n"
+            "[Unit]\n"
+            "Description=Run harness-compute idle-check every 5 minutes\n\n"
+            "[Timer]\n"
+            "OnBootSec=2min\n"
+            "OnUnitActiveSec=5min\n"
+            "Persistent=true\n\n"
+            "[Install]\n"
+            "WantedBy=timers.target\n"
+            "UNIT",
+            "systemctl --user daemon-reload >/dev/null 2>&1 && systemctl --user enable --now harness-compute-watchdog.timer >/dev/null 2>&1 || true",
+        ]
+
+    lines += [
+        "echo '=== Harness VM bootstrap check ==='",
+        "for tool in python3 git rsync uv gh codex claude; do",
+        "  if command -v \"$tool\" >/dev/null 2>&1; then echo \"  $tool: ok\"; else echo \"  $tool: missing\"; fi",
+        "done",
+    ]
+    return "\n".join(lines) + "\n"

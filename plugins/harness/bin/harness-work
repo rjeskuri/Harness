@@ -3170,6 +3170,30 @@ def is_ops(repo, row):
     return kind == "ops"
 
 
+def is_needs_local(repo, row):
+    """Whether a dispatch candidate is flagged/labeled needs-local (from its ready row or ticket cache)."""
+    sources = (row, read_cache(repo, row["number"]) or {})
+    for src in sources:
+        flags = src.get("flags")
+        if isinstance(flags, list) and "needs-local" in flags:
+            return True
+        labels = src.get("labels")
+        if isinstance(labels, list):
+            for lb in labels:
+                name = lb.get("name") if isinstance(lb, dict) else lb
+                if isinstance(name, str) and name.strip().lower() == "needs-local":
+                    return True
+    return False
+
+
+def skip_local_enabled(args):
+    """Whether this host skips needs-local and ops tickets (--skip-local or machine HARNESS_SKIP_LOCAL=1, #444/#713)."""
+    if getattr(args, "skip_local", False):
+        return True
+    raw = setting("HARNESS_SKIP_LOCAL", settings_env(os.path.expanduser("~"), ("settings.json",)))
+    return str(raw or "").strip().lower() in ("1", "true", "yes")
+
+
 def answered_needs_input(repo, n):
     """Ticket n is status:needs-input and the owner has answered since its question (harness-board answers)."""
     try:
@@ -4086,11 +4110,18 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
         skipped.append({"number": n, "why": f"live run {live[n]['id']}" if n in live else
                         "not ready, and not in progress with an ended run to redispatch, nor in review with one that "
                         "ended before the land"})
-    kept_local = []                 # ops tickets a headless dispatch leaves out: they need this Mac's connectors
+    kept_local = []                 # ops / needs-local tickets skipped on this host or venue
     held = []                       # tickets a live role run keeps from a new orchestrator (#568), no slot taken
+    skip_local = skip_local_enabled(args)
     for row in candidates:
         if row["number"] in live:
             skipped.append({"number": row["number"], "why": f"live run {live[row['number']]['id']}"})
+        elif skip_local and is_ops(repo, row):
+            kept_local.append({"number": row["number"], "why": "an ops ticket (skipped by HARNESS_SKIP_LOCAL / --skip-local)"})
+            skipped.append(kept_local[-1])
+        elif skip_local and is_needs_local(repo, row):
+            kept_local.append({"number": row["number"], "why": "a needs-local ticket (skipped by HARNESS_SKIP_LOCAL / --skip-local)"})
+            skipped.append(kept_local[-1])
         elif venue == "headless" and is_ops(repo, row):
             kept_local.append({"number": row["number"], "why": f"an ops ticket needs this Mac's connectors and "
                                                                f"credentials, never headless; dispatch it bg or run "
@@ -5193,6 +5224,8 @@ def parser():
     dispatch.add_argument("--api", action="store_true",
                           help="alias for --venue headless: runs headless, billed to the API key")
     dispatch.add_argument("--dry-run", action="store_true", help="print the plan; start and launch nothing")
+    dispatch.add_argument("--skip-local", action="store_true",
+                          help="skip needs-local and ops tickets (for a remote/second machine; or set HARNESS_SKIP_LOCAL=1)")
     dispatch.add_argument("--defer-after", action="store_true", help=argparse.SUPPRESS)
     dispatch.add_argument("--handoff-worker", type=int, help=argparse.SUPPRESS)
     dispatch.set_defaults(handoff=None, handoff_deadline=None)
