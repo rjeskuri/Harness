@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Prepare local source bundles, run a read-only OpenAI consultation, or run one blind planning council round."""
+"""Prepare local source bundles, run a read-only OpenAI consultation, run one blind planning council round, or
+continue one council member's conversation in a cmux split."""
 from __future__ import annotations
 
 import json
@@ -17,17 +18,19 @@ import uuid
 
 LIB = Path(__file__).resolve().parents[1] / "lib"
 sys.path.insert(0, str(LIB))
+from harness_lib import codex, gemini_role, roles
 from harness_lib.cli import Parser, Problem
 from harness_lib.codex import exec_prefix
 from harness_lib.gpt import UNAVAILABLE, gpt_status
 from harness_lib.backups import SETTING, sensitive_patterns
-from harness_lib.repo import RepoError, repo_facts
+from harness_lib.paths import path_key
+from harness_lib.repo import main_checkout
 from harness_lib.roles import OUTPUT_LIMIT
 from harness_lib.settings import committed_env, patterns as parse_patterns, setting_from
 from harness_lib.snapshot import (BRIEF_LIMIT, common_dir, copy_discovery, council_bundle, digest, discover, git,
                                   has_secret, json_bytes, pinned_env, read_regular, release_bundle, snapshot, supply,
-                                  text_exclusion)
-from harness_lib.text import harness_home, read_json, write_json
+                                  text_exclusion, validate_bundle, validate_copy)
+from harness_lib.text import harness_home, parse_iso, read_json, write_json
 
 ASTRA = "gpt-6-astra"
 WORK = Path(__file__).resolve().parent / "harness-work"
@@ -69,7 +72,18 @@ CROSS_BRIEF = (
     "below are quoted verbatim from the round's advice under anonymous labels; who wrote each is not given and does "
     "not matter. Answer each question in turn, citing the supplied paths, and say where an excerpt holds or fails "
     "and why. Give advice, not a plan: no epic or task JSON and no vote. Name what remains the owner's decision.\n\n")
-SOL ="gpt-6.2-sol"
+# Council followups (#665): the continuation each member's provider has verified. Gemini resumes its own council
+# conversation (agy --conversation, docs/research/gemini-driver.md section 6); Codex's council turn was --ephemeral, so
+# it gets a new bounded conversation over the same pinned input whose later turns resume that thread. Claude's run kept
+# no session and no Claude print-session resume is verified, so Claude has no followup.
+FOLLOWUP = {"gemini": "resume", "codex": "new"}
+FOLLOWUP_TURN = ("Planning council followup from the owner. Answer from the approved brief.txt, manifest.json, "
+                 "evidence.json and source/ in your working folder alone, with read-only inspection and no code "
+                 "execution. Give advice, not a plan.\n\n")
+FOLLOWUP_NEW = ("This is a new conversation: your council turn kept no session. Your working folder holds the same "
+                "approved evidence the council round gave you, and its brief.txt is that round's brief.\n")
+TURN_TIMEOUT = 480        # seconds of one followup turn, the researcher turn's deadline
+SOL = "gpt-6.2-sol"
 MAX_FINDINGS = 5          # Sol's glaring problems, unrated (#534): the Claude reviewer triages each one
 PROMPTS = {
     "architect": "Advise Claude on architecture for this project or epic. Use the supplied constraints and source. "
@@ -219,9 +233,10 @@ def chat(session):
         shutil.rmtree(folder)
 
 
-def open_terminal(folder, session, workspace):
+def open_terminal(folder, argv, workspace):
+    """A cmux split beside the caller's surface whose command runs `harness-gpt <argv>` in `folder`, which it owns."""
     command = "cd " + shlex.quote(str(folder)) + " && exec " + shlex.join(
-        ["env", "TMPDIR=" + str(folder.parent), sys.executable, str(Path(__file__).resolve()), "_chat", session])
+        ["env", "TMPDIR=" + str(folder.parent), sys.executable, str(Path(__file__).resolve()), *argv])
     argv = ["cmux", "new-split", "right", "--workspace", workspace, "--focus", "false"]
     if os.environ.get("CMUX_SURFACE_ID"):
         argv.extend(["--surface", os.environ["CMUX_SURFACE_ID"]])
@@ -288,7 +303,7 @@ def run(args):
             answer, session = ask(args.mode, folder, prompt, conversation=bool(workspace))
         if workspace:
             try:
-                open_terminal(folder, session, workspace)
+                open_terminal(folder, ["_chat", session], workspace)
                 terminal_owns_folder = True
                 answer += f"\n\nAstra conversation {session} is open in a cmux split."
             except (OSError, subprocess.SubprocessError):
@@ -387,18 +402,6 @@ def toplevel(repo):
     return Path(os.fsdecode(git(Path(repo).expanduser().resolve(), "rev-parse", "--show-toplevel")).strip())
 
 
-def council_records(repo):
-    """~/.claude/harness/repos/<key>/council: the local records of this repository's council rounds (#664)."""
-    def run_git(cwd, *args):
-        return subprocess.run(["git", "-C", str(cwd), *args], stdin=subprocess.DEVNULL, capture_output=True,
-                              text=True, timeout=60)
-    try:
-        key = repo_facts(str(repo), run_git, str.strip)[3]
-    except RepoError as err:
-        raise Problem(str(err)) from None
-    return Path(harness_home("repos", key, "council"))
-
-
 def convene(repo, members, report, prepare, started=None):
     """One council round's machinery (#663, #664), filling `report`'s participants, skipped, advice, timing and
     usage. Readiness comes first (provider-status --purpose planning: a member not ready is skipped and gets no
@@ -487,7 +490,8 @@ def convene(repo, members, report, prepare, started=None):
 def council(args, parser):
     """One blind round (#663): readiness before any prompt, one reduced bundle for every member, concurrent
     researcher runs, then advice and provenance. A signal stops every run and prints the partial report. A round
-    that derived its common input and was not cancelled leaves its local record (#664) for a cross-examination."""
+    with participants leaves its one local record, for a followup (#665) and, when it is complete (it built its
+    common input and was not cancelled), for its one cross-examination (#664)."""
     if args.bundle is None or args.members is None:
         parser.error("council: a round one takes --bundle and --members")
     members = [member.strip() for member in args.members.split(",")]
@@ -499,7 +503,6 @@ def council(args, parser):
         receipt = copy_discovery(args.bundle, repo, None)
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as err:
         raise Problem("council refused the bundle: it is not a valid discovery bundle of this repository") from err
-    records = council_records(repo)
     report = dict(run="council-" + uuid.uuid4().hex[:16], head=receipt["head"], input_digests=None, participants=[],
                   skipped=[], advice=[], omitted=[], timing={}, usage={})
     limit = []
@@ -512,15 +515,19 @@ def council(args, parser):
         return own
 
     cancelled = convene(repo, members, report, prepare)
-    if report["input_digests"] and not cancelled:
-        record = dict(run=report["run"], head=report["head"], bundle=str(args.bundle), limit=limit[0],
-                      members=members, input_digests=report["input_digests"], participants=report["participants"],
-                      skipped=report["skipped"], advice=report["advice"])
+    if report["participants"]:
+        # What a followup (#665) or the cross-examination (#664) needs to rebuild this exact input and find each
+        # member's run and advice, kept outside TMPDIR; only a complete round can be cross-examined.
         try:
-            write_json(str(records / (report["run"] + ".json")), record, prefix=".council-")
-        except OSError as err:
-            print(f"harness-gpt: council: the round's record could not be saved, so it cannot be cross-examined: "
-                  f"{err}", file=sys.stderr)
+            write_json(council_record(repo, report["run"])[0], dict(
+                run=report["run"], head=report["head"], bundle=str(args.bundle), limit=limit[0], members=members,
+                input_digests=report["input_digests"],
+                participants=[{key: row[key] for key in ("member", "model", "run")} for row in report["participants"]],
+                skipped=report["skipped"], advice=report["advice"],
+                complete=bool(report["input_digests"]) and not cancelled), prefix=".council-")
+        except (Problem, OSError) as err:
+            print(f"harness-gpt: council: the run's record could not be saved, so neither a followup nor a "
+                  f"cross-examination can use it: {err}", file=sys.stderr)
     print(json.dumps(report))
     if cancelled:
         sys.exit(128 + cancelled[0])
@@ -583,15 +590,15 @@ def cross_examine(args, parser):
     if args.bundle is not None or args.members is not None or not args.questions_file:
         parser.error("council: --run --cross-examine takes --questions-file, and no --bundle or --members")
     repo = toplevel(args.repo)
-    records = council_records(repo)
-    record = read_json(records / (args.run + ".json")) if re.fullmatch(r"council-[0-9a-f]{16}", args.run) else None
-    if (not isinstance(record, dict) or record.get("run") != args.run
+    record_path, _ = council_record(repo, args.run)
+    record = read_json(record_path)
+    if (not isinstance(record, dict) or record.get("run") != args.run or record.get("complete") is not True
             or any(key not in record for key in ("head", "bundle", "limit", "input_digests", "participants"))
             or not isinstance(record.get("advice"), list)):
         raise Problem(f"no completed council round {args.run} of this repository")
     request = cross_request(args.questions_file, record)
     request_sha256 = digest(json_bytes(request))
-    path = records / (args.run + "-cross-examination.json")
+    path = record_path.with_name(args.run + "-cross-examination.json")
     if path.exists():
         done = read_json(path)
         if (not isinstance(done, dict) or done.get("request_sha256") != request_sha256
@@ -682,10 +689,249 @@ def claimed(path, data):
         os.unlink(tmp)
 
 
+def council_record(repo, run):
+    """(path, state key) of council run `run`'s record in the repository holding `repo`."""
+    main = main_checkout(str(repo))
+    if not main or not re.fullmatch(r"council-[0-9a-f]{16}", run):
+        raise Problem(f"no council run {run} in this repository")
+    key = path_key(main)
+    return Path(harness_home("repos", key, "council", run + ".json")), key
+
+
+def followup_scope(repo, run, member):
+    """(council record, the member's council role run), or Problem: a run of this repository, a member whose provider
+    has verified continuation and whose run finished ok, and for Gemini the conversation and tuple that run recorded."""
+    path, key = council_record(repo, run)
+    record = read_json(path)
+    if not isinstance(record, dict) or record.get("run") != run:
+        raise Problem(f"no council run {run} in this repository")
+    if member not in FOLLOWUP:
+        raise Problem(f"{member} has no verified conversation continuation, so no followup opens")
+    rows = [row for row in record["participants"] if row["member"] == member]
+    if len(rows) != 1:
+        raise Problem(f"{member} took no part in council run {run}")
+    role = roles.load_role(key, rows[0]["run"])
+    if role.get("driver") != member or role.get("outcome") != "ok":
+        raise Problem(f"{member}'s council run did not finish ok, so there is no conversation to follow up")
+    if member == "gemini" and (not isinstance(role.get("conversation_id"), str)
+                               or not isinstance(role.get("execution_tuple"), dict)):
+        raise Problem("the council's Gemini run recorded no conversation or execution tuple")
+    return record, role
+
+
+def followup_ready(repo, member):
+    """Problem unless `harness-work provider-status` finds `member` ready for planning: consent, hold, login and
+    capability, as at the council's start."""
+    done = subprocess.run([sys.executable, str(WORK), "provider-status", member, "--purpose", "planning", "--json",
+                           "--repo", str(repo)], cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          timeout=120)
+    try:
+        state = json.loads(done.stdout)
+    except ValueError:
+        state = None
+    if done.returncode or not isinstance(state, dict) or state.get("ready") is not True:
+        reason = state.get("reason") if isinstance(state, dict) else None
+        raise Problem(f"{member} is not ready for planning: {reason or 'provider-status failed'}")
+
+
+def followup_tuple(repo, role, scratch):
+    """The Gemini planning tuple the installed check verifies now, which must be the council run's own."""
+    clock = parse_iso(roles.timestamp())
+    if clock is None:
+        raise Problem("HARNESS_NOW is not a UTC time")
+    current = gemini_role.authorize(WORK.parent / "harness-gemini", str(repo), "followup", "planning", clock,
+                                    role["model"], scratch)
+    if current != role["execution_tuple"]:
+        raise Problem("the Gemini planning execution tuple changed since the council run")
+    return current
+
+
+def followup(args):
+    """Open one member's followup conversation in a cmux split (#665) over a private copy of the council's pinned
+    input, rebuilt from the caller's bundle with the run's own limit; Problem with nothing opened or left."""
+    repo = Path(os.fsdecode(git(Path(args.repo).expanduser().resolve(), "rev-parse", "--show-toplevel")).strip())
+    record, role = followup_scope(repo, args.run, args.member)
+    workspace = os.environ.get("CMUX_WORKSPACE_ID")
+    if not workspace:
+        raise Problem("no cmux workspace is attached, so no followup pane can open")
+    followup_ready(repo, args.member)
+    folder = Path(tempfile.mkdtemp(prefix="harness-followup-")).resolve()
+    opened = False
+    try:
+        if args.member == "gemini":
+            followup_tuple(repo, role, folder)
+        own, _ = council_bundle(record["bundle"], repo, COUNCIL_BRIEF, record["limit"])
+        try:
+            if own["head"] != record["head"] or any(own[key] != record["input_digests"][key] for key in DIGESTS):
+                raise Problem("the caller's bundle no longer reproduces the council run's pinned input")
+            validate_bundle(own, destination=folder / "evidence")
+        finally:
+            release_bundle(own["bundle"])
+        try:
+            open_terminal(folder, ["_followup", str(repo), args.run, args.member], workspace)
+        except subprocess.SubprocessError as err:
+            raise Problem("cmux could not open the followup split") from err
+        opened = True
+    finally:
+        if not opened:
+            shutil.rmtree(folder)
+    return {"run": args.run, "member": args.member, "continuation": FOLLOWUP[args.member],
+            "conversation_id": role.get("conversation_id") if args.member == "gemini" else None}
+
+
+def provider_turn(argv, cwd, env, prompt, timeout):
+    """(exit code, None on timeout; stdout; stderr) of one provider call in its own session. Its whole process group
+    is killed afterwards however the call ends, a signal to the pane included, so no provider work outlives it."""
+    with tempfile.TemporaryFile() as given, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        given.write((prompt or "").encode("utf-8"))
+        given.seek(0)
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=given if prompt is not None else subprocess.DEVNULL,
+                                stdout=out, stderr=err, start_new_session=True)
+        try:
+            code = proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            code = None
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
+        out.seek(0)
+        err.seek(0)
+        return code, out.read().decode("utf-8", "replace"), err.read().decode("utf-8", "replace")
+
+
+def gemini_turn(folder, role, current, prompt):
+    """One agy plan-mode print turn resuming the council run's conversation on its verified tuple."""
+    log = folder / "agy.log"
+    log.unlink(missing_ok=True)
+    env = gemini_role.environment(folder)
+    binary, model = current["executable"], current["model"]
+    argv = [binary, "--print", prompt, "--output-format", "json", "--mode", gemini_role.MODE, "--model", model,
+            "--log-file", str(log), "--print-timeout", f"{TURN_TIMEOUT}s", "--conversation", role["conversation_id"]]
+    code, out, err = provider_turn(argv, folder / "evidence", env, None, TURN_TIMEOUT + 30)
+    if code is None:
+        raise ValueError("agy did not answer in time")
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    result = gemini_role.normalize(code, out, err, text, model, lambda: gemini_role.listed_models(binary, env))
+    if result["outcome"] != "ok":
+        raise ValueError(f"the Gemini turn failed: {result['error']}")
+    if result.get("conversation_id") != role["conversation_id"]:
+        raise ValueError("agy did not continue the council conversation")
+    return result["answer"]
+
+
+def codex_turn(folder, role, state, prompt):
+    """One bundle-isolated Codex exec on the council run's model and effort: the first starts the followup's own
+    kept thread, each later one resumes it. A configuration that breaks isolation is Problem."""
+    if state["env"] is None:
+        state["env"] = codex.bundle_env(folder)
+    work = {"cwd": str(folder / "evidence"), "model": role["model"], "effort": role["effort"]}
+    binary = shutil.which(codex.codex_exe()) or codex.codex_exe()
+    argv, _ = roles.bundle_command(work, binary, state["env"], ephemeral=False, resume=state["thread"])
+    if work["observed_model"] not in (None, role["model"]):
+        raise Problem("Codex's effective model is not the council run's")
+    code, out, err = provider_turn(argv, folder / "evidence", state["env"], prompt, TURN_TIMEOUT)
+    log = folder / "turn.jsonl"
+    log.write_text(out + "\n" + err, encoding="utf-8")
+    events = codex.read_events(log)
+    if code is None:
+        raise ValueError("Codex did not answer in time")
+    if events["usage_limit"]:
+        raise ValueError("Codex reported a usage limit, so the turn did not run")
+    if code or not events["completed"] or not isinstance(events["final"], str) or not events["final"].strip():
+        raise ValueError(f"the Codex turn failed (exit {code})")
+    try:
+        thread = str(uuid.UUID(events["thread_id"]))
+    except (TypeError, ValueError, AttributeError):
+        thread = None
+    if thread is None or state["thread"] not in (None, thread):
+        raise ValueError("Codex did not continue the followup conversation")
+    state["thread"] = thread
+    return events["final"].strip()
+
+
+def followup_pane(repo, run, member):
+    """The followup split's conversation (#665), which owns its folder. Each turn rechecks the owner's text, then the
+    run, readiness, Gemini's tuple and the pinned copy (a failed recheck ends the conversation), and withholds a
+    secret-shaped answer. /exit, EOF, SIGHUP or SIGTERM end it and release the folder."""
+    folder = Path.cwd()
+    if (folder.parent != Path(tempfile.gettempdir()).resolve() or not folder.name.startswith("harness-followup-")
+            or not (folder / "evidence").is_dir() or member not in FOLLOWUP):
+        raise ValueError("invalid followup terminal")
+
+    def end(signum, frame):
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, end)
+    try:
+        _, role = followup_scope(repo, run, member)
+        how = (f"Gemini resumes its council conversation {role['conversation_id']}" if member == "gemini" else
+               "Codex starts a new conversation over the council's pinned bundle (its council turn kept no session)")
+        print(f"Council {run} followup · {how} · /exit ends it", flush=True)
+        state = {"env": None, "thread": None}
+        while True:
+            try:
+                text = input("\nYou > ").strip()
+            except EOFError:
+                return 0
+            if text == "/exit":
+                return 0
+            if not text:
+                continue
+            if len(text) > BRIEF_LIMIT or has_secret(text):
+                print("Message too long or contains a secret-shaped value; nothing was sent.", flush=True)
+                continue
+            try:
+                record, role = followup_scope(repo, run, member)
+                followup_ready(repo, member)
+                current = followup_tuple(repo, role, folder) if member == "gemini" else None
+                validate_copy(folder / "evidence", dict(head=record["head"], **record["input_digests"]))
+            except (Problem, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as err:
+                print(f"harness-gpt: the followup ended: {err}", file=sys.stderr)
+                return 1
+            prompt = FOLLOWUP_TURN + text
+            try:
+                if member == "gemini":
+                    answer = gemini_turn(folder, role, current, prompt)
+                else:
+                    answer = codex_turn(folder, role, state, (FOLLOWUP_NEW if state["thread"] is None else "") + prompt)
+            except Problem as err:
+                print(f"harness-gpt: the followup ended: {err}", file=sys.stderr)
+                return 1
+            except (OSError, ValueError, subprocess.SubprocessError) as err:
+                print(f"harness-gpt: {err}", file=sys.stderr)
+                continue
+            if has_secret(answer):
+                print("\nThe answer was withheld: it contains a secret-shaped value.", flush=True)
+            else:
+                print("\n" + answer, flush=True)
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            signal.signal(sig, signal.SIG_IGN)
+        try:
+            shutil.rmtree(folder)
+        except OSError as err:
+            print(f"harness-gpt: the followup could not release {folder}: {err}", file=sys.stderr)
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "_chat":
         chat(sys.argv[2])
         return
+    if len(sys.argv) == 5 and sys.argv[1] == "_followup":
+        try:
+            code = followup_pane(*sys.argv[2:])
+        except (Problem, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as err:
+            sys.exit(f"harness-gpt: followup: {err}")
+        sys.exit(code)
     parser = Parser(description=__doc__)
     subs = parser.add_subparsers(dest="mode", required=True)
     for mode in PROMPTS:
@@ -752,6 +998,26 @@ def main():
     meet.add_argument("--questions-file", help="with --cross-examine: the JSON request (trigger, reason, questions, "
                       "excerpts)")
     meet.add_argument("--json", action="store_true", help="print the report (default)")
+    follow = subs.add_parser(
+        "followup", help="continue one council member's conversation in a cmux split, only when asked",
+        description="Open one cmux split beside this surface for one council member's followup conversation. The "
+                    "council itself opens none. gemini resumes its own council conversation (agy --conversation) on "
+                    "the run's verified planning tuple; codex starts a new bounded conversation over the same pinned "
+                    "input, since its council turn kept no session; claude is unavailable, since its run kept no "
+                    "session and no Claude resume is verified. Nothing opens unless the run is this repository's, "
+                    "the member is ready (consent, holds), Gemini's tuple is unchanged and your bundle still "
+                    "reproduces the run's input_digests under the run's own input limit. Prints run, member, "
+                    "continuation (resume or new) and conversation_id as JSON. Each turn in the pane rechecks all of "
+                    "that and the owner's text; /exit, EOF or closing the pane ends the provider's work and releases "
+                    "the pane's copy.")
+    follow.add_argument("--repo", default=".", help="the council run's repository (default: the current one)")
+    follow.add_argument("--run", required=True, help="the run from the council report")
+    follow.add_argument("--member", required=True, choices=COUNCIL,
+                        help="the one member whose conversation continues: gemini (resume) or codex (new); claude is "
+                             "unavailable")
+    follow.add_argument("--terminal", required=True, action="store_true",
+                        help="open the conversation in a cmux split (required: the only followup surface)")
+    follow.add_argument("--json", action="store_true", help="print the result (default)")
     args = parser.parse_args()
     if args.mode == "council":
         if (args.run is None) == args.cross_examine or (args.questions_file is not None and args.run is None):
@@ -761,6 +1027,12 @@ def main():
             (cross_examine if args.run else council)(args, parser)
         except (Problem, OSError, ValueError, RecursionError, subprocess.SubprocessError) as err:
             parser.exit(1, f"harness-gpt: council: {err}\n")
+        return
+    if args.mode == "followup":
+        try:
+            print(json.dumps(followup(args)))
+        except (Problem, OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError) as err:
+            parser.exit(1, f"harness-gpt: followup: {err}\n")
         return
     if args.mode in {"discover", "release"}:
         try:

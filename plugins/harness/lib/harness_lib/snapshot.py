@@ -379,6 +379,16 @@ def validate_bundle(receipt, *, destination=None):
         os.close(root)
 
 
+def validate_copy(folder, receipt):
+    """Validate a private copy validate_bundle made (a council followup's pinned evidence, #665) against `receipt` as
+    a bundle is checked: the same digests, the expiry, exactly the manifest's files and no links. No ownership record."""
+    root = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        return _validate_bundle(receipt, root, None)
+    finally:
+        os.close(root)
+
+
 def _validate_bundle(receipt, root, destination):
     raw = read_regular("manifest.json", CATALOG_LIMIT, root)
     if digest(raw) != receipt["manifest_sha256"]:

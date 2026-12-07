@@ -202,9 +202,12 @@ def _bundle_permissions_match(permissions, home):
             and all(key in network_options and value is None for key, value in network.items() if key != "enabled"))
 
 
-def bundle_command(record, binary):
+def bundle_command(record, binary, env=None, *, ephemeral=True, resume=None):
+    """(argv, env) of one bundle-isolated Codex exec over record's cwd, model and effort, after checking the effective
+    configuration. A council followup (#665) passes ephemeral=False so the thread stays in the environment's private
+    CODEX_HOME, then that `env` and `resume` (the thread ID) for each later turn."""
     cwd = Path(record["cwd"])
-    env = codex.bundle_env(cwd.parent)
+    env = env or codex.bundle_env(cwd.parent)
     home = env["CODEX_HOME"]
     flags = codex.bundle_flags(record["model"], record["effort"], cwd, home)
     prefix = codex.exec_prefix(binary)
@@ -224,8 +227,9 @@ def bundle_command(record, binary):
         raise Problem("effective Codex configuration conflicts with bundle isolation")
     model = config.get("model")
     record["observed_model"] = model.strip() if isinstance(model, str) and model.strip() else None
-    return (prefix + ["--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
-                      *flags, "-o", str(cwd.parent / "response.txt"), "-"], env)
+    return (prefix + ["--json", *(["--ephemeral"] if ephemeral else []), "--ignore-user-config", "--ignore-rules",
+                      "--skip-git-repo-check", *flags, "-o", str(cwd.parent / "response.txt"),
+                      *(["resume", resume] if resume else []), "-"], env)
 
 
 def cleanup(record):

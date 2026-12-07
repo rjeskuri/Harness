@@ -1,7 +1,11 @@
 """harness-gpt council (#663): one blind, concurrent planning round over one discovery bundle, from the explicitly
 named, consented and available members: Claude Fable, Codex GPT-6 Astra and the verified Gemini planning model.
 
-The synthetic native CLIs, their wrapper and the copied plugin bin are gpt_council_support's CouncilFixture.
+The native CLIs are the role tests' synthetic ones (test_work_roles_claude's CLAUDE, test_work_roles_bundles' CODEX,
+test_work_roles_gemini's AGY and host CHECKER), each behind WRAPPER. The wrapper records the member's model call (a
+Claude print session, a Codex exec, an agy print), can hold the model calls at a barrier that only concurrent starts
+pass, can hang with a descendant holding a lease, and can report a signed-out Claude. A copied plugin bin
+(harness-gpt, harness-work and the synthetic harness-gemini) stands in for the installed one.
 
 The report this module pins (`harness-gpt council --bundle B --members M[,M...] --json`):
   run, head, input_digests {brief_sha256, manifest_sha256, evidence_sha256} of the one common bundle every member got,
@@ -16,15 +20,17 @@ import signal
 import subprocess
 import sys
 
-from gpt_council_support import (CLAUDE_ADVICE, DIGESTS, EVIDENCE, LIMITS, MARKS, MEMBERS, MODEL_OF, MODELS,
-                                 PEER_MARKERS, PLANNING_MODEL, QUESTION, REPLY_OF, SOURCES, CouncilFixture, digest,
-                                 leaves, option)
+from gpt_support import (CLAUDE_ADVICE, DIGESTS, EVIDENCE, LIMITS, MARKS, MEMBERS, MODEL_OF, PEER_MARKERS, QUESTION,
+                         REPLY_OF, SOURCES, CouncilFixture, digest, leaves, option)
+from test_work_roles_gemini import MODELS, PLANNING_MODEL
 from work_support import setUpModule, tearDownModule, wait_for
 
 __all__ = ["setUpModule", "tearDownModule"]
 
 
 class Council(CouncilFixture):
+    """The council tests (#663) over the shared fixture."""
+
     def test_blind_members_receive_identical_bounded_evidence(self):
         self.discover("a_small.py")
         self.control(barrier=MEMBERS)
