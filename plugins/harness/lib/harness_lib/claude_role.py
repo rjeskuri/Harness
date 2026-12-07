@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import uuid
@@ -17,6 +18,27 @@ VERSION = "2.1.337"
 SETTINGS = {"disableAllHooks": True, "disableClaudeAiConnectors": True, "fastMode": False,
             "enabledPlugins": {"cc-plugin-easel@builtin": False}}
 ISOLATION = "cannot verify Claude bundle isolation"
+
+
+def cmux_shim(path):
+    return ("cmux-cli-shims" in path.parts or path.name == "cmux-claude-wrapper"
+            or path.parent.parts[-4:] == ("cmux.app", "Contents", "Resources", "bin"))
+
+
+def executable():
+    """Resolve the native CLI on the caller's PATH before replacing its environment."""
+    override = os.environ.get("HARNESS_CLAUDE")
+    if override is not None:
+        if found := shutil.which(override):
+            return str(Path(found).resolve(strict=True))
+    else:
+        for directory in os.get_exec_path():
+            if found := shutil.which("claude", path=directory or os.curdir):
+                path = Path(found).absolute()
+                resolved = path.resolve(strict=True)
+                if not (cmux_shim(path) or cmux_shim(resolved)):
+                    return str(resolved)
+    raise Problem("Claude Code executable not found; set HARNESS_CLAUDE to the native path")
 
 
 def inline_evidence(cwd):
@@ -33,6 +55,11 @@ def inline_evidence(cwd):
 def send(stream, frame):
     stream.write(json.dumps(frame) + "\n")
     stream.flush()
+
+
+def send_user(stream, prompt, *, query):
+    send(stream, dict(type="user", shouldQuery=query, isSynthetic=not query, session_id="", parent_tool_use_id=None,
+                      message={"role": "user", "content": prompt}))
 
 
 def events(stream):
@@ -68,8 +95,9 @@ def check_settings(proc, observed, subscription):
             or account.get("apiKeySource") not in (None, "none")
             or account.get("apiProvider") not in (None, "firstParty")
             or account.get("tokenSource") not in (None, "claude.ai")
+            or account.get("subscriptionType") not in (None, subscription)
             or init.get("current_permission_mode") not in (None, "dontAsk") or init.get("workspace_trust_recorded")
-            or not (account.get("tokenSource") == "claude.ai" or identity(account.get("subscriptionType")))):
+            or not (account.get("tokenSource") == "claude.ai" or account.get("subscriptionType") == subscription)):
         raise Problem(f"{ISOLATION}: print process did not establish subscription authentication")
     report = control(proc, observed, "get_settings")
     effective, sources, applied = (report.get(key) for key in ("effective", "sources", "applied"))
@@ -82,17 +110,21 @@ def check_settings(proc, observed, subscription):
             or report.get("served_settings_state") in ("pending", "stale_cache")
             or (subscription in ("team", "enterprise") and report.get("served_settings_state") != "ok")):
         raise Problem(f"{ISOLATION}: unexpected effective settings")
+    return applied
+
+
+def check_mcp(proc, observed):
     mcp = control(proc, observed, "mcp_status")
     if mcp.get("mcpServers") != [] or mcp.get("connectorsPending"):
         raise Problem(f"{ISOLATION}: MCP servers present or unknown")
-    return applied
 
 
 def check_init(event, cwd):
     if (event.get("claude_code_version") != VERSION or event.get("cwd") != cwd
             or event.get("tools") != [] or event.get("mcp_servers") != [] or event.get("mcp_server_errors")
             or event.get("plugins") != [] or event.get("skills") != [] or event.get("model_invocable_skills")
-            or event.get("slash_commands") != [] or event.get("additional_directories")
+            or event.get("slash_commands") != [] or event.get("terminal_slash_commands")
+            or event.get("agents") or event.get("additional_directories")
             or event.get("apiKeySource") != "none" or event.get("permissionMode") != "dontAsk"
             or event.get("fast_mode_state") not in (None, "off")):
         raise Problem(f"{ISOLATION}: unsafe or incomplete tool inventory")
@@ -107,20 +139,34 @@ def check_model(requested, observed):
         raise Problem("Claude selected Fable without an explicit request or review setting")
 
 
-def completed(observed, record, applied):
-    init = result = final = model = None
-    sessions = set()
+def check_local_result(observed, init):
+    # The native SDK gives its init event a UUID and emits a terminal result even for shouldQuery:false.
+    # Read it before asking for the continuation check so an asynchronous control reply cannot race it.
+    for event in observed:
+        kind = event.get("type")
+        if kind == "result":
+            if (event.get("subtype") == "success" and event.get("is_error") is False
+                    and type(event.get("duration_api_ms")) is int and event["duration_api_ms"] == 0
+                    and event.get("num_turns") == 0 and event.get("stop_reason") is None
+                    and event.get("result") == "" and event.get("session_id") == init.get("session_id")):
+                return
+            break
+        if kind != "system" or event.get("subtype") != "informational" or event.get("prevent_continuation"):
+            break
+    raise Problem(f"{ISOLATION}: no successful zero-inference result for the local check")
+
+
+def completed(observed, record, applied, init):
+    result = final = model = None
+    sessions = {identity(init.get("session_id"))}
     for event in observed:
         if session := identity(event.get("session_id")):
             sessions.add(session)
         kind = event.get("type")
         if kind == "system" and event.get("subtype") == "init":
-            if init is not None:
-                raise Problem("Claude returned multiple initialization events")
-            check_init(event, record["cwd"])
-            init = event
+            raise Problem("Claude returned multiple initialization events")
         elif kind == "assistant":
-            if not init or result is not None:
+            if result is not None:
                 raise Problem("Claude returned an assistant message outside its turn")
             message = event["message"]
             if event.get("error") or any("tool_use" in block["type"] for block in message["content"]):
@@ -131,8 +177,9 @@ def completed(observed, record, applied):
             if final is None or result is not None:
                 raise Problem("Claude returned a result outside its turn")
             result = event
+    sessions.discard(None)
     answer = identity(result.get("result")) if result else None
-    if (not init or not answer or not final or len(sessions) > 1 or result.get("subtype") != "success"
+    if (not answer or not final or len(sessions) > 1 or result.get("subtype") != "success"
             or result.get("is_error") is not False or result.get("stop_reason") != "end_turn"
             or answer.strip() != final.strip()):
         raise Problem("Claude produced no completed answer for the session")
@@ -142,31 +189,27 @@ def completed(observed, record, applied):
                 observed_effort=identity(init.get("effort")) or identity(applied.get("effort")))
 
 
-def exchange(argv, env, record, subscription, *, probe):
+def exchange(argv, env, record, subscription):
     with subprocess.Popen(argv, cwd=record["cwd"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, encoding="utf-8") as proc:
         try:
             observed = events(proc.stdout)
             applied = check_settings(proc, observed, subscription)
             check_model(record["model"], applied.get("model"))
-            prompt = "Harness local configuration check." if probe else sys.stdin.read()
-            send(proc.stdin, dict(type="user", shouldQuery=not probe, session_id="", parent_tool_use_id=None,
-                                  message={"role": "user", "content": prompt}))
+            check_mcp(proc, observed)
+            send_user(proc.stdin, "Harness local configuration check.", query=False)
+            init = next(observed, None)
+            if not init or init.get("type") != "system" or init.get("subtype") != "init":
+                raise Problem(f"{ISOLATION}: local check did not emit a tool inventory")
+            check_init(init, record["cwd"])
+            check_model(record["model"], init.get("model"))
+            if "uuid" in init:
+                check_local_result(observed, init)
+            # A reply after initialization confirms the same process still accepts frames.
+            check_mcp(proc, observed)
+            send_user(proc.stdin, sys.stdin.read(), query=True)
             proc.stdin.close()
-            if probe:
-                init = None
-                for event in observed:
-                    if event.get("type") == "system" and event.get("subtype") == "init":
-                        check_init(event, record["cwd"])
-                        check_model(record["model"], event.get("model"))
-                        init = event
-                    if event.get("type") == "result" and event.get("duration_api_ms", 0) != 0:
-                        raise Problem(f"{ISOLATION}: local check attempted inference")
-                if init is None:
-                    raise Problem(f"{ISOLATION}: local check did not emit a tool inventory")
-                result = None
-            else:
-                result = completed(observed, record, applied)
+            result = completed(observed, record, applied, init)
             if proc.wait():
                 raise Problem("Claude Code exited unsuccessfully")
             return result
@@ -201,9 +244,7 @@ def run(record, binary):
                 "--settings", json.dumps(SETTINGS), f"--model={record['model']}"]
         if record["effort"] is not None:
             argv += ["--effort", record["effort"]]
-        # The CLI emits system:init for a local no-query message. Use a fresh turn for the actual brief.
-        exchange(argv, env, record, subscription, probe=True)
-        print(json.dumps(exchange(argv, env, record, subscription, probe=False)))
+        print(json.dumps(exchange(argv, env, record, subscription)))
     except Problem as exc:
         print(json.dumps(dict(outcome="unavailable", error=str(exc))))
         return 1

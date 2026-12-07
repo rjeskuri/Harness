@@ -3488,9 +3488,7 @@ def start_bundle_role(repo, args):
         model = args.model or tier
         if model != tier:
             effort = REVIEW_FABLE_EFFORT if model == "fable" else None
-        binary = shutil.which(claude_exe())
-        if binary is None:
-            raise Problem("Claude Code executable not found")
+        binary = claude_role.executable()
     else:
         route = codex_ticket_route(cache, "review" if args.role == "reviewer" else "planner")
         model, effort = args.model or route["tier"], route["effort"]
@@ -5142,7 +5140,9 @@ def parser():
     select_provider = rstart.add_mutually_exclusive_group()
     select_provider.add_argument("--driver", dest="provider", choices=("codex", "claude"), default=argparse.SUPPRESS,
                                  help=f"bundle driver for reviewer or researcher. Claude Code {claude_role.VERSION} "
-                                      "requires a verified subscription login and an empty tool and connector inventory")
+                                      "requires a verified subscription login and an empty tool and connector inventory "
+                                      "from the receiving process before bundle delivery. HARNESS_CLAUDE overrides "
+                                      "native executable selection")
     select_provider.add_argument("--provider", choices=("codex", "gemini"), default="codex",
                                  help="default codex; gemini checks consent, budget and sign-in, then refuses the "
                                       "unavailable Gemini launch path")
