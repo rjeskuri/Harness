@@ -13,13 +13,20 @@ from __future__ import annotations
 from contextlib import contextmanager
 import datetime as dt
 import fcntl
+import glob
+import json
 import os
 import re
+import secrets
 import time
 
 from harness_lib.cli import Problem
+from harness_lib.gh import gh_binary, gh_run
 from harness_lib.notify import notify
-from harness_lib.settings import setting, settings_env
+from harness_lib.paths import canonical_path
+from harness_lib.registry import load_registry
+from harness_lib.runners import origin_slug
+from harness_lib.settings import committed_env, setting, setting_from, settings_env
 from harness_lib.text import harness_home, home, now_iso, parse_iso, read_json, write_json
 
 DEFAULT_LOCATION = "japanwest"
@@ -37,6 +44,9 @@ DEFAULT_SSH_KEY = "~/.ssh/id_ed25519"
 DEFAULT_CREDIT_USD = 180.0
 DEFAULT_WARN_USD = 20.0
 DEFAULT_FLOOR_USD = 5.0
+DEFAULT_IDLE_MINUTES = 15
+DEFAULT_LEASE_TTL_MIN = 120
+SAFE_LEASE_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 
 VALID_PRIORITIES = ("Regular", "Spot")
 VALID_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
@@ -288,6 +298,8 @@ def load_config(overrides=None):
         "credit_usd": _nonneg_float(pick("credit_usd", "HARNESS_COMPUTE_CREDIT_USD", DEFAULT_CREDIT_USD), "credit_usd"),
         "warn_usd": _nonneg_float(pick("warn_usd", "HARNESS_COMPUTE_WARN_USD", DEFAULT_WARN_USD), "warn_usd"),
         "floor_usd": _nonneg_float(pick("floor_usd", "HARNESS_COMPUTE_FLOOR_USD", DEFAULT_FLOOR_USD), "floor_usd"),
+        "idle_minutes": _nonneg_float(pick("idle_minutes", "HARNESS_COMPUTE_IDLE_MINUTES", DEFAULT_IDLE_MINUTES),
+                                      "idle_minutes"),
         "custom_rate_usd_hr": _optional_float(pick("custom_rate_usd_hr", "HARNESS_COMPUTE_RATE_USD_HR", None),
                                               "HARNESS_COMPUTE_RATE_USD_HR"),
         "updated_at": now_iso(),
@@ -559,3 +571,249 @@ def local_summary(now=None):
         "status": b["status"],
         "burn_rate_usd_hr": b["burn_rate_usd_hr"],
     }
+
+
+# --------------------------------------------------------------- leases, hold & lookahead (#711)
+def pid_alive(pid):
+    """Return True if POSIX process `pid` exists (or is owned by another user), False if dead."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _lease_file(lease_id):
+    if not SAFE_LEASE_RE.match(str(lease_id or "")):
+        raise Problem(f"invalid lease id: {lease_id!r}")
+    return leases_dir(f"{lease_id}.json")
+
+
+def touch_active(at=None):
+    when = at or now_utc_iso()
+    state = load_state()
+    prev = parse_iso(state.get("last_active_at"))
+    cur = parse_iso(when)
+    if prev is None or (cur is not None and cur >= prev):
+        state["last_active_at"] = when
+        state["updated_at"] = when
+        save_state(state)
+
+
+def active_leases(*, now=None, prune=True):
+    """Return active non-expired, live-PID leases across all repositories; prune stale ones if requested."""
+    now_dt = now if isinstance(now, dt.datetime) else now_utc()
+    folder = leases_dir()
+    if not os.path.isdir(folder):
+        return []
+    live = []
+    pruned_any = False
+    for path in sorted(glob.glob(os.path.join(folder, "*.json"))):
+        rec = read_json(path)
+        if not isinstance(rec, dict) or rec.get("released_at"):
+            if prune:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            continue
+        exp = parse_iso(rec.get("expires_at"))
+        pid = rec.get("pid")
+        expired = exp is not None and exp <= now_dt
+        dead = isinstance(pid, int) and not pid_alive(pid)
+        if expired or dead:
+            pruned_any = True
+            if prune:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            continue
+        live.append(rec)
+    if pruned_any and prune:
+        touch_active(now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    return live
+
+
+def acquire_lease(repo_path, *, ticket=None, ttl_minutes=DEFAULT_LEASE_TTL_MIN, pid=None, reason="", now=None):
+    if ttl_minutes <= 0:
+        raise Problem("--ttl must be positive")
+    now_dt = now if isinstance(now, dt.datetime) else now_utc()
+    when = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    expires = (now_dt + dt.timedelta(minutes=float(ttl_minutes))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    canon = canonical_path(os.path.abspath(os.path.expanduser(repo_path)))
+    repo_name = os.path.basename(canon) or "repo"
+    safe_name = re.sub(r"[^A-Za-z0-9_-]", "-", repo_name)[:24]
+    lid = f"{now_dt.strftime('%Y%m%dT%H%M%SZ')}-{safe_name}-{secrets.token_hex(4)}"
+    rec = {
+        "id": lid,
+        "repo": canon,
+        "repo_name": repo_name,
+        "ticket": int(ticket) if ticket is not None else None,
+        "pid": int(pid) if pid is not None else None,
+        "reason": str(reason or ""),
+        "acquired_at": when,
+        "heartbeat_at": when,
+        "expires_at": expires,
+        "released_at": None,
+    }
+    try:
+        write_json(_lease_file(lid), rec, prefix=".lease-")
+    except OSError as err:
+        raise Problem(f"cannot write lease {lid}: {err}") from None
+    touch_active(when)
+    return rec
+
+
+def renew_lease(lease_id, *, ttl_minutes=DEFAULT_LEASE_TTL_MIN, now=None):
+    if ttl_minutes <= 0:
+        raise Problem("--ttl must be positive")
+    path = _lease_file(lease_id)
+    rec = read_json(path)
+    if not isinstance(rec, dict) or rec.get("released_at"):
+        raise Problem(f"lease {lease_id} not found or already released")
+    now_dt = now if isinstance(now, dt.datetime) else now_utc()
+    when = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    rec["heartbeat_at"] = when
+    rec["expires_at"] = (now_dt + dt.timedelta(minutes=float(ttl_minutes))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    write_json(path, rec, prefix=".lease-")
+    touch_active(when)
+    return rec
+
+
+def release_lease(lease_id, *, now=None):
+    path = _lease_file(lease_id)
+    rec = read_json(path)
+    now_dt = now if isinstance(now, dt.datetime) else now_utc()
+    when = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if isinstance(rec, dict):
+        rec["released_at"] = when
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        touch_active(when)
+        return rec
+    touch_active(when)
+    return {"id": lease_id, "released_at": when, "already_gone": True}
+
+
+def set_hold(minutes, *, reason="", now=None):
+    if minutes <= 0:
+        raise Problem("--minutes must be positive")
+    now_dt = now if isinstance(now, dt.datetime) else now_utc()
+    when = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    until = (now_dt + dt.timedelta(minutes=float(minutes))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    data = {"created_at": when, "until": until, "reason": str(reason or "")}
+    write_json(hold_path(), data, prefix=".compute-hold-")
+    touch_active(when)
+    return data
+
+
+def clear_hold():
+    path = hold_path()
+    existed = os.path.isfile(path)
+    if existed:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return {"cleared": existed}
+
+
+def active_hold(*, now=None):
+    data = read_json(hold_path())
+    if not isinstance(data, dict):
+        return None
+    until = parse_iso(data.get("until"))
+    now_dt = now if isinstance(now, dt.datetime) else now_utc()
+    if until is None or until <= now_dt:
+        return None
+    return data
+
+
+def compute_repos():
+    """Registered projects opted into shared compute (HARNESS_COMPUTE=1 in committed or local settings)."""
+    try:
+        projects = load_registry()
+    except Problem:
+        return []
+    out = []
+    for p in projects:
+        if not os.path.isdir(p.path):
+            continue
+        env_committed = committed_env(p.path, "HEAD")
+        env_local = settings_env(p.path)
+        if setting_from("HARNESS_COMPUTE", env_committed) == "1" or setting_from("HARNESS_COMPUTE", env_local) == "1":
+            out.append(p)
+    return out
+
+
+def live_compute_runs(repos):
+    """Unended local/remote run records in ~/.claude/harness/runs/ belonging to any compute-opted-in repo."""
+    if not repos:
+        return []
+    by_canon = {canonical_path(p.path): p.name for p in repos}
+    runs_folder = harness_home("runs")
+    if not os.path.isdir(runs_folder):
+        return []
+    hits = []
+    for path in sorted(glob.glob(os.path.join(runs_folder, "*.json"))):
+        rec = read_json(path)
+        if not isinstance(rec, dict) or rec.get("ended_at"):
+            continue
+        rpath = rec.get("repo")
+        if not isinstance(rpath, str) or not rpath:
+            continue
+        canon = canonical_path(rpath)
+        if canon in by_canon:
+            ticket = rec.get("ticket")
+            hits.append(f"{by_canon[canon]}#{ticket}" if ticket else by_canon[canon])
+    return hits
+
+
+def board_compute_work(repos, *, timeout=6):
+    """Inspect open GitHub issues across compute-opted-in repos for active/queued modeling work.
+    Matches open non-PR issues labeled `status:in-progress` OR (`status:ready` AND `compute`).
+    Returns (queued_labels, errors)."""
+    if not repos:
+        return [], []
+    if not gh_binary():
+        return [], []
+    queued = []
+    errors = []
+    for p in repos:
+        slug = origin_slug(p.path)
+        if not slug:
+            continue
+        try:
+            done = gh_run(["api", f"repos/{slug}/issues?state=open&per_page=50"], p.path, timeout=timeout, log=False)
+        except Problem as err:
+            errors.append(f"{p.name}: {err}")
+            continue
+        if done.returncode != 0:
+            errors.append(f"{p.name}: gh api exit {done.returncode}")
+            continue
+        try:
+            items = json.loads(done.stdout or "[]")
+        except ValueError:
+            errors.append(f"{p.name}: invalid JSON from gh api")
+            continue
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict) or "pull_request" in item:
+                continue
+            labels = {str(lb.get("name") or "").lower() for lb in (item.get("labels") or []) if isinstance(lb, dict)}
+            num = item.get("number")
+            if not isinstance(num, int):
+                continue
+            if "status:in-progress" in labels or ("status:ready" in labels and "compute" in labels):
+                queued.append(f"{p.name}#{num}")
+    return queued, errors
