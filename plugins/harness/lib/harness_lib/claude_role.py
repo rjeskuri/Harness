@@ -16,7 +16,10 @@ from harness_lib.text import write_text
 # The local shouldQuery:false exchange and control response schemas are CLI internals.
 VERSION = "2.1.337"
 SETTINGS = {"disableAllHooks": True, "disableClaudeAiConnectors": True, "fastMode": False,
-            "enabledPlugins": {"cc-plugin-easel@builtin": False}}
+            "enabledPlugins": dict.fromkeys(("cc-plugin-easel@builtin", "cc-plugin-agents-md@builtin",
+                                             "cc-plugin-privacy@builtin", "cc-plugin-plugin-authoring@builtin",
+                                             "cc-plugin-verbs@builtin"), False)}
+STOCK_AGENTS = ("claude", "Explore", "general-purpose", "Plan")
 ISOLATION = "cannot verify Claude bundle isolation"
 
 
@@ -86,10 +89,21 @@ def control(proc, observed, subtype):
     raise Problem(f"{ISOLATION}: no valid {subtype} response")
 
 
-def check_settings(proc, observed, subscription):
+def stock_agent_inventory(agents):
+    # With custom settings and plugins off and no Agent/Task tool, these names are metadata only.
+    return isinstance(agents, list) and (not agents or (
+        len(agents) == len(STOCK_AGENTS) and all(agents.count(name) == 1 for name in STOCK_AGENTS)))
+
+
+def check_initialize(proc, observed, subscription):
     init = control(proc, observed, "initialize")
     if init.get("claude_code_version") not in (None, VERSION):
         raise Problem(f"{ISOLATION}: print process reported a different CLI version")
+    agents = init.get("agents")
+    if (init.get("commands") != [] or not isinstance(agents, list)
+            or any(not isinstance(agent, dict) for agent in agents)
+            or not stock_agent_inventory([agent.get("name") for agent in agents])):
+        raise Problem(f"{ISOLATION}: unexpected initialization commands or agents")
     account = init.get("account")
     if (not isinstance(account, dict) or account.get("auth_conflict") or init.get("auth_conflict")
             or account.get("apiKeySource") not in (None, "none")
@@ -99,11 +113,15 @@ def check_settings(proc, observed, subscription):
             or init.get("current_permission_mode") not in (None, "dontAsk") or init.get("workspace_trust_recorded")
             or not (account.get("tokenSource") == "claude.ai" or account.get("subscriptionType") == subscription)):
         raise Problem(f"{ISOLATION}: print process did not establish subscription authentication")
+
+
+def check_settings(proc, observed, subscription):
     report = control(proc, observed, "get_settings")
     effective, sources, applied = (report.get(key) for key in ("effective", "sources", "applied"))
-    if (not isinstance(effective, dict) or any(k not in SETTINGS or v != SETTINGS[k] for k, v in effective.items())
-            or not isinstance(sources, list)
-            or any(not isinstance(s, dict) or s.get("source") != "flagSettings" for s in sources)
+    expected = json.dumps(SETTINGS, sort_keys=True)
+    if (json.dumps(effective, sort_keys=True) != expected or not isinstance(sources, list) or len(sources) != 1
+            or not isinstance(sources[0], dict) or sources[0].get("source") != "flagSettings"
+            or json.dumps(sources[0].get("settings", effective), sort_keys=True) != expected
             or not isinstance(applied, dict) or applied.get("apiProvider") != "firstParty"
             or applied.get("permissionMode") not in (None, "dontAsk")
             or report.get("errors") or report.get("served_settings_retrying")
@@ -124,7 +142,7 @@ def check_init(event, cwd):
             or event.get("tools") != [] or event.get("mcp_servers") != [] or event.get("mcp_server_errors")
             or event.get("plugins") != [] or event.get("skills") != [] or event.get("model_invocable_skills")
             or event.get("slash_commands") != [] or event.get("terminal_slash_commands")
-            or event.get("agents") or event.get("additional_directories")
+            or not stock_agent_inventory(event.get("agents")) or event.get("additional_directories")
             or event.get("apiKeySource") != "none" or event.get("permissionMode") != "dontAsk"
             or event.get("fast_mode_state") not in (None, "off")):
         raise Problem(f"{ISOLATION}: unsafe or incomplete tool inventory")
@@ -147,13 +165,27 @@ def check_local_result(observed, init):
         if kind == "result":
             if (event.get("subtype") == "success" and event.get("is_error") is False
                     and type(event.get("duration_api_ms")) is int and event["duration_api_ms"] == 0
-                    and event.get("num_turns") == 0 and event.get("stop_reason") is None
+                    and type(event.get("num_turns")) is int and event["num_turns"] == 0 and event.get("stop_reason") is None
                     and event.get("result") == "" and event.get("session_id") == init.get("session_id")):
                 return
             break
         if kind != "system" or event.get("subtype") != "informational" or event.get("prevent_continuation"):
             break
     raise Problem(f"{ISOLATION}: no successful zero-inference result for the local check")
+
+
+def check_inventory(proc, observed, record):
+    check_mcp(proc, observed)
+    send_user(proc.stdin, "Harness local configuration check.", query=False)
+    init = next(observed, None)
+    if not init or init.get("type") != "system" or init.get("subtype") != "init":
+        raise Problem(f"{ISOLATION}: local check did not emit a tool inventory")
+    check_local_result(observed, init)
+    check_init(init, record["cwd"])
+    check_model(record["model"], init.get("model"))
+    # A reply after initialization confirms the same process still accepts frames.
+    check_mcp(proc, observed)
+    return init
 
 
 def completed(observed, record, applied, init):
@@ -194,19 +226,10 @@ def exchange(argv, env, record, subscription):
                           stderr=subprocess.DEVNULL, encoding="utf-8") as proc:
         try:
             observed = events(proc.stdout)
+            check_initialize(proc, observed, subscription)
             applied = check_settings(proc, observed, subscription)
             check_model(record["model"], applied.get("model"))
-            check_mcp(proc, observed)
-            send_user(proc.stdin, "Harness local configuration check.", query=False)
-            init = next(observed, None)
-            if not init or init.get("type") != "system" or init.get("subtype") != "init":
-                raise Problem(f"{ISOLATION}: local check did not emit a tool inventory")
-            check_init(init, record["cwd"])
-            check_model(record["model"], init.get("model"))
-            if "uuid" in init:
-                check_local_result(observed, init)
-            # A reply after initialization confirms the same process still accepts frames.
-            check_mcp(proc, observed)
+            init = check_inventory(proc, observed, record)
             send_user(proc.stdin, sys.stdin.read(), query=True)
             proc.stdin.close()
             result = completed(observed, record, applied, init)
@@ -223,7 +246,7 @@ def run(record, binary):
     env = dict(HOME=str(Path.home()), PATH=os.defpath, TMPDIR=str(root), CLAUDE_CODE_SAFE_MODE="1",
                CLAUDE_CODE_RESTRICTED="1", CLAUDE_CODE_SKIP_PROMPT_HISTORY="1",
                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", CLAUDE_CODE_DISABLE_FAST_MODE="1",
-               CLAUDE_CODE_DISABLE_BUILTIN_AGENTS="1", ENABLE_CLAUDEAI_MCP_SERVERS="false")
+               ENABLE_CLAUDEAI_MCP_SERVERS="false")
     try:
         binary = str(Path(binary).resolve(strict=True))
         options = dict(cwd=record["cwd"], env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8")

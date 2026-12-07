@@ -5140,9 +5140,9 @@ def parser():
     select_provider = rstart.add_mutually_exclusive_group()
     select_provider.add_argument("--driver", dest="provider", choices=("codex", "claude"), default=argparse.SUPPRESS,
                                  help=f"bundle driver for reviewer or researcher. Claude Code {claude_role.VERSION} "
-                                      "requires a verified subscription login and an empty tool and connector inventory "
-                                      "from the receiving process before bundle delivery. HARNESS_CLAUDE overrides "
-                                      "native executable selection")
+                                      "requires a verified first-party subscription login and a zero-inference tool and "
+                                      "connector check in the receiving process. HARNESS_CLAUDE overrides native "
+                                      "executable selection")
     select_provider.add_argument("--provider", choices=("codex", "gemini"), default="codex",
                                  help="default codex; gemini checks consent, budget and sign-in, then refuses the "
                                       "unavailable Gemini launch path")
