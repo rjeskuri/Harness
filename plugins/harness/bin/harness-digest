@@ -36,6 +36,7 @@ if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
     from harness_lib.cli import Parser, Problem, run_main
+    from harness_lib.compute import local_summary as compute_summary
     from harness_lib.gh import GhBatch, describe_list_call, gh_binary, gh_exe, repo_slug
     from harness_lib.notify import notify
     from harness_lib.paths import canonical_path, path_key, repo_key, same_entry
@@ -310,6 +311,14 @@ def markdown(data):
         said = True
         out += ["## Budgets"] + [f"- {b['name']} exhausted until {b['until']}" + (f" ({b['reason']})" if b["reason"] else "")
                                  for b in data["budgets"]] + [""]
+    compute = data.get("compute")
+    if compute and (compute["power_state"] == "running" or compute["status"] in ("warn", "floor")):
+        said = True
+        tag = f" [{compute['status'].upper()}]" if compute["status"] in ("warn", "floor") else ""
+        out += ["## Compute",
+                f"- {compute['vm_name']} ({compute['location']}, {compute['size']}): {compute['power_state']} | "
+                f"${compute['remaining_usd']:.2f} remaining (spent ${compute['spent_usd']:.2f} of ${compute['credit_usd']:.2f}){tag}",
+                ""]
     if data["runs"]:
         said = True
         out += ["## Runs"] + [run_text(r) for r in data["runs"]] + [""]
@@ -340,6 +349,9 @@ def digest(now):
             "skipped": [{"name": p["name"], "path": p["path"], "why": p["skipped"]} for p in read if p["skipped"]],
             "budgets": exhausted_budgets(now), "runs": failed_runs(projects, since, now),
             "runners_error": runners_error}
+    compute = compute_summary()
+    if compute is not None:
+        data["compute"] = compute
     readable = [p for p in data["projects"] if not p["error"]]
     data["counts"] = {"prs": sum(len(p["prs"]) for p in readable),
                       "needs_input": sum(len(p["needs_input"]) for p in readable),

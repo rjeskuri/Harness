@@ -1,0 +1,726 @@
+#!/usr/bin/env python3
+"""
+Shared Azure Linux compute box for cross-repo heavy workloads (epic #706).
+
+Defaults to Osaka (`japanwest`, Zone 3, `Standard_E4as_v5`: 4 vCPU / 32 GB RAM) to stay
+within Azure Free Trial regional quota separate from `japaneast`, with clean config and
+CLI overrides if the subscription is upgraded to Pay-As-You-Go.
+
+Usage:
+    harness-compute quota [--location LOC] [--size SIZE] [--priority Regular|Spot] [--json]
+    harness-compute up [--location LOC] [--zone Z] [--size SIZE] [--priority Regular|Spot] [--force] [--dry-run] [--json]
+    harness-compute down [--dry-run] [--json]
+    harness-compute destroy --yes [--dry-run] [--json]
+    harness-compute status [--json]
+    harness-compute budget [--json]
+    harness-compute budget set (--remaining USD | --credit USD) [--note TEXT] [--json]
+    harness-compute budget check [--json]
+    harness-compute lease acquire --repo PATH [--ticket N] [--ttl MIN] [--pid PID] [--reason TEXT] [--ensure-up] [--force] [--json]
+    harness-compute lease renew ID [--ttl MIN] [--json]
+    harness-compute lease release ID [--json]
+    harness-compute lease list [--json]
+    harness-compute hold --minutes M [--reason TEXT] [--json]
+    harness-compute unhold [--json]
+    harness-compute idle-check [--dry-run] [--no-board] [--enforce-floor] [--json]
+    harness-compute watchdog --install-launchd | --uninstall-launchd | --print-systemd
+    harness-compute sync --repo PATH [--from PATH] [--to PATH] [--pull] [--exclude PAT ...] [--dry-run] [--json]
+    harness-compute exec --repo PATH [--ticket N] [--ttl MIN] [--sync] [--pull REMOTE:LOCAL ...] [--workdir SUB] [--force] -- <command...>
+    harness-compute ssh [-- <command...>]
+"""
+from __future__ import annotations
+
+import os
+import plistlib
+import shlex
+import shutil
+import subprocess
+import sys
+
+_LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+try:
+    from harness_lib.azure_compute import AzureCompute, redact
+    from harness_lib.cli import Parser, Problem, emit, issue_number, run_main, warn
+    from harness_lib.compute import (DEFAULT_LEASE_TTL_MIN, acquire_lease, active_hold, active_leases,
+                                     board_compute_work, clear_hold, compute_budget, compute_lock, compute_repos,
+                                     evaluate_and_notify, hourly_rate, live_compute_runs, load_config, load_state,
+                                     now_utc, now_utc_iso, reconcile_budget, record_interval_start,
+                                     record_interval_stop, release_lease, renew_lease, repo_remote_name, safe_subpath,
+                                     save_state, set_hold, sync_excludes, touch_active)
+    from harness_lib.text import first_line, home, parse_iso
+except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
+    sys.exit(f"harness-compute: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
+
+PROG = "harness-compute"
+WATCHDOG_LABEL = "com.ryaneskuri.harness-compute-watchdog"
+
+
+def _ssh_binary():
+    exe = os.environ.get("HARNESS_SSH") or "ssh"
+    if os.path.sep in exe:
+        return exe if os.access(exe, os.X_OK) else None
+    return shutil.which(exe)
+
+
+def _rsync_binary():
+    exe = os.environ.get("HARNESS_RSYNC") or "rsync"
+    if os.path.sep in exe:
+        return exe if os.access(exe, os.X_OK) else None
+    return shutil.which(exe)
+
+
+def _ssh_rsh(cfg):
+    ssh = _ssh_binary()
+    if not ssh:
+        raise Problem("ssh not found on PATH")
+    return shlex.join([
+        ssh, "-i", cfg["ssh_key"],
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ServerAliveInterval=30",
+    ])
+
+
+def _run_rsync(cfg, ip, *, repo_path, pull=False, src_override=None, dst_override=None, excludes=(), dry_run=False):
+    rsync = _rsync_binary()
+    if not rsync:
+        raise Problem("rsync not found on PATH")
+    rname = repo_remote_name(repo_path)
+    remote_root = f"{cfg['data_mount'].rstrip('/')}/repos/{rname}"
+    argv = [rsync, "-az", "--partial", "-e", _ssh_rsh(cfg)]
+    if dry_run:
+        argv.append("--dry-run")
+
+    if pull:
+        rel = safe_subpath(src_override or "")
+        trailing = "/" if (src_override or "").endswith("/") else ""
+        remote_path = f"{remote_root}/{rel}{trailing}" if rel else f"{remote_root}/"
+        local_dst = os.path.abspath(os.path.expanduser(dst_override or repo_path))
+        if not dry_run:
+            target_dir = local_dst if (local_dst.endswith("/") or trailing) else os.path.dirname(local_dst)
+            if target_dir:
+                os.makedirs(target_dir, exist_ok=True)
+        argv += [f"{cfg['remote_user']}@{ip}:{remote_path}", local_dst]
+        direction = "pull"
+    else:
+        for pat in sync_excludes(repo_path, excludes):
+            argv.append(f"--exclude={pat}")
+        local_src = os.path.abspath(os.path.expanduser(src_override or repo_path))
+        if os.path.isdir(local_src) and not local_src.endswith("/"):
+            local_src += "/"
+        rel = safe_subpath(dst_override or "")
+        remote_path = f"{remote_root}/{rel}/" if rel else f"{remote_root}/"
+        remote_dir = remote_path.rstrip("/")
+        argv += [f"--rsync-path=mkdir -p {shlex.quote(remote_dir)} && rsync", local_src,
+                 f"{cfg['remote_user']}@{ip}:{remote_path}"]
+        direction = "push"
+
+    done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          stdin=subprocess.DEVNULL, check=False)
+    if done.returncode != 0:
+        raise Problem(f"rsync {direction} failed (exit {done.returncode}): {redact(first_line(done.stderr))}")
+    return {"direction": direction, "repo": rname, "remote_path": remote_path, "dry_run": dry_run}
+
+
+def cmd_sync(args):
+    cfg = load_config(_overrides(args))
+    repo_path = os.path.abspath(os.path.expanduser(args.repo or os.getcwd()))
+    if not os.path.isdir(repo_path):
+        raise Problem(f"repository path not found: {repo_path}")
+    az = AzureCompute(cfg["resource_group"])
+    ip = az.address(cfg["vm_name"])
+    info = _run_rsync(
+        cfg, ip, repo_path=repo_path, pull=args.pull,
+        src_override=args.src, dst_override=args.dst,
+        excludes=args.exclude or (), dry_run=args.dry_run,
+    )
+    if not args.dry_run:
+        with compute_lock():
+            touch_active()
+    text = f"harness-compute: rsync {info['direction']} {info['repo']} ({info['remote_path']})"
+    if args.dry_run:
+        text = f"[dry-run] {text}"
+    emit(args.json, info, text)
+
+
+def cmd_exec(args):
+    remote_cmd = list(args.command or [])
+    if remote_cmd and remote_cmd[0] == "--":
+        remote_cmd = remote_cmd[1:]
+    if not remote_cmd:
+        raise Problem("exec requires a remote command after `--`")
+    repo_path = os.path.abspath(os.path.expanduser(args.repo or os.getcwd()))
+    if not os.path.isdir(repo_path):
+        raise Problem(f"repository path not found: {repo_path}")
+    ssh = _ssh_binary()
+    if not ssh:
+        raise Problem("ssh not found on PATH")
+
+    pulls = []
+    for spec in args.pull or ():
+        if ":" not in spec:
+            raise Problem(f"--pull expects REMOTE:LOCAL, not {spec!r}")
+        r_rel, l_dst = spec.split(":", 1)
+        pulls.append((r_rel, l_dst))
+
+    cfg = load_config(_overrides(args))
+    az = AzureCompute(cfg["resource_group"])
+    with compute_lock():
+        _ensure_up_locked(cfg, az, force=args.force, dry_run=False)
+        lease = acquire_lease(
+            repo_path,
+            ticket=args.ticket,
+            ttl_minutes=args.ttl,
+            pid=os.getpid(),
+            reason=f"exec: {' '.join(remote_cmd)[:80]}",
+        )
+
+    rc = 1
+    try:
+        ip = az.address(cfg["vm_name"])
+        if args.sync:
+            _run_rsync(cfg, ip, repo_path=repo_path, pull=False, excludes=args.exclude or ())
+        rname = repo_remote_name(repo_path)
+        sub = safe_subpath(args.workdir or "")
+        remote_dir = f"{cfg['data_mount'].rstrip('/')}/repos/{rname}" + (f"/{sub}" if sub else "")
+        inner = f"mkdir -p {shlex.quote(remote_dir)} && cd {shlex.quote(remote_dir)} && {shlex.join(remote_cmd)}"
+        ssh_argv = [
+            ssh,
+            "-i", cfg["ssh_key"],
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ServerAliveInterval=30",
+            f"{cfg['remote_user']}@{ip}",
+            inner,
+        ]
+        done = subprocess.run(ssh_argv, check=False)
+        rc = done.returncode
+        for r_rel, l_dst in pulls:
+            _run_rsync(cfg, ip, repo_path=repo_path, pull=True, src_override=r_rel, dst_override=l_dst)
+    finally:
+        with compute_lock():
+            release_lease(lease["id"])
+    sys.exit(rc)
+
+
+def _overrides(args):
+    return {
+        "location": getattr(args, "location", None),
+        "zone": getattr(args, "zone", None),
+        "size": getattr(args, "size", None),
+        "priority": getattr(args, "priority", None),
+        "resource_group": getattr(args, "resource_group", None),
+    }
+
+
+def cmd_quota(args):
+    cfg = load_config(_overrides(args))
+    az = AzureCompute(cfg["resource_group"])
+    info = az.check_quota(cfg["location"], cfg["size"], cfg["priority"])
+    info["estimated_usd_hr"] = hourly_rate(cfg["size"], cfg["priority"])
+    verdict = "AVAILABLE" if info["available"] else "UNAVAILABLE"
+    lines = [
+        f"Quota ({info['location']}, {info['size']}, {info['priority']}): {verdict}",
+        f"  Required: {info['required_vcpus']} vCPU / {info['ram_gb']} GB RAM (~${info['estimated_usd_hr']:.3f}/hr)",
+        f"  Regional: {info['regional_free']} free ({info['regional_used']}/{info['regional_limit']})",
+    ]
+    if info["family_limit"] is not None:
+        lines.append(f"  Family ({info['family_name']}): {info['family_free']} free "
+                     f"({info['family_used']}/{info['family_limit']})")
+    for r in info["reasons"]:
+        lines.append(f"  Blocker: {r}")
+    for g in info["guidance"]:
+        lines.append(f"  Next: {g}")
+    emit(args.json, info, "\n".join(lines))
+
+
+def _ensure_up_locked(cfg, az, *, force=False, dry_run=False):
+    budget = evaluate_and_notify(cfg) if not dry_run else compute_budget(cfg)
+    if budget["status"] == "floor":
+        if not force:
+            raise Problem(
+                f"compute credit remaining is ${budget['remaining_usd']:.2f} "
+                f"(<= ${budget['floor_usd']:.2f} floor); refusing to start VM without --force"
+            )
+        warn(PROG, f"starting VM under --force with ${budget['remaining_usd']:.2f} remaining "
+                   f"(<= ${budget['floor_usd']:.2f} floor)")
+    elif budget["status"] == "warn":
+        warn(PROG, f"compute credit low: ${budget['remaining_usd']:.2f} remaining "
+                   f"(<= ${budget['warn_usd']:.2f} warning)")
+
+    res = az.ensure_up(cfg, dry_run=dry_run)
+    if not dry_run:
+        state = load_state()
+        now = now_utc_iso()
+        state.update({
+            "resource_group": cfg["resource_group"],
+            "vm_name": cfg["vm_name"],
+            "location": res["location"],
+            "zone": res["zone"],
+            "size": res["size"],
+            "priority": res["priority"],
+            "disk_gb": cfg["disk_gb"],
+            "disk_sku": cfg["disk_sku"],
+            "power_state": res["power_state"],
+            "last_active_at": now,
+            "updated_at": now,
+        })
+        if res["action"] in ("created", "started"):
+            state["started_at"] = now
+            record_interval_start(cfg, at=now)
+        save_state(state)
+    res["budget"] = compute_budget(cfg)
+    return res
+
+
+def cmd_up(args):
+    cfg = load_config(_overrides(args))
+    az = AzureCompute(cfg["resource_group"])
+    with compute_lock():
+        res = _ensure_up_locked(cfg, az, force=getattr(args, "force", False), dry_run=args.dry_run)
+    text = (f"harness-compute: {res['action']} {cfg['vm_name']} "
+            f"({res['location']}{('/z' + res['zone']) if res.get('zone') else ''}, "
+            f"{res['size']}, {res['priority']}, {res['power_state']}, "
+            f"credit ${res['budget']['remaining_usd']:.2f} left)")
+    if args.dry_run:
+        text = f"[dry-run] {text}"
+    emit(args.json, res, text)
+
+
+def cmd_down(args):
+    cfg = load_config(_overrides(args))
+    az = AzureCompute(cfg["resource_group"])
+    with compute_lock():
+        res = az.deallocate(cfg, dry_run=args.dry_run)
+        if not args.dry_run:
+            state = load_state()
+            now = now_utc_iso()
+            state.update({"power_state": res["power_state"], "stopped_at": now, "updated_at": now})
+            if res["action"] == "deallocated":
+                record_interval_stop(at=now, destroyed=False)
+            save_state(state)
+    text = f"harness-compute: {res['action']} {cfg['vm_name']} ({res['power_state']})"
+    if args.dry_run:
+        text = f"[dry-run] {text}"
+    emit(args.json, res, text)
+
+
+def cmd_destroy(args):
+    if not args.yes and not args.dry_run:
+        raise Problem("destroy deletes the VM and its /data disk permanently; pass --yes to confirm")
+    cfg = load_config(_overrides(args))
+    az = AzureCompute(cfg["resource_group"])
+    with compute_lock():
+        res = az.destroy(cfg, dry_run=args.dry_run)
+        if not args.dry_run:
+            state = load_state()
+            now = now_utc_iso()
+            state.update({"power_state": "absent", "stopped_at": now, "destroyed_at": now, "updated_at": now})
+            record_interval_stop(at=now, destroyed=True)
+            save_state(state)
+    text = f"harness-compute: {res['action']} {cfg['vm_name']} in {cfg['resource_group']}"
+    if args.dry_run:
+        text = f"[dry-run] {text}"
+    emit(args.json, res, text)
+
+
+def cmd_status(args):
+    cfg = load_config(_overrides(args))
+    az = AzureCompute(cfg["resource_group"])
+    info = az.status(cfg)
+    local = load_state()
+    budget = compute_budget(cfg)
+    info["last_active_at"] = local.get("last_active_at")
+    info["estimated_usd_hr"] = hourly_rate(info["size"], info["priority"])
+    info["budget"] = budget
+    if budget["status"] in ("warn", "floor"):
+        warn(PROG, f"compute credit {budget['status']}: ${budget['remaining_usd']:.2f} remaining")
+    zone_txt = f"/z{info['zone']}" if info.get("zone") else ""
+    text = (f"{info['vm_name']} ({info['resource_group']}, {info['location']}{zone_txt}): "
+            f"{info['power_state']} | {info['size']} ({info['priority']}, ~${info['estimated_usd_hr']:.3f}/hr) | "
+            f"credit ${budget['remaining_usd']:.2f} left ({budget['status']})")
+    emit(args.json, info, text)
+
+
+def _budget_text(b):
+    hrs = f", ~{b['hours_remaining']:.1f}h left at ${b['burn_rate_usd_hr']:.3f}/hr" if b["hours_remaining"] is not None else ""
+    return (f"Compute budget [{b['status'].upper()}]: ${b['remaining_usd']:.2f} remaining "
+            f"(spent ${b['spent_usd']:.2f} of ${b['credit_usd']:.2f}; warn <= ${b['warn_usd']:.2f}, "
+            f"floor <= ${b['floor_usd']:.2f}{hrs})")
+
+
+def cmd_budget(args):
+    cfg = load_config(_overrides(args))
+    action = getattr(args, "budget_cmd", None)
+    with compute_lock():
+        if action == "set":
+            info = reconcile_budget(cfg, remaining=args.remaining, credit=args.credit, note=args.note or "")
+        elif action == "check":
+            info = evaluate_and_notify(cfg)
+        else:
+            info = compute_budget(cfg)
+    if info["status"] in ("warn", "floor"):
+        warn(PROG, f"compute credit {info['status']}: ${info['remaining_usd']:.2f} remaining")
+    emit(args.json, info, _budget_text(info))
+
+
+def cmd_lease(args):
+    cfg = load_config(_overrides(args))
+    action = args.lease_cmd
+    with compute_lock():
+        if action == "acquire":
+            vm_res = None
+            if args.ensure_up:
+                az = AzureCompute(cfg["resource_group"])
+                vm_res = _ensure_up_locked(cfg, az, force=args.force, dry_run=False)
+            rec = acquire_lease(
+                args.repo or os.getcwd(),
+                ticket=args.ticket,
+                ttl_minutes=args.ttl,
+                pid=args.pid,
+                reason=args.reason or "",
+            )
+            if vm_res is not None:
+                rec["vm"] = vm_res
+            emit(args.json, rec, f"lease acquired: {rec['id']} ({rec['repo_name']}, expires {rec['expires_at']})")
+        elif action == "renew":
+            rec = renew_lease(args.id, ttl_minutes=args.ttl)
+            emit(args.json, rec, f"lease renewed: {rec['id']} (expires {rec['expires_at']})")
+        elif action == "release":
+            rec = release_lease(args.id)
+            emit(args.json, rec, f"lease released: {rec['id']} (VM stays warm for cooldown/lookahead)")
+        elif action == "list":
+            leases = active_leases()
+            hold = active_hold()
+            payload = {"leases": leases, "hold": hold}
+            if not leases and not hold:
+                text = "No active compute leases."
+            else:
+                lines = [
+                    f"- {r['id']}  {r['repo_name']}"
+                    + (f" #{r['ticket']}" if r.get("ticket") else "")
+                    + f"  expires {r['expires_at']}"
+                    + (f"  ({r['reason']})" if r.get("reason") else "")
+                    for r in leases
+                ]
+                if hold:
+                    lines.append(f"- [HOLD] until {hold['until']}" + (f" ({hold['reason']})" if hold.get("reason") else ""))
+                text = "\n".join(lines)
+            emit(args.json, payload, text)
+
+
+def cmd_hold(args):
+    with compute_lock():
+        data = set_hold(args.minutes, reason=args.reason or "")
+    emit(args.json, data, f"compute hold set until {data['until']}" + (f" ({data['reason']})" if data.get("reason") else ""))
+
+
+def cmd_unhold(args):
+    with compute_lock():
+        data = clear_hold()
+    emit(args.json, data, "compute hold cleared." if data["cleared"] else "No active compute hold.")
+
+
+def cmd_idle_check(args):
+    cfg = load_config(_overrides(args))
+    az = AzureCompute(cfg["resource_group"])
+    with compute_lock():
+        st = az.status(cfg)
+        now_dt = now_utc()
+        now_str = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        budget = evaluate_and_notify(cfg, now=now_dt) if not args.dry_run else compute_budget(cfg, now=now_dt)
+        if st["power_state"] != "running":
+            res = {"decision": "already-stopped", "reason": st["power_state"], "budget": budget}
+            emit(args.json, res, f"idle-check: already-stopped ({st['power_state']})")
+            return
+
+        leases = active_leases(now=now_dt, prune=not args.dry_run)
+        if leases and not (args.enforce_floor and budget["status"] == "floor"):
+            res = {"decision": "keep-warm", "reason": "active-leases", "leases": [r["id"] for r in leases],
+                   "budget": budget}
+            emit(args.json, res, f"idle-check: keep-warm (active leases: {len(leases)})")
+            return
+
+        if budget["status"] == "floor":
+            if args.dry_run:
+                res = {"decision": "would-deallocate", "reason": "budget-floor", "budget": budget}
+                emit(args.json, res, f"[dry-run] idle-check: would-deallocate (budget floor ${budget['remaining_usd']:.2f})")
+                return
+            az.deallocate(cfg, dry_run=False)
+            state = load_state()
+            state.update({"power_state": "deallocated", "stopped_at": now_str, "updated_at": now_str})
+            save_state(state)
+            record_interval_stop(at=now_str, destroyed=False)
+            res = {"decision": "deallocated", "reason": "budget-floor", "budget": compute_budget(cfg, now=now_dt)}
+            emit(args.json, res, f"idle-check: deallocated (budget floor ${budget['remaining_usd']:.2f} left)")
+            return
+
+        hold = active_hold(now=now_dt)
+        if hold:
+            res = {"decision": "keep-warm", "reason": "manual-hold", "hold": hold, "budget": budget}
+            emit(args.json, res, f"idle-check: keep-warm (manual hold until {hold['until']})")
+            return
+
+        repos = compute_repos()
+        runs = live_compute_runs(repos)
+        if runs:
+            if not args.dry_run:
+                touch_active(now_str)
+            res = {"decision": "keep-warm", "reason": "live-compute-run", "runs": runs, "budget": budget}
+            emit(args.json, res, f"idle-check: keep-warm (live compute runs: {', '.join(runs)})")
+            return
+
+        if not args.no_board:
+            queued, errors = board_compute_work(repos)
+            if queued:
+                if not args.dry_run:
+                    touch_active(now_str)
+                res = {"decision": "keep-warm", "reason": "queued-compute-work", "queued": queued, "budget": budget}
+                emit(args.json, res, f"idle-check: keep-warm (queued compute work: {', '.join(queued)})")
+                return
+            if errors:
+                warn(PROG, f"compute lookahead failed ({'; '.join(errors)}); keeping VM warm")
+                res = {"decision": "keep-warm", "reason": "lookahead-error-fail-warm", "errors": errors,
+                       "budget": budget}
+                emit(args.json, res, f"idle-check: keep-warm (lookahead error: {'; '.join(errors)})")
+                return
+
+        state = load_state()
+        last_dt = parse_iso(state.get("last_active_at")) or parse_iso(state.get("started_at"))
+        idle_min = (now_dt - last_dt).total_seconds() / 60.0 if last_dt is not None else float(cfg["idle_minutes"])
+        if idle_min < cfg["idle_minutes"]:
+            rem = round(cfg["idle_minutes"] - idle_min, 1)
+            res = {"decision": "keep-warm", "reason": "idle-cooldown", "idle_minutes": round(idle_min, 1),
+                   "cooldown_remaining_minutes": rem, "budget": budget}
+            emit(args.json, res, f"idle-check: keep-warm (idle cooldown: {rem:.1f}m remaining)")
+            return
+
+        if args.dry_run:
+            res = {"decision": "would-deallocate", "reason": "idle-timeout", "idle_minutes": round(idle_min, 1),
+                   "budget": budget}
+            emit(args.json, res, f"[dry-run] idle-check: would-deallocate (idle for {idle_min:.1f}m)")
+            return
+
+        az.deallocate(cfg, dry_run=False)
+        state.update({"power_state": "deallocated", "stopped_at": now_str, "updated_at": now_str})
+        save_state(state)
+        record_interval_stop(at=now_str, destroyed=False)
+        res = {"decision": "deallocated", "reason": "idle-timeout", "idle_minutes": round(idle_min, 1),
+               "budget": compute_budget(cfg, now=now_dt)}
+        emit(args.json, res, f"idle-check: deallocated (idle for {idle_min:.1f}m)")
+
+
+def _launchctl(args):
+    exe = os.environ.get("HARNESS_LAUNCHCTL") or "launchctl"
+    try:
+        done = subprocess.run([exe, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              stdin=subprocess.DEVNULL, timeout=30)
+        return done.returncode, first_line(done.stderr) or first_line(done.stdout)
+    except (OSError, subprocess.SubprocessError) as err:
+        return 1, str(err)
+
+
+def cmd_watchdog(args):
+    script = os.path.realpath(__file__)
+    if args.print_systemd:
+        unit = (
+            "# harness-compute-watchdog.service\n"
+            "[Unit]\n"
+            "Description=Harness shared compute idle-check watchdog\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            f"ExecStart={sys.executable} {script} idle-check\n\n"
+            "# harness-compute-watchdog.timer\n"
+            "[Unit]\n"
+            "Description=Run harness-compute idle-check every 5 minutes\n\n"
+            "[Timer]\n"
+            "OnBootSec=2min\n"
+            "OnUnitActiveSec=5min\n"
+            "Persistent=true\n\n"
+            "[Install]\n"
+            "WantedBy=timers.target\n"
+        )
+        print(unit, end="")
+        return
+
+    plist_file = home("Library", "LaunchAgents", f"{WATCHDOG_LABEL}.plist")
+    domain = f"gui/{os.getuid()}"
+    if args.install_launchd:
+        os.makedirs(os.path.dirname(plist_file), exist_ok=True)
+        log_dir = home(".claude", "harness", "compute")
+        os.makedirs(log_dir, exist_ok=True)
+        doc = {
+            "Label": WATCHDOG_LABEL,
+            "ProgramArguments": [sys.executable, script, "idle-check"],
+            "StartInterval": 300,
+            "StandardOutPath": os.path.join(log_dir, "watchdog.out.log"),
+            "StandardErrorPath": os.path.join(log_dir, "watchdog.err.log"),
+            "EnvironmentVariables": {"PATH": os.environ.get("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")},
+        }
+        with open(plist_file, "wb") as fh:
+            plistlib.dump(doc, fh)
+        _launchctl(["bootout", f"{domain}/{WATCHDOG_LABEL}"])
+        code, why = _launchctl(["bootstrap", domain, plist_file])
+        if code != 0:
+            code2, why2 = _launchctl(["load", "-w", plist_file])
+            if code2 != 0:
+                raise Problem(f"wrote {plist_file} but could not load it: bootstrap: {why}; load: {why2}")
+        print(f"harness-compute: installed {plist_file} (runs idle-check every 5 minutes)")
+        return
+
+    if args.uninstall_launchd:
+        _launchctl(["bootout", f"{domain}/{WATCHDOG_LABEL}"])
+        if os.path.exists(plist_file):
+            os.unlink(plist_file)
+        print(f"harness-compute: uninstalled {WATCHDOG_LABEL}")
+        return
+
+    raise Problem("watchdog requires --install-launchd, --uninstall-launchd, or --print-systemd")
+
+
+def cmd_ssh(args):
+    cfg = load_config(_overrides(args))
+    ssh = _ssh_binary()
+    if not ssh:
+        raise Problem("ssh not found on PATH")
+    az = AzureCompute(cfg["resource_group"])
+    ip = az.address(cfg["vm_name"])
+    remote_cmd = list(args.command or [])
+    if remote_cmd and remote_cmd[0] == "--":
+        remote_cmd = remote_cmd[1:]
+    argv = [
+        ssh,
+        "-i", cfg["ssh_key"],
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ServerAliveInterval=30",
+        f"{cfg['remote_user']}@{ip}",
+        *remote_cmd,
+    ]
+    done = subprocess.run(argv, check=False)
+    sys.exit(done.returncode)
+
+
+def build_parser():
+    ap = Parser(prog=PROG, description="Manage the shared Harness Azure Linux compute box.")
+    common = Parser(add_help=False)
+    common.add_argument("--location", help="Azure region (default: japanwest / Osaka)")
+    common.add_argument("--zone", help="Availability zone (default: 3 in japanwest)")
+    common.add_argument("--size", help="Azure VM size (default: Standard_E4as_v5)")
+    common.add_argument("--priority", help="VM priority: Regular or Spot (default: Regular)")
+    common.add_argument("--resource-group", dest="resource_group", help="Azure resource group (default: harness-compute)")
+    common.add_argument("--json", action="store_true", help="Print JSON output")
+
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_quota = sub.add_parser("quota", parents=[common], help="Check Azure vCPU quota for the target region and VM size")
+    p_quota.set_defaults(func=cmd_quota)
+
+    p_up = sub.add_parser("up", parents=[common], help="Create or start the shared compute VM")
+    p_up.add_argument("--force", action="store_true", help="Override the $5 remaining credit floor")
+    p_up.add_argument("--dry-run", action="store_true", help="Preview action without calling mutating az commands")
+    p_up.set_defaults(func=cmd_up)
+
+    p_down = sub.add_parser("down", parents=[common], help="Deallocate the compute VM (preserves OS and /data disk)")
+    p_down.add_argument("--dry-run", action="store_true", help="Preview action without calling az")
+    p_down.set_defaults(func=cmd_down)
+
+    p_destroy = sub.add_parser("destroy", parents=[common], help="Permanently delete the VM, network and disks")
+    p_destroy.add_argument("--yes", action="store_true", help="Confirm permanent deletion")
+    p_destroy.add_argument("--dry-run", action="store_true", help="Preview deletion without calling az")
+    p_destroy.set_defaults(func=cmd_destroy)
+
+    p_status = sub.add_parser("status", parents=[common], help="Show current VM status")
+    p_status.set_defaults(func=cmd_status)
+
+    p_budget = sub.add_parser("budget", parents=[common], help="Inspect or reconcile Azure compute credit budget")
+    p_budget.set_defaults(func=cmd_budget, budget_cmd=None)
+    b_sub = p_budget.add_subparsers(dest="budget_cmd")
+    b_set = b_sub.add_parser("set", parents=[common], help="Reconcile remaining credit or starting credit balance")
+    b_set.add_argument("--remaining", type=float, help="Current remaining credit in USD")
+    b_set.add_argument("--credit", type=float, help="Starting credit balance in USD")
+    b_set.add_argument("--note", default="", help="Optional reconciliation note")
+    b_set.set_defaults(func=cmd_budget)
+    b_chk = b_sub.add_parser("check", parents=[common], help="Evaluate thresholds and send deduplicated alerts")
+    b_chk.set_defaults(func=cmd_budget)
+
+    p_ssh = sub.add_parser("ssh", parents=[common], help="SSH into the running compute VM")
+    p_ssh.add_argument("command", nargs="*", help="Optional remote command (prefix with --)")
+    p_ssh.set_defaults(func=cmd_ssh)
+
+    p_lease = sub.add_parser("lease", parents=[common], help="Manage cross-repo compute leases")
+    l_sub = p_lease.add_subparsers(dest="lease_cmd", required=True)
+    l_acq = l_sub.add_parser("acquire", parents=[common], help="Acquire a lease for a repository")
+    l_acq.add_argument("--repo", help="Repository path (default: cwd)")
+    l_acq.add_argument("--ticket", type=issue_number, help="Optional ticket number")
+    l_acq.add_argument("--ttl", type=float, default=DEFAULT_LEASE_TTL_MIN, help="Lease TTL in minutes")
+    l_acq.add_argument("--pid", type=int, help="Owning process PID for liveness pruning")
+    l_acq.add_argument("--reason", default="", help="Optional lease reason")
+    l_acq.add_argument("--ensure-up", action="store_true", help="Ensure the VM is running before acquiring")
+    l_acq.add_argument("--force", action="store_true", help="Override the $5 credit floor with --ensure-up")
+    l_acq.set_defaults(func=cmd_lease)
+
+    l_ren = l_sub.add_parser("renew", parents=[common], help="Renew an active lease")
+    l_ren.add_argument("id", help="Lease ID")
+    l_ren.add_argument("--ttl", type=float, default=DEFAULT_LEASE_TTL_MIN, help="New TTL in minutes")
+    l_ren.set_defaults(func=cmd_lease)
+
+    l_rel = l_sub.add_parser("release", parents=[common], help="Release a lease (keeps VM warm for cooldown/lookahead)")
+    l_rel.add_argument("id", help="Lease ID")
+    l_rel.set_defaults(func=cmd_lease)
+
+    l_lst = l_sub.add_parser("list", parents=[common], help="List active leases and holds")
+    l_lst.set_defaults(func=cmd_lease)
+
+    p_hold = sub.add_parser("hold", parents=[common], help="Pin the VM warm for a sprint")
+    p_hold.add_argument("--minutes", type=float, required=True, help="Hold duration in minutes")
+    p_hold.add_argument("--reason", default="", help="Optional reason")
+    p_hold.set_defaults(func=cmd_hold)
+
+    p_unhold = sub.add_parser("unhold", parents=[common], help="Clear an active compute hold")
+    p_unhold.set_defaults(func=cmd_unhold)
+
+    p_idle = sub.add_parser("idle-check", parents=[common], help="Keep VM warm for active/queued work or deallocate if idle")
+    p_idle.add_argument("--dry-run", action="store_true", help="Preview decision without calling az vm deallocate")
+    p_idle.add_argument("--no-board", action="store_true", help="Skip GitHub board lookahead")
+    p_idle.add_argument("--enforce-floor", action="store_true", help="Deallocate at $5 floor even if a lease is active")
+    p_idle.set_defaults(func=cmd_idle_check)
+
+    p_wd = sub.add_parser("watchdog", parents=[common], help="Install or print the 5-minute idle-check watchdog")
+    wd_grp = p_wd.add_mutually_exclusive_group(required=True)
+    wd_grp.add_argument("--install-launchd", action="store_true", help="Install macOS LaunchAgent (5-min interval)")
+    wd_grp.add_argument("--uninstall-launchd", action="store_true", help="Remove macOS LaunchAgent")
+    wd_grp.add_argument("--print-systemd", action="store_true", help="Print Linux systemd service and timer units")
+    p_wd.set_defaults(func=cmd_watchdog)
+
+    p_sync = sub.add_parser("sync", parents=[common], help="Sync repository files or outputs to/from the compute VM")
+    p_sync.add_argument("--repo", help="Repository path (default: cwd)")
+    p_sync.add_argument("--from", dest="src", help="Source path (local on push, remote subpath on --pull)")
+    p_sync.add_argument("--to", dest="dst", help="Destination path (remote subpath on push, local path on --pull)")
+    p_sync.add_argument("--pull", action="store_true", help="Pull from the VM instead of pushing")
+    p_sync.add_argument("--exclude", action="append", help="Additional rsync exclude pattern (repeatable)")
+    p_sync.add_argument("--dry-run", action="store_true", help="Pass --dry-run to rsync")
+    p_sync.set_defaults(func=cmd_sync)
+
+    p_exec = sub.add_parser("exec", parents=[common], help="Acquire a lease, run a command over SSH, release lease")
+    p_exec.add_argument("--repo", help="Repository path (default: cwd)")
+    p_exec.add_argument("--ticket", type=issue_number, help="Optional ticket number for the lease")
+    p_exec.add_argument("--ttl", type=float, default=DEFAULT_LEASE_TTL_MIN, help="Lease TTL in minutes")
+    p_exec.add_argument("--sync", action="store_true", help="Sync repository files to the VM before running")
+    p_exec.add_argument("--exclude", action="append", help="Additional rsync exclude pattern with --sync")
+    p_exec.add_argument("--pull", action="append", metavar="REMOTE:LOCAL", help="Pull REMOTE subpath to LOCAL after run")
+    p_exec.add_argument("--workdir", default="", help="Subdirectory inside the remote repo workspace")
+    p_exec.add_argument("--force", action="store_true", help="Override the $5 credit floor if starting the VM")
+    p_exec.add_argument("command", nargs="*", help="Remote command to execute (prefix with --)")
+    p_exec.set_defaults(func=cmd_exec)
+
+    return ap
+
+
+def main():
+    args = build_parser().parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    run_main(PROG, main)
