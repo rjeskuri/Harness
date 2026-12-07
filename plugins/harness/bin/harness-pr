@@ -70,8 +70,11 @@ A high or medium finding the owner dismissed (#516: his `dismiss <path>:<line> <
 when such a finding is listed) refuses neither ready nor land; a request that dismisses nothing and a failed read
 are each one warning, and a failed read keeps every finding counted. Both name an inline finding at the line it
 was posted on, the place a selector matches. --accept-findings on land overrides only the findings (and a failed
-read of the review's inline comments) and reads no dismissal; ready has no override. land on a PR that is already
-merged skips every check.
+read of the review's inline comments) and reads no dismissal; ready has no override. With HARNESS_REVIEW_DRIVER set
+(#658), ready and land also require the local round of the latest harness review's commit to certify a review
+independent of the builder's family (harness_lib/independence.py, as harness-work finish judges it): else ready
+refuses and land stops uncovered-review, or both refuse when no review can meet it; no flag overrides it. land on a
+PR that is already merged skips every check.
 
 findings splits a review by the files the ticket branch changed (`git diff --name-only` from the merge-base of HEAD
 and origin/main, else main): high and medium on a changed file block, low on one is low, anything else is outside.
@@ -164,6 +167,7 @@ try:
     from harness_lib.reviews import (add_rulings, add_ticket, dismissed as round_dismissed, finding_key, latest_round,
                                      load_rounds, load_rulings, load_tickets, reviews_dir, save_round, text_sha256)
     from harness_lib.drivers import FAMILIES, REVIEW_CHOICES, resolve_choice, resolve_driver
+    from harness_lib.independence import UNAVAILABLE as NO_INDEPENDENT, builder_families, gap as independence_gap
     from harness_lib.roles import OUTPUT_LIMIT, load_role
     from harness_lib.snapshot import CATALOG_LIMIT, digest, json_bytes, read_regular
     from harness_lib.gpt import gpt_status, UNAVAILABLE
@@ -205,7 +209,6 @@ TOOL_TIMEOUT = 180
 DEFAULT_CHECKED = "the diff against the ticket's definition of done"
 DEFAULT_MODEL = "opus"       # findings' reviewer without --model
 VENDORS = {"claude": "anthropic", "codex": "openai", "gemini": "google"}   # a primary reviewer family's provider
-WRITING_STAGES = ("tests", "code", "fix", "ci")       # the attempts whose provider built the branch (#653)
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 ABSENT_AT_HEAD = "not present at the pinned commit"   # snapshot.discover's reason for a path its head lacks
 LAND_FIELDS = ("isDraft,mergeable,headRefName,headRefOid,closingIssuesReferences,statusCheckRollup,title,url,state,"
@@ -589,7 +592,7 @@ def role_findings(repo, args):
             raise Problem(f"{run_id} has no recorded review output")
         text = None
     findings = load_findings(output, require_array=True, text=text)
-    builders = builder_families(repo, args.number)
+    builders = builder_families(repo.key, args.number)
     independent = bool(bundle and builders and driver not in builders)
     if resolve_choice(repo.main, "HARNESS_REVIEW_DRIVER", REVIEW_CHOICES)[1] != "default" and not independent:
         why = ("a checkout run without an output digest is never independent evidence" if not bundle
@@ -659,19 +662,6 @@ def bundle_review(repo, number, record):
                       f"{', '.join(uncovered[:5])}{', ...' if len(uncovered) > 5 else ''}); an incomplete review "
                       "authorizes nothing")
     return text
-
-
-def builder_families(repo, number):
-    """The families that built the ticket's branch: the `provider` of each writing-stage attempt in the ticket cache
-    (#653). None, never independent, when no such attempt is recorded or one names no known family (an entry from
-    before #653 is not taken for Claude)."""
-    cache = read_json(repo.state("tickets", f"{number}.json"))
-    attempts = cache.get("attempts") if isinstance(cache, dict) else None
-    providers = [a.get("provider") for a in attempts if isinstance(a, dict) and a.get("stage") in WRITING_STAGES] \
-        if isinstance(attempts, list) else []
-    if not providers or not all(isinstance(p, str) and p in FAMILIES for p in providers):
-        return None
-    return set(providers)
 
 
 def severity_counts(findings):
@@ -2100,13 +2090,17 @@ def cmd_ready(args):
         review, blocking, lows, unlisted, reviews = review_gate(repo, number)
     except Problem as err:
         raise Problem(f"cannot check the harness review findings of PR #{number}: {err}") from None
+    def closing():
+        return [args.ticket] if args.ticket else closing_numbers(pr_view(repo, number, "closingIssuesReferences"))
     if blocking:                              # only a listed blocker reads the owner's dismissals (#516)
-        def tickets():
-            return [args.ticket] if args.ticket else closing_numbers(pr_view(repo, number, "closingIssuesReferences"))
-        blocking = undismissed(repo, number, tickets, reviews, blocking)
+        blocking = undismissed(repo, number, closing, reviews, blocking)
     if blocking or unlisted:
         raise Problem(unaddressed(number, review, [f["text"] for f in blocking], unlisted)
                       + f"; fix them, push, then harness-pr ready {number}")
+    gap = independence_gap(repo.main, repo.key, closing, str(review.get("commit_id") or "") if review else "")
+    if gap:                                   # the configured independent review (#658): nothing readied
+        again = "" if gap[0] == NO_INDEPENDENT else f"; review the head again, then harness-pr ready {number}"
+        raise Problem(f"PR #{number}: {gap[1]}{again}")
     gh(["pr", "ready", str(number)], repo.root)
     view = pr_view(repo, number, "url,title,closingIssuesReferences,labels")
     url, title = view.get("url") or "", view.get("title") or ""
@@ -2938,10 +2932,16 @@ def land_gate(repo, number, view, accept, landing):
     except Problem as err:
         raise Problem(f"cannot check whether the latest harness review of PR #{number} covers its head "
                       f"{head[:7]}: {err}") from None
+    gap = independence_gap(main, repo.key, lambda: closing_numbers(view), reviewed)
+    if gap and gap[0] == NO_INDEPENDENT:      # the configured independent review (#658), whatever the flags
+        raise Problem(f"PR #{number}: {gap[1]}; nothing landed")
     if not covered:
         raise LandStop(f"PR #{number}: the latest harness review ({review.get('submitted_at')}) is of "
                        f"{reviewed[:7] or 'no commit'}, and the head {head[:7]} is not that commit with only clean "
                        f"merges of main after it; review the head again, then harness-pr land {number}",
+                       "uncovered-review")
+    if gap:
+        raise LandStop(f"PR #{number}: {gap[1]}; review the head again, then harness-pr land {number}",
                        "uncovered-review")
     if review is None:
         return
