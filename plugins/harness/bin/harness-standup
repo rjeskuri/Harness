@@ -37,6 +37,7 @@ if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
     from harness_lib.cli import Parser, Problem, run_main
+    from harness_lib.compute import local_summary as compute_summary
     from harness_lib.gh import GhBatch, describe_list_call, gh_binary, repo_slug
     from harness_lib.paths import canonical_path, path_key, repo_key, same_entry
     from harness_lib.registry import find_project, load_registry
@@ -554,7 +555,7 @@ def git_text(g):
     return ", ".join(parts)
 
 
-def markdown(reports, fleet, fleet_error, registered, budgets=(), runs=(), now=None, runners_error=None):
+def markdown(reports, fleet, fleet_error, registered, budgets=(), runs=(), now=None, runners_error=None, compute=None):
     now = time.time() if now is None else now
     out = []
     if not registered:
@@ -600,6 +601,11 @@ def markdown(reports, fleet, fleet_error, registered, budgets=(), runs=(), now=N
     if budgets:
         out += ["", "## Budgets"] + [f"- {b['name']} exhausted until {b['until']}" + (f" ({b['reason']})" if b["reason"] else "")
                                      for b in budgets]
+    if compute:
+        tag = f" [{compute['status'].upper()}]" if compute["status"] in ("warn", "floor") else ""
+        out += ["", "## Compute",
+                f"- {compute['vm_name']} ({compute['location']}, {compute['size']}): {compute['power_state']} | "
+                f"${compute['remaining_usd']:.2f} remaining (spent ${compute['spent_usd']:.2f} of ${compute['credit_usd']:.2f}){tag}"]
     if runs:
         out += ["", "## Runs"] + [run_text(r) for r in runs]
     return "\n".join(out)
@@ -636,6 +642,7 @@ def main():
         if not r["error"] and r["path"] in runners:
             r["runner"] = runners[r["path"]]
     budgets, runs = exhausted_budgets(now), recent_runs(registered, now)
+    compute = compute_summary()
     reader.join(FLEET_TIMEOUT + 1)
     fleet, fleet_error = box.get("fleet", (None, f"`claude agents --json` timed out after {FLEET_TIMEOUT} s"))
     if fleet is not None:
@@ -643,11 +650,14 @@ def main():
             if not r["error"]:
                 r["sessions"] = [e for e in fleet if under(e.get("cwd"), r["path"])]
     if args.json:
-        print(json.dumps({"generated": dt.datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds"),
-                          "projects": reports, "fleet": fleet, "fleet_error": fleet_error, "budgets": budgets,
-                          "runs": runs, "runners_error": runners_error}, indent=2, ensure_ascii=False))
+        payload = {"generated": dt.datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds"),
+                   "projects": reports, "fleet": fleet, "fleet_error": fleet_error, "budgets": budgets,
+                   "runs": runs, "runners_error": runners_error}
+        if compute is not None:
+            payload["compute"] = compute
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
-        print(markdown(reports, fleet, fleet_error, bool(registered), budgets, runs, now, runners_error))
+        print(markdown(reports, fleet, fleet_error, bool(registered), budgets, runs, now, runners_error, compute))
 
 
 if __name__ == "__main__":
