@@ -1473,8 +1473,7 @@ def sweep(records, agents, as_json=False, dry_run=False, protect=()):
                       f"{finished_as(ticket_issue(record_repo(record, repos), n))})",
                       file=sys.stderr if as_json else sys.stdout, flush=True)
             elif stop:
-                if not stop_session(record, as_json) and not state_ended(state):
-                    continue
+                stop_session(record, as_json)
             record["ended_at"] = iso(now())
             if stop and not state_ended(state):
                 outcome = "ok"              # a live state of a finished turn (before the land: early, below)
@@ -1708,9 +1707,8 @@ def stop_session(record, as_json):
     why = stop_bg(record)
     if why is not None:
         warn(f"#{record.get('ticket')}: cannot stop session {bg_id}: {why}")
-        return False
+        return
     print(f"stopped session {bg_id}", file=sys.stderr if as_json else sys.stdout, flush=True)
-    return True
 
 
 def run_state(record, agents):
