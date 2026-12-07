@@ -313,6 +313,8 @@ BUDGETS = ("api", "cloud", "subscription", "codex", "gemini")
 OPEN_HOLDS = ("gemini",)      # budgets a provider limit with no known reset holds until `budget reset` (#651)
 DISPATCH_MAX = 10             # dispatch --max: live runs of this repository
 ALL_PROJECTS_MAX = 8          # dispatch --all-projects --max: live runs across every project (#164)
+MACHINE_MAX = 2               # local ticket workers, across every checkout (#703)
+HANDOFF_SECONDS = 600         # how long the detached waiter polls for post-land capacity
 AUTODISPATCH = "HARNESS_AUTODISPATCH"   # "1" in a project's committed settings opts it into --all-projects
 LAUNCHD_LABEL = "com.ryaneskuri.harness-dispatch"
 DEFAULT_KEY_CMD = "security find-generic-password -s harness-anthropic -w"
@@ -1182,7 +1184,7 @@ def pid_unknown(record):
 
 
 def run_live(record, agents):
-    """Whether a run record still holds its ticket and a dispatch slot, whatever its driver: reserved, in the cloud,
+    """Whether a run record still holds its ticket, whatever its driver: reserved, in the cloud,
     a bg session `claude agents` lists live (or cannot list), a Codex run whose pid cannot be checked (pid_unknown),
     else its pid alive."""
     if record.get("ended_at"):
@@ -1190,6 +1192,8 @@ def run_live(record, agents):
     if reserved(record) or is_cloud(record) or pid_unknown(record):
         return True
     if is_bg(record):
+        if record.get("bg_id") in own_session_ids():
+            return True
         listing = agents.get()
         if listing is None:
             return True                                 # cannot tell: never start a second run beside it
@@ -1421,7 +1425,7 @@ def own_session_ids():
     return ids
 
 
-def sweep(records, agents, as_json=False, dry_run=False):
+def sweep(records, agents, as_json=False, dry_run=False, protect=()):
     """Close the records whose run has ended; a billing or auth failure marks the api budget. A listed bg session
     whose ticket is finished has ended whatever its state says: it is stopped and its record closed. Saves. Under
     `dry_run` (dispatch --dry-run, #335) such a session is not stopped and its record is closed in memory only, with
@@ -1436,6 +1440,8 @@ def sweep(records, agents, as_json=False, dry_run=False):
     classify_codex judging its log; `usage-limit` marks the codex budget (mark_codex_limit). One whose pid cannot be
     checked (pid_unknown, #568) stays open."""
     repos, logins = {}, {}
+    own = own_session_ids()
+    protect = set(protect).union(*(h["parents"] for h in pending_handoffs()))
     for record in records:
         if record.get("ended_at") or reserved(record):
             continue
@@ -1447,6 +1453,8 @@ def sweep(records, agents, as_json=False, dry_run=False):
         if is_bg(record):
             if note_usage_limit(record):
                 save_run(record)
+            if record.get("bg_id") in own:
+                continue                    # the session performing this sweep is still running (#491)
             listing = agents.get(include_done=True)
             if listing is None:
                 continue
@@ -1455,8 +1463,8 @@ def sweep(records, agents, as_json=False, dry_run=False):
             if entry is not None and state != "stopped":
                 finished = ticket_finished(record, repos, state)
             stop = bool(finished) or (finished is False and state == "blocked" and ticket_landing(record, repos))
-            if stop and str(record.get("bg_id")) in own_session_ids():
-                continue                    # the session this sweep runs in (#491): a later sweep stops it
+            if stop and record["id"] in protect and not state_ended(state):
+                continue                    # a held land's worker keeps its slot until it exits
             if entry is not None and not state_ended(state) and not stop:
                 continue
             if stop and dry_run:
@@ -3147,6 +3155,8 @@ def after_tickets(n, ready, live):
 
 
 def after_text(after):
+    if "successor" in after:
+        return f"after #{after['ticket']}: saved successor #{after['successor']}"
     if after["unblocked"]:
         return f"after #{after['ticket']}: {', '.join(f'#{n}' for n in after['unblocked'])} unblocked"
     if after["next"] is not None:
@@ -3692,10 +3702,156 @@ def dispatch_lock():
         yield
 
 
-def cmd_dispatch(repo, args):
+def handoff_path(repo, parent):
+    return Path(harness_home("dispatch", "handoffs", f"{repo.key}-{parent}.json"))
+
+
+def read_handoff(path):
+    try:
+        with path.open(encoding="utf-8") as source:
+            request = json.load(source)
+        if not isinstance(request, dict):
+            raise ValueError("expected a request object")
+        return request
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as err:
+        raise Problem(f"cannot read post-land dispatch {path}: {err}") from None
+
+
+def pending_handoffs():
+    for path in sorted(Path(harness_home("dispatch", "handoffs")).glob("*.json")):
+        request = read_json(path)
+        if isinstance(request, dict) and isinstance(request.get("expires"), (int, float)) and not request.get("served"):
+            yield request
+
+
+def waiting_handoffs():
+    # The stored expiry applies to automatic polling. The request survives it.
+    return (request for request in pending_handoffs() if time.time() < request["expires"])
+
+
+def successor_runs(repo, request, records):
+    return [r for r in records if r.get("ticket") == request["ticket"] and r["id"] not in request["known"]
+            and of_repo(r, repo)]
+
+
+def served_successor(request, runs):
+    if request.get("served"):
+        return request["served"]
+    for record in runs:
+        pid = record.get("pid")
+        if record.get("bg_id") or record.get("cloud_id") or (type(pid) is int and pid > 0):
+            return record["id"]
+    return None
+
+
+def remember_served(repo, request, run):
+    path = handoff_path(repo, request["parent"])
+    try:
+        with dispatch_lock():
+            if read_handoff(path) == request:
+                write_json(path, dict(request, served=run))
+    except Problem as err:
+        warn(f"dispatch after #{request['parent']}: {err}")
+
+
+def save_handoff(repo, parent, ticket, records, protect, env_limit, choice):
+    path = handoff_path(repo, parent)
+    known = [r["id"] for r in records if r.get("ticket") == ticket and of_repo(r, repo)]
+    with dispatch_lock():
+        if read_handoff(path) is None:
+            driver = choice["driver"] if choice["from"] == "environment" else None
+            write_json(path, {"repo": repo.main, "parent": parent, "ticket": ticket, "parents": protect, "known": known,
+                              "env_limit": env_limit, "driver": driver, "expires": time.time() + HANDOFF_SECONDS})
+
+
+def wake_handoffs():
+    if not next(waiting_handoffs(), None):
+        return
+    folder = Path(harness_home("dispatch"))
+    try:
+        with dispatch_lock(), (folder / "handoffs.lock").open("a") as lease:
+            if not next(waiting_handoffs(), None):
+                return
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            env = child_env()
+            # The machine waiter can serve a different repository from the one that woke it.
+            for name in (*PROJECT_ENV, "HARNESS_DRIVER", "HARNESS_DRIVER_FALLBACK", "HARNESS_DISPATCH_MAX",
+                         "HARNESS_CODEX_DATA", "HARNESS_WORKTREE_SETUP"):
+                env.pop(name, None)
+            argv = [sys.executable, os.path.realpath(__file__), "dispatch", "--handoff-worker", str(lease.fileno())]
+            with (folder / "handoffs.log").open("ab") as log:
+                subprocess.Popen(argv, cwd=folder, env=env, start_new_session=True, pass_fds=(lease.fileno(),),
+                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    except (OSError, Problem) as err:
+        warn(f"cannot wake held dispatches: {err}")
+
+
+def recheck_handoffs(pending, limit, *, all_projects=False, deadline=None):
+    if not pending:
+        return
+    try:
+        records = load_runs(strict=True)
+        active = active_runs(records, inactive_runs(records, Agents()))
+    except (OSError, Problem) as err:
+        warn(f"cannot recheck held dispatches: {err}")
+        return
+    for request in pending:
+        if deadline is not None and time.monotonic() >= deadline:
+            return
+        if deadline is not None and time.time() >= request["expires"]:
+            continue
+        try:
+            repo = open_repo(request["repo"])
+            parent = request["parent"]
+            retry = argparse.Namespace(after=parent, sweep_ticket=parent, max=limit, all_projects=all_projects,
+                                       only=None, api=False, venue=None, dry_run=False, json=True, driver_from=None,
+                                       defer_after=False, handoff_deadline=deadline)
+            full = capacity_hold(dispatch_capacity(repo, retry, active, request["env_limit"]))
+            if not full or served_successor(request, successor_runs(repo, request, records)):
+                cmd_dispatch(repo, retry, recheck=True)
+        except (OSError, Problem) as err:
+            warn(f"dispatch after #{request['parent']}: {err}")
+
+
+def retry_handoffs(args):
+    """One waiter per machine. New requests cannot extend this process's polling window."""
+    deadline = time.monotonic() + HANDOFF_SECONDS
+    delay = 2
+    while time.monotonic() < deadline:
+        with dispatch_lock():
+            pending = list(waiting_handoffs())
+            if not pending:
+                os.close(args.handoff_worker)  # release the lease before another producer can enqueue
+                return
+        recheck_handoffs(pending, args.max, deadline=deadline)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(delay, left))
+        delay = min(10, delay * 2)
+
+
+def recover_handoffs(args, repo=None):
+    """A regular dispatch can try old requests once without restarting their polling window."""
+    expired = [r for r in pending_handoffs() if r["expires"] <= time.time()
+               and (repo is None or r["repo"] == repo.main)]
+    recheck_handoffs(expired, args.max, all_projects=args.all_projects)
+
+
+def cmd_dispatch(repo, args, *, recheck=False):
     if args.max < 1:
         raise Problem("--max must be at least 1")
-    choice = drivers.resolve_driver(repo.main, owner=True)     # a fallback session's own dispatch re-decides (#574)
+    args.handoff = read_handoff(handoff_path(repo, args.after)) if args.after is not None else None
+    if recheck and (args.handoff is None or args.handoff.get("served")):
+        return
+    ordinary = args.after is None and args.only is None and args.venue is None
+    driver = args.handoff.get("driver") if args.handoff is not None else None
+    choice = ({"driver": driver, "problem": None} if driver else drivers.resolve_driver(repo.main, owner=True))
     if choice["problem"]:
         raise Problem(choice["problem"])
     if choice["driver"] == "codex":  # one Codex session per ticket, in its own venue (#567)
@@ -3705,10 +3861,13 @@ def cmd_dispatch(repo, args):
         args.venue = "codex"
     routing = routing_of(repo)       # once per dispatch, whatever the run does next
     agents = Agents()
-    records = load_runs()
+    records = load_runs(strict=True)
+    served = served_successor(args.handoff, successor_runs(repo, args.handoff, records)) if args.handoff else None
     to_sweep = records if args.sweep_ticket is None else ticket_records(records, repo, args.sweep_ticket)
-    sweep(to_sweep, agents, wants_json(args), dry_run=args.dry_run)
-    if choice["driver"] == "claude" and args.venue is None:     # after the sweep, which can be what holds it
+    protect = [r["id"] for r in ticket_records(records, repo, args.after)] if args.defer_after else []
+    if not served:
+        sweep(to_sweep, agents, wants_json(args), dry_run=args.dry_run, protect=protect)
+    if not served and choice["driver"] == "claude" and args.venue is None:  # after the sweep, which can be what holds it
         until = usage_limit_hold(records)
         fallback = drivers.resolve_fallback(repo.main) if until else None
         if fallback and fallback["problem"]:
@@ -3717,8 +3876,30 @@ def cmd_dispatch(repo, args):
             warn(f"the subscription budget is exhausted until {iso(until)} by a usage limit; "
                  f"HARNESS_DRIVER_FALLBACK=codex: this dispatch launches under Codex")
             args.venue, args.driver_from = "codex", "fallback"
-    dispatch_budget(args.venue)
-    data, failed_any = dispatch_repo(repo, args, routing, records, agents)
+    if not served:
+        dispatch_budget(args.venue)
+    env_limit = (None if args.all_projects or other_project(repo.main) else
+                 positive_limit(os.environ.get("HARNESS_DISPATCH_MAX")))
+    if args.handoff is not None and args.handoff["env_limit"] is not None:
+        saved_limit = args.handoff["env_limit"]
+        env_limit = min(env_limit or saved_limit, saved_limit)
+    data, failed_any = dispatch_repo(repo, args, routing, records, inactive_runs(records, agents), env_limit)
+    if recheck:
+        for failure in data["failed"]:
+            warn(f"dispatch after #{args.after}: #{failure['number']}: {failure['error']}")
+        return
+    if not args.dry_run:
+        if args.defer_after and args.handoff is None and data["capacity_held"]:
+            held = data["capacity_held"][0]
+            save_handoff(repo, args.after, held, records, protect, env_limit, choice)
+            if not args.json:
+                print(f"Queued a capacity recheck for #{held}.", flush=True)
+            wake_handoffs()
+        elif ordinary:
+            recover_handoffs(args, repo)
+            wake_handoffs()
+        elif args.handoff is not None and data["capacity_held"]:
+            wake_handoffs()
     if args.json:
         emit(True, data, "")
     if failed_any:
@@ -3738,32 +3919,86 @@ def dispatch_budget(venue):
         subscription_hold()         # after the sweep too, which can be what exhausts it
 
 
-def reserve_run(repo, n, venue, limit, shared, observed, inactive, driver_from=None):
+def inactive_runs(records, agents):
+    return {r["id"]: r for r in records if not r.get("ended_at") and not run_live(r, agents)}
+
+
+def active_runs(records, inactive):
+    # Records created or updated since the liveness probe are conservatively active.
+    return {r["id"]: r for r in records if not r.get("ended_at") and inactive.get(r["id"]) != r}
+
+
+def positive_limit(value):
+    try:
+        return max(0, int(value)) or None
+    except (TypeError, ValueError):
+        return None
+
+
+def dispatch_capacity(repo, args, active, env_limit, preview=0):
+    machine_limit = positive_limit(setting_from("HARNESS_MACHINE_MAX",
+                                   settings_env(os.path.expanduser("~"), ("settings.json",)))) or MACHINE_MAX
+    project_limit = positive_limit(setting_from("HARNESS_DISPATCH_MAX", settings_env(repo.main)))
+    if env_limit is not None:
+        project_limit = min(project_limit or env_limit, env_limit)
+    local = [r for r in active.values() if not is_cloud(r)]
+    machine = len(local) + preview
+    project = sum(of_repo(r, repo) for r in local)
+    return {"machine": {"live": machine, "max": machine_limit}, "project": {"live": project, "max": project_limit},
+            "invocation": {"live": machine if args.all_projects else project, "max": args.max,
+                           "scope": "machine" if args.all_projects else "project"}}
+
+
+def capacity_hold(capacity, added=0, dry_run=False):
+    reasons = []
+    for scope, counts in capacity.items():
+        used, limit = counts["live"] + added, counts["max"]
+        if limit is None or used < limit:
+            continue
+        if scope != "invocation":
+            reasons.append(f"{scope} capacity full ({used}/{limit} local workers)")
+        elif not reasons and dry_run:
+            return f"over --max {limit}"
+        else:
+            reasons.append(f"{counts['scope']} capacity ({used}/{limit} local workers, --max {limit} reached)")
+    return ". ".join(reasons)
+
+
+def reserve_run(repo, n, venue, args, env_limit, observed, inactive, driver_from=None):
     """Recheck durable records against the swept plan, then admit one ticket under the machine lock.
-    The sweep has classified existing records. A new unended record holds its slot without another driver query;
+    Liveness was probed before taking the lock. A new unended record holds its slot without another driver query;
     an unended record of either driver keeps the ticket, and so does a live role run of it (role_block, #568), which
     takes no slot. A Codex record of the fallback (#574) keeps `driver_from`; its recheck is the codex budget's."""
     with dispatch_lock():
-        dispatch_budget(venue)
-        live = []
-        for record in load_runs():
+        request = read_handoff(handoff_path(repo, args.after)) if args.after is not None else None
+        if request is not None and n != request["ticket"]:
+            return None, f"post-land dispatch is saved for #{request['ticket']}", None
+        if args.handoff_deadline is not None and (request is None or time.time() >= request["expires"]
+                                                 or time.monotonic() >= args.handoff_deadline):
+            return None, f"automatic recheck window ended; retry with harness-work dispatch --after {args.after}", None
+        records = load_runs(strict=True)
+        live = active_runs(records, inactive)
+        if request is not None:
+            served = served_successor(request, successor_runs(repo, request, records))
+            if served:
+                return None, f"post-land successor already launched (run {served})", None
+            if request["env_limit"] is not None:
+                env_limit = min(env_limit or request["env_limit"], request["env_limit"])
+        for record in records:
             rid = record["id"]
-            if rid in inactive and record == observed[rid]:
-                continue                # an unchanged dead run outside a scoped sweep need not be closed
-            mine = of_repo(record, repo)
-            if mine and record.get("ticket") == n:
-                if not record.get("ended_at"):
-                    return None, f"live run {record['id']}"
-                if record["id"] not in observed:
-                    return None, f"run {record['id']} ended since planning"
-            if not record.get("ended_at") and (shared or mine):
-                live.append(record)
+            if record.get("ticket") == n and of_repo(record, repo):
+                if rid in live:
+                    return None, f"live run {rid}", None
+                if request is None and rid not in observed:
+                    return None, f"run {rid} recorded since planning", None
         why = role_block(repo, n)       # a role started since planning still blocks
         if why:
-            return None, why
-        count = len(live) if shared else len({record.get("ticket") for record in live})
-        if count >= limit:
-            return None, f"over --max {limit}"
+            return None, why, None
+        capacity = dispatch_capacity(repo, args, live, env_limit)
+        why = capacity_hold(capacity)
+        if why:
+            return None, why, capacity
+        dispatch_budget(venue)
         started = now()
         rid = run_id(repo, n, started)
         record = {"id": rid, "ticket": n, "repo": repo.main, "worktree": None, "branch": None,
@@ -3774,43 +4009,73 @@ def reserve_run(repo, n, venue, limit, shared, observed, inactive, driver_from=N
             if driver_from:
                 record["driver_from"] = driver_from
         save_run(record)
-        return record, None
+        return record, None, None
 
 
-def dispatch_repo(repo, args, routing, records, agents, shared=None):
-    """One repository's dispatch after the sweep and the budget checks: plan, start and launch, printing its text
-    lines (none under --json). (the --json result, whether a launch failed). `shared` is --all-projects' (live run IDs
-    across every project, earlier admissions in this call) in place of this repository's live runs and --max minus them."""
+def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, preview=0):
+    """Plan, start and launch in one repository. `preview` counts earlier projects' dry-run admissions."""
     venue = args.venue or "bg"
     effort = CODEX_EFFORT if venue == "codex" else routing["code_effort"]
     mine = [r for r in records if of_repo(r, repo)]
-    active = {r["id"] for r in mine if run_live(r, agents)} if shared is None else shared[0]
+    active = active_runs(records, inactive)
+    capacity = dispatch_capacity(repo, args, active, env_limit, preview)
     live = {}
     for r in mine:
         if r["id"] in active and isinstance(r.get("ticket"), int):
             live.setdefault(r["ticket"], r)
-    live_count = len(live) if shared is None else len(active) + shared[1]
-    slots = args.max - live_count
+    binding = min(reversed(capacity.values()), key=lambda c: (c["max"] - c["live"]) if c["max"] else math.inf)
+    slots = binding["max"] - binding["live"]
+    capacity_held = []
 
     def done(data, text):
         if not args.json:
             print(text)
         return data, False
 
-    ready = board_json(repo, "ready", "--json")
+    request = args.handoff
+    runs = successor_runs(repo, request, mine) if request else []
+    served = served_successor(request, runs) if request else None
+    ready = [] if served else board_json(repo, "ready", "--json")
+    if request and not isinstance(ready, list):
+        raise Problem("harness-board ready printed no list of ready tickets")
     ready = [r for r in ready if isinstance(r, dict)] if isinstance(ready, list) else []
     named, after = args.only, None
-    if args.after is not None:      # --only's path, with the tickets N unblocked, else the next ready one
+    handoff_skips = []
+    if request:
+        n = request["ticket"]
+        after = {"ticket": request["parent"], "unblocked": [], "next": None, "successor": n}
+        ready = [r for r in ready if r.get("number") == n]
+        if served:
+            if not args.dry_run and not request.get("served"):
+                remember_served(repo, request, served)
+            handoff_skips.append({"number": n, "why": f"post-land successor already launched (run {served})"})
+        elif not ready:
+            if n in live:
+                handoff_skips.append({"number": n, "why": f"live run {live[n]['id']}"})
+            else:
+                # An interrupted dispatcher may have moved the ticket to in-progress before it launched anything.
+                issue = None
+                if runs:
+                    ISSUES.pop((repo.main, n), None)
+                    issues(repo).drop(n)
+                    issue = ask_without_pr(repo, n, (read_cache(repo, n) or {}).get("branch"))
+                if issue is not None:
+                    ready.append({"number": n, "title": issue.get("title"), "draft_pr": issue.get("draft_pr"),
+                                  "again": "an interrupted dispatch"})
+                else:
+                    handoff_skips.append({"number": n, "why": f"saved successor is not ready; retry with "
+                                                                f"harness-work dispatch --after {args.after}"})
+    elif args.after is not None:    # --only's path, with the tickets N unblocked, else the next ready one
         named, after = after_tickets(args.after, ready, live)
     only = set(named) if named is not None else None
-    again, capped, _ = redispatch_candidates(repo, mine, live, only=only)
+    again, capped, _ = redispatch_candidates(repo, mine, live, only=only) if args.handoff is None else ([], [], {})
     candidates, seen = [], set()
     for row in again + ready:
         n = row.get("number")
         if isinstance(n, int) and n not in seen and (only is None or n in only):
             seen.add(n)
             candidates.append(row)
-    plan, skipped = [], list(capped)
+    plan, skipped = [], handoff_skips + capped
     for n in named or []:           # a named ticket that is no candidate: say why, launch nothing for it
         if n in seen or any(s["number"] == n for s in skipped):
             continue
@@ -3840,10 +4105,14 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
             if why:
                 held.append({"number": row["number"], "why": why})
                 skipped.append(held[-1])
-            elif len(plan) < slots or not args.dry_run:
-                plan.append(row)
+                continue
+            added = len(plan) if args.dry_run else 0
+            reason = capacity_hold(capacity, added, args.dry_run)
+            if reason:
+                capacity_held.append(row["number"])
+                skipped.append({"number": row["number"], "why": reason})
             else:
-                skipped.append({"number": row["number"], "why": f"over --max {args.max}"})
+                plan.append(row)
 
     def describe(row):
         detail = f"tier {row['tier']}" if row.get("tier") else f"again after {row.get('again')}"
@@ -3855,6 +4124,7 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
 
     wave_tier = routing["wave_tier"]
     extra = {"wave": None} if wave_tier else {}     # without HARNESS_WAVE_REVIEW the output is as before #180
+    extra.update(capacity=capacity, capacity_held=capacity_held)
     if after is not None:
         extra["after"] = after
     driver_from = args.driver_from if venue == "codex" else None
@@ -3866,7 +4136,10 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
         shown = (f"driver codex{' (fallback)' if driver_from else ''}, " if venue == "codex" else "")
         shown += f"venue {venue}, "
         shown += f"effort {effort}, " if effort else ""
-        lines = [f"Dry run: {shown}{live_count} live, {max(0, slots)} of {args.max} slots free."]
+        lines = [f"Dry run: {shown}{binding['live']} live, {max(0, slots)} of {binding['max']} slots free."]
+        if binding is not capacity["invocation"]:
+            scope = "machine" if binding is capacity["machine"] else "project"
+            lines.append(f"{scope} capacity: {binding['live']}/{binding['max']} local workers")
         lines += [after_text(after)] if after is not None else []
         lines += [f"would start {describe(row)} and launch {venue}" for row in plan]
         group = [row["number"] for row in plan if open_wave(repo, row["number"]) is None] if wave_tier else []
@@ -3875,7 +4148,8 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
             extra["wave"] = {"id": None, "tickets": sorted(group)}
         lines += [f"skip #{s['number']}: {s['why']}" for s in skipped]
         if not candidates:
-            lines.append("None of the named tickets can be planned." if args.only else "No ready tickets.")
+            lines.append("No post-land successor to plan." if request else
+                         "None of the named tickets can be planned." if args.only else "No ready tickets.")
         return done(dict({"venue": venue, "effort": effort, "dry_run": True, "live": [r["id"] for r in live.values()],
                           "plan": plan, "skipped": skipped}, **extra), "\n".join(lines))
     if not args.json:
@@ -3886,11 +4160,15 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
     if not candidates:
         return done(dict({"venue": venue, "effort": effort, "launched": [], "failed": [], "skipped": skipped},
                          **extra),
+                    "No post-land successor to launch." if request else
                     "None of the named tickets can be launched." if args.only else "No ready tickets.")
-    if slots <= 0:
+    if capacity_held and not plan:
+        invocation = capacity["invocation"]
+        summary = (f"{invocation['live']} live runs; --max {args.max} reached, nothing launched."
+                   if invocation['live'] >= args.max else "Capacity hold; nothing launched.")
         return done(dict({"venue": venue, "effort": effort, "launched": [], "failed": [], "skipped": skipped},
                          **extra),
-                    f"{live_count} live runs; --max {args.max} reached, nothing launched.")
+                    summary)
     if not plan:
         return done(dict({"venue": venue, "effort": effort, "launched": [], "failed": [], "skipped": skipped},
                          **extra),
@@ -3909,28 +4187,35 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
     # HARNESS_START_WAIT instead of that long for each launch in turn
     outcomes, pending = [], []
     observed = {r["id"]: r for r in records}
-    inactive = {r["id"] for r in (records if shared is not None else mine) if not r.get("ended_at")} - active
-    for row in plan:
-        if sum(1 for _, rec, _ in outcomes if rec is not None) >= slots:
-            break
+    for index, row in enumerate(plan):
         n = row["number"]
         try:
-            record, reason = reserve_run(repo, n, venue, args.max, shared is not None, observed, inactive,
-                                         driver_from)
+            record, reason, current = reserve_run(repo, n, venue, args, env_limit, observed, inactive, driver_from)
         except Problem as err:
             if not pending:
                 raise
             outcomes.append((n, None, one_line(err)))
             break                       # confirm earlier launches even when admission now fails
         if reason:
-            skipped.append({"number": n, "why": reason})
-            if not args.json:
-                print(f"skip #{n}: {reason}", flush=True)
+            numbers = [n]
+            if current is not None:
+                extra["capacity"] = current
+                numbers = [r["number"] for r in plan[index:]]
+                capacity_held.extend(numbers)
+            for number in numbers:
+                skipped.append({"number": number, "why": reason})
+                if not args.json:
+                    print(f"skip #{number}: {reason}", flush=True)
+            if current is not None:
+                break
             continue
         try:
             ticket = start_ticket(repo, n, venue, row.get("draft_pr"))
         except Problem as err:
-            os.unlink(os.path.join(runs_dir(), f"{record['id']}.json"))
+            if request is not None:
+                end_failed(record, str(err))  # keep evidence of an interrupted start that may have changed the board
+            else:
+                os.unlink(os.path.join(runs_dir(), f"{record['id']}.json"))
             outcomes.append((n, None, one_line(err)))
             continue
         try:
@@ -3952,9 +4237,11 @@ def dispatch_repo(repo, args, routing, records, agents, shared=None):
             continue
         outcomes.append((n, record, None))
         pending.append((record, before))
+        if request is not None:
+            remember_served(repo, request, record["id"])
     not_started = confirm_started(repo, pending)
     launched, failures = [], []
-    named = f"{repo.name} " if shared is not None else ""     # --all-projects: the stderr line names the project
+    named = f"{repo.name} " if args.all_projects else ""     # --all-projects: the stderr line names the project
     for n, record, why in outcomes:
         why = why or not_started.get(n)
         if why:
@@ -3995,21 +4282,17 @@ def autodispatch_repo(project):
 
 
 def cmd_dispatch_all(args):
-    """dispatch --all-projects (#164): one sweep of every run, the subscription hold, then each registered project in
-    registry order that autodispatch_repo admits gets this repository's dispatch in the bg venue, its slots --max
-    minus the live runs of every project (each live record counts) and minus what earlier projects launched. A
-    skipped project is one line; a failing one is one stderr line, the rest still run, and the exit is 1 at the end.
-    Needs no repository in the cwd (launchd's job has none)."""
+    """Sweep once, then dispatch opted-in projects in registry order, with a machine-scoped --max."""
     if args.max < 1:
         raise Problem("--max must be at least 1")
     as_json = wants_json(args)
     agents = Agents()
-    records = load_runs()
+    records = load_runs(strict=True)
     sweep(records, agents, as_json, dry_run=args.dry_run)
     subscription_hold()
     projects = load_registry()
-    active = {r["id"] for r in records if run_live(r, agents)}
-    live = len(active)
+    inactive = inactive_runs(records, agents)
+    live = sum(not is_cloud(r) for r in active_runs(records, inactive).values())
     taken, results, failed_any = 0, [], False
     if not as_json:
         print(f"All projects: {live} live, --max {args.max}" + (", dry run." if args.dry_run else "."), flush=True)
@@ -4027,16 +4310,20 @@ def cmd_dispatch_all(args):
             routing = routing_of(repo)
             if not as_json:
                 print(f"{project.name} ({repo.main}):", flush=True)
-            data, failed = dispatch_repo(repo, args, routing, records, agents,
-                                         shared=(active, taken))
+            snapshot = records if args.dry_run else load_runs(strict=True)
+            data, failed = dispatch_repo(repo, args, routing, snapshot, inactive, preview=taken)
         except Problem as err:
             entry.update(status="failed", why=one_line(err))
             print(f"harness-work: {project.name}: {one_line(err)}", file=sys.stderr, flush=True)
             failed_any = True
             continue
         entry["result"] = data
-        taken += len(data.get("plan") or []) if args.dry_run else len(data.get("launched") or [])
+        if args.dry_run:
+            taken += len(data["plan"])
         failed_any = failed_any or failed
+    if not args.dry_run:
+        recover_handoffs(args)
+        wake_handoffs()
     if as_json:
         emit(True, {"all_projects": True, "venue": "bg", "max": args.max, "dry_run": args.dry_run, "live": live,
                     "projects": results}, "")
@@ -4906,6 +5193,9 @@ def parser():
     dispatch.add_argument("--api", action="store_true",
                           help="alias for --venue headless: runs headless, billed to the API key")
     dispatch.add_argument("--dry-run", action="store_true", help="print the plan; start and launch nothing")
+    dispatch.add_argument("--defer-after", action="store_true", help=argparse.SUPPRESS)
+    dispatch.add_argument("--handoff-worker", type=int, help=argparse.SUPPRESS)
+    dispatch.set_defaults(handoff=None, handoff_deadline=None)
     dispatch.add_argument("--all-projects", action="store_true",
                           help=f"every registered project whose .claude/settings.json at origin/main sets "
                                f"{AUTODISPATCH} to 1 and that has no open incident issue, in bg; not with --api, "
@@ -5012,6 +5302,8 @@ def main():
             ap.error(f"dispatch: --install-launchd and --uninstall-launchd take no {given[0]}")
         if args.sweep_ticket is not None and args.only != [args.sweep_ticket]:
             ap.error("dispatch: --sweep-ticket N requires matching --only N")
+        if args.defer_after and args.after is None:
+            ap.error("dispatch: --defer-after requires --after N")
         if args.api:
             if args.venue == "bg":
                 ap.error("dispatch: --api is --venue headless and cannot go with --venue bg")
@@ -5041,6 +5333,8 @@ def main():
             uninstall_launchd()
         elif args.cmd == "dispatch" and args.all_projects:
             cmd_dispatch_all(args)
+        elif args.cmd == "dispatch" and args.handoff_worker is not None:
+            retry_handoffs(args)
         elif args.cmd == "finish":
             cmd_finish(args)
         else:

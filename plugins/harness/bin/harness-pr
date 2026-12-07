@@ -3035,10 +3035,11 @@ def land_canary(repo, number, sha, tickets, landing):
 def dispatch_after(repo, number):
     """`harness-work dispatch --after N --repo <main>` for a ticket the land closed (#390), no stdin, cwd the main
     checkout; its non-blank stdout lines, or else one `after #N: nothing started` line (#491). A run that fails,
-    times out or cannot start is one warning line and that line with the reason in parentheses."""
+    times out or cannot start is one warning line and that line with the reason in parentheses. A capacity hold
+    schedules a retry and reports success."""
     why = None
     try:
-        done = tool("harness-work", ["dispatch", "--after", str(number), "--repo", repo.main], repo.main,
+        done = tool("harness-work", ["dispatch", "--after", str(number), "--repo", repo.main, "--defer-after"], repo.main,
                     check=False)
     except Problem as err:
         why = str(err)
@@ -3645,6 +3646,7 @@ def rounds_arg(text):
 def parser():
     ap = Parser(prog="harness-pr", description="Pull requests for tickets: open, review, findings, checks, ready, "
                                                "comments, learn, awaiting, land, gate, revert.")
+    ap.suggest_on_error = False  # Python 3.15 enables suggestions by default.
     sub = ap.add_subparsers(dest="cmd",
                             metavar="{gpt-status,open,review,findings,checks,ready,comments,learn,awaiting,land,gate,revert}")
     sub.required = True

@@ -40,7 +40,7 @@ Then register your projects: `harness-projects discover`, and `harness-projects 
 
 1. `/harness:new-project [path]` interviews you, scaffolds the repo, creates the private GitHub repository and labels, and registers it.
 2. `/harness:plan <request>` interviews you, has the planner propose an epic and tasks, and creates the issues once you approve.
-3. `/harness:work` dispatches one background session on the subscription per ready ticket (`/harness:work --api`: headless runs on the API key); `/harness:work N` runs ticket N in this session.
+3. `/harness:work` dispatches ready tickets on the subscription up to local worker capacity (`/harness:work --api` uses the API key). `/harness:work N` runs ticket N in this session.
 4. A ticket that needs you gets a comment and a notification; reply in a comment, then `/harness:work N` picks up the answer.
 5. Every PR lands at the end of its own run. `/harness:land` is only for a parked ticket's PR you choose to land: it lists PRs awaiting you, and `/harness:land P` squash-merges one with no question, cleans up and closes the ticket.
 
@@ -125,11 +125,14 @@ Under `env` in the project's `.claude/settings.json`; `.claude/settings.local.js
 | `HARNESS_TEST_PATTERNS` | Globs that mark a path as a test | `tests/**`, `test_*.py`, `*.test.js` and similar |
 | `HARNESS_SOURCE_EXEMPT` | Globs tests-first never gates | docs, markdown, config, lock files |
 | `HARNESS_WORKTREE_SETUP` | Command run in a fresh worktree | `uv sync` or `npm ci`, then `.worktreeinclude` files copied |
+| `HARNESS_DISPATCH_MAX` | Target repository's local ticket worker cap, including hourly dispatch | unset |
 | `HARNESS_ALLOW_MAIN` | `1` turns the branch guard off for this project | unset |
 | `HARNESS_TEST_TIMEOUT` | Seconds for a red run, or for each module of a parallel `harness-red run` | 300 |
 | `HARNESS_TEST_JOBS` | Test modules all `harness-red run`s on the machine run at once (detected unittest command) | the CPU count |
 
-Machine-wide, under `env` in `~/.claude/settings.json`: `HARNESS_API_KEY_CMD` (default reads the keychain entry above), `HARNESS_NOTIFY_APP`, `HARNESS_NOTIFY_SOUND`, `HARNESS_SECRET_SCAN`, `CLAUDE_VERIFY_TIMEOUT`.
+Machine settings live under `env` in `~/.claude/settings.json`. `HARNESS_MACHINE_MAX` defaults to `2` local ticket workers across all checkouts. The same file holds `HARNESS_API_KEY_CMD` (which defaults to reading the keychain entry above), `HARNESS_NOTIFY_APP`, `HARNESS_NOTIFY_SOUND`, `HARNESS_SECRET_SCAN` and `CLAUDE_VERIFY_TIMEOUT`.
+
+For a heavy repository, set `"HARNESS_DISPATCH_MAX": "1"` under `env` in its main checkout's `.claude/settings.json` or `.claude/settings.local.json`. This allows one local ticket worker there even when another checkout or the hourly dispatch starts it. `--max` can reduce the available slots for an invocation. A capacity hold leaves the ticket available. The post-land waiter polls for up to ten minutes, and the saved successor remains available for a later dispatch or `harness-work dispatch --after N` from the repository, where `N` is the landed ticket.
 
 Run `harness-work driver` to see the primary driver for dispatch. `HARNESS_DRIVER` defaults to `claude`. Selecting `codex` currently stops dispatch until the Codex launcher is available.
 
