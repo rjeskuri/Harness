@@ -22,6 +22,9 @@ ADVICE = "The approved answer comes from answer.py and the board capture."
 MODEL = "claude-opus-5-5"
 SESSION = "550e8400-e29b-41d4-a716-446655440655"
 API_ENV = (*CREDS, "AWS_SESSION_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "FIXTURE_API_TOKEN")
+STOCK_AGENTS = ("claude", "Explore", "general-purpose", "Plan")
+STOCK_PLUGINS = ("cc-plugin-agents-md@builtin", "cc-plugin-privacy@builtin",
+                 "cc-plugin-plugin-authoring@builtin", "cc-plugin-verbs@builtin")
 
 # This executable only implements subscription status and print mode. It neither opens a connection nor
 # executes a tool, hook or MCP server. Its receipts capture the actual child process boundary.
@@ -35,8 +38,9 @@ args = sys.argv[1:]
 unsafe = fixture["unsafe"]
 session = fixture["session_id"]
 cwd = str(Path.cwd())
-tools = ["Read", "Bash"] if unsafe == "tools" else []
-servers = [{"name": "fixture-private", "status": "connected", "source": "user"}] if unsafe == "mcp" else []
+tools = {"tools": ["Read", "Bash"], "agent-tool": ["Agent"], "task-tool": ["Task"]}.get(unsafe, [])
+private_servers = [{"name": "fixture-private", "status": "connected", "source": "user"}]
+servers = private_servers if unsafe == "mcp" else []
 settings = {"apiKeyHelper": "/never/run/fixture-key-helper"} if unsafe == "settings" else {}
 
 
@@ -83,9 +87,25 @@ if not ({"-p", "--print"} & set(args)) or option("--output-format") != "stream-j
     record("")
     sys.exit("expected native print with stream-json output")
 
+cli_config = {"settings": config("--settings"), "mcp_config": config("--mcp-config")}
+agents = fixture["stock_agents"] if fixture["stock"] else []
+plugins = []
+if fixture["stock"]:
+    # Observable 2.1.337 behavior before and after disabling each bundled plugin.
+    enabled = cli_config["settings"].get("enabledPlugins", {})
+    plugins = [{"name": key.split("@")[0], "source": key, "path": "builtin"}
+               for key in fixture["stock_plugins"] if enabled.get(key) is not False]
+    if option("--tools") != "":
+        tools = ["Agent", "Read"]
+if unsafe == "agent":
+    agents = [*fixture["stock_agents"][:-1], "fixture-custom"]
+if unsafe == "plugin":
+    plugins.append({"name": "fixture-custom", "source": "fixture-custom@fixture",
+                    "path": "/never/load/fixture-plugin"})
 init = dict(type="system", subtype="init", cwd=cwd, tools=tools, mcp_servers=servers, claude_code_version="2.1.337",
-            permissionMode="dontAsk", apiKeySource="apiKeyHelper" if settings else "none",
-            slash_commands=[], agents=[], skills=[], plugins=[], output_style="default")
+            uuid="550e8400-e29b-41d4-a716-446655440101", permissionMode="dontAsk",
+            apiKeySource="apiKeyHelper" if settings else "none",
+            slash_commands=[], agents=agents, skills=[], plugins=plugins, output_style="default")
 for key in ("model", "effort", "session_id"):
     if fixture[key] is not None:
         init[key] = fixture[key]
@@ -96,7 +116,6 @@ def report_inventory():
     record("", inventory=init)
 
 
-cli_config = {"settings": config("--settings"), "mcp_config": config("--mcp-config")}
 inventory_reported = False
 if option("--input-format") == "stream-json":
     for line in sys.stdin:
@@ -111,17 +130,26 @@ if option("--input-format") == "stream-json":
             if not inventory_reported:
                 report_inventory()
                 inventory_reported = True
+                result = dict(type="result", subtype="success", is_error=False,
+                              uuid="550e8400-e29b-41d4-a716-446655440102", num_turns=0,
+                              duration_api_ms=1 if unsafe == "local-result" else 0, stop_reason=None, result="")
+                if session is not None:
+                    result["session_id"] = session
+                emit(result)
             continue
         if msg["type"] != "control_request":
             continue
         request = msg["request"]["subtype"]
         record(line, control=request)
         account = {} if unsafe == "subscription-session" else {"tokenSource": "claude.ai"}
+        flag_settings = cli_config["settings"]
         response = {
             "initialize": {"commands": [], "agents": [], "models": [], "account": account},
-            "get_settings": {"effective": settings, "sources": [], "applied": {
-                "model": fixture["model"], "effort": fixture["effort"], "apiProvider": "firstParty"}},
-            "mcp_status": {"mcpServers": servers},
+            "get_settings": {"effective": {**flag_settings, **settings},
+                             "sources": [{"source": "flagSettings"}] if flag_settings else [],
+                             "applied": {"model": fixture["model"], "effort": fixture["effort"],
+                                         "apiProvider": "firstParty"}},
+            "mcp_status": {"mcpServers": private_servers if unsafe == "late-mcp" and inventory_reported else servers},
         }.get(request, {})
         emit({"type": "control_response", "response": {
             "request_id": msg["request_id"], "subtype": "success", "response": response}})
@@ -203,9 +231,11 @@ class ClaudeRoles(RowsInProcess, RoleFixture):
         write(self.cache_path(), json.dumps({"worktree": self.linked, "risk": risk, "tier": "sonnet",
                                             "labels": ["task", "size:S", "risk:" + risk]}))
 
-    def provider(self, *, mode="ok", unsafe=None, reply=REVIEW, model=MODEL, effort=None, session_id=SESSION):
+    def provider(self, *, mode="ok", unsafe=None, reply=REVIEW, model=MODEL, effort=None, session_id=SESSION,
+                 stock=False):
         write(self.root / "native.json", json.dumps(dict(mode=mode, unsafe=unsafe, reply=reply, model=model,
-                                                        effort=effort, session_id=session_id,
+                                                        effort=effort, session_id=session_id, stock=stock,
+                                                        stock_agents=STOCK_AGENTS, stock_plugins=STOCK_PLUGINS,
                                                         payload=[QUESTION, SOURCE, EVIDENCE])))
         self.native_calls.unlink(missing_ok=True)
 
@@ -284,9 +314,9 @@ class ClaudeRoles(RowsInProcess, RoleFixture):
         self.assertFalse(Path(call["cwd"]).exists(), "completed role's private evidence copy remains")
         self.assertEqual({path: path.read_bytes() for path in before}, before)
 
-    def test_receiving_claude_reports_empty_inventory_before_bundle(self):
+    def test_receiving_claude_disables_stock_plugins_and_tools_before_bundle(self):
         receipt = self.discover()
-        self.provider()
+        self.provider(stock=True)
         record = self.wait(self.started(self.launch(receipt)))
         self.assertEqual(record["outcome"], "ok")
         self.assertEqual(Path(record["output"]).read_text().strip(), REVIEW)
@@ -299,6 +329,7 @@ class ClaudeRoles(RowsInProcess, RoleFixture):
         self.assertTrue(inventory_reports, "the receiving PID got the bundle before reporting its inventory")
         for field in ("tools", "mcp_servers", "plugins", "skills", "slash_commands"):
             self.assertEqual(inventory_reports[-1][field], [], field)
+        self.assertCountEqual(inventory_reports[-1]["agents"], STOCK_AGENTS)
         self.assertTrue(any(call.get("query") is False and call["pid"] == delivery["pid"]
                             for call in before_delivery), "no inert placeholder reached the receiving PID")
         for content in (QUESTION, SOURCE, EVIDENCE):
@@ -434,7 +465,8 @@ os.execv(str(native), [str(native), *sys.argv[1:]])
         for forbidden in (PRIVATE, AMBIENT, "fixture-private"):
             self.assertNotIn(forbidden, json.dumps(call))
 
-        for unsafe_config in ("tools", "mcp", "settings"):
+        for unsafe_config in ("tools", "agent-tool", "task-tool", "agent", "plugin", "mcp", "settings",
+                              "local-result", "late-mcp"):
             with self.subTest(unsafe_config=unsafe_config):
                 self.provider(unsafe=unsafe_config)
                 result = self.launch(receipt)
@@ -443,7 +475,10 @@ os.execv(str(native), [str(native), *sys.argv[1:]])
                     self.assertNotEqual(record["outcome"], "ok")
                 else:
                     self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertTrue(self.invocations(), "the fake CLI never supplied the unsafe configuration")
+                calls = self.invocations()
+                self.assertTrue(calls, "the fake CLI never ran")
+                if unsafe_config not in ("mcp", "settings"):
+                    self.assertTrue(any("inventory" in call for call in calls), "the fake CLI never reported init")
                 self.assert_no_bundle_input()
 
     def test_claude_requires_native_success_and_a_complete_result(self):
