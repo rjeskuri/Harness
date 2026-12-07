@@ -29,33 +29,6 @@ LEASE_HOLDER = ("import fcntl, os, sys, time\n"
                 "fcntl.flock(lease, fcntl.LOCK_EX)\n"
                 "os.write(int(sys.argv[2]), b'1')\n"
                 "time.sleep(90)\n")
-# Two dispatchers inside admission (#552's test_check_and_reserve_is_atomic_with_two_dispatchers_inside_admission): the
-# copied harness-work run through runpy with its flock and save_run observed. The first writer freezes on its
-# reservation (inside the dispatch lock) until RACE_GATE exists; a second that ever reaches its own reservation waits
-# for the first's worktree setup, so a broken lock gives two launches.
-OBSERVE = """import fcntl, os, runpy, sys, time
-sys.argv[0] = {tool!r}
-module = runpy.run_path(sys.argv[0])["main"].__globals__
-role, gate = os.environ["RACE_ROLE"], os.environ["RACE_GATE"]
-def mark(event):
-    open(gate + "." + event, "a").close()
-flock, save = fcntl.flock, module["save_run"]
-def observe_lock(*args):
-    try:
-        return flock(*args)
-    except BlockingIOError:
-        mark("blocked")
-        raise
-def observe_save(record):
-    if record.get("dispatch_pid") and record["worktree"] is None:
-        mark(role)
-        release = gate if role == "first" else gate + ".setup"
-        while not os.path.exists(release):
-            time.sleep(0.02)
-    return save(record)
-fcntl.flock, module["save_run"] = observe_lock, observe_save
-module["main"]()
-"""
 
 
 class MixedDispatch(CodexDispatchFixture):
@@ -293,8 +266,33 @@ class MixedDispatch(CodexDispatchFixture):
         self.role_run(40, "live")
         for driver in DRIVERS:
             with self.subTest(driver=driver, role="live, another ticket"):
-                planned, _, _ = self.plan(driver, "--max", "1")
+                planned, _, _ = self.plan(driver, "--max", "1", HARNESS_MACHINE_MAX="1", HARNESS_DISPATCH_MAX="1")
                 self.assertEqual(planned, [12])
+
+    def test_codex_dispatch_counts_local_workers_against_both_caps(self):
+        for scope, limit in (("machine", {"HARNESS_MACHINE_MAX": "1"}),
+                             ("repo", {"HARNESS_DISPATCH_MAX": "1"})):
+            with self.subTest(scope=scope):
+                self.setUp()
+                checkout = self.repo
+                if scope == "machine":
+                    checkout = self.mk("other-project")
+                    self.git(checkout, "init", "-q", "-b", "main")
+                self.scenario(issues=[issue(12), issue(40, labels=IN_PROGRESS)], ready=[ready_row(12)])
+                worker = self.write_run(40, repo=checkout, id=f"{sha12(checkout)}-40-20261204100000",
+                                        pid=os.getpid())
+                flags = ("--only", "12", "--sweep-ticket", "12", "--max", "9")
+                data = self.real("codex", *flags, **limit)
+                self.assertEqual(data["failed"], [])
+                self.assertEqual([r["ticket"] for r in data["launched"]], [], data)
+                self.assertEqual(self.exec_calls(), [])
+                self.assertEqual(self.started_tickets(), set())
+                self.assertEqual(self.run_records(), [worker])
+                write(os.path.join(self.runs_dir(), worker["id"] + ".json"),
+                      json.dumps(dict(worker, ended_at=iso_ago(), outcome="ok")))
+                data = self.real("codex", *flags, **limit)
+                self.assertEqual([r["ticket"] for r in data["launched"]], [12], data)
+                self.assertEqual(self.launched_tickets(), [12])
 
     # ----------------------------------------------------------- the handoff between drivers
     def test_handoff_keeps_branch_and_attempts(self):
@@ -389,7 +387,7 @@ open({gate + ".setup"!r}, "a").close()
 while not os.path.exists({gate + ".finish"!r}):
     time.sleep(0.02)
 """)
-        wrapper = write(os.path.join(self.tmp, "observe.py"), OBSERVE.format(tool=self.tool))
+        wrapper = write(os.path.join(self.tmp, "observe.py"), OBSERVE_ADMISSION.format(tool=self.tool))
         self.scenario(issues=[issue()], ready=[ready_row(12)])
         first = self.popen(wrapper, self.driver_env(first_driver, RACE_ROLE="first", RACE_GATE=gate,
                                                     HARNESS_WORKTREE_SETUP=setup))

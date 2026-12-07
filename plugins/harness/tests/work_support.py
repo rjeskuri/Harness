@@ -432,6 +432,10 @@ def pid_gone(pid):
 
 
 class WorkTest(unittest.TestCase):
+    # Existing dispatch tests exercise --max and launch behavior with up to ten workers. Capacity tests
+    # unset this fixture override when exercising the owner's settings or the machine default.
+    machine_max = "16"
+
     def setUp(self):
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="harness-work-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -472,6 +476,8 @@ class WorkTest(unittest.TestCase):
                    HARNESS_CLAUDE=os.path.join(BINS["fakebin"], "claude"),
                    FAKEGH_SCENARIO=self.scenario_path, FAKEGH_LOG=self.gh_log, FAKECLAUDE_LOG=self.claude_log,
                    HARNESS_START_WAIT="10")     # #367: seconds a launch waits for its session's "Started on"
+        if self.machine_max is not None:
+            env["HARNESS_MACHINE_MAX"] = self.machine_max
         env.update(extra)
         return env
 
@@ -1090,6 +1096,34 @@ class ProjectsTest(WorkTest):
             with open(os.path.join(folder, name), "rb") as fh:
                 out[name] = fh.read()
         return out
+
+
+# Pause the first dispatch during reservation, after its final read and before persisting its admission.
+# A contender either waits for the lock or reaches its own reservation from the stale snapshot. In the latter
+# case it waits for the first dispatch's worktree setup so neither fake launch can hide the other's reservation.
+OBSERVE_ADMISSION = """import fcntl, os, runpy, sys, time
+sys.argv[0] = {tool!r}
+module = runpy.run_path(sys.argv[0])["main"].__globals__
+role, gate = os.environ["RACE_ROLE"], os.environ["RACE_GATE"]
+def mark(event):
+    open(gate + "." + event, "a").close()
+flock, save = fcntl.flock, module["save_run"]
+def observe_lock(*args):
+    try:
+        return flock(*args)
+    except BlockingIOError:
+        mark("blocked")
+        raise
+def observe_save(record):
+    if record.get("dispatch_pid") and record["worktree"] is None:
+        mark(role)
+        release = gate if role == "first" else gate + ".setup"
+        while not os.path.exists(release):
+            time.sleep(0.02)
+    return save(record)
+fcntl.flock, module["save_run"] = observe_lock, observe_save
+module["main"]()
+"""
 
 
 # --------------------------------------------------------------- #164: a bg session's transcript at the usage limit
