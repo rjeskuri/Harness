@@ -100,7 +100,7 @@ Hooks run outside the sandbox with your permissions. Point `CLAUDE_VERIFY_CMD` a
 | `harness-red` | Prove the branch's tests fail before the implementation; the breaker's scratch copy |
 | `harness-codex` | Install Codex guard hooks and check whether a project is ready for a writable Codex run |
 | `harness-pr` | Open, review, check, mark ready and land pull requests |
-| `harness-gpt` | Prepare source bundles with `discover` and `release`, run read-only GPT consultations, or run one blind planning `council` round |
+| `harness-gpt` | Prepare source bundles with `discover` and `release`, run read-only GPT consultations, run one blind planning `council` round, or open one member's `followup` |
 | `harness-scaffold` | Set up a new or existing repo for the harness |
 | `harness-digest` | The daily digest across projects; installs its launchd job |
 | `harness-projects` | The project registry |
@@ -115,7 +115,7 @@ Two `harness-pr` options let a script finish a PR. `harness-pr checks P --head H
 
 `harness-gpt discover --repo R --head H --brief-stdin --sources-file S --json` builds a local planning bundle from a filtered brief and a JSON catalog of selected paths, supplied evidence, missing sources and relationships. Keep the receipt for validation and run `harness-gpt release --bundle B --json` to delete the bundle, including after its one-hour validity window. [Source catalog and commands](docs/guide.md#prepare-a-planning-source-bundle)
 
-`harness-gpt council --bundle B --members claude,codex,gemini --json` runs one blind planning round, the default and only round, over that bundle. Each member you name (Claude Fable, Codex `gpt-6-astra`, the verified Gemini planning model) that is consented, available and not held gets the same reduced copy of the bundle at once, and none sees another's answer. The JSON report gives each member's advice with its run, model, skipped reasons, timing and usage. It is advice, never a plan or a vote. [Run a planning council](docs/guide.md#run-a-planning-council)
+`harness-gpt council --bundle B --members claude,codex,gemini --json` runs one blind planning round, the default and only round, over that bundle. Each member you name (Claude Fable, Codex `gpt-6-astra`, the verified Gemini planning model) that is consented, available and not held gets the same reduced copy of the bundle at once, and none sees another's answer. The JSON report gives each member's advice with its run, model, skipped reasons, timing and usage. It is advice, never a plan or a vote. The council opens no pane: `harness-gpt followup --run RUN --member gemini|codex --terminal` opens one cmux split for that member only, where Gemini resumes its council conversation and Codex starts a new one over the same evidence. Claude is unavailable for followups. [Run a planning council](docs/guide.md#run-a-planning-council)
 
 ## Per-project settings
 

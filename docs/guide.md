@@ -296,6 +296,16 @@ Every participant gets the same brief and the same reduced copy of the bundle, a
 
 The report lists `participants` with their run IDs, each member's `advice` text, `input_digests` of the common input, `timing` and `usage`. Usage is null when the provider reported none. A round where only some members, or none, took part still exits 0. Ctrl-C stops every member and prints what was collected. The council never releases your bundle, so release it yourself afterwards.
 
+The council opens no cmux pane. To ask one member a followup question, name the run and the member from inside cmux, before you release the bundle:
+
+```sh
+harness-gpt followup --run "$run" --member gemini --terminal
+```
+
+This opens one split beside your surface and prints `run`, `member`, `continuation` and `conversation_id`. `gemini` resumes its own council conversation (`continuation: resume`) on the same verified planning model and settings. `codex` starts a new conversation over the same evidence (`continuation: new`), because its council turn kept no session, and later messages in that pane continue it. `claude` is unavailable, since its council run kept no session and Claude resume is not verified.
+
+Nothing opens when the member is not ready (consent, a hold), when Gemini's verified setup changed since the council, or when your bundle was released, expired or changed. The followup rebuilds the council's exact input from your bundle with the round's own input limit and never falls back to the checkout. In the pane, each message is checked like a brief (64,000 characters, no secret-shaped values), and readiness and the evidence copy are checked again before each turn. A failed check ends the conversation. An answer with a secret-shaped value is withheld. `/exit`, Ctrl-D or closing the pane stops the provider and deletes the pane's copy.
+
 ### Working without a Codex subscription
 
 Set `HARNESS_GPT=off` in your shell or set `"env": {"HARNESS_GPT": "off"}` in `~/.claude/settings.json`. To choose for an entire project, commit the setting in its `.claude/settings.json`; this overrides the machine and shell. Run `harness-pr gpt-status --json` to see the effective choice and reason. The default `auto` uses Claude alone when Codex is unavailable. Choose `on` to require the independent GPT check.
