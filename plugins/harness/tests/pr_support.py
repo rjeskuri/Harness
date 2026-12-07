@@ -485,6 +485,17 @@ def harness_review(rid, when, inline=(), body_only=(), model="fable", summary=No
     return review, comments
 
 
+def codex_review(rid, when, inline=(), body_only=()):
+    """A native Codex findings review, with its run ID and published findings digest after the Harness marker."""
+    review, comments = harness_review(rid, when, inline=inline, body_only=body_only, model="gpt-6-astra via Codex")
+    findings = [dict(path=path, line=line, severity=severity, body=body)
+                for path, line, severity, body in [*inline, *body_only]]
+    digest = hashlib.sha256(json.dumps(findings, sort_keys=True).encode("utf-8")).hexdigest()
+    run = f"20261012T085000Z-12-reviewer-{rid:016x}"
+    review["body"] += f"\n\n<!-- harness-codex-review: {run} {digest} -->"
+    return review, comments
+
+
 def owner_review(rid, when, body):
     return {"id": rid, "user": {"login": "pal"}, "body": body, "state": "COMMENTED", "submitted_at": when,
             "commit_id": "c" * 40}, []

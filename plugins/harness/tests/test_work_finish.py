@@ -61,8 +61,8 @@ import fakegh
 import pr_support
 from gitrepo_support import run_in_process
 from pr_support import (BINS, BRANCH, EPIC_SAID, FAKEGH, FIXTURE_A, FIXTURE_B, GIT, GREEN, LAND_FIELDS, PENDING,
-                        REPO_VIEW, SH, TICKET_12_BODY, PrTest, at, board_ticket, check_run, executable, files_calls,
-                        gate_calls, harness_review, land_view, pr_data, write)
+                        REPO_VIEW, SH, TICKET_12_BODY, PrTest, at, board_ticket, check_run, codex_review, executable,
+                        files_calls, gate_calls, harness_review, land_view, pr_data, write)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(os.path.dirname(HERE), "bin", "harness-work")
@@ -549,13 +549,14 @@ class FinishFixture(PrTest):
         with open(self.live_path() + ".nested.json", encoding="utf-8") as fh:
             return json.load(fh)
 
-    def conversation(self, keep=False):
+    def conversation(self, keep=False, *, review_fixture=harness_review, pr_comments=()):
         """fakegh's part: self.reviews as harness reviews (each (commit, findings), posted in that order), the
         account, the repository, ticket #12 with self.issue_labels (its reads failing with self.labels_unreadable),
-        the Resolution's reads, PR 57 and the failed runs' logs. Without `keep` every log is cleared."""
+        PR #34's comments, the Resolution's reads, PR 57 and the failed runs' logs. Without `keep` every log is
+        cleared."""
         reviews = []
         for k, (sha, findings) in enumerate(self.reviews):
-            review, comments = harness_review(101 + k, at(10 + k), inline=findings)
+            review, comments = review_fixture(101 + k, at(10 + k), inline=findings)
             reviews.append((dict(review, commit_id=sha), comments))
         issue = {"state": "OPEN", "labels": [{"name": n} for n in self.issue_labels], "comments": []}
         calls = []
@@ -563,6 +564,7 @@ class FinishFixture(PrTest):
             calls.append(fakegh.rest_entry("issues/12", "GET", exact=True, stderr="HTTP 502: Bad Gateway (fake)\n",
                                            exit=1))
         calls += gate_calls(reviews) + [
+            fakegh.issue_entry(34, pull_request=True, comments=list(pr_comments)),
             {"match": ["api", "user"], "contains": ["--jq"], "stdout": "rjeskuri\n"},
             {"match": ["api", "user"], "stdout_json": {"login": "rjeskuri", "type": "User"}},
             REPO_VIEW,
@@ -742,6 +744,27 @@ class FinishFixture(PrTest):
 
 
 class Finish(FinishFixture):
+    def test_finish_lands_after_owner_dismisses_native_codex_finding(self):
+        finding = ("widget.js", 1, "high", "Frobs twice on empty input.")
+        owner = {"author": {"login": "rjeskuri"}, "body": "dismiss widget.js:1 The caller rejects empty inputs.",
+                 "createdAt": at(11), "url": "https://github.com/o/r/pull/34#issuecomment-77"}
+        self.reviews = [(self.head0, [finding])]
+        self.live()
+        self.conversation(review_fixture=codex_review)
+
+        blocked = self.result(self.finish(), 1, "refused")
+        self.assertIn(finding[3], blocked["evidence"]["reason"])
+        self.assertEqual((self.readies(), self.merges()), ([], []))
+
+        self.conversation(keep=True, review_fixture=codex_review, pr_comments=[owner])
+        p = self.finish()
+        self.assertNotIn("cannot read the owner's dismissals", p.stderr)
+        data = self.result(p, 0, "landed")
+        self.assertEqual((data["reviewed_head"], data["checked_head"]), (self.head0, self.head0))
+        self.assertEqual(self.live_state()["merged_head"], self.head0)
+        self.assertEqual(len(self.readies()), 1)
+        self.assertEqual(len(self.merges()), 1)
+
     def test_finish_waits_catches_up_and_lands_without_a_model(self):
         """Main is one commit ahead (another PR landed), the reviewed head's checks are pending, then green. One
         `finish 12 --pr 34 --json` readies the PR, lands it with the catch-up (a clean merge of main M, pushed,
