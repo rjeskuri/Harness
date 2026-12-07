@@ -19,10 +19,10 @@ if __name__ == "__main__":  # The supervisor starts in isolated Python in the ro
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from harness_lib.cli import Problem
-from harness_lib import claude_role, codex, codex_config, snapshot
+from harness_lib import claude_role, codex, codex_config, gemini_role, snapshot
 from harness_lib.text import harness_home, read_json, write_json
 
-ROLE_RESULTS = {"claude": claude_role.role_result, "codex": codex.role_result}
+ROLE_RESULTS = {"claude": claude_role.role_result, "codex": codex.role_result, "gemini": gemini_role.role_result}
 OUTPUT_LIMIT = 8 * 1024 * 1024        # bytes of a bundle run's published answer (output.txt)
 
 
@@ -157,8 +157,8 @@ def supervise(key, role_id, argv):
             return
         try:
             env = None
-            if record.get("driver") == "claude":
-                argv = [sys.executable, "-I", __file__, "--claude", key, role_id, argv[0]]
+            if record.get("driver") in ("claude", "gemini"):
+                argv = [sys.executable, "-I", __file__, "--" + record["driver"], key, role_id, argv[0]]
             elif "receipt_sha256" in record:
                 argv, env = bundle_command(record, argv[0])
                 save_role(key, record)
@@ -398,5 +398,7 @@ if __name__ == "__main__":
         finish(sys.argv[2], sys.argv[3], sys.argv[4])
     elif sys.argv[1] == "--claude":
         sys.exit(claude_role.run(load_role(sys.argv[2], sys.argv[3]), sys.argv[4]))
+    elif sys.argv[1] == "--gemini":
+        sys.exit(gemini_role.run(load_role(sys.argv[2], sys.argv[3]), sys.argv[4]))
     else:
         supervise(sys.argv[1], sys.argv[2], sys.argv[3:])

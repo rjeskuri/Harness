@@ -185,28 +185,34 @@ def _gemini_evidence_problem(reply, purpose, clock):
     return None
 
 
-def gemini_capability(checker, checkout, purpose, clock):
-    """Read observations through the host's installed sibling check, with no PATH or project fallback."""
+def gemini_observation(checker, checkout, purpose, clock):
+    """(level, detail, tuple): observations read through the host's installed sibling check, with no PATH or project
+    fallback; `tuple` is the verified current execution tuple, else None."""
     prefix = f"Gemini {purpose} capability is unverified"
     try:
         installed = stat.S_ISREG(checker.lstat().st_mode)
     except OSError:
         installed = False
     if not installed:
-        return "unverified", f"{prefix}. The installed harness-gemini readiness check is unavailable"
+        return "unverified", f"{prefix}. The installed harness-gemini readiness check is unavailable", None
     code, out, _ = _probe([str(checker), "check", "--json", "--repo", checkout, "--purpose", purpose])
     if code is None:
-        return "unverified", f"{prefix}. The installed readiness check could not run or timed out"
+        return "unverified", f"{prefix}. The installed readiness check could not run or timed out", None
     if code != 0:
-        return "unverified", f"{prefix}. The installed readiness check failed (exit {code})"
+        return "unverified", f"{prefix}. The installed readiness check failed (exit {code})", None
     try:
         reply = json.loads(out)
     except (ValueError, RecursionError):
-        return "unverified", f"{prefix}. The installed readiness check returned malformed JSON"
+        return "unverified", f"{prefix}. The installed readiness check returned malformed JSON", None
     problem = _gemini_evidence_problem(reply, purpose, clock)
     if problem:
-        return "unverified", f"{prefix}. {problem}"
-    return "verified", f"Installed host observations verify the current Gemini {purpose} boundary"
+        return "unverified", f"{prefix}. {problem}", None
+    return "verified", f"Installed host observations verify the current Gemini {purpose} boundary", reply["current"]
+
+
+def gemini_capability(checker, checkout, purpose, clock):
+    """(level, detail) of gemini_observation."""
+    return gemini_observation(checker, checkout, purpose, clock)[:2]
 
 
 def capability(provider, purpose):
