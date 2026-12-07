@@ -213,6 +213,25 @@ class TestComputeCore(unittest.TestCase):
         self.assertEqual(data2["location"], "japanwest")
         self.assertEqual(data2["size"], "Standard_E4as_v5")
 
+    def test_ssh_key_falls_back_to_sole_non_default_key_when_id_ed25519_absent(self):
+        ssh_dir = os.path.join(self.env["HOME"], ".ssh")
+        os.unlink(os.path.join(ssh_dir, "id_ed25519"))
+        os.unlink(os.path.join(ssh_dir, "id_ed25519.pub"))
+        alt = os.path.join(ssh_dir, "horsetrack_oci")
+        with open(alt, "w", encoding="utf-8") as fh:
+            fh.write("PRIVATE-ALT-KEY\n")
+        with open(alt + ".pub", "w", encoding="utf-8") as fh:
+            fh.write("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAltKeyTest harness@test\n")
+
+        env = dict(self.env)
+        env.pop("HARNESS_COMPUTE_SSH_KEY", None)
+        up = run_compute(["up", "--json"], env)
+        self.assertEqual(up.returncode, 0, up.stderr)
+        sh = run_compute(["ssh", "--", "true"], env)
+        self.assertEqual(sh.returncode, 0, sh.stderr)
+        ssh_calls = read_jsonl(env["FAKESSH_LOG"])
+        self.assertIn(alt, ssh_calls[-1]["argv"])
+
 
 if __name__ == "__main__":
     unittest.main()

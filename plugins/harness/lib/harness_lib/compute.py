@@ -275,7 +275,8 @@ def load_config(overrides=None):
     else:
         autoshutdown_utc = jst_hhmm_to_utc(autoshutdown_jst)
 
-    ssh_key = os.path.expanduser(str(pick("ssh_key", "HARNESS_COMPUTE_SSH_KEY", DEFAULT_SSH_KEY)))
+    ssh_raw = pick("ssh_key", "HARNESS_COMPUTE_SSH_KEY", "")
+    ssh_key = os.path.expanduser(str(ssh_raw)) if ssh_raw else default_ssh_key()
     remote_user = _valid_name(str(pick("remote_user", "HARNESS_COMPUTE_USER", DEFAULT_REMOTE_USER)), "remote user")
     data_mount = str(pick("data_mount", "HARNESS_COMPUTE_DATA_MOUNT", DEFAULT_DATA_MOUNT)).strip()
     if not data_mount.startswith("/") or any(c.isspace() for c in data_mount):
@@ -320,6 +321,22 @@ def _optional_float(raw, name):
     if raw is None or str(raw).strip() == "":
         return None
     return _nonneg_float(raw, name)
+
+
+def default_ssh_key():
+    """Prefer ~/.ssh/id_ed25519 when its .pub exists; else fall back to the sole ~/.ssh/*.pub key."""
+    primary = os.path.expanduser(DEFAULT_SSH_KEY)
+    if os.path.isfile(primary + ".pub"):
+        return primary
+    ssh_dir = home(".ssh")
+    if os.path.isdir(ssh_dir):
+        pubs = sorted(p for p in glob.glob(os.path.join(ssh_dir, "*.pub")) if os.path.isfile(p))
+        with_priv = [p[:-4] for p in pubs if os.path.isfile(p[:-4])]
+        if len(with_priv) == 1:
+            return with_priv[0]
+        if len(pubs) == 1:
+            return pubs[0][:-4]
+    return primary
 
 
 # --------------------------------------------------------------- spend ledger & budget (#710)
