@@ -21,10 +21,13 @@ from harness_lib.cli import Parser, Problem
 from harness_lib.codex import exec_prefix
 from harness_lib.gpt import UNAVAILABLE, gpt_status
 from harness_lib.backups import SETTING, sensitive_patterns
+from harness_lib.repo import RepoError, repo_facts
 from harness_lib.roles import OUTPUT_LIMIT
 from harness_lib.settings import committed_env, patterns as parse_patterns, setting_from
 from harness_lib.snapshot import (BRIEF_LIMIT, common_dir, copy_discovery, council_bundle, digest, discover, git,
-                                  has_secret, read_regular, release_bundle, snapshot, supply)
+                                  has_secret, json_bytes, pinned_env, read_regular, release_bundle, snapshot, supply,
+                                  text_exclusion)
+from harness_lib.text import harness_home, read_json, write_json
 
 ASTRA = "gpt-6-astra"
 WORK = Path(__file__).resolve().parent / "harness-work"
@@ -49,7 +52,24 @@ COUNCIL_BRIEF = (
     "6. Scope cuts.\n"
     "7. Decisions only the owner can make.\n\n"
     "The owner's request follows.\n\n")
-SOL = "gpt-6.2-sol"
+# The one bounded cross-examination of a completed round (#664): what may start it (never a size or risk hint), its
+# bounds, why an excerpt is withheld from every recipient, and the words that would attribute a member's own excerpt.
+TRIGGERS = ("material_disagreement", "explicit_request")
+CROSS_ITEMS = 5           # questions, and excerpts, per cross-examination
+CROSS_TEXT = 1000         # characters of a question or a quote
+REQUEST_LIMIT = 256 * 1024
+WITHHELD = {"secret_content": "it holds a secret-shaped value",
+            "private_reference": "it references a private or sensitive path",
+            "undecodable": "it holds undecodable text"}
+IDENTITY = {"claude": ("claude", "anthropic", "fable"), "codex": ("codex", "openai", "gpt", "astra"),
+            "gemini": ("gemini", "google")}
+CROSS_BRIEF = (
+    "Planning council, cross-examination: the one short follow-up to the blind round. You are one of the same "
+    "independent advisers; each receives this same brief over the same evidence and sources as before. The excerpts "
+    "below are quoted verbatim from the round's advice under anonymous labels; who wrote each is not given and does "
+    "not matter. Answer each question in turn, citing the supplied paths, and say where an excerpt holds or fails "
+    "and why. Give advice, not a plan: no epic or task JSON and no vote. Name what remains the owner's decision.\n\n")
+SOL ="gpt-6.2-sol"
 MAX_FINDINGS = 5          # Sol's glaring problems, unrated (#534): the Claude reviewer triages each one
 PROMPTS = {
     "architect": "Advise Claude on architecture for this project or epic. Use the supplied constraints and source. "
@@ -363,24 +383,32 @@ def input_limits():
     return limits
 
 
-def council(args, parser):
-    """One blind round (#663): readiness before any prompt, one reduced bundle for every member, concurrent
-    researcher runs, then advice and provenance. A signal stops every run and prints the partial report."""
-    members = [member.strip() for member in args.members.split(",")]
-    if any(member not in COUNCIL for member in members) or len(set(members)) != len(members):
-        parser.error("council: --members takes claude, codex and gemini, comma-separated, each at most once")
-    limits = input_limits()
-    repo = Path(os.fsdecode(git(Path(args.repo).expanduser().resolve(), "rev-parse", "--show-toplevel")).strip())
+def toplevel(repo):
+    return Path(os.fsdecode(git(Path(repo).expanduser().resolve(), "rev-parse", "--show-toplevel")).strip())
+
+
+def council_records(repo):
+    """~/.claude/harness/repos/<key>/council: the local records of this repository's council rounds (#664)."""
+    def run_git(cwd, *args):
+        return subprocess.run(["git", "-C", str(cwd), *args], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=60)
     try:
-        receipt = copy_discovery(args.bundle, repo, None)
-    except (OSError, ValueError, KeyError, TypeError, RecursionError) as err:
-        raise Problem("council refused the bundle: it is not a valid discovery bundle of this repository") from err
+        key = repo_facts(str(repo), run_git, str.strip)[3]
+    except RepoError as err:
+        raise Problem(str(err)) from None
+    return Path(harness_home("repos", key, "council"))
+
+
+def convene(repo, members, report, prepare, started=None):
+    """One council round's machinery (#663, #664), filling `report`'s participants, skipped, advice, timing and
+    usage. Readiness comes first (provider-status --purpose planning: a member not ready is skipped and gets no
+    prompt); `prepare(ready)` then returns the common bundle receipt, every ready member gets its researcher run over
+    it, launched together, `started()` follows the starts, then the waits; every run without a final record is
+    stopped and the bundle released whatever happens. SIGINT, SIGTERM or SIGHUP cancels; returns those signals."""
     cancelled = []
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda signum, frame: cancelled.append(signum))
     clock = time.monotonic()
-    report = dict(run="council-" + uuid.uuid4().hex[:16], head=receipt["head"], input_digests=None, participants=[],
-                  skipped=[], advice=[], omitted=[], timing={}, usage={})
     began, final, latency, own = {}, {}, {}, None
     try:
         probes = {member: work(repo, "provider-status", member, "--purpose", "planning", "--json")
@@ -395,9 +423,7 @@ def council(args, parser):
             else:
                 report["skipped"].append({"member": member, "reason": (state or {}).get("reason") or reason})
         if ready and not cancelled:
-            own, omitted = council_bundle(args.bundle, repo, COUNCIL_BRIEF, min(limits[m] for m in ready))
-            report["input_digests"] = {key: own[key] for key in DIGESTS}
-            report["omitted"] = [{"path": path, "reason": why} for path, why in omitted]
+            own = prepare(ready)
         if own and not cancelled:
             starts = {}
             for member in ready:
@@ -407,12 +433,14 @@ def council(args, parser):
                                       own["bundle"], "--brief-file", str(Path(own["bundle"]) / "brief.txt"), *model)
             results = settle(starts.values())    # every start finishes, so a launched run can always be stopped
             for member, proc in starts.items():
-                code, started, reason, _ = results[proc]
-                if code == 0 and started and started.get("id"):
-                    report["participants"].append({"member": member, "model": started.get("model"),
-                                                   "run": started["id"]})
+                code, launched, reason, _ = results[proc]
+                if code == 0 and launched and launched.get("id"):
+                    report["participants"].append({"member": member, "model": launched.get("model"),
+                                                   "run": launched["id"]})
                 else:
                     report["skipped"].append({"member": member, "reason": reason})
+            if started:
+                started()
         if report["participants"] and not cancelled:
             waits = {row["member"]: work(repo, "role", "wait", row["run"], "--timeout", str(COUNCIL_WAIT), "--json")
                      for row in report["participants"]}
@@ -453,9 +481,195 @@ def council(args, parser):
     report["skipped"] += [{"member": member, "reason": "the council was cancelled before this member started"}
                           for member in members if member not in named]
     report["timing"] = {"seconds": round(time.monotonic() - clock, 3), "latency_seconds": latency}
+    return cancelled
+
+
+def council(args, parser):
+    """One blind round (#663): readiness before any prompt, one reduced bundle for every member, concurrent
+    researcher runs, then advice and provenance. A signal stops every run and prints the partial report. A round
+    that derived its common input and was not cancelled leaves its local record (#664) for a cross-examination."""
+    if args.bundle is None or args.members is None:
+        parser.error("council: a round one takes --bundle and --members")
+    members = [member.strip() for member in args.members.split(",")]
+    if any(member not in COUNCIL for member in members) or len(set(members)) != len(members):
+        parser.error("council: --members takes claude, codex and gemini, comma-separated, each at most once")
+    limits = input_limits()
+    repo = toplevel(args.repo)
+    try:
+        receipt = copy_discovery(args.bundle, repo, None)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as err:
+        raise Problem("council refused the bundle: it is not a valid discovery bundle of this repository") from err
+    records = council_records(repo)
+    report = dict(run="council-" + uuid.uuid4().hex[:16], head=receipt["head"], input_digests=None, participants=[],
+                  skipped=[], advice=[], omitted=[], timing={}, usage={})
+    limit = []
+
+    def prepare(ready):
+        limit.append(min(limits[m] for m in ready))
+        own, omitted = council_bundle(args.bundle, repo, COUNCIL_BRIEF, limit[0])
+        report["input_digests"] = {key: own[key] for key in DIGESTS}
+        report["omitted"] = [{"path": path, "reason": why} for path, why in omitted]
+        return own
+
+    cancelled = convene(repo, members, report, prepare)
+    if report["input_digests"] and not cancelled:
+        record = dict(run=report["run"], head=report["head"], bundle=str(args.bundle), limit=limit[0],
+                      members=members, input_digests=report["input_digests"], participants=report["participants"],
+                      skipped=report["skipped"], advice=report["advice"])
+        try:
+            write_json(str(records / (report["run"] + ".json")), record, prefix=".council-")
+        except OSError as err:
+            print(f"harness-gpt: council: the round's record could not be saved, so it cannot be cross-examined: "
+                  f"{err}", file=sys.stderr)
     print(json.dumps(report))
     if cancelled:
         sys.exit(128 + cancelled[0])
+
+
+def cross_request(path, record):
+    """The validated cross-examination request (#664) of the questions file at `path` against round `record`:
+    {trigger, reason, questions, excerpts [{run, quote}]}. Problem for anything else."""
+    try:
+        request = json.loads(read_regular(path, REQUEST_LIMIT))
+    except (OSError, ValueError, RecursionError) as err:
+        raise Problem(f"--questions-file is not a readable JSON request: {err}") from None
+    if not isinstance(request, dict) or not {"trigger", "reason", "questions"} <= set(request) <= {
+            "trigger", "reason", "questions", "excerpts"}:
+        raise Problem("the request takes trigger, reason, questions and excerpts, nothing else")
+    trigger, reason, questions = request["trigger"], request["reason"], request["questions"]
+    excerpts = request.get("excerpts", [])
+    if trigger not in TRIGGERS:
+        raise Problem("a cross-examination needs trigger material_disagreement or explicit_request; "
+                      "no size, risk or other hint starts one")
+    if not isinstance(reason, str) or not reason.strip():
+        raise Problem("the request needs a reason: the material disagreement or the owner's request")
+    if (not isinstance(questions, list) or not 1 <= len(questions) <= CROSS_ITEMS
+            or any(not isinstance(q, str) or not q.strip() or len(q) > CROSS_TEXT for q in questions)):
+        raise Problem(f"questions takes 1 to {CROSS_ITEMS} non-empty strings of at most {CROSS_TEXT} characters")
+    if not isinstance(excerpts, list) or len(excerpts) > CROSS_ITEMS:
+        raise Problem(f"excerpts takes at most {CROSS_ITEMS} entries")
+    advice = {row["run"]: row for row in record["advice"]}
+    for row in excerpts:
+        if not isinstance(row, dict) or set(row) != {"run", "quote"}:
+            raise Problem("an excerpt takes run and quote, nothing else")
+        quote, source = row["quote"], advice.get(row["run"]) if isinstance(row["run"], str) else None
+        if not isinstance(quote, str) or not quote.strip() or len(quote) > CROSS_TEXT:
+            raise Problem(f"an excerpt's quote is a non-empty string of at most {CROSS_TEXT} characters")
+        if source is None:
+            raise Problem(f"excerpt run {row['run']} is no participant with advice in council {record['run']}")
+        if quote not in source["text"]:
+            raise Problem(f"an excerpt of {row['run']} is not a verbatim part of that run's advice")
+        names = IDENTITY[source["member"]] + ((source.get("model") or "").lower(),)
+        if any(re.search(r"(?<![a-z0-9])" + re.escape(name), quote.lower()) for name in names if name):
+            raise Problem(f"an excerpt of {row['run']} names its own adviser; quote a part that does not")
+    return dict(trigger=trigger, reason=reason, questions=list(questions),
+                excerpts=[dict(run=row["run"], quote=row["quote"]) for row in excerpts])
+
+
+def cross_examine(args, parser):
+    """At most one short anonymous cross-examination of a completed round (#664): a recorded trigger, bounded
+    questions and verbatim excerpts of this round's advice under anonymous labels, every round-one participant
+    rechecked, the round's pinned manifest, evidence and sources, and the claim recorded before any start."""
+    if args.bundle is not None or args.members is not None or not args.questions_file:
+        parser.error("council: --run --cross-examine takes --questions-file, and no --bundle or --members")
+    repo = toplevel(args.repo)
+    records = council_records(repo)
+    record = read_json(records / (args.run + ".json")) if re.fullmatch(r"council-[0-9a-f]{16}", args.run) else None
+    if (not isinstance(record, dict) or record.get("run") != args.run
+            or any(key not in record for key in ("head", "bundle", "limit", "input_digests", "participants"))
+            or not isinstance(record.get("advice"), list)):
+        raise Problem(f"no completed council round {args.run} of this repository")
+    request = cross_request(args.questions_file, record)
+    request_sha256 = digest(json_bytes(request))
+    path = records / (args.run + "-cross-examination.json")
+    if path.exists():
+        done = read_json(path)
+        if (not isinstance(done, dict) or done.get("request_sha256") != request_sha256
+                or not isinstance(done.get("report"), dict)):
+            raise Problem(f"council {args.run} already had its one cross-examination; no other request runs")
+        print(json.dumps(done["report"]))
+        if done["report"].get("complete") is not True:
+            parser.exit(1, f"harness-gpt: council: the cross-examination of {args.run} has not finished (interrupted "
+                           "or still running) and never runs again; its participants' runs are in the report\n")
+        return
+    try:
+        patterns = (sensitive_patterns(str(common_dir(repo).parent))
+                    + parse_patterns(setting_from(SETTING, pinned_env(repo, record["head"])) or ""))
+    except (OSError, ValueError, subprocess.SubprocessError) as err:
+        raise Problem(f"the project's sensitive paths cannot be read: {err}") from None
+    if any(text_exclusion(q, patterns, False) for q in request["questions"]):
+        raise Problem("a question holds a secret-shaped value or a reference to a private or sensitive path")
+    try:
+        copy_discovery(record["bundle"], repo, None)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as err:
+        raise Problem("the round's discovery bundle was released, expired or changed, so its pinned evidence is "
+                      "gone") from err
+    member_of = {row["run"]: row["member"] for row in record["advice"]}
+    delivered, withheld = [], []
+    for row in request["excerpts"]:
+        category = text_exclusion(row["quote"], patterns, False)
+        if category:
+            withheld.append(dict(member=member_of[row["run"]], run=row["run"],
+                                 reason=f"withheld from every recipient: {WITHHELD.get(category, category)}"))
+        else:
+            delivered.append(dict(row, label=f"Excerpt {chr(ord('A') + len(delivered))}"))
+    brief = (CROSS_BRIEF + "Questions:\n" + "".join(f"{i}. {q}\n" for i, q in enumerate(request["questions"], 1))
+             + "\nExcerpts, each quoted verbatim:\n"
+             + ("".join(f"\n{row['label']}:\n{row['quote']}\n" for row in delivered) or "none\n"))
+    report = dict(run=record["run"], head=record["head"], complete=False, trigger=request["trigger"],
+                  reason=request["reason"], input_digests=None,
+                  excerpts=[dict(label=row["label"], member=member_of[row["run"]], run=row["run"])
+                            for row in delivered], withheld=withheld, participants=[], skipped=[], advice=[],
+                  unresolved=[{"question": q} for q in request["questions"]], timing={}, usage={})
+    claim = dict(run=record["run"], request_sha256=request_sha256, report=report)
+
+    def prepare(ready):
+        own, _ = council_bundle(record["bundle"], repo, COUNCIL_BRIEF, record["limit"], brief.encode("utf-8"))
+        try:
+            if any(own[key] != record["input_digests"][key] for key in ("manifest_sha256", "evidence_sha256")):
+                raise Problem("the round's discovery bundle no longer gives its pinned manifest and evidence")
+            report["input_digests"] = {key: own[key] for key in DIGESTS}
+            if not claimed(path, claim):
+                raise Problem(f"council {args.run} already had its one cross-examination; no other request runs")
+        except BaseException:
+            release_bundle(own["bundle"])
+            raise
+        return own
+
+    def started():
+        try:                                     # the runs it started, for whoever finds the claim unfinished
+            write_json(str(path), claim, prefix=".council-")
+        except OSError:
+            pass
+
+    cancelled = convene(repo, [row["member"] for row in record["participants"]], report, prepare, started)
+    report["complete"] = bool(report["input_digests"]) and not cancelled
+    if report["input_digests"]:
+        try:
+            write_json(str(path), claim, prefix=".council-")
+        except OSError as err:
+            print(f"harness-gpt: council: the cross-examination's record could not be saved: {err}", file=sys.stderr)
+    print(json.dumps(report))
+    if cancelled:
+        sys.exit(128 + cancelled[0])
+    if not report["input_digests"]:
+        parser.exit(1, "harness-gpt: council: no round-one participant is ready, so nothing was asked or charged\n")
+
+
+def claimed(path, data):
+    """Create `path` holding `data` unless it already exists (another invocation's claim): whether it was created."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".claim-", suffix=".json", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+        os.link(tmp, path)
+        return True
+    except FileExistsError:
+        return False
+    finally:
+        os.unlink(tmp)
 
 
 def main():
@@ -492,7 +706,8 @@ def main():
     drop.add_argument("--bundle", required=True, help="absolute bundle path from the discovery receipt")
     drop.add_argument("--json", action="store_true", help="print the release result (default)")
     meet = subs.add_parser(
-        "council", help="one blind planning council round over a discovery bundle (the single-round default)",
+        "council", help="one blind planning council round over a discovery bundle (the single-round default), or "
+                        "its one bounded cross-examination",
         description="Run one blind advisory round, the single-round default: every named member that is consented, "
                     "available and not held gets the same reduced copy of the bundle and the same brief at once, as "
                     "a supervised researcher run (harness-work role), and none sees another's answer. Prints run, "
@@ -500,18 +715,38 @@ def main():
                     "and provenance, never a plan, vote or consensus. A member that is not ready gets no prompt. "
                     "HARNESS_COUNCIL_INPUT_LIMITS (JSON, member to bytes) overrides the per-member input limits; "
                     "the smallest among the participating members bounds the common copy. SIGINT or SIGTERM stops "
-                    "every member, prints the partial report and exits nonzero. No cmux pane opens.")
+                    "every member, prints the partial report and exits nonzero. No cmux pane opens. "
+                    "No task size, risk or disagreement starts a second round. With --run ID --cross-examine "
+                    "--questions-file Q, a completed round gets at most one short anonymous cross-examination: Q is "
+                    "JSON with trigger (material_disagreement or explicit_request, the host's or the owner's call), "
+                    "reason (kept local), questions (1 to 5, at most 1000 characters each) and excerpts (at most 5 "
+                    "{run, quote}: a verbatim quote, at most 1000 characters, of one of this round's participants' "
+                    "advice that does not name its adviser). Anything else exits 1 and starts nothing. Every "
+                    "round-one participant is rechecked first; an excerpt that now holds a secret-shaped value or "
+                    "a sensitive path is withheld from all. Every recipient gets the same brief (the questions and "
+                    "the excerpts under anonymous labels) over the round's pinned manifest, evidence and sources, "
+                    "so the discovery bundle must still be valid. The report adds complete, trigger, reason, "
+                    "excerpts (label, member, run), withheld and unresolved (every question, the owner's decision; "
+                    "no vote or majority). The same request again prints the recorded report; any other request, "
+                    "or a retry of one that never finished, starts nothing and exits 1.")
     meet.add_argument("--repo", default=".", help="the bundle's repository (default: the current one)")
-    meet.add_argument("--bundle", required=True, help="absolute bundle path from the discovery receipt; the council "
-                      "only reads it, so release it yourself")
-    meet.add_argument("--members", required=True, help="comma-separated, each at most once: claude (Claude Fable), "
-                      "codex (Codex gpt-6-astra), gemini (the verified Gemini planning model); no setting, task size "
-                      "or escalation adds a member")
+    meet.add_argument("--bundle", help="a round one's absolute bundle path from the discovery receipt; the council "
+                      "only reads it, so release it yourself, after any cross-examination")
+    meet.add_argument("--members", help="a round one's members, comma-separated, each at most once: claude (Claude "
+                      "Fable), codex (Codex gpt-6-astra), gemini (the verified Gemini planning model); no setting, "
+                      "task size or escalation adds a member")
+    meet.add_argument("--run", help="the run ID of a completed round of this repository, to cross-examine")
+    meet.add_argument("--cross-examine", action="store_true", help="with --run: the round's one cross-examination")
+    meet.add_argument("--questions-file", help="with --cross-examine: the JSON request (trigger, reason, questions, "
+                      "excerpts)")
     meet.add_argument("--json", action="store_true", help="print the report (default)")
     args = parser.parse_args()
     if args.mode == "council":
+        if (args.run is None) == args.cross_examine or (args.questions_file is not None and args.run is None):
+            parser.error("council: --run ID --cross-examine --questions-file Q cross-examines a completed round; "
+                         "a round one takes --bundle and --members")
         try:
-            council(args, parser)
+            (cross_examine if args.run else council)(args, parser)
         except (Problem, OSError, ValueError, RecursionError, subprocess.SubprocessError) as err:
             parser.exit(1, f"harness-gpt: council: {err}\n")
         return
