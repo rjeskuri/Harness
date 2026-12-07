@@ -23,6 +23,7 @@ from harness_lib import claude_role, codex, codex_config, snapshot
 from harness_lib.text import harness_home, read_json, write_json
 
 ROLE_RESULTS = {"claude": claude_role.role_result, "codex": codex.role_result}
+OUTPUT_LIMIT = 8 * 1024 * 1024        # bytes of a bundle run's published answer (output.txt)
 
 
 def timestamp():
@@ -110,10 +111,15 @@ def _locked(record, blocking=True):
         yield True
 
 
-def launch(key, record, argv, env, prompt):
+def launch(key, record, argv, env, prompt, files=None):
+    """Start the supervised run; `files` ({name: bytes}) are written to its new run folder first, such as the
+    bundle manifest copy harness-pr findings --review-run checks (#657)."""
     folder = Path(record["log"]).parent
     folder.mkdir(parents=True, mode=0o700)
     try:
+        for name, data in (files or {}).items():
+            with open(folder / name, "xb") as stream:
+                stream.write(data)
         record["tree_lease"] = True
         with tempfile.TemporaryFile() as brief, open(folder / "alive", "xb") as alive, _locked(record):
             brief.write(prompt.encode("utf-8"))
@@ -233,6 +239,15 @@ def cleanup(record):
             shutil.rmtree(root)
 
 
+def bound_output(record):
+    """The digest of a completed bundle run's published answer, which harness-pr findings --review-run checks
+    (#657); an answer that cannot be read back makes the run invalid."""
+    try:
+        return {"output_sha256": snapshot.digest(snapshot.read_regular(record["output"], OUTPUT_LIMIT))}
+    except (OSError, ValueError):
+        return dict(outcome="invalid", error="cannot read back the published answer")
+
+
 def finish(key, role_id, result):
     record = load_role(key, role_id)
     with _locked(record):
@@ -256,6 +271,8 @@ def finish(key, role_id, result):
         else:
             record["exit"] = int(result)
             record.update(ROLE_RESULTS[record.get("driver", "codex")](record, record["exit"]))
+            if "receipt_sha256" in record and record["outcome"] == "ok":
+                record.update(bound_output(record))
         cleanup(record)
         save_role(key, record)
 

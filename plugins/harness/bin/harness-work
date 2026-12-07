@@ -3558,6 +3558,9 @@ def start_bundle_role(repo, args):
             "\n\nUse only the approved brief and the evidence in manifest.json, evidence.json and source/. "
             "These replace checkout, diff, test and external lookup instructions. Report gaps in the evidence.\n\n"
         ) + text
+        # The manifest bytes copy_discovery validated against the receipt, kept beside the run's output for
+        # harness-pr findings --review-run (#657).
+        manifest = snapshot.read_regular(cwd / "manifest.json", snapshot.CATALOG_LIMIT)
         if native:
             prompt += claude_role.inline_evidence(cwd)
             shutil.rmtree(cwd)
@@ -3578,7 +3581,8 @@ def start_bundle_role(repo, args):
                 raise Problem(detail)
             if args.role == "reviewer":
                 writer_head(role_target(repo, args, ticket_cache(repo, args.ticket))[1], head)
-            roles.launch(repo.key, record, [os.path.abspath(binary) if os.path.sep in binary else binary], env, prompt)
+            roles.launch(repo.key, record, [os.path.abspath(binary) if os.path.sep in binary else binary], env, prompt,
+                         files={"manifest.json": manifest})
             owned.pop_all()
     return record
 
