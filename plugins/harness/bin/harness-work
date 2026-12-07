@@ -293,7 +293,7 @@ try:
     from harness_lib.registry import load_registry
     from harness_lib.cli import Parser, Problem, emit, issue_number, run_main, table
     from harness_lib import autoland, backups, codex, codex_config, cost, dismissals, drivers, redproof, reviews
-    from harness_lib import claude_role, gemini_role, providers, roles, snapshot, timeline, waves
+    from harness_lib import claude_role, gemini_role, independence, providers, roles, snapshot, timeline, waves
     from harness_lib.driver_materials import render_role, render_skill
     from harness_lib.text import age_text as ago_text
     from harness_lib.text import first_line, harness_home, last_line, one_line, parse_iso, parse_iso_seconds
@@ -2865,8 +2865,10 @@ class Finish:
                                 f"worktree, then harness-work finish {self.n} --pr {self.pr} --json", **evidence)
 
     def cover(self, view, head, closes):
-        """The latest harness review covers `head` (autoland.at_head, as land judges it) and has no high or medium
-        finding the owner has not dismissed; else the review handoff, or a refusal."""
+        """The latest harness review covers `head` (autoland.at_head, as land judges it), certifies the independent
+        review HARNESS_REVIEW_DRIVER requires (independence.gap, as ready and land judge it; one no review can meet
+        is a refusal) and has no high or medium finding the owner has not dismissed; else the review handoff, or a
+        refusal."""
         repo, pr, main = self.repo, self.pr, self.repo.main
         found = gh_json(repo, ["repo", "view", "--json", "nameWithOwner"])
         slug = found.get("nameWithOwner") if isinstance(found, dict) else None
@@ -2883,11 +2885,17 @@ class Finish:
             commits = [c for c in api_items(repo, f"repos/{slug}/pulls/{pr}/commits") if isinstance(c, dict)]
             autoland.fetch_origin(main)                 # at_head reads origin/main
             covered = autoland.at_head(main, reviewed, head, str(view.get("headRefName") or ""), commits)
+        gap = independence.gap(main, repo.key, lambda: closes, reviewed)
+        if gap and gap[0] == independence.UNAVAILABLE:     # the configured independent review (#658)
+            raise Problem(f"{gap[1]}; nothing readied")
         if not covered:
             what = f"the latest is of {reviewed[:7]}" if reviewed else f"PR #{pr} has none"
             raise handoff("review", f"no harness review covers the head {head[:7]} ({what}, and only clean merges "
                                     f"of main may follow the reviewed commit): review the head (steps 5 and 6), "
                                     f"then harness-work finish {self.n} --pr {pr} --json")
+        if gap:
+            raise handoff("review", f"{gap[1]}: review the head again (steps 5 and 6), then harness-work finish "
+                                    f"{self.n} --pr {pr} --json")
         blocking, unlisted = self.blockers(review, reviews, slug, closes)
         if blocking or unlisted:
             items = [f"{f.get('path') or '(no path)'}:{f.get('line')} [{f.get('severity')}] "
