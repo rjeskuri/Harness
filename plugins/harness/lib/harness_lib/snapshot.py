@@ -594,12 +594,14 @@ def seal(folder, repo, head, payload):
     return binding
 
 
-def council_bundle(bundle, repo, header, limit):
+def council_bundle(bundle, repo, header, limit, round_brief=None):
     """The one common bundle of a council round (#663), derived once from the owned discovery `bundle`, which is
     only read: `header` then the approved brief, the evidence unchanged, and the manifest's source files kept in
     manifest order while brief, manifest, evidence and sources together stay within `limit` bytes. A file left out
     becomes a missing path of the manifest and its relationship ends lose their digests. Returns the receipt with
-    `bundle` and the [(path, reason)] left out; ValueError when the brief and evidence alone exceed `limit`."""
+    `bundle` and the [(path, reason)] left out; ValueError when the brief and evidence alone exceed `limit`.
+    `round_brief` (bytes), for a later round of the same council (#664), replaces brief.txt while the sources kept
+    stay those `header` and the approved brief leave room for, so the manifest is round one's byte for byte."""
     store = bundle_store()
     with tempfile.TemporaryDirectory(prefix="council-", dir=store) as tmp:
         copy = Path(tmp)
@@ -637,7 +639,8 @@ def council_bundle(bundle, repo, header, limit):
                 target = folder / "source" / row["path"]
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes((copy / "source" / row["path"]).read_bytes())
-            binding = seal(folder, repo, receipt["head"], {"brief": brief, "evidence": evidence, "manifest": data})
+            binding = seal(folder, repo, receipt["head"], {"brief": brief if round_brief is None else round_brief,
+                                                           "evidence": evidence, "manifest": data})
         except BaseException:
             shutil.rmtree(folder)
             folder.with_suffix(".owner").unlink(missing_ok=True)

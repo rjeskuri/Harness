@@ -1,4 +1,5 @@
-"""Fixtures shared by the harness-gpt council modules (#663, #665): test_gpt_council.py and test_gpt_followup.py.
+"""Fixtures shared by the harness-gpt council modules (#663, #664, #665): test_gpt_council.py,
+test_gpt_council_rounds.py and test_gpt_followup.py. Not collected.
 
 The native CLIs are the role tests' synthetic ones (test_work_roles_claude's CLAUDE, test_work_roles_bundles' CODEX,
 test_work_roles_gemini's AGY and host CHECKER), each behind WRAPPER. The wrapper records the member's model call (a
@@ -199,14 +200,16 @@ class CouncilFixture(CopiedProject, WorkTest):
         write(str(self.root / "control.json"), json.dumps(
             {"barrier": list(barrier), "hang": hang, "logged_out": list(logged_out), "stubborn": stubborn}))
 
-    def providers(self, *, models=MODELS):
+    def providers(self, *, models=MODELS, replies=None):
+        """The native fakes' state; `replies` (member -> text) replaces REPLY_OF's answers."""
+        reply = dict(REPLY_OF, **(replies or {}))
         write(str(self.root / "native.json"), json.dumps(dict(
-            mode="ok", unsafe=None, reply=CLAUDE_ADVICE, model=None, effort=None, session_id=SESSION, stock=False,
+            mode="ok", unsafe=None, reply=reply["claude"], model=None, effort=None, session_id=SESSION, stock=False,
             stock_agents=STOCK_AGENTS, stock_plugins=STOCK_PLUGINS, payload=[QUESTION, EVIDENCE, *MARKS.values()])))
         write(str(self.root / "provider.json"), json.dumps(
-            {"mode": "ok", "reply": CODEX_PLAN, "observed_model": None, "profile_override": None}))
+            {"mode": "ok", "reply": reply["codex"], "observed_model": None, "profile_override": None}))
         write(str(self.root / "agy-state.json"), json.dumps(
-            dict(models=models, auth="ok", behavior="ok", reply=GEMINI_ADVICE, emit_label=None)))
+            dict(models=models, auth="ok", behavior="ok", reply=reply["gemini"], emit_label=None)))
 
     def verify_planning(self):
         """The host check's fresh, passing observation of the planning tuple as the files and agy now stand: the
@@ -226,14 +229,14 @@ class CouncilFixture(CopiedProject, WorkTest):
         for name in ("native.calls", "calls", "agy.calls"):
             (self.root / name).unlink(missing_ok=True)
 
-    def discover(self, *paths):
+    def discover(self, *paths, brief=BRIEF):
         """An approved discovery bundle of `paths` and the board capture at HEAD, as the caller would make it."""
         head = self.git(self.repo, "rev-parse", "HEAD")
         capture = {"kind": "board", "source": "https://github.com/example/council-fixture/issues/663",
                    "captured_at": "2026-12-01T09:15:00+00:00", "text": EVIDENCE}
         catalog = write(str(self.root / "sources.json"), json.dumps({"paths": list(paths), "evidence": [capture]}))
         p = subprocess.run([sys.executable, str(self.gpt), "discover", "--repo", self.repo, "--head", head,
-                            "--brief-stdin", "--sources-file", catalog, "--json"], cwd=self.repo, input=BRIEF,
+                            "--brief-stdin", "--sources-file", catalog, "--json"], cwd=self.repo, input=brief,
                            env=self.environment, capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.head, self.bundle = head, Path(json.loads(p.stdout)["bundle"])
@@ -262,13 +265,13 @@ class CouncilFixture(CopiedProject, WorkTest):
         self.assertNotIn("Traceback", p.stderr)
         return p
 
-    def tool_json(self, *args):
-        p = self.in_process(self.tool, *args)
+    def tool_json(self, *args, env=None):
+        p = self.in_process(self.tool, *args, env=env)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         return json.loads(p.stdout)
 
-    def readiness(self, member):
-        return self.tool_json("provider-status", member, "--purpose", "planning", "--json")
+    def readiness(self, member, *, env=None):
+        return self.tool_json("provider-status", member, "--purpose", "planning", "--json", env=env)
 
     def hold(self, member):
         self.tool_json("budget", "exhaust", member, "--hours", "3", "--reason", f"synthetic {member} hold", "--json")
@@ -309,11 +312,12 @@ class CouncilFixture(CopiedProject, WorkTest):
     def files_of(folder):
         return {path.relative_to(folder).as_posix(): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
 
-    def delivered(self, member):
+    def delivered(self, member, marker=QUESTION):
         """(prompt, {path: text}) of the member's one model call: the files Codex and agy found in their working
-        folder, or the quoted bundle files Claude received inline."""
+        folder, or the quoted bundle files Claude received inline. `marker` tells Claude's council prompt from its
+        other sessions."""
         if member == "claude":
-            calls = [c for c in self.rows(self.root / "native.calls") if c.get("query") and QUESTION in c["stdin"]]
+            calls = [c for c in self.rows(self.root / "native.calls") if c.get("query") and marker in c["stdin"]]
             self.assertEqual(len(calls), 1, "Claude did not receive the council prompt exactly once")
             prompt, files = calls[0]["stdin"], {}
             for line in prompt.splitlines():

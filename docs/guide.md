@@ -292,11 +292,32 @@ To get independent advice on a bundle from several model families at once, name 
 harness-gpt council --bundle "$bundle" --members claude,codex,gemini --json
 ```
 
-The council runs one blind round, the default and only round. `claude` is Claude Fable, `codex` is Codex `gpt-6-astra` and `gemini` is the model the installed Gemini check verified for planning. Only the members you name take part, so no tier setting or ticket size brings in Fable. Each member is checked with `harness-work provider-status M --purpose planning` first. One that is not ready, or whose start is refused, is listed under `skipped` with the reason and is sent nothing.
+The council runs one blind round, the default. A large or high-risk ticket, or advice that disagrees, does not start a second one. `claude` is Claude Fable, `codex` is Codex `gpt-6-astra` and `gemini` is the model the installed Gemini check verified for planning. Only the members you name take part, so no tier setting or ticket size brings in Fable. Each member is checked with `harness-work provider-status M --purpose planning` first. One that is not ready, or whose start is refused, is listed under `skipped` with the reason and is sent nothing.
 
 Every participant gets the same brief and the same reduced copy of the bundle, as a supervised researcher run, and none sees another's answer. The brief opens with a council header that asks for advice on the simplest design, integration points, companion contracts and consumers, risks, missing sources, scope cuts and owner decisions. When the bundle is larger than the smallest input limit among the participants, files are left out in manifest order and listed under `omitted`. Set `HARNESS_COUNCIL_INPUT_LIMITS` to a JSON object such as `{"gemini": 400000}` to change a member's limit in bytes.
 
-The report lists `participants` with their run IDs, each member's `advice` text, `input_digests` of the common input, `timing` and `usage`. Usage is null when the provider reported none. A round where only some members, or none, took part still exits 0. Ctrl-C stops every member and prints what was collected. The council never releases your bundle, so release it yourself afterwards.
+The report lists `participants` with their run IDs, each member's `advice` text, `input_digests` of the common input, `timing` and `usage`. Usage is null when the provider reported none. A round where only some members, or none, took part still exits 0. Ctrl-C stops every member and prints what was collected. The council never releases your bundle, so release it yourself afterwards, after any cross-examination.
+
+### Cross-examine a council round once
+
+When the advice disagrees on something that matters, or the owner asks, a completed round can have one short anonymous cross-examination. You decide whether the disagreement is material; nothing asks a model whether to ask again. Write the request as JSON:
+
+```json
+{"trigger": "material_disagreement",
+ "reason": "One adviser extends the exporter in place, another rewrites it.",
+ "questions": ["Is an in-place extension or a rewrite the smaller change?"],
+ "excerpts": [{"run": "<a participant's run from the report>", "quote": "extend the one ledger exporter in place"}]}
+```
+
+```sh
+harness-gpt council --run "$council_run" --cross-examine --questions-file request.json --json
+```
+
+`trigger` is `material_disagreement` or `explicit_request`, and `reason` says which disagreement or request; it stays local. Ask 1 to 5 questions of at most 1,000 characters each. A question must not name a participant (its member, provider or model, such as Codex or OpenAI) or any of the round's runs; refer to the advice through the excerpts, by their labels (`Excerpt A`, `Excerpt B`). Each of at most 5 excerpts quotes, word for word, at most 1,000 characters of one participant's advice from this round; pick a part that does not name its adviser. Anything else, including a size or risk label as the trigger, exits 1 and asks nobody.
+
+Every participant of the round is checked again first, and one that is no longer ready is skipped with the reason. An excerpt that now holds a secret-shaped value or a path the project marks sensitive is withheld from everyone, and the rest goes ahead. Each recipient gets the same brief, with the questions and the excerpts labelled `Excerpt A`, `Excerpt B` and so on, over the round's own manifest, evidence and sources. The bundle must still be valid, so cross-examine within its hour. The report adds `excerpts` (which member and run each label came from, for you only), `withheld`, `unresolved` (every question, for the owner to decide) and `complete`. There is no vote or majority.
+
+A round gets one cross-examination. Running the same request again prints the recorded report. A different request, or a retry of one that was interrupted, starts nothing and exits 1.
 
 The council opens no cmux pane. To ask one member a followup question, name the run and the member from inside cmux, before you release the bundle:
 
