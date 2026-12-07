@@ -31,6 +31,7 @@ from gitrepo_support import copy_repo, run_in_process  # noqa: E402  (RowsInProc
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.join(os.path.dirname(HERE), "bin", "harness-work")
 FAKEGH = os.path.join(HERE, "fakegh.py")
+FAKESYSCTL = os.path.join(HERE, "fakesysctl.py")    # the memory-pressure probe, HARNESS_SYSCTL (#704)
 GIT = gitrepo_support.GIT  # the git binary itself, not macOS's xcrun shim (#378)
 # The wrappers' shell (#378): dash when there is one, since macOS's /bin/sh re-executes bash.
 SH = "/bin/dash" if os.path.exists("/bin/dash") else "/bin/sh"
@@ -359,6 +360,7 @@ def setUpModule():
     # The Python stand-ins start with -I -S (#378): no site, no user site, no PYTHON* variables.
     executable(os.path.join(fakebin, "gh"), f'#!{SH}\nexec "{sys.executable}" -I -S "{FAKEGH}" "$@"\n')
     executable(os.path.join(fakebin, "claude"), FAKE_CLAUDE.format(python=sys.executable))
+    executable(os.path.join(fakebin, "sysctl"), f'#!{SH}\nexec "{sys.executable}" -I -S "{FAKESYSCTL}" "$@"\n')
     for name in ("terminal-notifier", "osascript"):     # harness-board needs-input (a cloud run's blocked marker)
         executable(os.path.join(fakebin, name), f"#!{SH}\nexit 0\n")
     os.makedirs(toolbin)
@@ -491,6 +493,7 @@ class WorkTest(unittest.TestCase):
                    GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@localhost",
                    HARNESS_GH=os.path.join(BINS["fakebin"], "gh"),
                    HARNESS_CLAUDE=os.path.join(BINS["fakebin"], "claude"),
+                   HARNESS_SYSCTL=os.path.join(BINS["fakebin"], "sysctl"),     # #704: normal pressure by default
                    FAKEGH_SCENARIO=self.scenario_path, FAKEGH_LOG=self.gh_log, FAKECLAUDE_LOG=self.claude_log,
                    HARNESS_START_WAIT="10")     # #367: seconds a launch waits for its session's "Started on"
         env.update(extra)

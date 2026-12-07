@@ -27,6 +27,7 @@ from gitrepo_support import copy_repo, run_in_process  # noqa: E402  (RowsInProc
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.join(os.path.dirname(HERE), "bin", "harness-pr")
 FAKEGH = os.path.join(HERE, "fakegh.py")
+FAKESYSCTL = os.path.join(HERE, "fakesysctl.py")    # the memory-pressure probe, HARNESS_SYSCTL (#704)
 GIT = gitrepo_support.GIT  # the git binary itself, not macOS's xcrun shim (#378)
 # The wrappers' shell (#378): dash when there is one, since macOS's /bin/sh re-executes bash.
 SH = "/bin/dash" if os.path.exists("/bin/dash") else "/bin/sh"
@@ -109,6 +110,7 @@ def setUpModule():
     executable(os.path.join(fakebin, "git"),
                f'#!{SH}\nprintf \'%s\\n\' "git $*" >> "$ORDER_LOG"\nexec "{GIT}" "$@"\n')
     executable(os.path.join(fakebin, "claude"), f'#!{SH}\nexec "{py}" -I -S "{claude}" "$@"\n')
+    executable(os.path.join(fakebin, "sysctl"), f'#!{SH}\nexec "{py}" -I -S "{FAKESYSCTL}" "$@"\n')
     for name in ("terminal-notifier", "osascript"):
         executable(os.path.join(fakebin, name), f'#!{SH}\nexec "{py}" -I -S "{recorder}" "$0" "$@"\n')
     os.symlink(py, os.path.join(fakebin, "python3"))
@@ -192,6 +194,7 @@ class PrTest(unittest.TestCase):
                    GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@localhost",
                    HARNESS_GH=os.path.join(BINS["fakebin"], "gh"),
                    HARNESS_CLAUDE=os.path.join(BINS["fakebin"], "claude"), HARNESS_POLL_SECONDS="0.01",
+                   HARNESS_SYSCTL=os.path.join(BINS["fakebin"], "sysctl"),     # #704: normal pressure by default
                    FAKEGH_SCENARIO=self.scenario_path, FAKEGH_LOG=self.gh_log, ORDER_LOG=self.order_log,
                    STUB_LOG=self.stub_log, STUB_OUTPUTS=self.stub_outputs, NOTIFY_LOG=self.notify_log)
         env.update(extra)
