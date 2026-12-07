@@ -308,6 +308,10 @@ class ClaudeRoles(RowsInProcess, RoleFixture):
         self.assertEqual((record.get("observed_model"), record.get("observed_effort")), (MODEL, "medium"))
         self.assertEqual(record.get("observed_session_id", record.get("session_id")), SESSION)
         self.assertEqual(Path(record["output"]).read_text().strip(), REVIEW)
+        # #657: what harness-pr findings --review-run validates
+        self.assertEqual(record.get("output_sha256"), digest(Path(record["output"]).read_bytes()))
+        manifest = Path(record["output"]).with_name("manifest.json")
+        self.assertEqual(manifest.read_bytes() if manifest.is_file() else None, before[bundle / "manifest.json"])
         call = self.assert_requested(run, record, ("opus", "xhigh"))
         for content in (Path(self.brief).read_text().rstrip("\n"), SOURCE, EVIDENCE):
             self.assertIn(content, self.input_to(call))

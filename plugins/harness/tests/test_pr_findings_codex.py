@@ -85,8 +85,14 @@ class CodexFindings(PostTest):
         ruling.write_text("Ruling: preserve both inputs.\n", encoding="utf-8")
         result = self.record(rid, "--rulings", str(ruling))
         rnd, = self.load_rounds()
-        self.assertEqual(rnd["primary"], {"model": MODEL, "effort": "medium", "provider": "openai",
-                                          "driver": "codex", "run": rid})
+        # #657: the record holds no observed model, so the actual one is unknown and the request is kept apart;
+        # a legacy run is never cross-family evidence.
+        primary = rnd["primary"]
+        keys = ("model", "requested_model", "effort", "provider", "family", "driver", "run")
+        self.assertEqual({k: primary.get(k) for k in keys},
+                         {"model": None, "requested_model": MODEL, "effort": "medium", "provider": "openai",
+                          "family": "codex", "driver": "codex", "run": rid})
+        self.assertFalse(primary.get("independent"))
         self.assertNotIn("reviewers", rnd)
         self.assertEqual((rnd["blocking"], rnd["head"], rnd["review_id"]), ([BLOCKER], self.head(), 101))
         self.assertEqual(result["round"], 1)
