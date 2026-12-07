@@ -51,7 +51,9 @@ keeps a cached sonnet or opus (a cached fable is the pre-#239 rubric's and yield
 routes from its tier as `harness-board tier` does, a cached fable reading as opus xhigh). The
 effort is --effort, else the route's effort when the attempt ran at the route's tier, else none (null). --run ID
 takes the identity of a completed role run of this ticket and stage instead: its record's driver, model and effort,
-and its own nonblank observed_model (null otherwise: a requested model is never observed). The second
+and its own nonblank observed_model (null otherwise: a requested model is never observed); the run's driver must
+be the stage's provider (#660). A mixed stage, whose provider is not the host's family (HARNESS_DRIVER, Claude when
+unset), records only through --run, and is refused without it; ci is exempt (finish records CI results). The second
 failure in a row escalates on the ladder of the provider that ran it: sonnet prints `escalate opus`, opus with no
 effort or below xhigh `escalate opus xhigh`, a Codex model below xhigh that model at xhigh; a stage already at xhigh
 or max, or on an explicitly named fable, gets park instead. No escalation goes to fable. Failures count per stage,
@@ -2443,13 +2445,31 @@ def ticket_cache(repo, n):
 # The stages each supervised role's run may record with `attempt --run` (#653).
 ROLE_STAGES = {"test-author": ("tests",), "test-breaker": ("breaker",), "coder": ("code", "fix", "ci"),
                "reviewer": ("review", "fix")}
+# The role whose run records each stage in a mixed route (#660): fix and ci are the builder's, so its coder's.
+STAGE_ROLES = {"tests": "test-author", "breaker": "test-breaker", "code": "coder", "fix": "coder", "ci": "coder",
+               "review": "reviewer"}
+
+
+def selected_provider(repo, stage):
+    """The provider selected for `stage` (providers.stage_provider: the reviewer for review, the builder for every
+    other stage), Problem when the stage has no route."""
+    provider, problem = providers.stage_provider(repo.main, stage, provider_hold)
+    if problem:
+        raise Problem(problem)
+    return provider
+
+
+def selection_name(stage):
+    return "the reviewer `driver --stage review` selects" if stage == "review" else "the builder"
 
 
 def run_identity(repo, n, stage, args):
     """(provider, tier, effort, observed_model) of the completed role run `args.run` (#653), from its record
     (roles.load_role): its `driver`, its requested `model` and `effort`, and its own nonblank `observed_model`, else
     None. Problem, recording nothing, beside --tier or --effort, for a run that is missing, another ticket's, of a role
-    that does not run `stage`, of another stage, not ended, or of a provider with no route for `stage`."""
+    that does not run `stage`, of another stage, not ended, or whose driver is not the provider selected for `stage`
+    (selected_provider, #660: fix and ci are the builder's, so a reviewer's re-check of another family never records
+    fix)."""
     rid = args.run
     if args.tier or args.effort:
         raise Problem("--run takes the run's model and effort from its record; drop --tier and --effort")
@@ -2464,9 +2484,10 @@ def run_identity(repo, n, stage, args):
     if not record.get("ended_at"):
         raise Problem(f"role run {rid} has not ended; `harness-work role wait {rid}` first")
     provider, tier = record.get("driver"), record.get("model")
-    refusal = providers.route_refusal(provider, stage)
-    if refusal:
-        raise Problem(refusal)
+    selected = selected_provider(repo, stage)
+    if provider != selected:
+        raise Problem(f"role run {rid} ran on {provider!r}, but {selection_name(stage)} runs the {stage} stage: "
+                      f"{selected}; record it with --run of a {selected} {STAGE_ROLES[stage]} run")
     if not isinstance(tier, str) or not tier.strip():
         raise Problem(f"role run {rid} records no model")
     observed = record.get("observed_model")
@@ -2475,12 +2496,19 @@ def run_identity(repo, n, stage, args):
 
 
 def routed_identity(repo, cache, args):
-    """(provider, tier, effort, None) of an attempt without --run: the stage's provider (providers.stage_provider:
-    the reviewer for review, the builder for every other stage) and its route, --tier and --effort overriding. A Codex
-    stage takes codex_ticket_route whatever the Claude settings say; a Claude one stage_route."""
-    provider, problem = providers.stage_provider(repo.main, args.stage, provider_hold)
-    if problem:
-        raise Problem(problem)
+    """(provider, tier, effort, None) of an attempt without --run: the stage's provider (selected_provider: the
+    reviewer for review, the builder for every other stage) and its route, --tier and --effort overriding. A Codex
+    stage takes codex_ticket_route whatever the Claude settings say; a Claude one stage_route. Problem when that
+    provider is not the host's family (HARNESS_DRIVER as `driver` resolves it, #660): a mixed stage records only
+    through --run, so the host never books its own work as another family's. ci is exempt: finish records its CI
+    results without a run."""
+    provider = selected_provider(repo, args.stage)
+    host = drivers.resolve_driver(repo.main)["driver"]
+    if provider != host and args.stage != "ci":
+        role = STAGE_ROLES[args.stage]
+        raise Problem(f"{selection_name(args.stage)} runs the {args.stage} stage of #{args.number}: {provider}, not "
+                      f"this {host} host; run it as a {provider} {role} (`harness-work role start {role}`, then "
+                      f"`role wait`) and record it with --run <that run's id>")
     codex = provider == "codex"
     allowed = (CODEX_CODER, CODEX_REVIEWER) if codex else TIERS
     if args.tier and args.tier not in allowed:
