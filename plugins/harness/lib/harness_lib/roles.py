@@ -19,10 +19,10 @@ if __name__ == "__main__":  # The supervisor starts in isolated Python in the ro
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from harness_lib.cli import Problem
-from harness_lib import codex, codex_config, snapshot
+from harness_lib import claude_role, codex, codex_config, snapshot
 from harness_lib.text import harness_home, read_json, write_json
 
-ROLE_RESULTS = {"codex": codex.role_result}
+ROLE_RESULTS = {"claude": claude_role.role_result, "codex": codex.role_result}
 
 
 def timestamp():
@@ -151,7 +151,9 @@ def supervise(key, role_id, argv):
             return
         try:
             env = None
-            if "receipt_sha256" in record:
+            if record.get("driver") == "claude":
+                argv = [sys.executable, "-I", __file__, "--claude", key, role_id, argv[0]]
+            elif "receipt_sha256" in record:
                 argv, env = bundle_command(record, argv[0])
                 save_role(key, record)
             child = subprocess.Popen(argv, env=env)
@@ -377,5 +379,7 @@ def settle(key, role_id, step):
 if __name__ == "__main__":
     if sys.argv[1] == "--finish":
         finish(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif sys.argv[1] == "--claude":
+        sys.exit(claude_role.run(load_role(sys.argv[2], sys.argv[3]), sys.argv[4]))
     else:
         supervise(sys.argv[1], sys.argv[2], sys.argv[3:])

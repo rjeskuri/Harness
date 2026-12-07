@@ -136,7 +136,7 @@ On stock Codex 0.174.0, reviewer and planner shell commands run with `-s read-on
 
 Each start prints its ID, PID, log and output paths, role, model and effort. Both roles use a fresh ChatGPT-authenticated Codex process in the read-only sandbox and default to `gpt-6-astra` at `high`. Set `--model` or `--effort` to override them, and `--stage` to label the record. Use `--repo PATH` to select the project from elsewhere. Wait exits 0 with the output path for a successful run, 8 when the timeout expires, or 1 with the failure. With `--json` it prints the record. Wait defaults to 540 seconds. Stop signals the whole process group and allows ten seconds for it to exit.
 
-To limit Codex to selected sources and captured evidence, run `harness-gpt discover` with the approved brief on stdin. Pass the returned bundle path and the same brief file to a bundle role.
+To limit a consultation to selected sources and captured evidence, run `harness-gpt discover` with the approved brief on stdin. Pass the returned bundle path and the same brief file to a bundle role.
 
 ```sh
 harness-work role start reviewer --driver codex --bundle "$bundle" --brief-file "$brief" \
@@ -145,6 +145,10 @@ harness-work role start researcher --driver codex --bundle "$bundle" --brief-fil
 ```
 
 A review brief is JSON with `ticket`, `review.base` and `review.head` for that review or fix. A researcher without a ticket can use plain text and takes the bundle's pinned head. The same wait and stop commands work for both roles. `--run-timeout` limits the turn itself and defaults to 480 seconds. In the wait record, `model` is what you requested and `observed_model` is what Codex configuration established, or null when unavailable. After the run, release the discovery bundle with `harness-gpt release --bundle "$bundle"`.
+
+Use `--driver claude` in either bundle command with Claude Code 2.1.337 and a verified first-party subscription login. The adapter skips cmux's PATH shims. Set `HARNESS_CLAUDE` to select the native executable explicitly. The reviewer uses Claude's review route and the researcher defaults to Opus. Select Fable with `--model fable` or `HARNESS_REVIEW_TIER=fable` for reviewers. Wait reports the model, effort and session ID emitted by Claude in `observed_model`, `observed_effort` and `observed_session_id`. Missing values are null.
+
+Claude receives the approved material as text after the same process confirms it has zero tools, connectors and plugins, completes a synthetic frame with zero inference, and answers a follow-up connector check. The four stock agent names may still appear in the startup inventory and are non-callable with tools disabled. A conflicting managed policy, unsupported CLI version or missing verification appears as a failed wait. A first-party token login without a reported subscription class is refused. The synthetic local exchange has been verified on 2.1.337. A live turn with an eligible subscription remains unverified. Claude Code runs under the local user account.
 
 Claude is the default. Selecting Codex makes single-project dispatch start one Codex session per ticket (see [Running on Codex](#running-on-codex)). The hourly tick skips projects set to Codex.
 
