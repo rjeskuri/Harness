@@ -557,6 +557,8 @@ def role_findings(repo, args):
             or record.get("head") != args.head or record.get("outcome") != "ok"
             or type(record.get("exit")) is not int or record["exit"] != 0 or not record.get("ended_at")):
         raise Problem(f"{run_id} is not a successful Codex reviewer run for this ticket and head")
+    if "receipt_sha256" in record:
+        raise Problem(f"{run_id} is a bundle consultation. Primary review requires a checkout reviewer run")
     model, effort = record.get("model"), record.get("effort")
     if model != "gpt-6-astra" or not isinstance(effort, str) or not effort.strip():
         raise Problem(f"{run_id} lacks the Astra primary review model or effort")

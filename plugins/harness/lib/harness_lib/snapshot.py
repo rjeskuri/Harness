@@ -18,10 +18,12 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from urllib.parse import unquote
 
 from harness_lib.backups import SETTING, SHA_RE, secret, sensitive_patterns
+from harness_lib.cli import Problem
 from harness_lib.secret_patterns import COMPILED
 from harness_lib.settings import glob_match, patterns as parse_patterns, setting_from, settings_env
 from harness_lib.text import parse_iso, write_text
@@ -248,11 +250,10 @@ def bundle_store(create=False):
     return root
 
 
-def bundle_identity(folder):
-    info = folder.lstat()
+def bundle_identity(info):
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
         raise ValueError("invalid bundle directory")
-    return json_bytes([info.st_dev, info.st_ino, getattr(info, "st_birthtime", None)])
+    return [info.st_dev, info.st_ino, getattr(info, "st_birthtime", None)]
 
 
 def owned_bundle(bundle):
@@ -260,22 +261,35 @@ def owned_bundle(bundle):
     if folder.parent != bundle_store() or not re.fullmatch(r"bundle-[a-z0-9_]{8}", folder.name):
         raise ValueError("expected an owned bundle")
     owner = folder.with_suffix(".owner")
-    if bundle_identity(folder) != read_regular(owner, 128):
+    saved = json.loads(read_regular(owner, 4096))
+    if isinstance(saved, list):  # Releases still work for bundles created before receipts were persisted.
+        saved = {"identity": saved}
+    if not isinstance(saved, dict) or bundle_identity(folder.lstat()) != saved.get("identity"):
         raise ValueError("bundle ownership mismatch")
-    return folder, owner
+    return folder, owner, saved
 
 
 def release_bundle(bundle):
-    folder, owner = owned_bundle(bundle)
+    folder, owner, _ = owned_bundle(bundle)
     shutil.rmtree(folder)
     owner.unlink()
     return {"released": True}
 
 
-def validate_bundle(receipt):
-    """Check ownership, expiry and all bundle bytes against the caller's original discovery receipt."""
-    folder, _ = owned_bundle(receipt["bundle"])
-    raw = read_regular(folder / "manifest.json", CATALOG_LIMIT)
+def validate_bundle(receipt, *, destination=None):
+    """Validate against the receipt, optionally copying exactly the bytes that passed validation."""
+    folder, _, saved = owned_bundle(receipt["bundle"])
+    root = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if bundle_identity(os.fstat(root)) != saved["identity"]:
+            raise ValueError("bundle directory changed")
+        return _validate_bundle(receipt, root, destination)
+    finally:
+        os.close(root)
+
+
+def _validate_bundle(receipt, root, destination):
+    raw = read_regular("manifest.json", CATALOG_LIMIT, root)
     if digest(raw) != receipt["manifest_sha256"]:
         raise ValueError("bundle manifest changed")
     manifest = json.loads(raw)
@@ -288,18 +302,48 @@ def validate_bundle(receipt):
                 "evidence.json": (receipt["evidence_sha256"], CATALOG_LIMIT)}
     expected.update({"source/" + row["path"]: (row["sha256"], row["size"]) for row in manifest["files"]})
     allowed_dirs = {p for name in expected for p in Path(name).parents}
-    for parent, dirs, names, fd in os.fwalk(folder):
-        relative = Path(parent).relative_to(folder)
+    for parent, dirs, names, fd in os.fwalk(".", dir_fd=root):
+        relative = Path(parent)
         if any(relative / d not in allowed_dirs or not stat.S_ISDIR(os.stat(d, dir_fd=fd, follow_symlinks=False).st_mode)
                for d in dirs):
             raise ValueError("unexpected or linked bundle directory")
         for name in names:
             check = expected.pop((relative / name).as_posix(), None)
-            if not check or digest(read_regular(name, check[1], fd)) != check[0]:
+            if not check:
                 raise ValueError("bundle content changed")
+            data = read_regular(name, check[1], fd)
+            if digest(data) != check[0]:
+                raise ValueError("bundle content changed")
+            if destination is not None:
+                target = destination / relative / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("xb") as stream:
+                    stream.write(data)
     if expected:
         raise ValueError("bundle content missing")
     return manifest
+
+
+def copy_discovery(bundle, repo, destination):
+    folder, _, saved = owned_bundle(bundle)
+    if saved.get("repository") != str(common_dir(repo)) or "receipt" not in saved:
+        raise ValueError("bundle requires a discovery receipt for this repository")
+    receipt = saved["receipt"]
+    validate_bundle(dict(receipt, bundle=str(folder)), destination=destination)
+    return dict(receipt, receipt_sha256=digest(json_bytes(receipt)))
+
+
+def read_approved_brief(path, expected_sha256):
+    """Return the exact brief bytes checked against the discovery receipt."""
+    path = Path(os.path.abspath(path))
+    if sys.platform == "darwin" and path.parts[1:2] in (("tmp",), ("var",)):
+        path = Path("/private") / path.relative_to("/")
+    if path.parent.resolve() != path.parent:
+        raise Problem("--brief-file must not use symlinked directories")
+    brief = read_regular(path, BRIEF_LIMIT * 4)
+    if digest(brief) != expected_sha256:
+        raise Problem("--brief-file does not match the approved brief")
+    return brief
 
 
 def resolve_catalog(catalog, patterns, omit_private):
@@ -380,7 +424,6 @@ def discover(repo, head, brief, catalog_file):
     folder = Path(tempfile.mkdtemp(prefix="bundle-", dir=bundle_store(create=True)))
     owner = folder.with_suffix(".owner")
     try:
-        owner.write_bytes(bundle_identity(folder))
         unavailable = set()
         files, omitted = collect(repo, head, folder / "source", patterns, wanted, unavailable)
         hidden = dict(omitted)
@@ -422,8 +465,11 @@ def discover(repo, head, brief, catalog_file):
             raise ValueError("bundle exceeds its aggregate bound")
         for key, data in payload.items():
             (folder / ("brief.txt" if key == "brief" else key + ".json")).write_bytes(data)
-        receipt = dict(bundle=str(folder), head=head, missing=missing, excluded=dict(excluded),
-                       **{k + "_sha256": digest(data) for k, data in payload.items()})
+        binding = dict(head=head, **{k + "_sha256": digest(data) for k, data in payload.items()})
+        receipt = dict(binding, bundle=str(folder), missing=missing, excluded=dict(excluded))
+        with owner.open("xb") as stream:
+            stream.write(json_bytes(dict(identity=bundle_identity(folder.lstat()), repository=str(common_dir(repo)),
+                                         receipt=binding)))
         validate_bundle(receipt)
         return receipt
     except BaseException:
