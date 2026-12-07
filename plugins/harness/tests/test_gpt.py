@@ -22,6 +22,7 @@ TOOL = PLUGIN / "bin" / "harness-gpt"
 FILE_LIMIT = 2 * 1024 * 1024
 AWS_KEY = "AKIA" + "Q7R2M5K9T3W8Z4B6"  # split so this file holds no whole key
 SOL_CLEAN = '{"findings":[],"prior_fixed":[]}'
+ATTACH_ROOTS = "HARNESS_GPT_ATTACH_ROOTS"
 # A pass-through git that logs each command line and every line fed to a --batch or --stdin command, so a test can
 # show which blobs the tool asked Git for.
 TRACED_GIT = r"""#!/usr/bin/env python3
@@ -58,7 +59,7 @@ class Gpt(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.repo = self.root / "project"
         self.repo.mkdir()
         self.log = self.root / "call.json"
@@ -88,11 +89,12 @@ checked = reply.read_text() if reply.exists() else '{"findings":[],"prior_fixed"
 pathlib.Path(args[args.index("-o") + 1]).write_text(checked if "--output-schema" in args else "Architecture advice")
 """)
         fake.chmod(0o755)
-        # A fresh HOME and no HARNESS_SOL_CHECK, so the owner's Sol switch on this machine does not reach the tool.
-        self.env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"], HOME=str(self.root / "owner"))
-        self.env.pop("HARNESS_SOL_CHECK", None)
-        self.env.pop("HARNESS_GPT", None)
-        self.env.pop("HARNESS_SENSITIVE_PATHS", None)
+        # Isolate the fake provider and temporary repositories from host settings and credentials.
+        (self.root / "env").symlink_to("/usr/bin/env")
+        (self.root / "git").symlink_to(GIT)
+        (self.root / "python3").symlink_to(sys.executable)
+        self.env = {"PATH": str(self.root), "HOME": str(self.root / "owner"),
+                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "PYTHONDONTWRITEBYTECODE": "1"}
         self.git("init", "-q", "-b", "main")
         for name in ("app.py", ".env", "credentials/example.py", "secrets.yaml", "aws-credentials.toml", "service-account-prod-us.yaml"):
             p = self.repo / name
@@ -104,11 +106,11 @@ pathlib.Path(args[args.index("-o") + 1]).write_text(checked if "--output-schema"
 
     def git(self, *args):
         return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
-                                        "-c", "commit.gpgsign=false", *args], cwd=self.repo, text=True).strip()
+                                        "-c", "commit.gpgsign=false", *args], cwd=self.repo, env=self.env, text=True).strip()
 
     def call(self, *args, input=None, env=None):
         return subprocess.run([str(TOOL), *args], cwd=self.repo, env=env or self.env,
-                              capture_output=True, text=True, input=input)
+                              capture_output=True, text=True, input=input, timeout=30)
 
     def received(self):
         """The fake Codex's receipt of its last call, with the inventory beside source/ parsed (None without one)."""
@@ -144,6 +146,152 @@ pathlib.Path(args[args.index("-o") + 1]).write_text(checked if "--output-schema"
         self.assertEqual(call["args"][:4], ["--no-daemon", "-a", "never", "exec"])
         self.assertTrue(asks_never(call["args"]), call["args"])
         self.assertIn("--ignore-rules", call["args"])
+
+    def configure_attachment_roots(self, **settings):
+        self.env["ATTACHMENT_FIXTURES"] = str(self.root)
+        roots = (Path(self.env["HOME"]) / "synthetic reports", self.root / "other reports")
+        for root in roots:
+            root.mkdir(parents=True, exist_ok=True)
+        settings_path = self.repo / ".claude" / "settings.json"
+        settings_path.parent.mkdir(exist_ok=True)
+        settings_path.write_text(json.dumps({"env": {
+            ATTACH_ROOTS: "$HOME/synthetic reports,${ATTACHMENT_FIXTURES}/other reports", **settings,
+        }}))
+        self.git("add", ".claude/settings.json")
+        self.git("commit", "-qm", "configure report roots")
+        return roots
+
+    def consult(self, *args, attachments=(), env=None, input=None, in_process=False):
+        self.log.unlink(missing_ok=True)
+        argv = [*args, "--repo", str(self.repo)]
+        for attachment in attachments:
+            argv.extend(("--attach", str(attachment)))
+        if in_process:
+            return run_in_process(TOOL, argv, stdin=input or "", cwd=self.repo, env=env or self.env)
+        return self.call(*argv, env=env, input=input)
+
+    def assert_attachment_refused(self, result, reason):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(self.log.exists(), "Codex received a consultation despite the refusal")
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn(AWS_KEY, result.stderr)
+        self.assertRegex(result.stderr.lower(), reason)
+
+    def test_explicit_attachments_reach_each_consultation_as_private(self):
+        first, second = self.configure_attachment_roots(HARNESS_SENSITIVE_PATHS="internal", HARNESS_CODEX_DATA="allow")
+        line = b"repeatable measurement\n"
+        reports = {first / "observations.md": "# Observations\r\nCafé ☕".encode(),
+                   second / "measurements.txt": (line * (FILE_LIMIT // len(line) + 1))[:FILE_LIMIT]}
+        for report, content in reports.items():
+            report.write_bytes(content)
+        (first / "unselected.md").write_text("An unselected fixture must stay local.\n")
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "app.py").write_bytes(b"example = 2\n")
+        self.git("commit", "-qam", "reviewable change")
+        head = self.git("rev-parse", "HEAD")
+        (self.repo / "app.py").write_bytes(b"example = 'working tree'\n")
+
+        for index, args in enumerate((("architect", "--brief", "Evaluate the fixture"), ("repo-review",),
+                                      ("check", "--head", head, "--base", base))):
+            with self.subTest(mode=args[0]):
+                result = self.consult(*args, attachments=reports, in_process=index > 0)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(self.log.is_file(), "no consultation reached Codex")
+                given = self.received()
+                self.assertEqual(given["contents"]["source/app.py"], "example = 2\n")
+                inventory = given["inventory"]
+                self.assertIsNotNone(inventory)
+                self.assertEqual(inventory["revision"], head)
+                entries = inventory.get("files", []) + inventory.get("attachments", [])
+                for report, expected in reports.items():
+                    copied = [name for name in given["files"] if Path(name).name == report.name]
+                    self.assertEqual(len(copied), 1, report.name)
+                    self.assertTrue(given["contents"][copied[0]].encode() == expected, f"bytes changed for {report.name}")
+                    listed = [entry for entry in entries if Path(entry.get("path", "")).name == report.name]
+                    self.assertEqual(len(listed), 1, report.name)
+                    entry = listed[0]
+                    self.assertTrue(entry.get("private") is True or entry.get("visibility") == "private"
+                                    or entry.get("reason") in {"private", "private_attachment"}, entry)
+                self.assertNotIn("unselected.md", json.dumps(entries))
+                self.assertFalse(any(Path(name).name == "unselected.md" for name in given["files"]))
+
+    def test_private_reports_require_both_a_configured_root_and_an_explicit_attachment(self):
+        root = Path(self.env["HOME"]) / "synthetic reports"
+        root.mkdir(parents=True)
+        report = root / "observations.md"
+        report.write_text("Only an explicitly requested fixture may be sent.\n")
+        with self.subTest("no configured root"):
+            result = self.consult("repo-review", attachments=(report,))
+            self.assert_attachment_refused(result, r"root|allowlist")
+
+        self.configure_attachment_roots()
+        with self.subTest("configured root but no attachment requested"):
+            result = self.consult("repo-review", in_process=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            given = self.received()
+            self.assertEqual([entry["path"] for entry in given["inventory"]["files"]], ["app.py"])
+            self.assertNotIn(report.name, json.dumps(given))
+
+    def test_invalid_attachments_refuse_the_entire_consultation(self):
+        root, _ = self.configure_attachment_roots(HARNESS_CODEX_DATA="allow")
+        safe = root / "observations.md"
+        safe.write_text("# A permitted fixture\n")
+        sibling = root.with_name(root.name + " extra")
+        sibling.mkdir()
+        outside = sibling / "outline.md"
+        outside.write_text("# A fixture outside the roots\n")
+        link = root / "alias.md"
+        link.symlink_to(safe)
+        nested = root / "nested"
+        nested.mkdir()
+        (nested / "summary.md").write_text("# A fixture inside the roots\n")
+        (root / "alias").symlink_to(nested, target_is_directory=True)
+        (root / "measurements.txt").write_bytes(b"x" * FILE_LIMIT + b"\n")
+        (root / "analysis.md").write_bytes(b"text\0with a NUL\n")
+        (root / "excerpt.txt").write_bytes(b"text\xffwith invalid UTF-8\n")
+        (root / "sample.md").write_text(f"Synthetic credential shape: {AWS_KEY}\n")
+
+        outside_reason = r"outside|not (?:under|within|inside|allowed)|escapes?"
+        nontext_reason = r"text|binary|encoding|decod|utf-?8|nul"
+        cases = (
+            ("outside with a shared prefix", outside, outside_reason),
+            ("parent traversal", root / ".." / outside.relative_to(root.parent), outside_reason),
+            ("linked file inside the root", link, r"symlink|symbolic link|non.?regular|not (?:a )?regular"),
+            ("linked directory inside the root", root / "alias" / "summary.md", r"symlink|symbolic link"),
+            ("one byte over the file bound", root / "measurements.txt", r"too large|size|bytes?|mib|limit"),
+            ("NUL in Markdown", root / "analysis.md", nontext_reason),
+            ("invalid UTF-8", root / "excerpt.txt", nontext_reason),
+            ("secret-shaped content", root / "sample.md", r"secret|credential"),
+        )
+        for index, (label, path, reason) in enumerate(cases):
+            with self.subTest(label):
+                result = self.consult("repo-review", attachments=(safe, path), in_process=index > 0)
+                self.assert_attachment_refused(result, reason)
+
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "app.py").write_bytes(b"example = 2\n")
+        self.git("commit", "-qam", "reviewable change")
+        for args in (("architect",), ("check", "--head", self.git("rev-parse", "HEAD"), "--base", base)):
+            with self.subTest(mode=args[0], invalid="secret-shaped content"):
+                result = self.consult(*args, attachments=(safe, root / "sample.md"), in_process=True)
+                self.assert_attachment_refused(result, r"secret|credential")
+
+    def test_attaching_a_clean_report_preserves_consent_and_the_brief_scan(self):
+        root, _ = self.configure_attachment_roots(HARNESS_SENSITIVE_PATHS="internal")
+        report = root / "observations.md"
+        report.write_text("# A clean fixture\n")
+        granted = dict(self.env, HARNESS_CODEX_DATA="allow")
+        cases = (
+            ("consent for Gemini only", dict(self.env, HARNESS_GEMINI_DATA="allow"), "Review the fixture", r"harness_codex_data"),
+            ("GPT disabled", dict(granted, HARNESS_GPT="off"), "Review the fixture", r"harness_gpt=off"),
+            ("secret-shaped brief", granted, "Synthetic credential shape: " + AWS_KEY, r"brief.*secret|secret.*brief"),
+        )
+        for index, (label, env, brief, reason) in enumerate(cases):
+            with self.subTest(label):
+                result = self.consult("repo-review", "--brief-stdin", attachments=(report,), env=env,
+                                      input=brief, in_process=index > 0)
+                self.assert_attachment_refused(result, reason)
 
     def test_snapshot_rejects_credential_documents_before_reading_blobs(self):
         module = runpy.run_path(str(TOOL))

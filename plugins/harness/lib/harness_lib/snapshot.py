@@ -1,8 +1,9 @@
 """The filtered Git snapshot harness-gpt gives another provider: which committed blobs of a revision may leave
 this machine, copied into a folder, with an inventory of what was supplied (revision, blob ids, modes, sizes,
 inclusion reasons, bounds and omission counts by category) and a local-only list of each omitted path. Path
-categories are decided from the tree entry alone, so a private or sensitive blob is never read. Git filters,
-worktree files and symlinks are never executed, read or followed. See docs/design.md (OpenAI consultations).
+categories are decided from the tree entry alone, so a private or sensitive blob is never read. Git filters
+are never executed and symlinks are never followed. Explicit private attachments are read through a separate bounded
+path in the same bundle. See docs/design.md (OpenAI consultations).
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -10,6 +11,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+import errno
 import hashlib
 import json
 import os
@@ -22,6 +24,7 @@ import sys
 import tempfile
 from urllib.parse import unquote
 
+from harness_lib import drivers
 from harness_lib.backups import SETTING, SHA_RE, secret, sensitive_patterns
 from harness_lib.cli import Problem
 from harness_lib.secret_patterns import COMPILED
@@ -37,8 +40,9 @@ CATEGORIES = ("private_path", "sensitive_pattern", "not_regular", "unsupported_t
               "secret_content")
 DIAGNOSTICS = "harness-gpt"    # the local-only folder in the git common dir: omitted-<revision>.json
 REGULAR = ("100644", "100755")
-PRIVATE = {"data", "backups", "credentials", "secrets", ".ssh", ".aws", ".codex", ".agents", ".claude",
-           ".git", "node_modules", "vendor", ".venv"}
+PROTECTED = {"backups", "credentials", "secrets", ".ssh", ".aws", ".codex", ".agents", ".claude", ".git"}
+PRIVATE = {"data", "node_modules", "vendor", ".venv"}
+ATTACH_ROOTS = "HARNESS_GPT_ATTACH_ROOTS"
 # Ignore credential documents before asking Git for their contents.
 PRIVATE_NAME = re.compile(
     r"(?:^|[-_.])(?:credentials?|secrets?|service[-_]?account|api[-_]?keys?|access[-_]?tokens?|"
@@ -65,12 +69,18 @@ def has_secret(text):
     return any(pattern.search(text) for _, pattern in COMPILED)
 
 
+def protected_path(path):
+    """Paths kept local even when named explicitly as attachments."""
+    name = path.as_posix()
+    return (secret(name) or any(part.lower() in PROTECTED for part in path.parts)
+            or any(ord(c) < 32 for c in name) or PRIVATE_NAME.search(path.stem.lower())
+            or path.name.lower() in {".envrc", "kubeconfig"})
+
+
 def path_category(name, patterns):
     """private_path or sensitive_pattern when the path alone keeps its blob local, else None."""
     path = Path(name)
-    parts = {p.lower() for p in path.parts}
-    if (secret(name) or parts & PRIVATE or any(ord(c) < 32 for c in name)
-            or PRIVATE_NAME.search(path.stem.lower()) or path.name.lower() in {".envrc", "kubeconfig"}):
+    if protected_path(path) or any(part.lower() in PRIVATE for part in path.parts):
         return "private_path"
     if any(glob_match(pattern, parent.as_posix()) for pattern in patterns for parent in (path, *path.parents)):
         return "sensitive_pattern"
@@ -170,15 +180,28 @@ def inventory(revision, files, omitted):
     return {"revision": revision, "files": files, "bounds": dict(BOUNDS), "omitted": counts}
 
 
-def supply(repo, revision, folder, patterns):
+def supply(repo, revision, folder, patterns, *, attachments=(), provider=None):
     """`revision`'s filtered source into folder/source/, its inventory into folder/inventory.json, and the omitted
-    paths into <git common dir>/harness-gpt/omitted-<revision>.json, which never leaves this machine. Returns
-    {path: mode} of the supplied files and the number omitted."""
+    paths into <git common dir>/harness-gpt/omitted-<revision>.json. Explicit private attachments require provider
+    consent and share the source byte budget. Returns {path: mode} of the supplied source and its omitted count."""
+    common = common_dir(repo)
+    if attachments:
+        main = str(common.parent)
+        roots = attachment_roots(main)
+        if provider not in drivers.DATA_OPT_INS:
+            raise ValueError("the provider does not support private attachments")
+        refusal = drivers.data_refusal(main, provider, private=True)
+        if refusal:
+            raise ValueError(refusal)
     files, omitted = collect(repo, revision, folder / "source", patterns)
+    listed = inventory(revision, files, omitted)
+    if attachments:
+        remaining = TREE_LIMIT - sum(row["size"] for row in files)
+        listed["attachments"] = copy_attachments(Path(repo), folder, attachments, roots, remaining)
     detail = {"revision": revision, "omitted": [{"path": name, "category": category} for name, category in omitted]}
-    write_text(str(common_dir(repo) / DIAGNOSTICS / f"omitted-{revision}.json"), json.dumps(detail, indent=2) + "\n",
+    write_text(str(common / DIAGNOSTICS / f"omitted-{revision}.json"), json.dumps(detail, indent=2) + "\n",
                prefix=".omitted-")
-    (folder / "inventory.json").write_text(json.dumps(inventory(revision, files, omitted), indent=2) + "\n")
+    (folder / "inventory.json").write_text(json.dumps(listed, indent=2) + "\n")
     return {f["path"]: f["mode"] for f in files}, len(omitted)
 
 
@@ -194,12 +217,80 @@ PATH_TOKEN = re.compile(r"[\w.%~/+-]+")
 def read_regular(path, limit, dir_fd=None):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd), "rb") as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
-            raise ValueError("expected a bounded regular file")
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("expected a regular file")
+        if info.st_size > limit:
+            raise ValueError("file exceeds its byte limit")
         data = stream.read(limit + 1)
         if len(data) > limit:
-            raise ValueError("file exceeds its bound")
+            raise ValueError("file exceeds its byte limit")
         return data
+
+
+def attachment_roots(main):
+    configured = setting_from(ATTACH_ROOTS, pinned_env(main, "HEAD")) or ""
+
+    def expand(match):
+        value = os.environ.get(match[1].strip("{}"))
+        if not value:
+            raise ValueError(f"{ATTACH_ROOTS} references an unset or empty environment variable")
+        return value
+
+    roots = []
+    for name in parse_patterns(configured):
+        root = Path(os.path.expanduser(re.sub(r"\$(\w+|\{[^}]*\})", expand, name)))
+        if root.anchor != "/" or len(root.parts) < 2 or ".." in root.parts:
+            raise ValueError(f"{ATTACH_ROOTS} must name absolute project directories without parent traversal")
+        roots.append(root)
+    if not roots:
+        raise ValueError(f"no attachment roots configured in {ATTACH_ROOTS}")
+    return roots
+
+
+def read_attachment(path):
+    """Open each directory relative to its pinned parent, then read and check the same file descriptor."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path.anchor, flags)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return read_regular(path.name, FILE_LIMIT, fd)
+    except OSError as err:
+        reason = "symlink or non-directory component" if err.errno in (errno.ELOOP, errno.ENOTDIR) else err.strerror
+        raise ValueError(f"cannot read file ({reason})") from err
+    finally:
+        os.close(fd)
+
+
+def copy_attachments(repo, folder, paths, roots, remaining):
+    rows, seen = [], set()
+    for index, name in enumerate(paths, 1):
+        try:
+            path = repo / Path(name).expanduser()
+            if path.anchor != "/" or ".." in path.parts or not any(root in path.parents for root in roots):
+                raise ValueError("path is outside the configured roots or uses parent traversal")
+            if (not name or name.endswith(("/", "/.")) or protected_path(path)
+                    or not path.name.isprintable() or has_secret(path.name)):
+                raise ValueError("credential, protected or invalid file path")
+            if path in seen:
+                continue
+            content = read_attachment(path)
+            if len(content) > remaining:
+                raise ValueError("source and attachments exceed the bundle byte limit")
+            category = content_category(content)
+            if category:
+                raise ValueError("secret-shaped content" if category == "secret_content" else "expected UTF-8 text without NUL")
+        except (ValueError, RuntimeError) as err:
+            raise ValueError(f"--attach #{index}: {err}") from err
+        target = Path("private") / str(index) / path.name
+        (folder / target).parent.mkdir(parents=True)
+        (folder / target).write_bytes(content)
+        rows.append({"path": target.as_posix(), "private": True, "size": len(content), "sha256": digest(content)})
+        seen.add(path)
+        remaining -= len(content)
+    return rows
 
 
 def json_bytes(value):
@@ -399,19 +490,28 @@ def resolve_catalog(catalog, patterns, omit_private):
     return wanted, attachments, links, missing, excluded
 
 
+def pinned_env(repo, revision):
+    """Load the bounded regular settings blob from the selected revision."""
+    committed = git(repo, "ls-tree", "-l", revision, "--", ".claude/settings.json").split()
+    if not committed:
+        return {}
+    if committed[0].decode() not in REGULAR or int(committed[3]) > FILE_LIMIT:
+        raise ValueError("invalid pinned project settings")
+    try:
+        settings = json.loads(git(repo, "cat-file", "blob", committed[2].decode()))
+    except (ValueError, RecursionError) as err:
+        raise ValueError("invalid pinned project settings") from err
+    env = settings.get("env", {}) if isinstance(settings, dict) else None
+    if isinstance(env, dict):
+        return env
+    raise ValueError("invalid pinned project settings")
+
+
 def discover(repo, head, brief, catalog_file):
     if not SHA_RE.fullmatch(head) or git(repo, "rev-parse", "--verify", f"{head}^{{commit}}").decode().strip() != head:
         raise ValueError("expected a full local commit SHA")
     main = str(common_dir(repo).parent)
-    committed = git(repo, "ls-tree", "-l", head, "--", ".claude/settings.json").split()
-    pinned = {}
-    if committed:
-        if committed[0].decode() not in REGULAR or int(committed[3]) > FILE_LIMIT:
-            raise ValueError("invalid pinned project settings")
-        settings = json.loads(git(repo, "cat-file", "blob", committed[2].decode()))
-        pinned = settings.get("env", {}) if isinstance(settings, dict) else None
-        if not isinstance(pinned, dict):
-            raise ValueError("invalid pinned project settings")
+    pinned = pinned_env(repo, head)
     patterns = sensitive_patterns(main) + parse_patterns(setting_from(SETTING, pinned) or "")
     privacy_setting = "HARNESS_GPT_OMIT_PRIVATE"
     omit_private = any((v or "").strip().lower() in ("1", "true") for v in (
