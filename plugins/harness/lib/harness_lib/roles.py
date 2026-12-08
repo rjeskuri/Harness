@@ -19,7 +19,7 @@ if __name__ == "__main__":  # The supervisor starts in isolated Python in the ro
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from harness_lib.cli import Problem
-from harness_lib import claude_role, codex, codex_config, gemini_role, snapshot
+from harness_lib import claude_role, codex, codex_toolfree, gemini_role, snapshot
 from harness_lib.text import harness_home, read_json, write_json
 
 ROLE_RESULTS = {"claude": claude_role.role_result, "codex": codex.role_result, "gemini": gemini_role.role_result}
@@ -156,13 +156,10 @@ def supervise(key, role_id, argv):
         if record["outcome"]:
             return
         try:
-            env = None
-            if record.get("driver") in ("claude", "gemini"):
-                argv = [sys.executable, "-I", __file__, "--" + record["driver"], key, role_id, argv[0]]
-            elif "receipt_sha256" in record:
-                argv, env = bundle_command(record, argv[0])
-                save_role(key, record)
-            child = subprocess.Popen(argv, env=env)
+            if bundle_adapter(record) or record.get("driver") in ("claude", "gemini"):
+                # A Codex bundle run's adapter is the tool-free launch (#699, codex_toolfree.run).
+                argv = [sys.executable, "-I", __file__, "--" + record.get("driver", "codex"), key, role_id, argv[0]]
+            child = subprocess.Popen(argv)
         except (OSError, Problem) as exc:
             record["error"] = str(exc)
             save_role(key, record)
@@ -178,58 +175,15 @@ def supervise(key, role_id, argv):
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 
 
-def _bundle_permissions_match(permissions, home):
-    if not isinstance(permissions, dict):
-        return False
-    profile = permissions.get("harness")
-    if not isinstance(profile, dict):
-        return False
-    filesystem, network = profile.get("filesystem"), profile.get("network")
-    if not isinstance(filesystem, dict) or not isinstance(network, dict):
-        return False
-    # Codex 0.174.0 config/read serializes these unset options as null.
-    filesystem = {key: value for key, value in filesystem.items()
-                  if key != "glob_scan_max_depth" or value is not None}
-    home_access = filesystem.pop(home, None)
-    network_options = {
-        "allow_local_binding", "allow_upstream_proxy", "dangerously_allow_all_unix_sockets",
-        "dangerously_allow_non_loopback_proxy", "domains", "enable_socks5", "enable_socks5_udp",
-        "mitm", "mode", "proxy_url", "socks_url", "transparent_tcp", "unix_sockets",
-    }
-    return (home_access in ("deny", "none")
-            and filesystem == {":minimal": "read", ":workspace_roots": "read"}
-            and network.get("enabled") is False
-            and all(key in network_options and value is None for key, value in network.items() if key != "enabled"))
+def bundle_adapter(record):
+    """Whether the run is a Codex bundle run, whose supervisor runs the verified tool-free launch (#699)."""
+    return record.get("driver", "codex") == "codex" and "receipt_sha256" in record
 
 
-def bundle_command(record, binary, env=None, *, ephemeral=True, resume=None):
-    """(argv, env) of one bundle-isolated Codex exec over record's cwd, model and effort, after checking the effective
-    configuration. A council followup (#665) passes ephemeral=False so the thread stays in the environment's private
-    CODEX_HOME, then that `env` and `resume` (the thread ID) for each later turn."""
-    cwd = Path(record["cwd"])
-    env = env or codex.bundle_env(cwd.parent)
-    home = env["CODEX_HOME"]
-    flags = codex.bundle_flags(record["model"], record["effort"], cwd, home)
-    prefix = codex.exec_prefix(binary)
-    reply, _ = codex_config.read_config(binary, cwd, env, flags=[*prefix[-2:], *flags], shell_only=True)
-    config = reply["config"]
-    policy = config.get("shell_environment_policy") or {}
-    servers = config.get("mcp_servers", {})
-    if (not isinstance(policy, dict) or policy.get("inherit") != "none"
-            or policy.get("set") or policy.get("experimental_use_profile")
-            or config.get("model_provider") not in (None, "openai")
-            or config.get("sandbox_mode") is not None
-            or config.get("approval_policy") not in (None, "never")
-            or config.get("default_permissions") != "harness"
-            or not _bundle_permissions_match(config.get("permissions"), home)
-            or not isinstance(servers, dict)
-            or any(not isinstance(server, dict) or server.get("enabled") is not False for server in servers.values())):
-        raise Problem("effective Codex configuration conflicts with bundle isolation")
-    model = config.get("model")
-    record["observed_model"] = model.strip() if isinstance(model, str) and model.strip() else None
-    return (prefix + ["--json", *(["--ephemeral"] if ephemeral else []), "--ignore-user-config", "--ignore-rules",
-                      "--skip-git-repo-check", *flags, "-o", str(cwd.parent / "response.txt"),
-                      *(["resume", resume] if resume else []), "-"], env)
+def role_result(record, exit_code):
+    if bundle_adapter(record):
+        return codex_toolfree.role_result(record, exit_code)
+    return ROLE_RESULTS[record.get("driver", "codex")](record, exit_code)
 
 
 def cleanup(record):
@@ -278,7 +232,7 @@ def finish(key, role_id, result):
                 record.update(outcome="failed", exit=1)
         else:
             record["exit"] = int(result)
-            record.update(ROLE_RESULTS[record.get("driver", "codex")](record, record["exit"]))
+            record.update(role_result(record, record["exit"]))
             if "receipt_sha256" in record and record["outcome"] == "ok":
                 record.update(bound_output(record))
         cleanup(record)
@@ -408,5 +362,7 @@ if __name__ == "__main__":
         sys.exit(claude_role.run(load_role(sys.argv[2], sys.argv[3]), sys.argv[4]))
     elif sys.argv[1] == "--gemini":
         sys.exit(gemini_role.run(load_role(sys.argv[2], sys.argv[3]), sys.argv[4]))
+    elif sys.argv[1] == "--codex":
+        sys.exit(codex_toolfree.run(load_role(sys.argv[2], sys.argv[3]), sys.argv[4]))
     else:
         supervise(sys.argv[1], sys.argv[2], sys.argv[3:])

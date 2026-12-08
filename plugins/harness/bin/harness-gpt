@@ -18,7 +18,7 @@ import uuid
 
 LIB = Path(__file__).resolve().parents[1] / "lib"
 sys.path.insert(0, str(LIB))
-from harness_lib import codex, gemini_role, roles
+from harness_lib import gemini_role, roles
 from harness_lib.cli import Parser, Problem
 from harness_lib.codex import exec_prefix
 from harness_lib.gpt import UNAVAILABLE, gpt_status
@@ -73,15 +73,13 @@ CROSS_BRIEF = (
     "not matter. Answer each question in turn, citing the supplied paths, and say where an excerpt holds or fails "
     "and why. Give advice, not a plan: no epic or task JSON and no vote. Name what remains the owner's decision.\n\n")
 # Council followups (#665): the continuation each member's provider has verified. Gemini resumes its own council
-# conversation (agy --conversation, docs/research/gemini-driver.md section 6); Codex's council turn was --ephemeral, so
-# it gets a new bounded conversation over the same pinned input whose later turns resume that thread. Claude's run kept
-# no session and no Claude print-session resume is verified, so Claude has no followup.
-FOLLOWUP = {"gemini": "resume", "codex": "new"}
+# conversation (agy --conversation, docs/research/gemini-driver.md section 6). Codex's council turn ran on the
+# ephemeral tool-free launch (#699), which has no verified continuation, and Claude's run kept no session and no Claude
+# print-session resume is verified, so neither has a followup.
+FOLLOWUP = {"gemini": "resume"}
 FOLLOWUP_TURN = ("Planning council followup from the owner. Answer from the approved brief.txt, manifest.json, "
                  "evidence.json and source/ in your working folder alone, with read-only inspection and no code "
                  "execution. Give advice, not a plan.\n\n")
-FOLLOWUP_NEW = ("This is a new conversation: your council turn kept no session. Your working folder holds the same "
-                "approved evidence the council round gave you, and its brief.txt is that round's brief.\n")
 TURN_TIMEOUT = 480        # seconds of one followup turn, the researcher turn's deadline
 SOL = "gpt-6.2-sol"
 MAX_FINDINGS = 5          # Sol's glaring problems, unrated (#534): the Claude reviewer triages each one
@@ -825,36 +823,6 @@ def gemini_turn(folder, role, current, prompt):
     return result["answer"]
 
 
-def codex_turn(folder, role, state, prompt):
-    """One bundle-isolated Codex exec on the council run's model and effort: the first starts the followup's own
-    kept thread, each later one resumes it. A configuration that breaks isolation is Problem."""
-    if state["env"] is None:
-        state["env"] = codex.bundle_env(folder)
-    work = {"cwd": str(folder / "evidence"), "model": role["model"], "effort": role["effort"]}
-    binary = shutil.which(codex.codex_exe()) or codex.codex_exe()
-    argv, _ = roles.bundle_command(work, binary, state["env"], ephemeral=False, resume=state["thread"])
-    if work["observed_model"] not in (None, role["model"]):
-        raise Problem("Codex's effective model is not the council run's")
-    code, out, err = provider_turn(argv, folder / "evidence", state["env"], prompt, TURN_TIMEOUT)
-    log = folder / "turn.jsonl"
-    log.write_text(out + "\n" + err, encoding="utf-8")
-    events = codex.read_events(log)
-    if code is None:
-        raise ValueError("Codex did not answer in time")
-    if events["usage_limit"]:
-        raise ValueError("Codex reported a usage limit, so the turn did not run")
-    if code or not events["completed"] or not isinstance(events["final"], str) or not events["final"].strip():
-        raise ValueError(f"the Codex turn failed (exit {code})")
-    try:
-        thread = str(uuid.UUID(events["thread_id"]))
-    except (TypeError, ValueError, AttributeError):
-        thread = None
-    if thread is None or state["thread"] not in (None, thread):
-        raise ValueError("Codex did not continue the followup conversation")
-    state["thread"] = thread
-    return events["final"].strip()
-
-
 def followup_pane(repo, run, member):
     """The followup split's conversation (#665), which owns its folder. Each turn rechecks the owner's text, then the
     run, readiness, Gemini's tuple and the pinned copy (a failed recheck ends the conversation), and withholds a
@@ -871,10 +839,8 @@ def followup_pane(repo, run, member):
         signal.signal(sig, end)
     try:
         _, role = followup_scope(repo, run, member)
-        how = (f"Gemini resumes its council conversation {role['conversation_id']}" if member == "gemini" else
-               "Codex starts a new conversation over the council's pinned bundle (its council turn kept no session)")
-        print(f"Council {run} followup · {how} · /exit ends it", flush=True)
-        state = {"env": None, "thread": None}
+        print(f"Council {run} followup · Gemini resumes its council conversation {role['conversation_id']} · "
+              "/exit ends it", flush=True)
         while True:
             try:
                 text = input("\nYou > ").strip()
@@ -890,17 +856,13 @@ def followup_pane(repo, run, member):
             try:
                 record, role = followup_scope(repo, run, member)
                 followup_ready(repo, member)
-                current = followup_tuple(repo, role, folder) if member == "gemini" else None
+                current = followup_tuple(repo, role, folder)
                 validate_copy(folder / "evidence", dict(head=record["head"], **record["input_digests"]))
             except (Problem, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as err:
                 print(f"harness-gpt: the followup ended: {err}", file=sys.stderr)
                 return 1
-            prompt = FOLLOWUP_TURN + text
             try:
-                if member == "gemini":
-                    answer = gemini_turn(folder, role, current, prompt)
-                else:
-                    answer = codex_turn(folder, role, state, (FOLLOWUP_NEW if state["thread"] is None else "") + prompt)
+                answer = gemini_turn(folder, role, current, FOLLOWUP_TURN + text)
             except Problem as err:
                 print(f"harness-gpt: the followup ended: {err}", file=sys.stderr)
                 return 1
@@ -1002,18 +964,19 @@ def main():
         "followup", help="continue one council member's conversation in a cmux split, only when asked",
         description="Open one cmux split beside this surface for one council member's followup conversation. The "
                     "council itself opens none. gemini resumes its own council conversation (agy --conversation) on "
-                    "the run's verified planning tuple; codex starts a new bounded conversation over the same pinned "
-                    "input, since its council turn kept no session; claude is unavailable, since its run kept no "
-                    "session and no Claude resume is verified. Nothing opens unless the run is this repository's, "
+                    "the run's verified planning tuple. codex is unavailable, since its council turn ran on the "
+                    "ephemeral tool-free launch, which has no verified continuation; claude is unavailable, since its "
+                    "run kept no session and no Claude resume is verified. Nothing opens unless the run is this "
+                    "repository's, "
                     "the member is ready (consent, holds), Gemini's tuple is unchanged and your bundle still "
                     "reproduces the run's input_digests under the run's own input limit. Prints run, member, "
-                    "continuation (resume or new) and conversation_id as JSON. Each turn in the pane rechecks all of "
+                    "continuation (resume) and conversation_id as JSON. Each turn in the pane rechecks all of "
                     "that and the owner's text; /exit, EOF or closing the pane ends the provider's work and releases "
                     "the pane's copy.")
     follow.add_argument("--repo", default=".", help="the council run's repository (default: the current one)")
     follow.add_argument("--run", required=True, help="the run from the council report")
     follow.add_argument("--member", required=True, choices=COUNCIL,
-                        help="the one member whose conversation continues: gemini (resume) or codex (new); claude is "
+                        help="the one member whose conversation continues: gemini (resume); codex and claude are "
                              "unavailable")
     follow.add_argument("--terminal", required=True, action="store_true",
                         help="open the conversation in a cmux split (required: the only followup surface)")

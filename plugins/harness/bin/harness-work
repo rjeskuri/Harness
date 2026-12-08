@@ -295,7 +295,8 @@ try:
     from harness_lib.registry import load_registry
     from harness_lib.cli import Parser, Problem, emit, issue_number, run_main, table
     from harness_lib import autoland, backups, codex, codex_config, cost, dismissals, drivers, redproof, reviews
-    from harness_lib import claude_role, gemini_role, independence, providers, roles, snapshot, timeline, waves
+    from harness_lib import claude_role, codex_toolfree, gemini_role, independence, providers, roles, snapshot
+    from harness_lib import timeline, waves
     from harness_lib.driver_materials import render_role, render_skill
     from harness_lib.text import age_text as ago_text
     from harness_lib.text import first_line, harness_home, last_line, one_line, parse_iso, parse_iso_seconds
@@ -3623,11 +3624,21 @@ def start_bundle_role(repo, args):
         # The manifest bytes copy_discovery validated against the receipt, kept beside the run's output for
         # harness-pr findings --review-run (#657).
         manifest = snapshot.read_regular(cwd / "manifest.json", snapshot.CATALOG_LIMIT)
-        if native:
-            prompt += claude_role.inline_evidence(cwd)
+        launch = None
+        if not gemini:
+            # Claude and Codex (#699) get the evidence as quoted text and an empty private cwd: none of it on disk.
+            evidence = claude_role.inline_evidence(cwd)
+            if native:
+                prompt += evidence
+            else:
+                # The approved brief as baseInstructions and the evidence as the one turn input, within PROMPT_LIMIT.
+                prompt = codex_toolfree.request(prompt, evidence.lstrip())
             shutil.rmtree(cwd)
             cwd = root / "session"
             cwd.mkdir(mode=0o700)
+            if not native:
+                launch = codex_toolfree.prepare(root, cwd, binary, model)
+                binary = launch["executable"]
         execution = None
         if gemini:
             # A fresh host check for this start (#656): no earlier observation or run authorizes this tuple.
@@ -3643,6 +3654,8 @@ def start_bundle_role(repo, args):
             record.update(observed_effort=None, observed_session_id=None)
         if gemini:
             record["execution_tuple"] = execution
+        if launch:
+            record["toolfree_launch"] = launch
         names = ("HOME", "TZ", "HARNESS_NOW", "CODEX_HOME") + (gemini_role.PASSED if gemini else ()) + (
             ("USER",) if native else ())   # the Claude CLI's keychain login needs USER (#733)
         env = {name: os.environ[name] for name in names if name in os.environ}
