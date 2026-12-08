@@ -1,17 +1,22 @@
 """Tool-free Claude subscription print sessions for approved bundle roles."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import uuid
 
 from harness_lib import snapshot
 from harness_lib.cli import Problem
-from harness_lib.text import write_text
+from harness_lib.text import harness_home, read_json, write_json, write_text
 
 # The local shouldQuery:false exchange and control response schemas are CLI internals.
 VERSION = "2.1.339"
@@ -21,6 +26,34 @@ SETTINGS = {"disableAllHooks": True, "disableClaudeAiConnectors": True, "fastMod
                                              "cc-plugin-verbs@builtin"), False)}
 STOCK_AGENTS = ("claude", "Explore", "general-purpose", "Plan")
 ISOLATION = "cannot verify Claude bundle isolation"
+
+
+def verification_path(version):
+    return harness_home("claude", f"{version}.json")
+
+
+def binary_digest(binary):
+    digest = hashlib.sha256()
+    with open(binary, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_binary(binary, digest):
+    with check("executable digest"):
+        if binary_digest(binary) != digest:
+            raise Problem("Claude Code changed during the checks; run harness-work role verify-claude again")
+
+
+@contextmanager
+def check(name):
+    try:
+        yield
+    except Problem as exc:
+        raise Problem(f"{ISOLATION}: {name} check failed: {exc}") from None
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError) as exc:
+        raise Problem(f"{ISOLATION}: {name} check failed ({type(exc).__name__})") from None
 
 
 def cmux_shim(path):
@@ -86,7 +119,7 @@ def control(proc, observed, subtype):
             break
         if event.get("type") != "system" or event.get("subtype") == "init":
             break
-    raise Problem(f"{ISOLATION}: no valid {subtype} response")
+    raise Problem(f"no valid {subtype} response")
 
 
 def stock_agent_inventory(agents):
@@ -95,15 +128,15 @@ def stock_agent_inventory(agents):
         len(agents) == len(STOCK_AGENTS) and all(agents.count(name) == 1 for name in STOCK_AGENTS)))
 
 
-def check_initialize(proc, observed):
+def check_initialize(proc, observed, version):
     init = control(proc, observed, "initialize")
-    if init.get("claude_code_version") not in (None, VERSION):
-        raise Problem(f"{ISOLATION}: print process reported a different CLI version")
+    if init.get("claude_code_version") not in (None, version):
+        raise Problem("print process reported a different CLI version")
     agents = init.get("agents")
     if (init.get("commands") != [] or not isinstance(agents, list)
             or any(not isinstance(agent, dict) for agent in agents)
             or not stock_agent_inventory([agent.get("name") for agent in agents])):
-        raise Problem(f"{ISOLATION}: unexpected initialization commands or agents")
+        raise Problem("unexpected initialization commands or agents")
     # 2.1.339 names the plan ("Claude Ultra") with no tokenSource (#733); `auth status` proved the class already.
     account = init.get("account")
     plan = account.get("subscriptionType") if isinstance(account, dict) else None
@@ -114,7 +147,7 @@ def check_initialize(proc, observed):
             or (plan is not None and not identity(plan))
             or init.get("current_permission_mode") not in (None, "dontAsk") or init.get("workspace_trust_recorded")
             or not (account.get("tokenSource") == "claude.ai" or identity(plan))):
-        raise Problem(f"{ISOLATION}: print process did not establish subscription authentication")
+        raise Problem("print process did not establish subscription authentication")
 
 
 def check_settings(proc, observed, subscription):
@@ -129,25 +162,25 @@ def check_settings(proc, observed, subscription):
             or report.get("errors") or report.get("served_settings_retrying")
             or report.get("served_settings_state") in ("pending", "stale_cache")
             or (subscription in ("team", "enterprise") and report.get("served_settings_state") != "ok")):
-        raise Problem(f"{ISOLATION}: unexpected effective settings")
+        raise Problem("unexpected effective settings")
     return applied
 
 
 def check_mcp(proc, observed):
     mcp = control(proc, observed, "mcp_status")
     if mcp.get("mcpServers") != [] or mcp.get("connectorsPending"):
-        raise Problem(f"{ISOLATION}: MCP servers present or unknown")
+        raise Problem("MCP servers present or unknown")
 
 
-def check_init(event, cwd):
-    if (event.get("claude_code_version") != VERSION or event.get("cwd") != cwd
+def check_init(event, cwd, version):
+    if (event.get("claude_code_version") != version or event.get("cwd") != cwd
             or event.get("tools") != [] or event.get("mcp_servers") != [] or event.get("mcp_server_errors")
             or event.get("plugins") != [] or event.get("skills") != [] or event.get("model_invocable_skills")
             or event.get("slash_commands") != [] or event.get("terminal_slash_commands")
             or not stock_agent_inventory(event.get("agents")) or event.get("additional_directories")
             or event.get("apiKeySource") != "none" or event.get("permissionMode") != "dontAsk"
             or event.get("fast_mode_state") not in (None, "off")):
-        raise Problem(f"{ISOLATION}: unsafe or incomplete tool inventory")
+        raise Problem("unsafe or incomplete tool inventory")
 
 
 def identity(value):
@@ -173,20 +206,17 @@ def check_local_result(observed, init):
             break
         if kind != "system" or event.get("subtype") != "informational" or event.get("prevent_continuation"):
             break
-    raise Problem(f"{ISOLATION}: no successful zero-inference result for the local check")
+    raise Problem("no successful zero-inference result for the local check")
 
 
-def check_inventory(proc, observed, record):
-    check_mcp(proc, observed)
+def check_inventory(proc, observed, record, version):
     send_user(proc.stdin, "Harness local configuration check.", query=False)
     init = next(observed, None)
     if not init or init.get("type") != "system" or init.get("subtype") != "init":
-        raise Problem(f"{ISOLATION}: local check did not emit a tool inventory")
+        raise Problem("local check did not emit a tool inventory")
     check_local_result(observed, init)
-    check_init(init, record["cwd"])
+    check_init(init, record["cwd"], version)
     check_model(record["model"], init.get("model"))
-    # A reply after initialization confirms the same process still accepts frames.
-    check_mcp(proc, observed)
     return init
 
 
@@ -233,16 +263,37 @@ def completed(observed, record, applied, init):
     return done
 
 
-def exchange(argv, env, record, subscription):
+def exchange(argv, env, record, subscription, version, digest, *, verify_only):
     with subprocess.Popen(argv, cwd=record["cwd"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, encoding="utf-8") as proc:
         try:
             observed = events(proc.stdout)
-            check_initialize(proc, observed)
-            applied = check_settings(proc, observed, subscription)
-            check_model(record["model"], applied.get("model"))
-            init = check_inventory(proc, observed, record)
-            send_user(proc.stdin, sys.stdin.read(), query=True)
+            with check("initialize"):
+                check_initialize(proc, observed, version)
+            with check("get_settings"):
+                applied = check_settings(proc, observed, subscription)
+                check_model(record["model"], applied.get("model"))
+            with check("mcp_status"):
+                check_mcp(proc, observed)
+            with check("zero-inference inventory"):
+                init = check_inventory(proc, observed, record, version)
+            # A reply after initialization confirms the same process still accepts frames.
+            with check("continuation (mcp_status)"):
+                check_mcp(proc, observed)
+            if verify_only:
+                with check("zero-inference shutdown"):
+                    proc.stdin.close()
+                    for event in observed:
+                        if (event.get("type") != "system" or event.get("subtype") != "informational"
+                                or event.get("prevent_continuation")):
+                            raise Problem("unexpected event after continuation")
+                    if proc.wait():
+                        raise Problem("Claude Code exited unsuccessfully")
+                return None
+            prompt = sys.stdin.read()
+            if digest is not None:
+                check_binary(argv[0], digest)
+            send_user(proc.stdin, prompt, query=True)
             proc.stdin.close()
             result = completed(observed, record, applied, init)
             if proc.wait():
@@ -253,7 +304,7 @@ def exchange(argv, env, record, subscription):
                 proc.kill()
 
 
-def run(record, binary):
+def session(record, binary, *, verify_only=False):
     root = Path(record["cwd"]).parent
     env = dict(HOME=str(Path.home()), PATH=os.defpath, TMPDIR=str(root), CLAUDE_CODE_SAFE_MODE="1",
                CLAUDE_CODE_RESTRICTED="1", CLAUDE_CODE_SKIP_PROMPT_HISTORY="1",
@@ -261,12 +312,24 @@ def run(record, binary):
                ENABLE_CLAUDEAI_MCP_SERVERS="false")
     if "USER" in os.environ:
         env["USER"] = os.environ["USER"]    # the macOS CLI finds its keychain login by USER (#733)
-    try:
-        binary = str(Path(binary).resolve(strict=True))
-        options = dict(cwd=record["cwd"], env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8")
-        version = subprocess.run([binary, "--version"], **options)
-        if version.returncode or version.stdout.strip() != f"{VERSION} (Claude Code)":
-            raise Problem(f"{ISOLATION}: expected Claude Code {VERSION}")
+    options = dict(cwd=record["cwd"], env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8")
+    digest = None
+    if verify_only:
+        with check("executable digest"):
+            digest = binary_digest(binary)
+    with check("version"):
+        reported = subprocess.run([binary, "--version"], **options)
+        match = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+) \(Claude Code\)", reported.stdout.strip())
+        if reported.returncode or not match:
+            raise Problem("expected a native Claude Code version")
+        version = match[1]
+    if not verify_only and version != VERSION:
+        with check("executable digest"):
+            digest = binary_digest(binary)
+            if read_json(verification_path(version)) != dict(version=version, executable_sha256=digest):
+                raise Problem(f"Claude Code {version} or its executable digest is unverified; "
+                              "run harness-work role verify-claude")
+    with check("auth status"):
         auth = subprocess.run([binary, "auth", "status", "--json"], **options)
         account = json.loads(auth.stdout) if auth.returncode == 0 else {}
         subscription = account.get("subscriptionType")
@@ -274,14 +337,45 @@ def run(record, binary):
                 or account.get("apiProvider") != "firstParty" or subscription not in ("pro", "max", "team", "enterprise")
                 or account.get("apiKeySource") not in (None, "none")):
             raise Problem("Claude Code has no verified first-party subscription login")
-        argv = [binary, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-                "--safe-mode", "--restricted", "--setting-sources=", "--ignore-persisted-trust",
-                "--tools", "", "--strict-mcp-config", '--mcp-config={"mcpServers":{}}', "--no-chrome",
-                "--disable-slash-commands", "--no-session-persistence", "--permission-mode", "dontAsk",
-                "--settings", json.dumps(SETTINGS), f"--model={record['model']}"]
-        if record["effort"] is not None:
-            argv += ["--effort", record["effort"]]
-        print(json.dumps(exchange(argv, env, record, subscription)))
+    argv = [binary, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+            "--safe-mode", "--restricted", "--setting-sources=", "--ignore-persisted-trust",
+            "--tools", "", "--strict-mcp-config", '--mcp-config={"mcpServers":{}}', "--no-chrome",
+            "--disable-slash-commands", "--no-session-persistence", "--permission-mode", "dontAsk",
+            "--settings", json.dumps(SETTINGS), f"--model={record['model']}"]
+    if record["effort"] is not None:
+        argv += ["--effort", record["effort"]]
+    result = exchange(argv, env, record, subscription, version, digest, verify_only=verify_only)
+    if verify_only:
+        check_binary(binary, digest)
+        return dict(version=version, executable_sha256=digest)
+    return result
+
+
+def verification_timeout(*_):
+    raise Problem("Claude verification timed out")
+
+
+def verify(model):
+    binary = executable()
+    with tempfile.TemporaryDirectory(prefix="harness-claude-") as root:
+        cwd = Path(root).resolve() / "session"
+        cwd.mkdir(mode=0o700)
+        previous = signal.signal(signal.SIGALRM, verification_timeout)
+        signal.alarm(60)
+        try:
+            verified = session(dict(cwd=str(cwd), model=model, effort=None), binary, verify_only=True)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+    path = verification_path(verified["version"])
+    write_json(path, verified, prefix=".verify-claude-")
+    return dict(verified, executable=binary, record=path)
+
+
+def run(record, binary):
+    try:
+        binary = str(Path(binary).resolve(strict=True))
+        print(json.dumps(session(record, binary)))
     except Problem as exc:
         print(json.dumps(dict(outcome="unavailable", error=str(exc))))
         return 1

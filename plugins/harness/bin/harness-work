@@ -20,6 +20,7 @@ Usage:
     harness-work waves [--all] [--refresh]
     harness-work wave drop ID N
     harness-work provider-status claude|codex|gemini --purpose planning|review|writer [--json]
+    harness-work role verify-claude [--json]
     harness-work budget [status | exhaust api|cloud|subscription|codex|gemini --reason TEXT [--hours 24]
                          | reset api|cloud|subscription|codex|gemini]
     harness-work budget calls [--hours 24] [--json]
@@ -5358,8 +5359,10 @@ def parser():
     start.add_argument("--venue", default="interactive", choices=("interactive",) + VENUES + ("cloud",),
                        help="named in the start comment (dispatch passes its own)")
 
-    role = sub.add_parser("role", help="launch, wait for or stop a supervised role")
+    role = sub.add_parser("role", help="launch, wait for or stop a supervised role, or verify Claude Code")
     actions = role.add_subparsers(dest="action", required=True)
+    actions.add_parser("verify-claude", parents=[with_json],
+                       help="verify the native Claude Code bundle checks without inference")
     rstart = actions.add_parser("start", parents=[with_repo, with_json])
     rstart.add_argument("role")
     rstart.add_argument("--ticket", type=issue_number)
@@ -5375,10 +5378,11 @@ def parser():
     select_provider = rstart.add_mutually_exclusive_group()
     select_provider.add_argument("--driver", dest="provider", choices=("codex", "claude", "gemini"),
                                  default=argparse.SUPPRESS,
-                                 help=f"bundle driver for reviewer or researcher. Claude Code {claude_role.VERSION} "
-                                      "requires a verified first-party subscription login and a zero-inference tool and "
-                                      "connector check in the receiving process. HARNESS_CLAUDE overrides native "
-                                      "executable selection. gemini runs agy (HARNESS_AGY, else PATH) in plan mode on "
+                                 help=f"bundle driver for reviewer or researcher. Use Claude Code {claude_role.VERSION} "
+                                      "or a build verified by role verify-claude. Claude requires a first-party "
+                                      "subscription login and a zero-inference tool and connector check in the receiving "
+                                      "process. HARNESS_CLAUDE overrides native executable selection. "
+                                      "gemini runs agy (HARNESS_AGY, else PATH) in plan mode on "
                                       "the model of the execution tuple the installed harness-gemini check verifies "
                                       "for review or planning, with Gemini consent, hold and sign-in; the run's model "
                                       "is agy's log label. Without --bundle, gemini starts a test-author, coder or "
@@ -5610,6 +5614,10 @@ def main():
             retry_handoffs(args)
         elif args.cmd == "finish":
             cmd_finish(args)
+        elif args.cmd == "role" and args.action == "verify-claude":
+            verified = claude_role.verify(DEFAULT_TIER)
+            emit(args.json, verified, f"Verified Claude Code {verified['version']} at {verified['executable']} "
+                                      f"(saved {verified['record']})")
         else:
             command = {"start": cmd_start, "attempt": cmd_attempt, "stage": cmd_stage, "cost": cmd_cost, "dispatch": cmd_dispatch,
                        "role": cmd_role, "driver": cmd_driver, "provider-status": cmd_provider_status, "cloud": cmd_cloud, "waves": cmd_waves, "wave": cmd_wave_drop, "worktrees": cmd_worktrees,
