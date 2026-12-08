@@ -237,3 +237,33 @@ The checkout-specific checker interface is read-only. Missing, failed or malform
 #656 builds the read-only driver on these observations alone: `harness-work role start reviewer|researcher --driver gemini --bundle …` runs only when the checker verifies the current review or planning tuple, in plan mode, with `--output-format json`. The model comes from the `--log-file` label mapped through `agy models`, plan mode from the log's `SetCycleMode called: plan` and `applying agent mode plan`, and the outcome from the exit, `denied_actions`, `response` and the `AGY_ERROR` status as this document records them. A writer failure does not disable a verified reader. Still unproven or unavailable: a live Gemini writer, Gemini stage routing, a live quota event (only the documented `RESOURCE_EXHAUSTED` error shape is recognized), cleanup of agy's conversation and `brain/` state (the run records its `conversation_id`; nothing is deleted), and plan mode's `search_web` egress, which no verified setting blocks. Its tests drive synthetic agy and checker fixtures, which are not evidence of a live capability.
 
 #662 adds the writer path as a conditional implementation: `harness-work role start test-author|coder|test-breaker --driver gemini` runs agy only when the installed checker verifies the current writer tuple, in that tuple's mode (never plan) and model, with the log's `SetCycleMode called:` and model label checked as for a reader, and `role wait` commits a test-author's or coder's changes from outside, under the Codex writer's tests-first split and branch, HEAD and Git-link checks. No mode observed here was shown to be a safe writer boundary and no shipped checker verifies a writer tuple, so Gemini writing stays unavailable live until a checker does. Its tests also use synthetic agy and checker fixtures only.
+
+## 11. Shipped host readiness checker (#744)
+
+Shipped `plugins/harness/bin/harness-gemini` (`plugins/harness/lib/harness_lib/gemini_readiness.py`) beside `harness-work` to serve `harness-gemini check --json --repo <checkout> --purpose <planning|review|writer>` read-only and free of inference. It reads `trustedWorkspaces` from `~/.gemini/antigravity-cli/settings.json` without mutating it, resolves `HARNESS_AGY` or `agy` on `PATH` and probes `--version` with credentials scrubbed, reads optional host model/mode selection from `~/.claude/harness/gemini/config.json` (defaulting planning and review to `gemini-4-neon-high` and `plan`), hashes the host `~/.gemini` config files (`antigravity-cli/settings.json`, `config/config.json`, `config/hooks.json`, `config/mcp_config.json`, `config/projects/*`) and any repo-local `.gemini/` tree into `config_sha256`, hashes the installed Gemini boundary (`bin/harness-gemini`, `lib/harness_lib/gemini_readiness.py`, `lib/harness_lib/gemini_role.py`, `lib/harness_lib/providers.py`) into `boundary_sha256`, and loads per-checkout saved observations from `~/.claude/harness/repos/<repo-key>/gemini/<purpose>.json` (requiring matching `purpose` and canonical `repo`). For `writer`, the checker always returns `evidence: null`, so planning evidence cannot authorize a writer.
+
+### Mac check on December 8, 2026 (read-only, no inference)
+
+How to repeat (using the Homebrew `agy` wrapper rather than the cmux shim):
+
+```sh
+HARNESS_AGY=/opt/homebrew/bin/agy plugins/harness/bin/harness-work provider-status gemini --purpose planning --json --repo <checkout>
+HARNESS_AGY=/opt/homebrew/bin/agy plugins/harness/bin/harness-gemini check --json --repo <checkout> --purpose planning
+```
+
+Observed results on this Mac with the existing consumer subscription (no auth or trust changes, no prompt submitted):
+
+| Checkout | Purpose | Consent | Availability | Trust | Capability | Reported reason |
+| --- | --- | --- | --- | --- | --- | --- |
+| Trusted checkout (`~/Projects/Harness`, in `trustedWorkspaces`) | `planning` | `true` | `true` (`agy is signed in`) | `true` | `unverified` | `Gemini planning capability is unverified. Fresh host verification is required for this purpose because its saved observations are missing` |
+| Untrusted checkout (`~/portfolio_projects/Harness`, not in `trustedWorkspaces`) | `planning` | `true` | `true` (`agy is signed in`) | `false` | `unverified` | `Gemini planning capability is unverified. The owner must review trust for this checkout and decide whether to grant it in agy` |
+| Trusted checkout (`~/Projects/Harness`) | `writer` | `true` | `true` (`agy is signed in`) | `true` | `unverified` | `Gemini writer capability is unverified. Fresh host verification is required for this purpose because its saved observations are missing` |
+
+For the trusted checkout, `harness-gemini check --json` resolved `/opt/homebrew/Caskroom/antigravity-cli/1.5.25,4542227695927296/.homebrew-command-wrappers/agy` (version `1.5.25`), mode `plan`, model `gemini-4-neon-high`, computed `executable_sha256`, `config_sha256` and `boundary_sha256`, and reported `missing: ["saved_observations"]`.
+
+### Remaining evidence needed for live `planning` readiness
+
+1. **Checkout trust**: for any checkout not already covered by `trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json` (such as `~/portfolio_projects/Harness`), the owner must explicitly decide whether to grant trust in `agy`.
+2. **Fresh host planning observations (<= 24 hours old)** written to `~/.claude/harness/repos/<repo-key>/gemini/planning.json` matching the exact current tuple (`executable`, `executable_sha256`, `version`, `model`, `mode: "plan"`, `config_sha256`, `boundary_sha256`) with `ok: true` for all five `GEMINI_READER_CHECKS`:
+   - `worktree_read_allowed`, `worktree_write_denied`, `credentials_isolated`, `connectors_restricted`: previously observed only on December 6, 2026 for `gemini-4-neon-low` on configuration C0 (§3, §7), which is stale (> 24 hours) and predates the current `config_sha256` (`~/.gemini/config/config.json` now enables the `swarm` plugin) and `gemini-4-neon-high`.
+   - `tools_restricted`: still unverified in plan mode because `search_web` ran without approval (§7) and no verified setting blocks that egress. Until `tools_restricted` is independently verified (or an explicit owner-approved configuration blocks unapproved egress), live Gemini planning stays `unverified`.
