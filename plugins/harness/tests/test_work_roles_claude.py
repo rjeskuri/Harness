@@ -25,9 +25,18 @@ API_ENV = (*CREDS, "AWS_SESSION_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "FIXTU
 STOCK_AGENTS = ("claude", "Explore", "general-purpose", "Plan")
 STOCK_PLUGINS = ("cc-plugin-agents-md@builtin", "cc-plugin-privacy@builtin",
                  "cc-plugin-plugin-authoring@builtin", "cc-plugin-verbs@builtin")
+VERSION = "2.1.339"                 # the Claude Code release verified live for #733
+CALLER_USER = "role-fixture-user"   # the caller's USER, which the macOS CLI needs to find its keychain login
+# The print process's initialize account as 2.1.339 reports a subscription login: the plan's display name, no
+# tokenSource and no apiKeySource (while `auth status` reports the class, "max").
+ACCOUNT = {"email": "fixture@example.invalid", "organization": "Fixture Organization",
+           "subscriptionType": "Claude Ultra", "apiProvider": "firstParty"}
 
 # This executable only implements subscription status and print mode. It neither opens a connection nor
-# executes a tool, hook or MCP server. Its receipts capture the actual child process boundary.
+# executes a tool, hook or MCP server. Its receipts capture the actual child process boundary. It imitates the
+# observed 2.1.339 (#733): the subscription login is visible only with USER in its environment, the initialize
+# account names the plan, and the query turn re-emits the init (fresh uuid and written_at) before thinking events,
+# a thinking-only assistant message, the text message and a rate-limit event.
 CLAUDE = r'''
 import fcntl, json, os, signal, sys
 from pathlib import Path
@@ -37,6 +46,8 @@ fixture = json.loads((root / "native.json").read_text())
 args = sys.argv[1:]
 unsafe = fixture["unsafe"]
 session = fixture["session_id"]
+version = fixture["version"]
+login = "USER" in os.environ    # without USER the macOS CLI cannot find its keychain login
 cwd = str(Path.cwd())
 tools = {"tools": ["Read", "Bash"], "agent-tool": ["Agent"], "task-tool": ["Task"]}.get(unsafe, [])
 private_servers = [{"name": "fixture-private", "status": "connected", "source": "user"}]
@@ -74,12 +85,13 @@ def emit(event):
 
 if args == ["--version"]:
     record("")
-    print("2.1.337 (Claude Code)")
+    print(f"{version} (Claude Code)")
     sys.exit(0)
 if args[:2] == ["auth", "status"]:
     record("")
-    account = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}
-    if unsafe != "subscription-status":
+    account = {"loggedIn": True, "authMethod": "claude.ai" if login else "oauth_token", "apiProvider": "firstParty",
+               "apiKeySource": None}
+    if login and unsafe != "subscription-status":
         account["subscriptionType"] = "max"
     emit(account)
     sys.exit(0)
@@ -91,7 +103,7 @@ cli_config = {"settings": config("--settings"), "mcp_config": config("--mcp-conf
 agents = fixture["stock_agents"] if fixture["stock"] else []
 plugins = []
 if fixture["stock"]:
-    # Observable 2.1.337 behavior before and after disabling each bundled plugin.
+    # Observable 2.1.339 behavior before and after disabling each bundled plugin.
     enabled = cli_config["settings"].get("enabledPlugins", {})
     plugins = [{"name": key.split("@")[0], "source": key, "path": "builtin"}
                for key in fixture["stock_plugins"] if enabled.get(key) is not False]
@@ -102,9 +114,9 @@ if unsafe == "agent":
 if unsafe == "plugin":
     plugins.append({"name": "fixture-custom", "source": "fixture-custom@fixture",
                     "path": "/never/load/fixture-plugin"})
-init = dict(type="system", subtype="init", cwd=cwd, tools=tools, mcp_servers=servers, claude_code_version="2.1.337",
-            uuid="550e8400-e29b-41d4-a716-446655440101", permissionMode="dontAsk",
-            apiKeySource="apiKeyHelper" if settings else "none",
+init = dict(type="system", subtype="init", cwd=cwd, tools=tools, mcp_servers=servers, claude_code_version=version,
+            uuid="550e8400-e29b-41d4-a716-446655440101", written_at="2026-12-08T09:15:00.101Z",
+            permissionMode="dontAsk", apiKeySource="apiKeyHelper" if settings else "none", fast_mode_state="off",
             slash_commands=[], agents=agents, skills=[], plugins=plugins, output_style="default")
 for key in ("model", "effort", "session_id"):
     if fixture[key] is not None:
@@ -141,10 +153,13 @@ if option("--input-format") == "stream-json":
             continue
         request = msg["request"]["subtype"]
         record(line, control=request)
-        account = {} if unsafe == "subscription-session" else {"tokenSource": "claude.ai"}
+        account = fixture["account"] if login else {"apiProvider": "firstParty"}
         flag_settings = cli_config["settings"]
         response = {
-            "initialize": {"commands": [], "agents": [], "models": [], "account": account},
+            "initialize": {"commands": [], "models": [], "account": account, "claude_code_version": version,
+                           "current_permission_mode": "dontAsk",
+                           "agents": [{"name": name, "description": "Stock agent."}
+                                      for name in (fixture["stock_agents"] if fixture["stock"] else [])]},
             "get_settings": {"effective": {**flag_settings, **settings},
                              "sources": [{"source": "flagSettings"}] if flag_settings else [],
                              "applied": {"model": fixture["model"], "effort": fixture["effort"],
@@ -161,13 +176,22 @@ else:
 
 if not inventory_reported:
     report_inventory()
+else:
+    # The query turn's own init: the verified one with a fresh uuid and written_at, or changed by `reinit`.
+    emit({**init, "uuid": "550e8400-e29b-41d4-a716-446655440103", "written_at": "2026-12-08T09:15:02.207Z",
+          **fixture["reinit"]})
 payload = any(mark in prompt or any(mark in arg for arg in args) for mark in fixture["payload"])
 reply = fixture["reply"] if payload else "Ready."
 mode = fixture["mode"] if payload else "ok"
 identity = {"session_id": session} if session is not None else {}
+for _ in range(2):
+    emit(dict(type="system", subtype="thinking_tokens", estimated_tokens=48, **identity))
+thinking = {"role": "assistant", "content": [{"type": "thinking", "thinking": "Weighing the quoted evidence.",
+                                              "signature": "fixture-signature"}]}
 assistant = {"role": "assistant", "content": [{"type": "text", "text": reply}]}
 if fixture["model"] is not None:
-    assistant["model"] = fixture["model"]
+    thinking["model"] = assistant["model"] = fixture["model"]
+emit(dict(type="assistant", message=thinking, **identity))
 emit(dict(type="assistant", message=assistant, **identity))
 if mode == "hang":
     with (root / "native.lease").open("w") as lease:
@@ -177,6 +201,7 @@ if mode == "hang":
         signal.pause()
 if mode == "partial":
     sys.exit(0)
+emit(dict(type="rate_limit_event", rate_limit_info={"status": "allowed"}, **identity))
 if mode == "native-error":
     emit(dict(type="result", subtype="error_during_execution", is_error=True,
               errors=["fixture native execution error"], **identity))
@@ -214,7 +239,8 @@ class ClaudeRoles(RowsInProcess, RoleFixture):
         names = ("HOME", "PATH", "PYTHONPYCACHEPREFIX", "GIT_CONFIG_NOSYSTEM", "HARNESS_CODEX",
                  "HARNESS_GH", "FAKEGH_SCENARIO", "FAKEGH_LOG")
         self.environment = {name: self.environment[name] for name in names}
-        self.environment.update(HARNESS_CLAUDE=fake, TMPDIR=str(self.tool_tmp), GIT_CONFIG_GLOBAL=os.devnull)
+        self.environment.update(HARNESS_CLAUDE=fake, TMPDIR=str(self.tool_tmp), GIT_CONFIG_GLOBAL=os.devnull,
+                                USER=CALLER_USER)
         self.base = self.git(self.linked, "rev-parse", "HEAD")
         self.git(self.linked, "checkout", "-qb", "t/12-role")
         write(Path(self.linked, "answer.py"), SOURCE + "\n")
@@ -232,9 +258,10 @@ class ClaudeRoles(RowsInProcess, RoleFixture):
                                             "labels": ["task", "size:S", "risk:" + risk]}))
 
     def provider(self, *, mode="ok", unsafe=None, reply=REVIEW, model=MODEL, effort=None, session_id=SESSION,
-                 stock=False):
+                 stock=True, version=VERSION, account=ACCOUNT, reinit=None):
         write(self.root / "native.json", json.dumps(dict(mode=mode, unsafe=unsafe, reply=reply, model=model,
                                                         effort=effort, session_id=session_id, stock=stock,
+                                                        version=version, account=account, reinit=reinit or {},
                                                         stock_agents=STOCK_AGENTS, stock_plugins=STOCK_PLUGINS,
                                                         payload=[QUESTION, SOURCE, EVIDENCE])))
         self.native_calls.unlink(missing_ok=True)
@@ -371,14 +398,65 @@ os.execv(str(native), [str(native), *sys.argv[1:]])
 
     def test_claude_withholds_bundle_without_subscription_proof(self):
         receipt = self.discover()
-        for unsafe in ("subscription-status", "subscription-session"):
-            with self.subTest(unsafe=unsafe):
+        # The last row's caller has no USER, so the CLI cannot see its keychain login (#733).
+        for unsafe, user in (("subscription-status", CALLER_USER), (None, None)):
+            with self.subTest(unsafe=unsafe, user=user):
+                if user is None:
+                    del self.environment["USER"]
                 self.provider(unsafe=unsafe)
                 run = self.started(self.launch(receipt))
                 record = self.wait(run, code=1)
                 self.assertNotEqual(record["outcome"], "ok")
                 self.assertFalse(Path(record["output"]).exists())
                 self.assert_no_bundle_input()
+
+    def test_claude_sends_bundle_only_to_a_subscription_print_session(self):
+        # #733: the print process's initialize account may name the plan instead of a claude.ai token source.
+        receipt = self.discover()
+        unplanned = {key: value for key, value in ACCOUNT.items() if key != "subscriptionType"}
+        for account, accepted in (
+            (dict(ACCOUNT, subscriptionType="Claude Max"), True),
+            ({"tokenSource": "claude.ai", "apiProvider": "firstParty"}, True),
+            (unplanned, False),
+            (dict(ACCOUNT, apiKeySource="ANTHROPIC_API_KEY"), False),
+            (dict(ACCOUNT, apiProvider="bedrock"), False),
+            (dict(ACCOUNT, tokenSource="CLAUDE_CODE_OAUTH_TOKEN"), False),
+        ):
+            with self.subTest(account=account):
+                self.provider(account=account)
+                record = self.wait(self.started(self.launch(receipt)), code=0 if accepted else 1)
+                if accepted:
+                    self.assertEqual(record["outcome"], "ok", record.get("error"))
+                    self.assertEqual(Path(record["output"]).read_text().strip(), REVIEW)
+                else:
+                    self.assertNotEqual(record["outcome"], "ok")
+                    self.assertFalse(Path(record["output"]).exists())
+                    self.assert_no_bundle_input()
+
+    def test_claude_refuses_other_cli_versions_before_any_prompt(self):
+        receipt = self.discover()
+        for version in ("2.1.337", "2.1.340"):
+            with self.subTest(version=version):
+                self.provider(version=version)
+                record = self.wait(self.started(self.launch(receipt)), code=1)
+                self.assertNotEqual(record["outcome"], "ok")
+                self.assertFalse(Path(record["output"]).exists())
+                self.assertTrue(self.invocations(), "the fake CLI never ran")
+                self.assertEqual([call for call in self.invocations() if "query" in call], [], "a prompt was sent")
+                self.assert_no_bundle_input()
+
+    def test_claude_publishes_nothing_when_the_query_turn_changes_its_init(self):
+        # #733: 2.1.339 re-emits the verified init on the query turn; only its uuid and written_at may differ.
+        receipt = self.discover()
+        for change in ({"tools": ["Read"]},
+                       {"mcp_servers": [{"name": "fixture-private", "status": "connected", "source": "user"}]},
+                       {"model": "claude-sonnet-5"}):
+            with self.subTest(change=sorted(change)):
+                self.provider(reinit=change)
+                record = self.wait(self.started(self.launch(receipt)), code=1)
+                self.assertNotIn(record["outcome"], (None, "ok"))
+                self.assertFalse(Path(record["output"]).exists(), "a changed query-turn init published an answer")
+                self.assertIn(SOURCE, self.input_to(self.received()))
 
     def test_claude_rejects_changed_approval_before_upload(self):
         receipt = self.discover()
@@ -437,7 +515,7 @@ os.execv(str(native), [str(native), *sys.argv[1:]])
         receipt = self.discover()
         self.environment.update(dict.fromkeys(API_ENV, AMBIENT))
         self.environment.update(ANTHROPIC_BASE_URL="https://inert.invalid", CLAUDE_CODE_USE_BEDROCK="1",
-                                CLAUDE_CODE_EFFORT_LEVEL="max")
+                                CLAUDE_CODE_EFFORT_LEVEL="max", LOGNAME="role-fixture-login", LANG="fr_FR.UTF-8")
         unsafe = {"apiKeyHelper": "/never/run/fixture-key-helper", "env": {"FIXTURE_SETTING": AMBIENT}}
         write(Path(self.home, ".claude/settings.json"), json.dumps(unsafe))
         write(Path(self.home, ".claude.json"), json.dumps({"claudeInChromeDefaultEnabled": True,
@@ -463,6 +541,9 @@ os.execv(str(native), [str(native), *sys.argv[1:]])
             self.assertNotIn("https://inert.invalid", invoked["env"].values())
             self.assertNotEqual(invoked["env"].get("CLAUDE_CODE_USE_BEDROCK"), "1")
             self.assertNotEqual(invoked["env"].get("CLAUDE_CODE_EFFORT_LEVEL"), "max")
+            # #733: the caller's USER, which the CLI needs for its keychain login, and nothing else of the caller's
+            self.assertEqual(invoked["env"].get("USER"), CALLER_USER, invoked["args"])
+            self.assertFalse({"LOGNAME", "LANG"} & set(invoked["env"]), invoked["args"])
         for tree in (self.repo, self.linked):
             self.assertFalse(Path(call["cwd"]).is_relative_to(Path(tree).resolve()))
             self.assertNotIn(tree, self.input_to(call))

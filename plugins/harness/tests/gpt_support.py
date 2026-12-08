@@ -25,7 +25,7 @@ from unittest.mock import patch
 
 from gitrepo_support import run_in_process
 from test_work_roles_bundles import CODEX
-from test_work_roles_claude import CLAUDE, STOCK_AGENTS, STOCK_PLUGINS
+from test_work_roles_claude import ACCOUNT, CALLER_USER, CLAUDE, STOCK_AGENTS, STOCK_PLUGINS, VERSION
 from test_work_roles_gemini import AGY, CHECKER, MODELS, PLANNING_MODEL, READER_CHECKS
 from work_roles_support import PLUGIN
 from work_support import CopiedProject, WorkTest, executable, write
@@ -192,6 +192,7 @@ class CouncilFixture(CopiedProject, WorkTest):
             HARNESS_CLAUDE=str(self.cli["claude"]), HARNESS_CODEX=str(self.cli["codex"]),
             HARNESS_AGY=str(self.cli["gemini"]), HARNESS_NOW=self.now, TZ="UTC", TMPDIR=str(self.tool_tmp),
             GIT_CONFIG_GLOBAL=os.devnull, CMUX_WORKSPACE_ID="workspace:fixture", CMUX_SURFACE_ID="surface:fixture",
+            USER=CALLER_USER,       # the Claude CLI finds its keychain login by the caller's USER (#733)
             PATH=os.pathsep.join([os.path.dirname(cmux), self.env()["PATH"]]))
         self.addCleanup(self.stop_leftovers)
 
@@ -205,6 +206,7 @@ class CouncilFixture(CopiedProject, WorkTest):
         reply = dict(REPLY_OF, **(replies or {}))
         write(str(self.root / "native.json"), json.dumps(dict(
             mode="ok", unsafe=None, reply=reply["claude"], model=None, effort=None, session_id=SESSION, stock=False,
+            version=VERSION, account=ACCOUNT, reinit={},    # the verified 2.1.339 login and init (#733)
             stock_agents=STOCK_AGENTS, stock_plugins=STOCK_PLUGINS, payload=[QUESTION, EVIDENCE, *MARKS.values()])))
         write(str(self.root / "provider.json"), json.dumps(
             {"mode": "ok", "reply": reply["codex"], "observed_model": None, "profile_override": None}))

@@ -14,7 +14,7 @@ from harness_lib.cli import Problem
 from harness_lib.text import write_text
 
 # The local shouldQuery:false exchange and control response schemas are CLI internals.
-VERSION = "2.1.337"
+VERSION = "2.1.339"
 SETTINGS = {"disableAllHooks": True, "disableClaudeAiConnectors": True, "fastMode": False,
             "enabledPlugins": dict.fromkeys(("cc-plugin-easel@builtin", "cc-plugin-agents-md@builtin",
                                              "cc-plugin-privacy@builtin", "cc-plugin-plugin-authoring@builtin",
@@ -95,7 +95,7 @@ def stock_agent_inventory(agents):
         len(agents) == len(STOCK_AGENTS) and all(agents.count(name) == 1 for name in STOCK_AGENTS)))
 
 
-def check_initialize(proc, observed, subscription):
+def check_initialize(proc, observed):
     init = control(proc, observed, "initialize")
     if init.get("claude_code_version") not in (None, VERSION):
         raise Problem(f"{ISOLATION}: print process reported a different CLI version")
@@ -104,14 +104,16 @@ def check_initialize(proc, observed, subscription):
             or any(not isinstance(agent, dict) for agent in agents)
             or not stock_agent_inventory([agent.get("name") for agent in agents])):
         raise Problem(f"{ISOLATION}: unexpected initialization commands or agents")
+    # 2.1.339 names the plan ("Claude Ultra") with no tokenSource (#733); `auth status` proved the class already.
     account = init.get("account")
+    plan = account.get("subscriptionType") if isinstance(account, dict) else None
     if (not isinstance(account, dict) or account.get("auth_conflict") or init.get("auth_conflict")
             or account.get("apiKeySource") not in (None, "none")
             or account.get("apiProvider") not in (None, "firstParty")
             or account.get("tokenSource") not in (None, "claude.ai")
-            or account.get("subscriptionType") not in (None, subscription)
+            or (plan is not None and not identity(plan))
             or init.get("current_permission_mode") not in (None, "dontAsk") or init.get("workspace_trust_recorded")
-            or not (account.get("tokenSource") == "claude.ai" or account.get("subscriptionType") == subscription)):
+            or not (account.get("tokenSource") == "claude.ai" or identity(plan))):
         raise Problem(f"{ISOLATION}: print process did not establish subscription authentication")
 
 
@@ -188,6 +190,12 @@ def check_inventory(proc, observed, record):
     return init
 
 
+def same_init(event, init):
+    # 2.1.339 re-emits the verified init on the query turn with a fresh uuid and written_at (#733).
+    fresh = ("uuid", "written_at")
+    return {k: v for k, v in event.items() if k not in fresh} == {k: v for k, v in init.items() if k not in fresh}
+
+
 def completed(observed, record, applied, init):
     result = final = model = None
     sessions = {identity(init.get("session_id"))}
@@ -196,7 +204,8 @@ def completed(observed, record, applied, init):
             sessions.add(session)
         kind = event.get("type")
         if kind == "system" and event.get("subtype") == "init":
-            raise Problem("Claude returned multiple initialization events")
+            if not same_init(event, init):
+                raise Problem("Claude returned a changed initialization event")
         elif kind == "assistant":
             if result is not None:
                 raise Problem("Claude returned an assistant message outside its turn")
@@ -229,7 +238,7 @@ def exchange(argv, env, record, subscription):
                           stderr=subprocess.DEVNULL, encoding="utf-8") as proc:
         try:
             observed = events(proc.stdout)
-            check_initialize(proc, observed, subscription)
+            check_initialize(proc, observed)
             applied = check_settings(proc, observed, subscription)
             check_model(record["model"], applied.get("model"))
             init = check_inventory(proc, observed, record)
@@ -250,6 +259,8 @@ def run(record, binary):
                CLAUDE_CODE_RESTRICTED="1", CLAUDE_CODE_SKIP_PROMPT_HISTORY="1",
                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", CLAUDE_CODE_DISABLE_FAST_MODE="1",
                ENABLE_CLAUDEAI_MCP_SERVERS="false")
+    if "USER" in os.environ:
+        env["USER"] = os.environ["USER"]    # the macOS CLI finds its keychain login by USER (#733)
     try:
         binary = str(Path(binary).resolve(strict=True))
         options = dict(cwd=record["cwd"], env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8")

@@ -3643,7 +3643,8 @@ def start_bundle_role(repo, args):
             record.update(observed_effort=None, observed_session_id=None)
         if gemini:
             record["execution_tuple"] = execution
-        names = ("HOME", "TZ", "HARNESS_NOW", "CODEX_HOME") + (gemini_role.PASSED if gemini else ())
+        names = ("HOME", "TZ", "HARNESS_NOW", "CODEX_HOME") + (gemini_role.PASSED if gemini else ()) + (
+            ("USER",) if native else ())   # the Claude CLI's keychain login needs USER (#733)
         env = {name: os.environ[name] for name in names if name in os.environ}
         with budget_lock():
             hold()
