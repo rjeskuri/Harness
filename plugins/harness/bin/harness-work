@@ -4186,9 +4186,10 @@ def memory_pressure(seconds=PRESSURE_SECONDS):
 
 
 def pressure_hold(level):
-    if level not in ("warning", "critical"):
+    """Only critical holds (owner, 2026-12-08: warning, routine on this Mac at ~17% free, held most dispatches)."""
+    if level != "critical":
         return ""
-    return f"macOS memory pressure {level}: no new local worker until it is normal"
+    return f"macOS memory pressure {level}: no new local worker until it drops below critical"
 
 
 def capacity_hold(capacity, added=0, dry_run=False):
@@ -4212,7 +4213,7 @@ def reserve_run(repo, n, venue, args, env_limit, observed, inactive, driver_from
     an unended record of either driver keeps the ticket, and so does a live role run of it (role_block, #568), which
     takes no slot. A Codex record of the fallback (#574) keeps `driver_from`; its recheck is the codex budget's.
     Just before saving, the memory pressure level is read again under the lock (#704), into `reading["pressure"]`;
-    warning or critical holds the ticket as a full capacity does."""
+    critical holds the ticket as a full capacity does; warning admits."""
     with dispatch_lock():
         request = read_handoff(handoff_path(repo, args.after)) if args.after is not None else None
         if request is not None and n != request["ticket"]:
