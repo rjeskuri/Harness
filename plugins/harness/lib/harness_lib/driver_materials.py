@@ -1,4 +1,4 @@
-"""Render and install Codex material from the Harness checkout."""
+"""Render and install Codex material from the Harness checkout, and render Gemini writer roles (#662)."""
 
 from __future__ import annotations
 
@@ -160,8 +160,13 @@ def _path(root, relative):
     return path
 
 
-def _bindings(root, kind, name):
-    folder = Path("codex/bindings")
+BINDING_PROVIDERS = ("codex", "gemini")   # each one's bindings live in <plugin>/<provider>/bindings/
+
+
+def _bindings(root, kind, name, provider="codex"):
+    if provider not in BINDING_PROVIDERS:
+        raise MaterialError(f"no bindings for provider: {provider}")
+    folder = Path(provider) / "bindings"
     specific = _path(root, folder / f"{kind}-{name}.md")
     common = _path(root, folder / "common.md")
     paths = [specific, common] if specific.exists() else [common]
@@ -177,12 +182,14 @@ def _source(root, relative):
     return meta, body, source
 
 
-def render_role(plugin_root, role):
+def render_role(plugin_root, role, provider="codex"):
+    """The canonical agents/<role>.md body behind `provider`'s bindings: Codex's by default, Gemini's for a Gemini
+    writer (#662)."""
     if not re.fullmatch(r"[\w-]+", role):
         raise MaterialError(f"invalid role: {role}")
     root = Path(plugin_root).resolve()
     _, body, source = _source(root, f"agents/{role}.md")
-    return f"{source}\n\n{_bindings(root, 'role', role)}\n\n{body}"
+    return f"{source}\n\n{_bindings(root, 'role', role, provider)}\n\n{body}"
 
 
 def instructions_source(plugin_root):

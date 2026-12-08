@@ -233,8 +233,12 @@ def bundle_command(record, binary, env=None, *, ephemeral=True, resume=None):
 
 
 def cleanup(record):
+    """Remove a run's private root once: a bundle's evidence copy's parent, or a Gemini writer's `private_root`
+    (#662), whose cwd is the worktree, so the folder around it is never removed."""
     if "private_identity" in record:
-        root = Path(record["cwd"]).parent
+        root = Path(record["private_root"]) if "private_root" in record else Path(record["cwd"]).parent
+        if "writer_owner" in record and "private_root" not in record:
+            return
         try:
             identity = snapshot.bundle_identity(root.lstat())
         except (FileNotFoundError, ValueError):
