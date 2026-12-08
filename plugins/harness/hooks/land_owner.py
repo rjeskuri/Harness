@@ -60,6 +60,8 @@ except Exception as exc:  # fail open, like the __main__ wrapper below: one line
 MANUAL_LAND = "manual-land"
 LAND_COMMAND = "/harness:land"
 CODEX_MAIN = "codex-main"  # codex_pretool.py's agent_id for the main Codex session (a role is codex-<role>)
+GEMINI_MAIN = "gemini-main"  # gemini_pretool.py's agent_id for the main Gemini session (a role is gemini-<role>)
+MAIN_AGENTS = {CODEX_MAIN, GEMINI_MAIN}
 LANDING_WORD = re.compile(r"(?<![\w-])(?:harness-pr|harness-work|gh|claude|codex|agy|gemini)(?![\w-])")
 FINISH_VALUES = {"--pr", "--repo"}  # harness-work finish's options that take a value
 BUDGET = 25.0  # seconds for every gh call together; hooks.json gives the hook 30
@@ -277,7 +279,7 @@ def refusal(data: dict, command: str, notes: list) -> str | None:
     state = {"cwd": cwd}
     deadline = time.monotonic() + BUDGET
     agent, agent_type = data.get("agent_id"), data.get("agent_type")
-    subrole = bool(agent_type or (agent and agent != CODEX_MAIN) or roles.bound_role())
+    subrole = bool(agent_type or (agent and agent not in MAIN_AGENTS) or roles.bound_role())
     prompt, before = [], None  # prompt: the newest human entry's text, once read
     for part, name, args in guard.walk(state, command):
         if subrole:
@@ -308,6 +310,8 @@ def refusal(data: dict, command: str, notes: list) -> str | None:
                 continue
             if agent == CODEX_MAIN:
                 return refused(number, "this call comes from the main Codex session, which may only finish it")
+            if agent == GEMINI_MAIN:
+                return refused(number, "this call comes from the main Gemini session, which may only finish it")
             if not prompt:
                 prompt.append(newest_human(data.get("transcript_path")))
         except Unread as err:
