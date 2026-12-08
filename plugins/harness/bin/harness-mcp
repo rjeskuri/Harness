@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Mirror Harness's canonical MCP connector manifest across Claude, Codex, and Antigravity (#757)."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+PLUGIN = Path(__file__).resolve().parents[1]
+REPO = PLUGIN.parents[1]
+sys.path.insert(0, str(PLUGIN / "lib"))
+from harness_lib import mcp_sync
+from harness_lib.cli import Parser, emit, run_main
+
+TEMPLATE = REPO / "user" / "mcp.template.json"
+
+
+def _manifest_arg(args) -> Path | None:
+    return Path(args.manifest).expanduser() if args.manifest else None
+
+
+def cmd_init(args):
+    result = mcp_sync.init_manifest(TEMPLATE, _manifest_arg(args))
+    text = f"manifest {result['status']}: {result['path']}"
+    emit(args.json, result, text)
+    return 0
+
+
+def cmd_status(args):
+    result = mcp_sync.status(_manifest_arg(args))
+    lines = [f"manifest: {result['manifest']} ({', '.join(result['servers']) or 'no servers'})"]
+    for cli, info in result["targets"].items():
+        state = "in sync" if info["in_sync"] else f"drifted (missing={info['missing']}, drifted={info['drifted']})"
+        lines.append(f"{cli}: {state} ({info['path']})")
+    emit(args.json, result, "\n".join(lines))
+    return 0
+
+
+def cmd_sync(args):
+    result = mcp_sync.sync(_manifest_arg(args), dry_run=args.dry_run)
+    prefix = "dry-run " if args.dry_run else ""
+    lines = [f"{prefix}manifest: {result['manifest']} ({', '.join(result['servers']) or 'no servers'})"]
+    for cli, info in result["targets"].items():
+        extra = f" (backup {info['backup']})" if info.get("backup") else ""
+        lines.append(f"{cli}: {info['status']} {info['path']}{extra}")
+    emit(args.json, result, "\n".join(lines))
+    return 0
+
+
+def main(argv=None):
+    parser = Parser(
+        prog="harness-mcp",
+        description="Sync Harness's canonical MCP connectors across Claude, Codex, and Gemini (agy).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Create ~/.claude/harness/mcp.json from the starter template if missing.")
+    p_init.add_argument("--manifest", help="Override manifest path (default ~/.claude/harness/mcp.json).")
+    p_init.add_argument("--json", action="store_true", help="Emit JSON.")
+    p_init.set_defaults(func=cmd_init)
+
+    p_status = sub.add_parser("status", help="Check whether Claude, Codex, and Gemini match the manifest.")
+    p_status.add_argument("--manifest", help="Override manifest path (default ~/.claude/harness/mcp.json).")
+    p_status.add_argument("--json", action="store_true", help="Emit JSON.")
+    p_status.set_defaults(func=cmd_status)
+
+    p_sync = sub.add_parser("sync", help="Render manifest servers into Claude, Codex, and Gemini configs.")
+    p_sync.add_argument("--manifest", help="Override manifest path (default ~/.claude/harness/mcp.json).")
+    p_sync.add_argument("--dry-run", action="store_true", help="Show planned changes without writing files.")
+    p_sync.add_argument("--json", action="store_true", help="Emit JSON.")
+    p_sync.set_defaults(func=cmd_sync)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    run_main("harness-mcp", main)
