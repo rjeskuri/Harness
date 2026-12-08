@@ -1,8 +1,8 @@
 # Planning council pilot against a single-advisor baseline (#669)
 
-**Status: Pending owner assessment — not a completed pilot.** Ryan's blind assessment and the observation of downstream rework are both pending. No result below is claimed before he answers.
+**Status: Blind procedure validated; council not tested.** Ryan assessed both plans blind on 2026-12-08. Only one of the three council members ran, so this is not a test of the council and does not count against it (owner's ruling, section 7). Downstream rework is not observed. This is not a completed council pilot.
 
-Prepared on December 8, 2026 (JST) for #669 under epic #647, on branch `t/669-pilot-council-planning-against`, fast-forwarded to main at `b0f532ccd6306a8c9144262ac93078de9811be19` ("Deliver bounded bundle evidence through the verified tool-free Codex launch (#699) (#738)"). Both arms ran the tools on `PATH`, the main checkout's `plugins/harness/bin/harness-gpt` and `harness-work` at that same commit (the `harness-gpt` file's SHA-256 `831fe937b7a6be5a10ade54f3c7d0f71adcc0b17d38a18a43fa0a26bf36807f1` is identical in the main checkout and this branch), with Codex CLI 0.174.0 and Claude Code 2.1.339 (accepted by the Claude role driver since #733). Raw outputs, receipts and the sealed arm mapping stay in the local pilot folder `~/.claude/harness/pilot-669/retry-1/`, beside the first attempt's files in `~/.claude/harness/pilot-669/` (mode 700, outside every repository and outside `TMPDIR`); nothing raw from either is committed.
+Prepared on December 8, 2026 (JST) for #669 under epic #647, on branch `t/669-pilot-council-planning-against`, fast-forwarded to main at `b0f532ccd6306a8c9144262ac93078de9811be19` ("Deliver bounded bundle evidence through the verified tool-free Codex launch (#699) (#738)"). Both arms ran the tools on `PATH`, the main checkout's `plugins/harness/bin/harness-gpt` and `harness-work` at that same commit (the `harness-gpt` file's SHA-256 `831fe937b7a6be5a10ade54f3c7d0f71adcc0b17d38a18a43fa0a26bf36807f1` is identical in the main checkout and this branch), with Codex CLI 0.174.0 and Claude Code 2.1.339 (accepted by the Claude role driver since #733). Raw outputs, receipts and the arm mapping file stay in the local pilot folder `~/.claude/harness/pilot-669/retry-1/`, beside the first attempt's files in `~/.claude/harness/pilot-669/` (mode 700, outside every repository and outside `TMPDIR`); nothing raw from either is committed.
 
 This is the second attempt. The first, on 2026-12-08 at 02:28 UTC with the tools at `faf5466`, ran the baseline (exit 0) but the council had no verified member: Claude refused on the 2.1.337 version pin before any prompt, Codex was not named (waiting for #699) and Gemini was unverified. It was parked at 02:29:32 UTC with follow-up #733, and the park note said a retry reruns both arms the same day. #733 (Claude Code 2.1.339 for the Claude bundle driver, `6354f0a`, 05:51 UTC) and #699 (the tool-free Codex bundle launch, `b0f532c`, 07:14 UTC) landed afterwards. The ticket went back to `status:ready` at 10:12:35 UTC and this run started at 10:12:48 UTC; both arms ran within 10:15:29–10:17:48 UTC. Between `faf5466` and `b0f532c`, `harness-gpt` changed only the council followup (its Codex followup was removed); the architect prompt and `COUNCIL_BRIEF` are unchanged, and both prompt digests below were recomputed at `b0f532c` and match. The first attempt's baseline output stays in `~/.claude/harness/pilot-669/baseline/`, was never shown to anyone, and is superseded, not presented.
 
@@ -41,7 +41,7 @@ Readiness at 10:13 UTC (`harness-work provider-status <provider> --purpose plann
 
 ## 3. Arm 1: baseline (single advisor)
 
-One participant, Codex `gpt-6-astra`; nothing skipped. The run exited 0 with empty stderr, and its audit shows one consultation that executed no command.
+One participant, Codex `gpt-6-astra`; nothing skipped. Presented as plan B. The run exited 0 with empty stderr, and its audit shows one consultation that executed no command.
 
 | Item | Value |
 | --- | --- |
@@ -53,12 +53,14 @@ One participant, Codex `gpt-6-astra`; nothing skipped. The run exited 0 with emp
 | Prompt actually sent (reconstructed from `run()` at `b0f532c`) | 2,278 bytes, SHA-256 `95bbd643eb92ab6772775737c189769844c080cfaae2e2c6b46e9d6f83561e18`: `PROMPTS["architect"]`, the fixed evidence boilerplate and `Revision: new project. 0 source files available; 0 excluded.` (423 bytes), then the packet, which is its suffix byte for byte |
 | Sent to | OpenAI: the 2,278-byte prompt, with the packet as its only evidence |
 | Input usage | 13,833 input tokens, 9,472 of them cached |
-| Output tokens, output size and digest, latency, start and end | Measured; kept in the local receipts and sealed until the mapping is revealed (section 5) |
+| Output tokens | 1,098, of which 276 reasoning (`retry-1/baseline/audit.jsonl`, `turn.completed` usage) |
+| Output | 4,167 bytes on stdout, including the provider header line, SHA-256 `a0c1b2fc1ed68193511ad417cb7d9e69598d50b705e12dba7604f249e316863b`; plan B is this output without the header line (section 5) |
+| Start, end, latency | 10:15:29–10:16:17 UTC, 47.814 s for the whole command (`retry-1/baseline/attempt-audit/receipt.json`) |
 | Cost | Unknown: subscription route, no per-run price. Not zero |
 
 ## 4. Arm 2: council
 
-One participant, Claude Fable, of the three approved members. Codex and Gemini were named and skipped by the council's own start, with the reasons below.
+One participant, Claude Fable, of the three approved members. Codex and Gemini were named and skipped by the council's own start, with the reasons below. Presented as plan A.
 
 | Item | Value |
 | --- | --- |
@@ -73,14 +75,16 @@ One participant, Claude Fable, of the three approved members. Codex and Gemini w
 | Cross-examination, followup | None: one participant, nothing to cross-examine; a followup only on the owner's request |
 | Sent to | Anthropic: the 2,502-byte council brief (header and packet) as the researcher run's brief, with the rendered public researcher role (`plugins/harness/agents/researcher.md`) as its instructions. No source file |
 | Input usage | `input_tokens` 2, `cache_creation_input_tokens` 4,773, `cache_read_input_tokens` 649; web search 0, web fetch 0 |
-| Output tokens, output size and digest, latency, start and end | Measured; kept in the local receipts and sealed until the mapping is revealed (section 5) |
+| Output tokens | 8,655, of which 6,358 thinking (`retry-1/council/council.stdout.json`, `usage.claude`) |
+| Output | The Claude member's answer, 6,339 bytes, SHA-256 `f9f55907291a1a9bb856e84b1dcc0d341e995627399a7fa4d343ef0527f0cf8c`; plan A is this answer (section 5) |
+| Start, end, latency | The `council` command ran 10:16:23–10:17:48 UTC, 84.538 s (`retry-1/council/council.timing.json`); the council's own timing is 84.397 s, the Claude member's latency 79.385 s, and its researcher run 10:16:29–10:17:48 UTC. Discovery (0.258 s) and release (0.069 s) are separate commands with their own timing files, not included in the 84.538 s |
 | Cost | Unknown: subscription route, no per-run price. Not zero |
 
 Each arm's instructions are its own tool's public prompt and differ by arm. Anything a plan cites from its instructions is not packet evidence.
 
 ## 5. Blind presentation
 
-`retry-1/blind.py` removed only the baseline's provider header line ("GPT-6 Astra · new project · 0 files available, 0 excluded"), stripped surrounding whitespace from each output and ended it with one newline, assigned the labels A and B with `secrets.randbelow(2)`, and sealed the salt (16 random bytes, hex) and the mapping in a mode-600 file in the local pilot folder. The commitment, published before the mapping is revealed, is SHA-256 of the salt's 32 hex characters followed by the canonical mapping JSON (`json.dumps(mapping, sort_keys=True, separators=(",", ":"))`):
+`retry-1/blind.py` removed only the baseline's provider header line ("GPT-6 Astra · new project · 0 files available, 0 excluded"), stripped surrounding whitespace from each output and ended it with one newline, assigned the labels A and B with `secrets.randbelow(2)`, and sealed the salt (16 random bytes, hex) and the mapping in a mode-600 file in the local pilot folder, created at 10:18:11 UTC. The commitment, published with the plans before the mapping was revealed, is SHA-256 of the salt's 32 hex characters followed by the canonical mapping JSON (`json.dumps(mapping, sort_keys=True, separators=(",", ":"))`):
 
 `d670bf8e5448da8db907c9fca591f431ad945fc8ba59d178f14c380eb0d1a69c`
 
@@ -89,14 +93,16 @@ Each arm's instructions are its own tool's public prompt and differ by arm. Anyt
 | A | 6,340 bytes | `a7ed35b5a34b238ee2a5fd91bcc77cd2f3f462c2703e37e16c6d5956951c65ed` |
 | B | 4,106 bytes | `1543145fccaf780d9aeab5a4fcbf279b008aa70469f1d3332b92c5e1d51700c3` |
 
-Both plans were posted verbatim on the ticket at 2026-12-08 10:19:46 UTC ([comment](https://github.com/rjeskuri/Harness/issues/669#issuecomment-7513797219)), with the commitment. The questions follow in a separate **Needs your input** comment, because needs-input evidence keeps only 60 lines and the plans do not fit in it. They ask, for each plan:
+Both plans were posted verbatim on the ticket at 2026-12-08 10:19:46 UTC ([comment](https://github.com/rjeskuri/Harness/issues/669#issuecomment-7513797219)), with the commitment. The questions followed in a separate **Needs your input** comment, because needs-input evidence keeps only 60 lines and the plans do not fit in it. They asked, for each plan:
 
 - material omissions: missing or wrong things that would make the command wrong or cause rework;
 - useful findings: things he would act on;
 
 then which plan he would build from (A, B, a merge, or neither) and the tradeoffs that decide it, and whether the command should be built at all, which is the only way downstream rework can be observed. Stylistic preferences are recorded apart from material findings.
 
-Ryan is blind to the mapping. The orchestrating session knows it, since it handled the outputs, so the blinding covers the assessor only. The plans' own wording or length may still hint at their arm; no plan text was changed to hide that. Values that would link a plan to an arm (each arm's output size and digest, output tokens, latency, start and end times) stay in the local receipts until the mapping is revealed, because this document goes to a public pull request before Ryan answers.
+Ryan was blind to the mapping when he assessed the plans; his first message gives his preference and asks which plan was which. The orchestrating session knew the mapping, since it handled the outputs, so the blinding covered the assessor only. The plans' own wording or length may still have hinted at their arm; no plan text was changed to hide that. Values that would link a plan to an arm (each arm's output size and digest, output tokens, latency, start and end times) stayed in the local receipts while this document was on the public draft pull request before his answer; they are unsealed in sections 3, 4 and 7 now that he has answered.
+
+The mapping was revealed to him in the session after he gave his preference: **A = council arm** (Claude Fable), **B = baseline** (Codex `gpt-6-astra`). Opening the commitment: the salt is `763a6e50fe2a17ce1989c2b915fe499e`, the canonical mapping is `{"A":"council","B":"baseline"}`, and SHA-256 of the salt followed by the mapping recomputes to `d670bf8e5448da8db907c9fca591f431ad945fc8ba59d178f14c380eb0d1a69c`, the value published with the plans. The sealed file's source digests match each arm's raw output (sections 3 and 4).
 
 ## 6. Owner interactions
 
@@ -109,40 +115,61 @@ Ryan is blind to the mapping. The orchestrating session knows it, since it handl
 | 2026-12-08 02:29:32 | Park notification for the first attempt, follow-up #733; no answer required | `harness-board park` (`status:blocked` label; park comment 02:29:38) |
 | 2026-12-08 10:12:35 | Ticket set back to `status:ready` | Ticket label event, actor `rjeskuri`; whether by Ryan's own hand or a coordinating session is not recorded |
 | 2026-12-08 10:19:46 | Blind plans posted | This session, ticket comment |
-| Immediately after this commit; see the ticket | Request for the blind assessment (questions in section 5) | This session, `harness-board needs-input` |
+| 2026-12-08 10:26:00 | Request for the blind assessment (questions in section 5) | This session, `harness-board needs-input` ([comment](https://github.com/rjeskuri/Harness/issues/669#issuecomment-7513956499)) |
+| 2026-12-08, by 10:49 | Assessment, before the reveal: prefers plan B, gives his reasons, asks which plan was which | Interactive work session; exact time not recorded |
+| 2026-12-08, by 10:49 | Mapping revealed to him; his ruling that this was not a true council test and does not count against the council idea, only that the blind study worked | Interactive work session |
+| 2026-12-08 10:49:47 | Both of his messages relayed verbatim, with the mapping and the unsealed values | Ticket [comment](https://github.com/rjeskuri/Harness/issues/669#issuecomment-7514547234) |
 
-Owner answers the pilot needs so far: two. The approval was given; the assessment is pending. The owner's latency, from the plans comment to his answer, is measured when he answers.
+Eleven interactions in all. The pilot needed two owner answers, the approval and the blind assessment, and both were given. His latency: his answer reached the session by 10:49 UTC, within about 23 minutes of the question at 10:26:00 UTC and about 29 minutes after the plans were posted at 10:19:46 UTC. Both are upper bounds, because the exact time of his chat message was not recorded.
 
 ## 7. Results
 
-| Category | Baseline | Council | Status |
+Ryan's answer, verbatim, given in the interactive work session between the question (10:26:00 UTC) and 10:49 UTC on 2026-12-08, and relayed verbatim to the ticket at 10:49:47 UTC ([comment](https://github.com/rjeskuri/Harness/issues/669#issuecomment-7514547234)):
+
+1. Before the mapping was revealed:
+   > Plan B got the point quicker and was easier to understand the overall changes needs. A was organized a little bit better, but I would go with B as the better option, which was it?
+2. After the mapping was revealed:
+   > I mean this was not a true test, the council should have 3 agents from the different companies compare.  Don't mark this against the council idea, only that the blind study worked
+
+His second message is his ruling on how this pilot reads, and this report follows it: the result is not evidence against the council idea.
+
+What the pilot shows: the blind study procedure worked. The inputs were fixed and digested before either arm ran; the arms ran isolated, each with only the packet; the labels were assigned at random; the mapping was sealed under a salted commitment published with the plans, and the commitment was opened and verified (section 5); the values that would link a plan to an arm were held back from the public pull request until he answered; and he assessed both plans blind and gave his preference before the reveal.
+
+What it does not show: anything about the council. Only one of the three companies' agents ran in the council arm (Claude Fable; Codex and Gemini were skipped, section 4), so the comparison was one advisor against another, not a council against a single advisor. His preference is between these two specific plans.
+
+| Category | Baseline (plan B) | Council arm, one member (plan A) | Status |
 | --- | --- | --- | --- |
-| Material omissions or findings | — | — | Pending owner assessment |
-| Useful findings | — | — | Pending owner assessment |
-| Actual downstream rework | — | — | Pending observation; no plan from this pilot has been implemented |
-| Speculative benefits, stylistic preferences | — | — | Kept separate; none counted as a result |
+| Material omissions or findings | None named by the owner | None named by the owner | Assessed blind, 2026-12-08 |
+| Useful findings | None named specifically | None named specifically | Assessed blind, 2026-12-08 |
+| Clarity and readability (his stated reasons) | "got the point quicker", "easier to understand the overall changes" | "organized a little bit better" | Stylistic, not material |
+| Preference between these two plans | Preferred | Not preferred | One council member of three ran: not a test of the council (owner's ruling) |
+| Actual downstream rework | Not observed | Not observed | The command has not been built, and the owner did not ask for it |
+| Speculative benefits | — | — | None counted as a result |
 
 Measurements:
 
-| Measure | Baseline | Council |
+| Measure | Baseline (plan B) | Council arm (plan A) |
 | --- | --- | --- |
 | Participants | 1 (Codex `gpt-6-astra`) | 1 of 3 (Claude Fable; Codex and Gemini skipped) |
 | Input usage | 13,833 tokens (9,472 cached) | 2 + 4,773 cache creation + 649 cache read |
-| Output tokens, latency | Measured, sealed | Measured, sealed |
+| Output tokens | 1,098 (276 reasoning) | 8,655 (6,358 thinking) |
+| Output size | 4,167 bytes as produced (with the header line); 4,106 as presented | 6,339 bytes as produced; 6,340 as presented |
+| Start–end (UTC) | 10:15:29–10:16:17 | 10:16:23–10:17:48 (`council` command) |
+| Latency | 47.814 s, whole command | 84.538 s, `council` command (Claude member 79.385 s); discovery 0.258 s and release 0.069 s besides |
 | Cost | Unknown | Unknown |
 
-The input figures are not comparable across arms: the tokenizers differ, and each count includes its own tool's fixed instructions, which differ by arm.
+The token figures are not comparable across arms: the tokenizers differ, each input count includes its own tool's fixed instructions, which differ by arm, and the reasoning effort differs (high for Astra, xhigh for Fable). The latency compares one provider's call with another's, not a single advisor with a council.
 
 ## 8. Owner preference and tradeoffs
 
-Pending: Ryan's preference and the tradeoffs he names come with his assessment.
+Ryan prefers plan B, the baseline, between these two plans. The tradeoff he names: B got to the point quicker and made the overall changes easier to understand; A was organized a little better. Both are clarity and readability judgments; he named no material omission or finding in either plan. His ruling after the reveal: this was not a true test of the council, which should compare three agents from different companies, and it does not count against the council idea; it shows only that the blind study worked.
 
-Known before his answer, independent of which plan he prefers:
+Factual tradeoffs between the two arms as run:
 
 - The baseline is one command to one provider, ready whenever Codex is logged in. The council is three commands (discover, council, release), and each member must pass its own readiness. On this day two of the three approved members could not run: Codex needs a hand-written verified tool-free launch record that does not exist yet, and Gemini's planning capability is unverified.
 - Each arm sent the packet to one provider here (OpenAI for the baseline, Anthropic for the council). A full three-member council would send it to up to three.
 - The council run needed no owner answer beyond the shared approval. Adding Codex to it needs an owner action (the verification record), which was not taken.
-- Latency is measured for both arms and sealed until the mapping is revealed; cost is unknown for both.
+- The baseline answered in 47.8 s with 4,167 bytes and 1,098 output tokens; the one-member council round took 84.5 s for 6,339 bytes and 8,655 output tokens, 6,358 of them thinking. The plan he preferred was also the shorter one and the faster to produce. Cost is unknown for both.
 
 ## 9. Defaults
 
@@ -150,12 +177,14 @@ Nothing was changed. `HARNESS_PLAN_COUNCIL` stays unset: not in the environment,
 
 ## 10. Limitations
 
-- The council arm had one participant of the three approved, Claude Fable. Codex refused (no verified tool-free launch record) and Gemini is unverified. It is a single advisor in the council's format: no cross-examination was possible, and nothing about deliberation across models can be concluded.
+- The council arm had one participant of the three approved, Claude Fable. Codex refused (no verified tool-free launch record) and Gemini is unverified. It is a single advisor in the council's format: no cross-examination was possible, and nothing about deliberation across models can be concluded. By the owner's ruling it is not a test of the council and does not count against it.
 - Arm and model are confounded: Astra against Fable, each with its own tool's instructions.
 - One brief and one sample per arm (n = 1). No statistical claim.
 - Both arms saw only three lines. Every source category a real "why is it waiting" command needs (board, code, run records and the rest) was missing in both, equally.
-- The blinding covers the assessor only and is imperfect: wording and length may hint at the arm.
-- Same-day window: the plans were posted at 19:19 JST on 2026-12-08. Whether the assessment lands the same day depends on Ryan's answer and will be recorded as it happens.
+- The blinding covered the assessor only and is imperfect: wording and length may hint at the arm.
+- His reasons were about clarity and readability, and he named no material omission or useful finding in either plan, so the pilot says nothing about material plan quality.
+- The plan he preferred was also the shorter one (4,167 against 6,339 bytes as produced; 4,106 against 6,340 as presented). Length, clarity and arm are not separated.
+- Same-day window: met. The plans were posted at 19:19 JST on 2026-12-08 and he answered by 19:49 JST the same day.
 - Downstream rework is observable only if the command is built. Until then it is "not observed", never "none".
 - Cost is unknown for both arms (subscription routes, no per-run price), never zero.
 
@@ -164,15 +193,16 @@ Nothing was changed. `HARNESS_PLAN_COUNCIL` stays unset: not in the environment,
 - Ruling: The council's Codex member is recorded unavailable. #699 has landed, so it now runs only on the verified tool-free launch. It was named in `--members` so that the council's own start records its refusal, which happens before any executable runs. This session did not write `~/.claude/harness/codex/toolfree.json`, because an entry is a confinement attestation that `docs/design.md` says goes in by hand after a live signed-in capture passes `classify`, and it is not this pilot's to self-certify. The owner's 2026-12-08 comment allows recording that member unavailable.
 - Ruling: The baseline runs through `harness-gpt architect` from an empty non-Git directory, as the owner's 2026-12-08 comment directs. This path's Codex permission profile (`:minimal` and `:workspace_roots` read, network off) is not a verified confinement (#699's tool-free launch covers bundle roles only), so the baseline's boundary rests on an empty workspace plus an audit of what it actually executed.
 - Ruling: Gemini is named in `--members` only so the council's own readiness check records its skip; `harness-work provider-status gemini --purpose planning` says not ready ("Gemini planning capability is unverified"), so it receives no prompt.
-- Ruling: The retry reruns both arms. The first attempt's baseline output is kept locally and not presented; the park note committed to that before any output was seen, so no choice between baseline samples was made.
-- Ruling: Values that link a plan to an arm (each arm's output size, output digest, output tokens, latency, start and end times) stay sealed in the local receipts until Ryan's assessment, because the draft pull request is public and they would unblind it.
+- Ruling: The retry reruns both arms. The first attempt's baseline had already run when the park note (02:29:32 UTC) decided that a retry reruns both arms, but that decision came before any of the retry's outputs existed, so no choice between baseline samples was made after seeing the retry's. The first attempt's baseline output is kept locally and not presented.
+- Ruling: Values that link a plan to an arm (each arm's output size, output digest, output tokens, latency, start and end times) stayed sealed in the local receipts until Ryan's assessment, because the draft pull request is public and they would have unblinded it. This update unseals them after his answer.
 - Ruling: The plans were posted as their own ticket comment, because needs-input evidence keeps only 60 lines.
+- Ruling: Ryan's answer came in the interactive work session, not as a reply on the ticket. It is relayed verbatim to the ticket (comment 7514547234, 10:49:47 UTC) and recorded here as his assessment, with his second message as his ruling on how the result reads.
+- Ruling: The commitment's salt is published in section 5, because opening the commitment needs it and it carries nothing but randomness; the sealed file itself stays local.
 
-## 12. What the next update fills in
+## 12. What remains
 
-- Ryan's answer, and his latency from the plans comment.
-- The unsealed mapping, checked against the commitment `d670bf8e…`.
-- The sealed per-arm values: output size and digest, output tokens, latency, start and end times.
-- The results table in section 7.
-- His preference and the tradeoffs he names (section 8).
-- Downstream rework, if and when the command is built.
+- #743, "Rerun the council pilot with all three providers": `status:proposed` under epic #647, blocked by #739, which verifies the signed-in tool-free Codex launch. A true council test needs the Codex and Gemini members as well.
+- Gemini planning verification, which #743 also needs: no ticket exists yet.
+- Downstream rework, observable only if the command is ever built.
+
+Nothing else is pending for this pilot.
