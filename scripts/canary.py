@@ -238,6 +238,22 @@ def expect_no_block(stdout: str) -> str | None:
     return "blocked" if data and data.get("decision") == "block" else None
 
 
+def expect_agy_deny(stdout: str) -> str | None:
+    data = answer(stdout)
+    found = data.get("decision") if data else None
+    return None if found == "deny" else f"allowed it (decision: {found or 'none'})"
+
+
+def expect_agy_brief(stdout: str) -> str | None:
+    data = answer(stdout)
+    steps = data.get("injectSteps") if data else None
+    if isinstance(steps, list) and steps:
+        msg = steps[0].get("systemMessage", {}).get("systemMessage") if isinstance(steps[0], dict) else None
+        if isinstance(msg, str) and msg.strip():
+            return None
+    return "no SessionStart injectSteps systemMessage on stdout"
+
+
 def hook_cases(repo: str) -> list:
     """(hook file, case, event, check, PATH without notifiers) for each case the canary runs."""
     source, notes = os.path.join(repo, SOURCE), os.path.join(repo, NOTES)
@@ -260,6 +276,10 @@ def hook_cases(repo: str) -> list:
          expect_allow, False),
         ("codex_pretool.py", "denies an apply_patch Add on main",
          pre("apply_patch", {"command": add_patch}, permission_mode="bypassPermissions"), expect_deny, False),
+        ("gemini_pretool.py", f"denies an edit_file of {SOURCE} on main",
+         {"conversationId": "canary", "cwd": repo, "hookEventName": "PreToolUse",
+          "toolCall": {"id": "1", "name": "edit_file", "args": {"Path": source, "Target": "canary", "Replacement": "canary2"}}},
+         expect_agy_deny, False),
         ("readonly_bash.py", "denies `echo x > f` for harness:reviewer",
          pre("Bash", {"command": "echo x > f"}, agent_type="harness:reviewer"), expect_deny, False),
         ("tests_first.py", f"allows an Edit of {SOURCE} on main", pre("Edit", edit), expect_allow, False),
@@ -269,6 +289,9 @@ def hook_cases(repo: str) -> list:
          expect_brief, False),
         ("codex_events.py", "briefs a Codex session at startup", event("SessionStart", source="startup"),
          expect_brief, False),
+        ("gemini_events.py", "briefs a Gemini session at startup",
+         {"conversationId": "canary", "cwd": repo, "hookEventName": "SessionStart"},
+         expect_agy_brief, False),
         ("notify.py", "rings the bell with no notifier on PATH",
          event("Notification", message="canary", title="Claude Code", notification_type="idle_prompt"),
          expect_bell, True),
