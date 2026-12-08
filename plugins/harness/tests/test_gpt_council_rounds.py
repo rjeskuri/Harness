@@ -151,10 +151,10 @@ class CouncilRounds(CouncilFixture):
         for key in ("manifest_sha256", "evidence_sha256"):
             self.assertEqual(digests[key], first["input_digests"][key], key)
         received = {member: self.delivered(member, marker=QUESTIONS[0]) for member in MEMBERS}
-        brief = received["codex"][1]["brief.txt"]
+        brief = received["gemini"][1]["brief.txt"]
         self.assertEqual(digest(brief), digests["brief_sha256"])
-        self.assertEqual(received["gemini"][1]["brief.txt"], brief)
         self.assertIn(brief.strip(), received["claude"][0])
+        self.assertIn(brief.strip(), received["codex"][0])
         for member, (prompt, files) in received.items():
             self.assertEqual(self.evidence_of(files), pinned, f"{member} got other evidence than round one's")
             seen = prompt + json.dumps(files)
@@ -226,8 +226,8 @@ class CouncilRounds(CouncilFixture):
 
         # Only the permitted member is asked, and only the clean excerpt goes.
         self.assertEqual([call["member"] for call in self.model_calls()], ["gemini"])
-        self.assertEqual([c for c in self.rows(self.root / "calls") if isinstance(c, dict) and "exec" in c["args"]],
-                         [], "Codex received the cross-examination after its consent was revoked")
+        self.assertEqual(self.rows(self.root / "calls"), [],
+                         "Codex received the cross-examination after its consent was revoked")
         self.assertEqual([c for c in self.rows(self.root / "native.calls") if QUESTIONS[0] in (c.get("stdin") or "")],
                          [], "a held Claude received the cross-examination")
         self.assertEqual([row["member"] for row in report["participants"]], ["gemini"])
