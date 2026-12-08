@@ -25,6 +25,11 @@ Pinned here, beside #653's routing (test_work_provider_routing):
 Expected routes come from docs/design.md (Codex code route gpt-6.2-sol at high for size:S risk:low; a Claude review
 of a risk:low ticket opus with no effort), never from the code under test.
 
+#667: the loop smoke's `check --builder B --reviewer R` judges a smoke run by the stages' recorded providers in the
+ticket cache this flow writes (every stage but review the builder's, review the reviewer's, a passing tests and code
+attempt and a review among them), never by the selection alone: the project stands in for the sandbox (its origin
+seen as harness-sandbox.git) and gh answers #12 open in review with a ready PR, so only that evidence decides.
+
 Run: python3 -m unittest discover -s plugins/harness/tests -p test_work_mixed_execution.py -v
 """
 from __future__ import annotations
@@ -57,6 +62,15 @@ TESTS = ("import os\nimport sys\nimport unittest\n\n"
 SOURCE = "def size():\n    return 3\n"
 WRITING = ("tests", "code", "fix", "ci")                # the stages whose provider built the branch (#658)
 PROVIDER_BINS = {}
+SMOKE = PLUGIN.parent.parent / "scripts" / "loop_smoke.py"
+CODEX_READY = {"ready": True, "items": [{"name": "hooks", "ok": True, "detail": "ok"}]}
+# #12 as `check --expect ready` wants it: open, in review, with an open non-draft PR from its branch and none merged
+READY_FOR_REVIEW = [
+    {"match": ["issue", "view", "12"], "stdout_json": {"number": 12, "state": "OPEN",
+                                                       "labels": [{"name": "status:in-review"}]}},
+    {"match": ["pr", "list"], "stdout_json": [{"number": 34, "state": "OPEN", "isDraft": False,
+                                               "headRefName": "t/12-role"}]},
+]
 
 
 def setUpModule():
@@ -161,6 +175,56 @@ class MixedExecution(WriterFixture):
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertEqual(Path(self.cache_path()).read_bytes(), before, "nothing recorded")
 
+    # ----------------------------------------------------------- the loop smoke's verdict (#667)
+    ran_the_smoke = False
+
+    def fresh_ticket(self, base):
+        """#12 with no attempt recorded and its worktree back on `base`, as a new smoke ticket starts."""
+        self.git(self.linked, "reset", "-q", "--hard", base)
+        self.git(self.linked, "clean", "-qfd")
+        cache = self.read_json(self.cache_path())
+        cache["attempts"] = []
+        write(self.cache_path(), json.dumps(cache))
+
+    def smoke(self, builder, reviewer):
+        """`loop_smoke.py check --ticket 12 --expect ready --builder B --reviewer R --json` with this project as the
+        sandbox: its origin seen as harness-sandbox.git and gh answering READY_FOR_REVIEW, for the check only. Each
+        test's first check is a process of its own. (exit code, {check name: ok})."""
+        link = os.path.join(self.tmp, "remote", "harness-sandbox.git")
+        if not os.path.lexists(link):
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            os.symlink(self.origin, link)
+        with open(self.scenario_path, encoding="utf-8") as fh:
+            saved = fh.read()
+        scenario = json.loads(saved)
+        write(self.scenario_path, json.dumps(dict(scenario, calls=READY_FOR_REVIEW + scenario.get("calls", []))))
+        self.git(self.repo, "remote", "set-url", "origin", link)
+        args = ("check", "--sandbox", self.repo, "--ticket", "12", "--expect", "ready", "--builder", builder,
+                "--reviewer", reviewer, "--json")
+        try:
+            if self.ran_the_smoke:
+                p = run_in_process(SMOKE, args=args, cwd=self.tmp, env=self.environment)
+            else:
+                self.ran_the_smoke = True
+                p = subprocess.run([sys.executable, str(SMOKE), *args], cwd=self.tmp, env=self.environment,
+                                   capture_output=True, text=True, timeout=120)
+        finally:
+            self.git(self.repo, "remote", "set-url", "origin", self.origin)
+            write(self.scenario_path, saved)
+        self.assertNotIn("Traceback", p.stderr)
+        try:
+            checks = {c["name"]: c["ok"] for c in json.loads(p.stdout)["checks"]}
+        except (ValueError, KeyError, TypeError):
+            checks = {}
+        return p.returncode, checks, p.stdout + p.stderr
+
+    def assertSmoke(self, builder, reviewer, passes):
+        """The smoke for a `builder` builder and a `reviewer` reviewer passes (exit 0) or fails (exit 1) on the
+        recorded providers alone: the issue and PR checks pass either way."""
+        code, checks, said = self.smoke(builder, reviewer)
+        self.assertEqual((code, checks.get("issue"), checks.get("pr"), checks.get("providers")),
+                         (0 if passes else 1, True, True, passes), (builder, reviewer, said))
+
     # ----------------------------------------------------------- the flow
     def test_claude_host_runs_codex_tests_code_and_independent_review(self):
         preview = self.answer("driver", "--stage", "code", "--ticket", "12")
@@ -260,3 +324,73 @@ class MixedExecution(WriterFixture):
         for row, result in (("passing it", "pass"), ("failing it again", "fail")):
             with self.subTest(row=f"the host {row} without a run"):
                 self.assertRefused("stage", "12", "code", result)
+
+    def test_supported_combinations_require_real_role_evidence(self):
+        """The smoke passes a route only on the providers its stages recorded. The default Claude host's own stages
+        pass the default smoke and fail one that asked for a Codex builder (the selection reached no stage: host-only
+        switching). A Claude host's Codex test-author and coder runs with an independent Claude review, and a Codex
+        host's own stages with one, pass a Codex-builder, Claude-reviewer smoke; the former fails a smoke expecting a
+        Codex reviewer. No smoke passes with no Gemini review recorded (its gate refuses one), with an unavailable
+        Codex builder (no role run, nothing recorded), or with a Codex coder stopped by its usage limit (its edits
+        left uncommitted, only a failed code attempt beside passing tests and review)."""
+        base = self.head()
+        unset = {k: v for k, v in self.environment.items() if k not in MIXED}
+        codex_host = dict(unset, HARNESS_DRIVER="codex", CODEX_THREAD_ID="fixture-main-codex",
+                          HARNESS_REVIEW_DRIVER="claude")
+        codex_host.pop("CLAUDE_CODE_SESSION_ID", None)
+        gemini = dict(unset, HARNESS_REVIEW_DRIVER="gemini", HARNESS_AGY=os.path.join(self.tmp, "no-agy"))
+
+        with self.subTest("the default Claude host's own stages"):
+            for stage in ("tests", "code", "review"):
+                self.assertEqual(route(self.answer("attempt", "12", stage, "pass", env=unset))[0], "claude")
+            self.assertSmoke("claude", "claude", True)
+            self.assertSmoke("codex", "claude", False)
+
+        with self.subTest("a Claude host's Codex roles and an independent Claude review"):
+            self.fresh_ticket(base)
+            author = self.role("test-author", {TEST_FILE: TESTS}, "Add widget tests\n", "--stage", "tests")
+            self.answer("stage", "12", "tests", "pass", "--run", author["id"])
+            coder = self.role("coder", {"widget.py": SOURCE}, "Implement widget size\n", "--stage", "code")
+            self.answer("stage", "12", "code", "pass", "--run", coder["id"])
+            self.answer("attempt", "12", "review", "pass", "--run", self.bundle_run("smoke", "claude", "review"))
+            self.answer("attempt", "12", "ci", "pass")          # finish's CI result: the builder's, without a run
+            self.assertSmoke("codex", "claude", True)
+            self.assertSmoke("codex", "codex", False)
+
+        with self.subTest("a Codex host's own stages and an independent Claude review"):
+            self.fresh_ticket(base)
+            for stage in ("tests", "code"):
+                self.assertEqual(route(self.answer("attempt", "12", stage, "pass", env=codex_host))[0], "codex")
+            self.answer("attempt", "12", "review", "pass", "--run", self.bundle_run("codex-host", "claude", "review"),
+                        env=codex_host)
+            self.assertSmoke("codex", "claude", True)
+
+        with self.subTest("the Gemini reviewer behind its gate"):
+            self.fresh_ticket(base)
+            for stage in ("tests", "code"):
+                self.answer("attempt", "12", stage, "pass", env=gemini)
+            self.assertRefused("attempt", "12", "review", "pass", "--run",
+                               self.bundle_run("gemini", "gemini", "review"), env=gemini)
+            self.assertSmoke("claude", "gemini", False)
+
+        with self.subTest("an unavailable Codex builder"):
+            self.fresh_ticket(base)
+            self.reply.write_text(json.dumps({"ready": False, "items": [
+                {"name": "hooks", "ok": False, "detail": "not installed"}]}))
+            self.environment.update(EDITS=json.dumps({TEST_FILE: TESTS}), FINAL="Add widget tests\n", MODE="ok")
+            start = self.start("test-author", "--stage", "tests")
+            self.reply.write_text(json.dumps(CODEX_READY))
+            self.assertNotEqual(start.returncode, 0, start.stdout + start.stderr)
+            self.assertRefused("stage", "12", "tests", "pass")
+            self.assertSmoke("codex", "claude", False)
+
+        with self.subTest("a Codex coder stopped by its usage limit"):
+            self.fresh_ticket(base)
+            author = self.role("test-author", {TEST_FILE: TESTS}, "Add widget tests\n", "--stage", "tests")
+            self.answer("stage", "12", "tests", "pass", "--run", author["id"])
+            coder = self.role("coder", {"widget.py": SOURCE}, "Implement widget size\n", "--stage", "code",
+                              mode="quota", code=1)
+            self.assertEqual((coder["outcome"], self.changed()), ("usage-limit", {"widget.py"}))
+            self.answer("stage", "12", "code", "fail", "--run", coder["id"])
+            self.answer("attempt", "12", "review", "pass", "--run", self.bundle_run("after-limit", "claude", "review"))
+            self.assertSmoke("codex", "claude", False)
