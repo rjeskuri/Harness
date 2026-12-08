@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Read-only host readiness checker for Gemini planning and review boundaries (#744)."""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+PLUGIN = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PLUGIN / "lib"))
+from harness_lib import gemini_readiness, providers
+from harness_lib.cli import Parser, Problem, emit, run_main
+
+
+def cmd_check(args):
+    checkout = os.path.abspath(os.path.expanduser(args.repo))
+    if not os.path.isdir(checkout):
+        raise Problem(f"checkout is not a directory: {args.repo}")
+    payload = gemini_readiness.check(checkout, args.purpose, plugin_root=PLUGIN)
+    trusted = {True: "yes", False: "no", None: "unknown"}[payload["trusted"]]
+    current = payload["current"] or {}
+    evidence = payload["evidence"]
+    ev_state = "missing" if evidence is None else ("present" if isinstance(evidence, dict) and evidence else "invalid")
+    lines = [
+        f"purpose: {payload['purpose']}",
+        f"trusted: {trusted}",
+        f"executable: {current.get('executable') or 'missing'}",
+        f"version: {current.get('version') or 'missing'}",
+        f"model: {current.get('model') or 'unavailable'}",
+        f"mode: {current.get('mode') or 'unavailable'}",
+        f"evidence: {ev_state}",
+    ]
+    if payload["missing"]:
+        lines.append(f"missing: {', '.join(payload['missing'])}")
+    emit(args.json, payload, "\n".join(lines))
+    return 0
+
+
+def main(argv=None):
+    parser = Parser(prog="harness-gemini", description="Read-only host readiness checker for Gemini boundaries.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    check = sub.add_parser("check", help="Inspect host trust, current execution tuple and saved observations.")
+    check.add_argument("--repo", required=True, help="Target checkout directory.")
+    check.add_argument("--purpose", choices=providers.PURPOSES, required=True, help="Boundary purpose to check.")
+    check.add_argument("--json", action="store_true", help="Emit the readiness payload as JSON.")
+    check.set_defaults(func=cmd_check)
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    run_main("harness-gemini", main)
