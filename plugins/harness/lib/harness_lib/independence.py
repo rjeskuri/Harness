@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import re
 
-from harness_lib.drivers import FAMILIES, REVIEW_CHOICES, resolve_choice
+from harness_lib.drivers import FAMILIES, PREFER_INDEPENDENT, REVIEW_CHOICES, resolve_choice
 from harness_lib.reviews import load_rounds
 from harness_lib.text import harness_home, read_json
 
@@ -41,7 +41,7 @@ def gap(main, key, tickets, reviewed):
     local round of it (an unreadable round store has none), or a round that does not certify. Recorded evidence
     only: no reviewer's live readiness, and no run folder is read again."""
     choice, source, problem = resolve_choice(main, "HARNESS_REVIEW_DRIVER", REVIEW_CHOICES)
-    if source == "default":
+    if source == "default" or choice == PREFER_INDEPENDENT:
         return None
     if problem:
         return UNAVAILABLE, f"the configured independent review is unavailable: {problem}"
@@ -76,4 +76,41 @@ def gap(main, key, tickets, reviewed):
         else:
             continue
         return UNCOVERED, f"{setting} requires an independent review, and the review of {reviewed[:7]} is not: {why}"
+    return None
+
+
+def _is_certified_independent(key, number, reviewed):
+    builders = builder_families(key, number)
+    if not builders or not reviewed:
+        return False
+    rounds = [r for r in load_rounds(key, number) if r.get("head") == reviewed]
+    primary = rounds[-1].get("primary") if rounds else None
+    if not isinstance(primary, dict):
+        return False
+    receipt = primary.get("receipt_sha256")
+    family = primary.get("family")
+    return (
+        isinstance(receipt, str)
+        and bool(SHA256_HEX.fullmatch(receipt))
+        and family in FAMILIES
+        and family not in builders
+        and primary.get("independent") is True
+    )
+
+
+def requires_manual_land(main, key, tickets, reviewed, ticket_labels):
+    """Reason string when HARNESS_REVIEW_DRIVER=prefer-independent fell back to self-review on a risk:high
+    ticket (requiring manual-land instead of auto-land, #753); None otherwise."""
+    choice, source, problem = resolve_choice(main, "HARNESS_REVIEW_DRIVER", REVIEW_CHOICES)
+    if source == "default" or problem or choice != PREFER_INDEPENDENT:
+        return None
+    for n in tickets:
+        names = ticket_labels.get(n, ())
+        if "risk:high" not in names:
+            continue
+        if not _is_certified_independent(key, n, reviewed):
+            return (
+                f"#{n} is risk:high and HARNESS_REVIEW_DRIVER=prefer-independent fell back to self-review "
+                f"(no certified cross-family review of {reviewed[:7] or 'head'})"
+            )
     return None

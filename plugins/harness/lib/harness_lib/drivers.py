@@ -10,7 +10,8 @@ DRIVERS = ("claude", "codex")
 DEFAULT_DRIVER = "claude"
 # The builder and reviewer a stage preview selects (#652): Gemini is an optional builder, never a dispatch host.
 FAMILIES = ("claude", "codex", "gemini")
-REVIEW_CHOICES = ("auto",) + FAMILIES
+PREFER_INDEPENDENT = "prefer-independent"
+REVIEW_CHOICES = ("auto", PREFER_INDEPENDENT) + FAMILIES
 # HARNESS_REVIEW_DRIVER=auto: the families that may review each builder's work, in priority order.
 REVIEW_PRIORITY = {"claude": ("codex", "gemini"), "codex": ("claude", "gemini"), "gemini": ("claude", "codex")}
 # "fallback" in the environment of a Codex session the fallback launched (#574), beside its HARNESS_DRIVER=codex.

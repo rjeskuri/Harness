@@ -2826,8 +2826,12 @@ class Finish:
             head = self.ci_wait(head)
         self.cover(view, head, closes)
         self.ready(view, labels[n])
-        if manual:
-            raise handoff("manual-land", f"PR #{pr} is manual-land and ready: only the owner lands it, with "
+        fallback_manual = independence.requires_manual_land(
+            self.repo.main, self.repo.key, closes, self.doc.get("reviewed_head") or "", labels
+        )
+        if manual or fallback_manual:
+            lead = fallback_manual or f"PR #{pr} is manual-land and ready"
+            raise handoff("manual-land", f"{lead}: only the owner lands it, with "
                                          f"/harness:land {pr}. End the turn and report that it waits for him; no "
                                          "park and no dispatch")
         self.land(head)
