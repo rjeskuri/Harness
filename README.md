@@ -39,7 +39,7 @@ Then register your projects: `harness-projects discover`, and `harness-projects 
 ## The loop
 
 1. `/harness:new-project [path]` interviews you, scaffolds the repo, creates the private GitHub repository and labels, and registers it.
-2. `/harness:plan <request>` interviews you, has the planner propose an epic and tasks, and creates the issues once you approve.
+2. `/harness:plan <request>` interviews you, takes advice from Astra (or from the council you name with `--council`), has the planner propose an epic and tasks, and creates them on the board as proposed for you to read and `harness-board promote`.
 3. `/harness:work` dispatches ready tickets on the subscription up to local worker capacity (`/harness:work --api` uses the API key). `/harness:work N` runs ticket N in this session.
 4. A ticket that needs you gets a comment and a notification; reply in a comment, then `/harness:work N` picks up the answer.
 5. Every PR lands at the end of its own run. `/harness:land` is only for a parked ticket's PR you choose to land: it lists PRs awaiting you, and `/harness:land P` squash-merges one with no question, cleans up and closes the ticket.
@@ -63,7 +63,7 @@ The main session runs Opus 5.5 at high effort. `harness-board tier N` picks the 
 | Skill | What it does |
 |---|---|
 | `/harness:new-project [path]` | Interview, scaffold, private GitHub repo, labels, registry entry |
-| `/harness:plan [request]` | Interview, planner proposal, issues on the board after approval |
+| `/harness:plan [--council M,...] [request]` | Interview, advice (Astra, or the council you name), planner proposal, issues on the board as proposed until you promote them |
 | `/harness:work [issue#]` | One ticket to a landed PR here, at any risk, or dispatch every ready ticket |
 | `/harness:cloud N` | One ticket started in a Claude cloud session as a plain worker; review, the PR, CI and landing stay on this Mac |
 | `/harness:land [PR#]` | A parked ticket's PR: the PRs awaiting you, or one PR merged with no confirmation question |
@@ -115,7 +115,7 @@ Two `harness-pr` options let a script finish a PR. `harness-pr checks P --head H
 
 `harness-gpt discover --repo R --head H --brief-stdin --sources-file S --json` builds a local planning bundle from a filtered brief and a JSON catalog of selected paths, supplied evidence, missing sources and relationships. Keep the receipt for validation and run `harness-gpt release --bundle B --json` to delete the bundle, including after its one-hour validity window. [Source catalog and commands](docs/guide.md#prepare-a-planning-source-bundle)
 
-`harness-gpt council --bundle B --members claude,codex,gemini --json` runs one blind planning round, the default and only round, over that bundle. Each member you name (Claude Fable, Codex `gpt-6-astra`, the verified Gemini planning model) that is consented, available and not held gets the same reduced copy of the bundle at once, and none sees another's answer. The JSON report gives each member's advice with its run, model, skipped reasons, timing and usage. It is advice, never a plan or a vote. The council opens no pane: `harness-gpt followup --run RUN --member gemini|codex --terminal` opens one cmux split for that member only, where Gemini resumes its council conversation and Codex starts a new one over the same evidence. Claude is unavailable for followups. [Run a planning council](docs/guide.md#run-a-planning-council)
+`harness-gpt council --bundle B --members claude,codex,gemini --json` runs one blind planning round, the default and only round, over that bundle. Each member you name (Claude Fable, Codex `gpt-6-astra`, the verified Gemini planning model) that is consented, available and not held gets the same reduced copy of the bundle at once, and none sees another's answer. The JSON report gives each member's advice with its run, model, skipped reasons, timing and usage. It is advice, never a plan or a vote. The council opens no pane: `harness-gpt followup --run RUN --member gemini|codex --terminal` opens one cmux split for that member only, where Gemini resumes its council conversation and Codex starts a new one over the same evidence. Claude is unavailable for followups. `/harness:plan --council claude,codex,gemini REQUEST` (or `HARNESS_PLAN_COUNCIL`) runs discovery, one round and the release for you between the interview and the planner, which alone writes the epic and tasks. [Run a planning council](docs/guide.md#run-a-planning-council)
 
 ## Per-project settings
 
@@ -131,6 +131,7 @@ Under `env` in the project's `.claude/settings.json`; `.claude/settings.local.js
 | `HARNESS_DISPATCH_MAX` | Target repository's local ticket worker cap, including hourly dispatch | unset |
 | `HARNESS_COMPUTE` | `1` opts this repository into `harness-compute idle-check` cross-repo lookahead so the shared VM stays warm while this repo has active or `compute`-labeled ready work | unset |
 | `HARNESS_ALLOW_MAIN` | `1` turns the branch guard off for this project | unset |
+| `HARNESS_PLAN_COUNCIL` | Council members for `/harness:plan`, such as `codex,gemini`; `--council` overrides it, and each member still needs its own consent and readiness | unset: no council, one Astra consultation when GPT allows |
 | `HARNESS_TEST_TIMEOUT` | Seconds for a red run, or for each module of a parallel `harness-red run` | 300 |
 | `HARNESS_TEST_JOBS` | Test modules all `harness-red run`s on the machine run at once (detected unittest command) | the CPU count |
 

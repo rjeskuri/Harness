@@ -28,7 +28,7 @@ In a terminal, in this order.
 3. **Check GitHub.** `gh auth status` should show your account. The board needs it.
 4. **Register your projects.** `harness-projects discover` lists repos with Claude Code sessions. Add each with `harness-projects add <path>`. Mark client work billable: `harness-projects add ~/Projects/jotform-glow-sync --billable --client "Global G.L.O.W."`.
 5. **Put the first repo on the board.** `cd` into it, start `claude`, and trust the folder when asked. Run `/harness:new-project`. It interviews you, shows the scaffold plan, and asks before it creates the private GitHub repository and pushes. A repo that already has commits gets the scaffold through a chore ticket and a PR: the first PR to land.
-6. **Plan once.** `/harness:plan <a small, real request>`. Answer the interview, read the proposed table of tasks, approve it. The epic and tasks appear on GitHub.
+6. **Plan once.** `/harness:plan <a small, real request>`. Answer the interview. The epic and tasks appear on GitHub as proposed, with a table of them; read it, fix what is wrong on the board, then `harness-board promote <epic#>` makes them ready.
 7. **Work one ticket here.** `/harness:work <n>` runs the whole loop in this session, so you see each stage. Later, `/harness:work` with no number dispatches every ready ticket in the background.
 8. **Answer a ticket.** When a notification says `<repo> #N needs input`, open the issue, reply in a comment, then run `/harness:work N`. When one says `<repo> #N parked`, read the **Parked** comment on the issue and choose: promote its follow-up, unpark the ticket, or land its PR yourself (Your jobs, below).
 9. **Land.** Every ticket's run lands its own PR, at any risk, through `harness-work finish` (which runs `harness-pr land --catch-up`) once CI is green, the branch is current with main and no high or medium finding is open. Nothing waits for you: read a landed PR on GitHub when you like. `/harness:land` lists the PRs of parked tickets, and `/harness:land <P>` lands one you choose.
@@ -39,7 +39,7 @@ In a terminal, in this order.
 | --- | --- | --- |
 | Digest | arrives at 08:30; `harness-digest` runs it now | PRs to review, tickets that need input, stale work, failed runs, budgets |
 | Standup | `/harness:standup` | Per project: git state, board counts, PRs awaiting you, needs-input tickets, stale worktrees, next steps, hours. Then a proposed order for the day |
-| Plan | `/harness:plan <request>` | New work on the board as an epic and tasks |
+| Plan | `/harness:plan <request>`, or `/harness:plan --council codex,gemini <request>` | New work on the board as an epic and tasks, with Astra's advice or the council's you named |
 | Work | `/harness:work` or `/harness:work <n>` | Ready tickets dispatched, or one run here |
 | Land | `/harness:land`, then `/harness:land <P>` | Only for a parked ticket's PR you choose to land: merged with no question, worktree and branch cleaned up, ticket closed. Every other PR lands at the end of its run, at any risk |
 | Handoff | `/harness:handoff`, then `/clear` | `docs/agent/handoff.md`, which the next session's brief reads |
@@ -286,7 +286,9 @@ The catalog is capped at 4 MiB and 1,024 entries. Discovery uses local Git, the 
 
 ### Run a planning council
 
-To get independent advice on a bundle from several model families at once, name the members:
+`/harness:plan --council claude,codex,gemini <request>` (in Codex, `$plan` with the same arguments) does all of this for you between the interview and the planner. To make it the project's default, set `HARNESS_PLAN_COUNCIL` (for example `codex,gemini`) under `env` in `.claude/settings.json`; `--council` overrides it. Without either, planning keeps its single Astra consultation, skipped when GPT is off or unavailable, and opens no terminal unless you ask for one. The skill lists the sources the change must agree with (code, contracts, board and epic decisions, schemas, templates and generated consumers), bundles them with `discover`, runs one round with exactly the members you named, and releases the bundle after the planner returns. Naming a member never overrides its consent: a member that is off (`HARNESS_GPT=off` for codex), held or not authorized is skipped with the reason. The planner reads the bundle and every member's advice, skip and disagreement, and alone writes the epic and tasks; material product, privacy or irreversible decisions become the epic's open questions. A cross-examination runs only for a disagreement that matters or when you ask, and a followup only when you ask.
+
+To get independent advice on a bundle by hand, name the members:
 
 ```sh
 harness-gpt council --bundle "$bundle" --members claude,codex,gemini --json
