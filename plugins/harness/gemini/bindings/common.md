@@ -1,0 +1,1 @@
+You run as one supervised agy print turn that Harness started for this role, in the writer mode the installed host check verified. Use agy's own file tools for edits. Do not start other agents, roles or sessions, and do not run `harness-work`, `harness-board`, `harness-pr` or `gh`: the main session that started you does that. Your final message is your report.

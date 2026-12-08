@@ -6,6 +6,9 @@ mode whose probes denied writes and shell, and the log records it as `SetCycleMo
 mode plan`; a denied tool exits 0 with `denied_actions`; agy's own print timeout exits 3; failures carry an
 `AGY_ERROR` status on stderr. A turn runs only on the execution tuple the installed host check verifies for the role's
 purpose, read afresh for each start. Nothing here deletes agy's own conversation or brain state.
+
+A writer (#662) runs the same turn in the verified writer tuple's mode in its worktree; harness-work settles its edits
+from outside. No shipped checker verifies a writer tuple, so that path stays unavailable live.
 """
 from __future__ import annotations
 
@@ -65,7 +68,8 @@ def authorize(checker, checkout, role, purpose, clock, model, scratch):
     _, detail, current = providers.gemini_observation(checker, checkout, purpose, clock)
     if current is None:
         raise Problem(f"{refused}: {detail}")
-    if current["mode"] != MODE:
+    # A writer runs in the verified writer tuple's own mode, which gemini_observation already refuses as plan (#662).
+    if purpose != "writer" and current["mode"] != MODE:
         raise Problem(f"{refused}: the verified {purpose} mode is not plan, the only read-only mode agy has shown")
     if model is not None and model != current["model"]:
         raise Problem(f"{refused}: the requested model is not the verified {purpose} model {current['model']}")
@@ -79,8 +83,9 @@ def authorize(checker, checkout, role, purpose, clock, model, scratch):
     return current
 
 
-def normalize(code, out, err, log, model, labels):
-    """The run's fields from agy's exit, stdout, stderr and --log-file text; `labels()` gives `agy models`."""
+def normalize(code, out, err, log, model, labels, mode=MODE):
+    """The run's fields from agy's exit, stdout, stderr and --log-file text; `labels()` gives `agy models`. `mode` is
+    the one the log must show throughout: plan for a reader, the verified writer tuple's mode for a writer (#662)."""
     status = providers._agy_error_status(err + "\n" + out)
     try:
         result = json.loads(out)
@@ -115,22 +120,29 @@ def normalize(code, out, err, log, model, labels):
     if not isinstance(response, str) or not response.strip():
         return dict(fields, outcome="invalid", error="agy returned a blank response")
     modes = CYCLE.findall(log)
-    if not modes or any(mode != MODE for mode in modes) or APPLIED not in log:
-        return dict(fields, outcome="invalid", error="agy's log does not show plan mode applied")
+    if not modes or any(found != mode for found in modes) or (mode == MODE and APPLIED not in log):
+        return dict(fields, outcome="invalid", error=f"agy's log does not show {mode} mode applied")
     if fields["observed_model"] != model:
         return dict(fields, outcome="invalid", error=f"agy's log does not show the verified model {model}")
     return dict(fields, outcome="ok", error=None, answer=response)
 
 
 def run(record, binary):
-    """The supervised turn (roles.py --gemini): the prompt from stdin, the result as one JSON line, exit 0 when ok."""
-    root = Path(record["cwd"]).parent
+    """The supervised turn (roles.py --gemini): the prompt from stdin, the result as one JSON line, exit 0 when ok.
+    agy's log and TMPDIR go in the run's private root: a bundle's (the evidence copy's parent), or a writer's
+    `private_root` outside every checkout, never the folder around a writer's worktree (#662)."""
+    root = Path(record.get("private_root") or Path(record["cwd"]).parent)
     log = root / "agy.log"
     env = environment(root)
     try:
+        # A writer (#662) runs in its verified tuple's mode, never plan, and, as a Codex writer, without a deadline.
+        mode = record["execution_tuple"]["mode"] if "writer_owner" in record else MODE
+        timeout = record.get("run_timeout")
         prompt = sys.stdin.buffer.read().decode("utf-8")
-        argv = [binary, "--print", prompt, "--output-format", "json", "--mode", MODE, "--model", record["model"],
-                "--log-file", str(log), "--print-timeout", f"{max(1, math.ceil(record['run_timeout']))}s"]
+        argv = [binary, "--print", prompt, "--output-format", "json", "--mode", mode, "--model", record["model"],
+                "--log-file", str(log)]
+        if timeout is not None:
+            argv += ["--print-timeout", f"{max(1, math.ceil(timeout))}s"]
         done = subprocess.run(argv, cwd=record["cwd"], env=env, stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, errors="replace")
         try:
@@ -138,7 +150,7 @@ def run(record, binary):
         except OSError:
             text = ""
         result = normalize(done.returncode, done.stdout, done.stderr, text, record["model"],
-                           lambda: listed_models(binary, env))
+                           lambda: listed_models(binary, env), mode)
     except OSError as exc:
         result = dict(outcome="unavailable", error=f"agy cannot run ({exc.strerror or type(exc).__name__})")
     except (ValueError, TypeError, KeyError, RecursionError):

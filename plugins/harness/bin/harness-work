@@ -3436,12 +3436,26 @@ def split_violations(repo, record, paths):
     return [p for p in paths if test_file(p, config) and not same_as_red(record["cwd"], p, red)]
 
 
+def writer_boundary(record):
+    """The provider name of a run whose recorded boundary is a verified writable one, else None: Codex's
+    workspace-write sandbox, or a Gemini writer's verified execution tuple mode, never plan (#662). No provider's
+    name stands in for another's."""
+    driver = record.get("driver", "codex")
+    if driver == "codex":
+        return "Codex" if record.get("sandbox") == "workspace-write" else None
+    execution = record.get("execution_tuple")
+    if driver != "gemini" or "writer_owner" not in record or not isinstance(execution, dict):
+        return None
+    mode = execution.get("mode")
+    return "Gemini" if mode and mode != gemini_role.MODE and record.get("sandbox") == mode else None
+
+
 def writer_commit(repo, record):
     """For an ok sandboxed test-author or coder run not yet settled, the fields that settle it: its worktree's
     changes committed on its ticket branch from outside the sandbox (`commit`: the new HEAD, or None for no
     changes), or outcome error with any observed new HEAD if Git advanced it before the failure."""
-    if (record["outcome"] != "ok" or record["role"] not in COMMITTING_ROLES
-            or record.get("sandbox") != "workspace-write" or "commit" in record):
+    provider = writer_boundary(record)
+    if record["outcome"] != "ok" or record["role"] not in COMMITTING_ROLES or provider is None or "commit" in record:
         return None
     commit_attempted = False
     try:
@@ -3457,17 +3471,17 @@ def writer_commit(repo, record):
         if offending:
             rule = ("commits test files only" if record["role"] == "test-author"
                     else "commits no test file that differs from the red record")
-            raise Problem(f"a Codex {record['role']} {rule}: {', '.join(offending)}")
+            raise Problem(f"a {provider} {record['role']} {rule}: {', '.join(offending)}")
         if not paths:
             return {"commit": None}
         with open(record["output"], encoding="utf-8", errors="replace") as fh:
-            subject = first_line(fh.read()) or f"Codex {record['role']} changes"
+            subject = first_line(fh.read()) or f"{provider} {record['role']} changes"
         with git_index_transaction(record["git_dir"]) as staged:
             host_git(record, "--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul",
                      input="\0".join(paths), index=staged)
             commit_attempted = True
             host_git(record, "commit", "--no-verify", "-q", "-F", "-", index=staged,
-                     input=f"{subject}\n\nRole: {record['role']} (Codex {record['model']})\n")
+                     input=f"{subject}\n\nRole: {record['role']} ({provider} {record['model']})\n")
         return {"commit": host_git(record, "rev-parse", "HEAD").strip()}
     except (Problem, OSError) as err:
         commit = None
@@ -3511,9 +3525,9 @@ def role_target(repo, args, cache):
 
 
 def gemini_role_refusal(repo, role):
-    """Check consent, hold and availability before refusing a Gemini role without a bundle: only a verified bundle
-    reviewer or researcher has a launch path (#656)."""
-    purpose = "writer" if role in WRITER_ROLES else {"planner": "planning", "reviewer": "review"}.get(role)
+    """Check consent, hold and availability before refusing a Gemini reader without a bundle: only a verified bundle
+    reviewer or researcher (#656) or a verified writer (#662, start_gemini_writer) has a launch path."""
+    purpose = {"planner": "planning", "reviewer": "review"}.get(role)
     if purpose is None:
         raise Problem(f"unsupported read-only role: {role}")
     state = providers.status(repo.main, "gemini", purpose, provider_hold("gemini"))
@@ -3644,6 +3658,70 @@ def start_bundle_role(repo, args):
     return record
 
 
+def bind_writer(repo, args, locks, record, target):
+    """Under the machine dispatch lock, entered on `locks` (#659): the writer's ticket worktree, scratch and branch
+    still `target` (role_target's), its admission and owner, its start HEAD, and a committing role's ticket branch
+    and git dir, which role wait settles against."""
+    settings_tree, cwd, branch = target
+    locks.enter_context(dispatch_lock())
+    if role_target(repo, args, ticket_cache(repo, args.ticket)) != target:
+        raise Problem("ticket worktree changed while checking writer readiness")
+    worktree = os.path.realpath(settings_tree)
+    admit_writer(repo, args.ticket, worktree)
+    record.update(writer_owner=roles.host_identity(), worktree=worktree)
+    writer_head(cwd, record["head"])
+    if args.role in COMMITTING_ROLES:
+        record.update(branch=branch, git_dir=writer_git_dir(repo, cwd))
+
+
+def start_gemini_writer(repo, args):
+    """A Gemini test-author, coder or test-breaker (#662): agy on the writer tuple the installed harness-gemini check
+    verifies afresh for this start, in the ticket worktree (the breaker's harness-red scratch), with the canonical role
+    rendered with Gemini's bindings. Its lease and baseline bind as a Codex writer's, and role wait settles it from
+    outside the same way; the provider gets no Git authority from Harness."""
+    refused = f"Gemini {args.role} not started"
+    if args.effort is not None:
+        raise Problem(f"{refused}: --effort is unverified; the verified model fixes the effort")
+    target = role_target(repo, args, ticket_cache(repo, args.ticket) if args.ticket is not None else {})
+    settings_tree, cwd, _ = target
+    allowed, detail = providers.consent(repo.main, "gemini", "writer")
+    if not allowed:
+        raise Problem(f"{refused}: {detail}")
+    head = writer_head(cwd, args.head)
+    brief = Path(args.brief_file).read_bytes().decode("utf-8")
+    prompt = render_role(Path(HERE).parent, args.role, "gemini") + "\n\n" + brief
+    rid = roles.new_role_id(args.ticket, args.role)
+    folder = Path(runs_dir()) / rid
+    with ExitStack() as owned:
+        # agy's log and TMPDIR: private, outside every checkout, and removed by the run's cleanup alone.
+        root = Path(tempfile.mkdtemp(prefix="harness-gemini-writer-")).resolve()
+        owned.callback(shutil.rmtree, root)
+        if any(root.is_relative_to(Path(tree).resolve()) for tree in (repo.main, settings_tree, cwd)):
+            raise Problem(f"{refused}: its private temporary folder must be outside the project checkouts")
+        # A fresh host check for this start: no earlier observation or run authorizes this tuple.
+        execution = gemini_role.authorize(Path(HERE) / "harness-gemini", repo.root, args.role, "writer", now(),
+                                          args.model, root)
+        record = dict(id=rid, ticket=args.ticket, role=args.role, stage=args.stage, driver="gemini",
+                      model=execution["model"], effort=None, observed_model=None, sandbox=execution["mode"],
+                      head=head, cwd=cwd, log=str(folder / "events.jsonl"), output=str(folder / "output.txt"),
+                      brief_sha256=reviews.text_sha256(brief), started_at=iso(now()), ended_at=None, exit=None,
+                      outcome=None, error=None, execution_tuple=execution, private_root=str(root),
+                      private_identity=snapshot.bundle_identity(root.lstat()))
+        env = {name: os.environ[name] for name in ("HOME", "TZ", "HARNESS_NOW", *gemini_role.PASSED)
+               if name in os.environ}
+        with ExitStack() as locks:
+            bind_writer(repo, args, locks, record, target)
+            locks.enter_context(budget_lock())
+            # The last policy check, immediately before the prompt is sent (#651).
+            gemini_hold()
+            allowed, detail = providers.consent(repo.main, "gemini", "writer")
+            if not allowed:
+                raise Problem(f"{refused}: {detail}")
+            roles.launch(repo.key, record, [execution["executable"]], env, prompt)
+        owned.pop_all()
+    return record
+
+
 def print_role_start(record):
     print(json.dumps({key: record[key] for key in ("id", "role", "model", "effort", "pid", "log", "output")}))
 
@@ -3651,7 +3729,7 @@ def print_role_start(record):
 def cmd_role(repo, args):
     if args.action == "start":
         if args.provider == "gemini":
-            if args.bundle is None:
+            if args.bundle is None and args.role not in WRITER_ROLES:
                 raise Problem(gemini_role_refusal(repo, args.role))
             gemini_hold()
         elif args.provider == "claude":
@@ -3665,6 +3743,9 @@ def cmd_role(repo, args):
             return
         if args.run_timeout is not None:
             raise Problem("--run-timeout requires --bundle")
+        if args.provider == "gemini":
+            print_role_start(start_gemini_writer(repo, args))
+            return
         writer = args.role in WRITER_ROLES
         if not writer and args.role not in ("reviewer", "planner"):
             raise Problem(f"unsupported read-only role: {args.role}")
@@ -3709,15 +3790,9 @@ def cmd_role(repo, args):
             raise Problem(refusal)
         with ExitStack() as locks:
             if writer:
-                locks.enter_context(dispatch_lock())
-                if role_target(repo, args, ticket_cache(repo, args.ticket)) != (settings_tree, cwd, branch):
-                    raise Problem("ticket worktree changed while checking writer readiness")
-                worktree = os.path.realpath(settings_tree)
-                admit_writer(repo, args.ticket, worktree)
-                record.update(writer_owner=roles.host_identity(), worktree=worktree)
-            check_head(cwd, head)
-            if args.role in COMMITTING_ROLES:
-                record.update(branch=branch, git_dir=writer_git_dir(repo, cwd))
+                bind_writer(repo, args, locks, record, (settings_tree, cwd, branch))
+            else:
+                check_head(cwd, head)
             locks.enter_context(budget_lock())
             # The last policy check, beside the hold's and immediately before the prompt is sent (#651): consent
             # revoked or a hold set while discovery and readiness ran starts nothing.
@@ -5292,10 +5367,15 @@ def parser():
                                       "executable selection. gemini runs agy (HARNESS_AGY, else PATH) in plan mode on "
                                       "the model of the execution tuple the installed harness-gemini check verifies "
                                       "for review or planning, with Gemini consent, hold and sign-in; the run's model "
-                                      "is agy's log label. Gemini writers and stage routing stay unavailable")
+                                      "is agy's log label. Without --bundle, gemini starts a test-author, coder or "
+                                      "test-breaker only on a writer tuple that check verifies, in that tuple's mode, "
+                                      "and role wait commits its changes from outside; no installed check verifies a "
+                                      "writer tuple yet, so Gemini writers stay unavailable. Gemini stage routing "
+                                      "stays unavailable")
     select_provider.add_argument("--provider", choices=("codex", "gemini"), default="codex",
-                                 help="default codex; gemini with --bundle is --driver gemini, and without it checks "
-                                      "consent, budget and sign-in, then refuses the unavailable Gemini launch path")
+                                 help="default codex; gemini is --driver gemini, and for a planner or a reviewer "
+                                      "without --bundle checks consent, budget and sign-in, then refuses the "
+                                      "unavailable Gemini launch path")
     for name in ("wait", "stop"):
         action = actions.add_parser(name, parents=[with_repo, with_json])
         action.add_argument("id")
