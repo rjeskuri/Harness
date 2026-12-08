@@ -76,7 +76,7 @@ def roles_of(key, ticket, *, strict=True, worktree=None):
 
 def host_identity():
     """The calling host's identity, independent of the chosen execution provider."""
-    names = ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_JOB_DIR")
+    names = ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_JOB_DIR", "ANTIGRAVITY_CONVERSATION_ID")
     return {name: os.environ[name] for name in names if os.environ.get(name)} or {"session": os.getsid(0)}
 
 

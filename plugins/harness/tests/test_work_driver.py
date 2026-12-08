@@ -92,6 +92,45 @@ class Driver(RowsInProcess, CopiedProject, WorkTest):
         self.assertEqual(self.ok_json("driver", "--json"),
                          {"driver": "claude", "from": "default", "value": None, "problem": None})
 
+    def test_active_cli_session_auto_detect_and_override_precedence(self):
+        # Codex session marker auto-selects codex as host and default builder when HARNESS_DRIVER is unset.
+        codex_only = self.ok_json("driver", "--json", env=self.env(CODEX_THREAD_ID="thread-754"))
+        self.assertEqual(codex_only, {"driver": "codex", "from": "session", "value": "codex", "problem": None})
+        code, preview = self.preview("code", CODEX_THREAD_ID="thread-754")
+        self.assertEqual((code, preview["host"], preview["builder"], preview["source"]["host"]),
+                         (0, "codex", "codex", "session"))
+
+        # Claude session marker auto-selects claude from session.
+        claude_only = self.ok_json("driver", "--json", env=self.env(CLAUDE_CODE_SESSION_ID="sess-754"))
+        self.assertEqual(claude_only, {"driver": "claude", "from": "session", "value": "claude", "problem": None})
+
+        # Explicit HARNESS_ACTIVE_CLI overrides native markers, and explicit HARNESS_DRIVER overrides both.
+        active = self.ok_json(
+            "driver", "--json",
+            env=self.env(CLAUDE_CODE_SESSION_ID="sess-754", HARNESS_ACTIVE_CLI="codex"),
+        )
+        self.assertEqual(active, {"driver": "codex", "from": "session", "value": "codex", "problem": None})
+
+        explicit = self.ok_json(
+            "driver", "--json",
+            env=self.env(CODEX_THREAD_ID="thread-754", HARNESS_DRIVER="claude"),
+        )
+        self.assertEqual(explicit, {"driver": "claude", "from": "environment", "value": "claude", "problem": None})
+
+        # Machine/project HARNESS_DRIVER beats session auto-detection.
+        self.project_settings({"HARNESS_DRIVER": "claude"})
+        proj = self.ok_json("driver", "--json", env=self.env(CODEX_THREAD_ID="thread-754"))
+        self.assertEqual(proj, {"driver": "claude", "from": "project", "value": "claude", "problem": None})
+
+        # active_cli recognizes Antigravity markers as "gemini", while resolve_driver stays safe until gemini is in DRIVERS.
+        with patch.object(sys, "path", [os.path.join(os.path.dirname(HERE), "lib"), *sys.path]):
+            from harness_lib.drivers import active_cli, resolve_driver
+        with patch.dict(os.environ, self.env(ANTIGRAVITY_AGENT="1"), clear=True):
+            self.assertEqual(active_cli(), "gemini")
+            self.assertEqual(resolve_driver(self.repo)["driver"], "claude")
+        with patch.dict(os.environ, self.env(CODEX_THREAD_ID="t-1", HARNESS_DRIVER_FROM="fallback"), clear=True):
+            self.assertEqual(resolve_driver(self.repo, owner=True)["driver"], "claude")
+
     def test_precedence_environment_project_machine(self):
         linked = os.path.join(self.tmp, "linked")
         self.git(self.repo, "worktree", "add", "-qb", "linked", linked)
