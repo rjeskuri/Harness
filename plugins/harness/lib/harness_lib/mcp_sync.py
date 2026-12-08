@@ -71,7 +71,7 @@ def load_manifest(path: Path) -> dict[str, dict]:
     except FileNotFoundError:
         raise Problem(f"MCP manifest not found at {path}; run `harness-mcp init` first") from None
     except OSError as exc:
-        raise Problem(f"cannot read MCP manifest {path}: {exc.strerror or exc}") from None
+        raise Problem(f"failed to read MCP manifest {path}: {exc.strerror or exc}") from None
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError) as exc:
@@ -183,7 +183,7 @@ def _read_json_object(path: Path, *, allow_empty: bool = False) -> tuple[bool, d
     except FileNotFoundError:
         return False, {}
     except OSError as exc:
-        raise Problem(f"cannot read {path}: {exc.strerror or exc}") from None
+        raise Problem(f"failed to read {path}: {exc.strerror or exc}") from None
     if allow_empty and not raw.strip():
         return True, {}
     try:
@@ -257,7 +257,7 @@ def _plan_codex_target(path: Path, servers: dict[str, dict]):
         before = ""
         existed = False
     except OSError as exc:
-        raise Problem(f"cannot read {path}: {exc.strerror or exc}") from None
+        raise Problem(f"failed to read {path}: {exc.strerror or exc}") from None
     block = _codex_block(servers)
     has_begin = CODEX_BEGIN in before
     has_end = CODEX_END in before
@@ -299,7 +299,7 @@ def init_manifest(template_path: Path, manifest_path: Path | None = None) -> dic
     try:
         raw = template_path.read_text(encoding="utf-8")
     except OSError as exc:
-        raise Problem(f"cannot read MCP template {template_path}: {exc.strerror or exc}") from None
+        raise Problem(f"failed to read MCP template {template_path}: {exc.strerror or exc}") from None
     _backup_and_write(target, raw, existed=False, mode=0o600)
     return {"status": "created", "path": str(target)}
 
