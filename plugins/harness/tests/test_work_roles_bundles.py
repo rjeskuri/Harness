@@ -752,8 +752,9 @@ class BundleRoles(RowsInProcess, RoleFixture):
         self.assertIsInstance(limit, int)
         self.assertTrue(0 < limit < 128 * 1024 * 1024, "a ceiling above a bundle's own bound (TREE_LIMIT) bounds nothing")
         # Three quarters of the ceiling in sources fits with the role, the brief and the quoting; one byte over the
-        # ceiling in sources alone cannot.
-        for label, total in (("under", limit * 3 // 4), ("over", limit + 1)):
+        # ceiling in sources alone cannot. The refusal runs first: the finished "under" run keeps its role record,
+        # and assert_refused demands an empty roles folder.
+        for label, total in (("over", limit + 1), ("under", limit * 3 // 4)):
             with self.subTest(label):
                 self.calls.unlink(missing_ok=True)
                 paths = self.commit_sources(label, total)
