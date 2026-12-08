@@ -1,0 +1,36 @@
+{
+  "servers": {
+    "playwright": {
+      "transport": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@playwright/mcp@latest"
+      ],
+      "env": {}
+    },
+    "salesforce": {
+      "transport": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@salesforce/mcp"
+      ],
+      "env": {}
+    },
+    "jotform": {
+      "transport": "http",
+      "url": "https://mcp.jotform.com/mcp",
+      "headers": {}
+    },
+    "google-workspace": {
+      "transport": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@googleworkspace/mcp"
+      ],
+      "env": {}
+    }
+  }
+}
