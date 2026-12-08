@@ -13,6 +13,13 @@ gitrepo_support.run_in_process.
 #427, `run`: the real harness-board creates the ticket (its `gh issue create` reaches fakegh), and `claude` is the
 fake below, named by HARNESS_CLAUDE, which records its argv, cwd, PATH, standard input, the `--settings` it got and
 its pid (and, told to hang, a child's pid) to $FAKECLAUDE_LOG. HOME is a temporary folder per row.
+
+#667, mixed providers: `run --driver H [--builder B] [--review-driver R]` asks the plugin's `harness-work driver
+--stage` (here FAKE_WORK, which resolves the selections from its environment as #652's preview does, and answers
+`provider-status`) before reset, and a pass needs the stages' recorded providers: the fake session and the fake Codex
+dispatch write the attempts /harness:work records (#653) to the sandbox's ticket cache, each stage on the provider
+their environment selects after the session's SessionStart hook (FAKECLAUDE_MODE "session" runs the real
+session_brief.py and sources its CLAUDE_ENV_FILE, as a Bash call would). One sandbox lease serializes run and reset.
 """
 from __future__ import annotations
 
@@ -44,6 +51,52 @@ IDENTITY = dict(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
 PRE_PUSH = '#!/bin/sh\necho "pre-push $*" >> "$PUSH_LOG"\nexit 1\n'
 BOARD = os.path.join(REPO, "plugins", "harness", "bin", "harness-board")
 DEFAULT_BIN = os.path.join(REPO, "plugins", "harness", "bin")
+HOOK = os.path.join(REPO, "plugins", "harness", "hooks", "session_brief.py")
+# The providers FAKE_WORK finds ready, as "<provider>:<purpose>" (#651): Claude and Codex for both, Gemini behind its
+# gate, which a row opens by adding "gemini:review".
+READY = ["claude:writer", "claude:review", "codex:writer", "codex:review"]
+# The attempts a /harness:work session records (#653), shared by both fakes. "selected": each stage on the provider
+# the environment selects (every stage but review on the builder, HARNESS_BUILD_DRIVER else the host; review on
+# HARNESS_REVIEW_DRIVER else the builder); "host": every stage on the host, the selections never acted on; "none":
+# nothing recorded. Written to the sandbox's ticket cache, ~/.claude/harness/repos/<key of the clone>/tickets/N.json.
+EVIDENCE = r'''
+import hashlib, json, os
+from datetime import datetime, timezone
+from pathlib import Path
+
+SELECTION = ("HARNESS_DRIVER", "HARNESS_BUILD_DRIVER", "HARNESS_REVIEW_DRIVER", "HARNESS_SESSION_PROJECT")
+FIRST_REVIEWER = {"claude": "codex", "codex": "claude", "gemini": "claude"}
+ROUTES = {"claude": ("opus", None), "codex": ("gpt-6.2-sol", "high"), "gemini": ("gemini-3-pro", None)}
+
+
+def write_evidence(ticket, env, how):
+    if how == "none":
+        return
+    host = (env.get("HARNESS_DRIVER") or "").strip() or "claude"
+    builder = (env.get("HARNESS_BUILD_DRIVER") or "").strip() or host
+    review = (env.get("HARNESS_REVIEW_DRIVER") or "").strip()
+    reviewer = builder if not review else FIRST_REVIEWER[builder] if review == "auto" else review
+    if how == "host":
+        builder = reviewer = host
+    at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    attempts = []
+    for stage, provider in (("tests", builder), ("code", builder), ("review", reviewer)):
+        tier, effort = ROUTES[provider]
+        entry = {"stage": stage, "tier": tier, "effort": effort, "result": "pass", "at": at}
+        if provider == "codex":
+            entry["driver"] = "codex"
+        entry.update(provider=provider, observed_model=None)
+        attempts.append(entry)
+    key = hashlib.sha1(os.path.realpath(os.getcwd()).encode("utf-8")).hexdigest()[:12]
+    path = Path(os.environ["HOME"], ".claude", "harness", "repos", key, "tickets", f"{ticket}.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        cache = json.loads(path.read_text())
+    except (OSError, ValueError):
+        cache = {"number": ticket}
+    cache["attempts"] = attempts
+    path.write_text(json.dumps(cache))
+'''
 RESULT_MARK = "fakeclaude-result-7c1e"
 NOT_READY = ("not ready, and not in progress with an ended run to redispatch, nor in review with one that "
              "ended before the land")
@@ -86,6 +139,25 @@ if "--settings" in argv and argv.index("--settings") + 1 < len(argv):
     settings = value
 record = {"argv": argv, "cwd": os.getcwd(), "path": os.environ.get("PATH", ""), "stdin": stdin,
           "settings": settings, "pid": os.getpid()}
+# The session's environment: the process's, with the --settings env overlaid as Claude Code does.
+session = dict(os.environ)
+try:
+    session.update(json.loads(settings or "{}").get("env") or {})
+except (ValueError, AttributeError):
+    pass
+if os.environ.get("FAKECLAUDE_MODE") == "session":
+    # SessionStart: the sandbox's session_brief hook, then its CLAUDE_ENV_FILE sourced, as every Bash call of the
+    # session sources it: what /harness:work's harness-work calls see.
+    env_file = Path(os.environ["HOME"]) / "session.env"
+    env_file.write_text("")
+    event = {"cwd": os.getcwd(), "hook_event_name": "SessionStart", "source": "startup"}
+    subprocess.run([sys.executable, os.environ["FAKECLAUDE_HOOK"]], input=json.dumps(event), text=True,
+                   env=dict(session, CLAUDE_PROJECT_DIR=os.getcwd(), CLAUDE_ENV_FILE=str(env_file)),
+                   stdout=subprocess.DEVNULL, check=True)
+    session = json.loads(subprocess.check_output(
+        ["/bin/bash", "-c", '. "$1" && shift && exec "$@"', "bash", str(env_file), sys.executable, "-c",
+         "import json, os; print(json.dumps(dict(os.environ)))"], env=session, text=True))
+record["selection"] = {key: session.get(key) for key in SELECTION}
 if os.environ.get("FAKECLAUDE_MODE") == "gpt-status":
     # Simulate Claude starting the plugin hook and sourcing its exports in a Bash tool call.
     plugin = Path(argv[argv.index("--plugin-dir") + 1])
@@ -111,22 +183,90 @@ with open(os.environ["FAKECLAUDE_LOG"], "a", encoding="utf-8") as fh:
     fh.write(json.dumps(record) + "\n")
 if hang:
     time.sleep(30)
+prompt = argv[argv.index("-p") + 1] if "-p" in argv and argv.index("-p") + 1 < len(argv) else ""
+if prompt.startswith("/harness:work "):
+    write_evidence(int(prompt.split()[-1]), session, os.environ.get("FAKECLAUDE_EVIDENCE") or "selected")
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "MARK"}), flush=True)
 '''.replace("MARK", RESULT_MARK)
+FAKE_CLAUDE = EVIDENCE + FAKE_CLAUDE
 
-FAKE_WORK = r"""
-import json, os, sys, time
+FAKE_WORK = EVIDENCE + r"""
+import json, os, subprocess, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 argv = sys.argv[1:]
 folder = Path(os.environ["HOME"])
-mode = os.environ["FAKEWORK_MODE"]
+mode = os.environ.get("FAKEWORK_MODE") or "ended"
 calls = folder / "work.calls"
 with calls.open("a") as log:
-    print(json.dumps([argv, os.getcwd(), os.environ["HARNESS_DRIVER"], os.environ["PATH"]]), file=log)
+    print(json.dumps([argv, os.getcwd(), os.environ.get("HARNESS_DRIVER"), os.environ["PATH"]]), file=log)
+# what each call saw: its selections, how many gh calls the run had made, and the clone's branch (reset switches main)
+try:
+    with open(os.environ["FAKEGH_LOG"], encoding="utf-8") as gh_log:
+        gh_calls = sum(1 for line in gh_log if line.strip())
+except (KeyError, OSError):
+    gh_calls = 0
+branch = subprocess.run(["git", "symbolic-ref", "--short", "-q", "HEAD"], capture_output=True, text=True).stdout
+with (folder / "work.seen").open("a") as log:
+    print(json.dumps({"argv": argv, "selection": {key: os.environ.get(key) for key in SELECTION},
+                      "gh_calls": gh_calls, "branch": branch.strip()}), file=log)
+
+# The plugin's provider state: FAKEWORK_READY the ready "<provider>:<purpose>" pairs, FAKEWORK_HOLD the providers
+# held by a usage limit, FAKEWORK_RESOLVE "older" a plugin that never reads HARNESS_BUILD_DRIVER/HARNESS_REVIEW_DRIVER.
+READY = set(json.loads(os.environ.get("FAKEWORK_READY") or "[]"))
+HELD = {p for p in (os.environ.get("FAKEWORK_HOLD") or "").split(",") if p}
+PRIORITY = {"claude": ("codex", "gemini"), "codex": ("claude", "gemini"), "gemini": ("claude", "codex")}
+
+
+def setting(name):
+    return (os.environ.get(name) or "").strip()
+
+
+def status(provider, purpose):
+    if provider in HELD:
+        return False, f"the {provider} budget is exhausted until 15:00 (usage limit)"
+    if f"{provider}:{purpose}" not in READY:
+        return False, f"{provider} {purpose} capability is unverified"
+    return True, f"{provider} is ready for {purpose}"
+
+
 if argv[0] == "driver":
-    print(json.dumps({"driver": "codex"}))
+    host = setting("HARNESS_DRIVER") or "claude"
+    if "--stage" not in argv:
+        print(json.dumps({"driver": host, "from": "environment" if setting("HARNESS_DRIVER") else "default",
+                          "value": setting("HARNESS_DRIVER") or None, "problem": None}))
+        sys.exit(0)
+    older = os.environ.get("FAKEWORK_RESOLVE") == "older"
+    builder = host if older else setting("HARNESS_BUILD_DRIVER") or host
+    review = "" if older else setting("HARNESS_REVIEW_DRIVER")
+    reviewer, skipped, problem = (None if review else builder), [], None
+    for provider in (PRIORITY[builder] if review == "auto" else (review,)) if review else ():
+        if provider == builder:
+            skipped.append({"provider": provider, "reason": "the builder's family"})
+            continue
+        ready, why = status(provider, "review")
+        if ready:
+            reviewer = provider
+            break
+        skipped.append({"provider": provider, "reason": why})
+    if review and reviewer is None:
+        problem = "no independent reviewer: " + "; ".join(f"{s['provider']}: {s['reason']}" for s in skipped)
+    print(json.dumps({"stage": argv[argv.index("--stage") + 1], "ticket": None, "host": host, "builder": builder,
+                      "reviewer": reviewer, "independent_required": bool(review), "satisfied": problem is None,
+                      "skipped": skipped, "problem": problem,
+                      "source": {"host": "environment", "builder": "environment", "reviewer": "environment"}}))
+    sys.exit(1 if problem else 0)
+if argv[0] == "provider-status":
+    provider, purpose = argv[1], argv[argv.index("--purpose") + 1]
+    ready, why = status(provider, purpose)
+    print(json.dumps({"provider": provider, "purpose": purpose, "ready": ready, "reason": why, "consent": True,
+                      "availability": True,
+                      "capability": "verified" if f"{provider}:{purpose}" in READY else "unverified",
+                      "hold": {"budget": provider, "exhausted": provider in HELD, "exhausted_until": None,
+                               "reason": "usage limit" if provider in HELD else None}}))
     sys.exit(0)
+if argv[0] not in ("dispatch", "runs"):
+    sys.exit(2)
 ticket = int(argv[argv.index("--sweep-ticket") + 1])
 run_id = f"smoke-{ticket}-test"
 record = {"ticket": ticket, "driver": "codex", "repo": os.getcwd(), "id": run_id,
@@ -145,6 +285,8 @@ if argv[0] == "dispatch":
         runs = folder / ".claude" / "harness" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         (runs / (run_id + ".json")).write_text(json.dumps(record))
+        # the dispatched Codex session's stages, recorded on the providers its environment selects
+        write_evidence(ticket, os.environ, os.environ.get("FAKEWORK_EVIDENCE") or "selected")
     if mode == "dispatch-hang":
         time.sleep(30)
     print(json.dumps({"venue": "codex", "driver": "codex", "launched": launched,
@@ -586,15 +728,44 @@ class Run(SandboxTest):
         self.dispatch_skips = []
         self.ps_bin = None
         self.homes = 0
+        self.plugin_says()
+        self.evidence = "selected"
+        self.caller = {}
+
+    def plugin_says(self, ready=READY, hold="", resolve=""):
+        """FAKE_WORK's provider state: the ready pairs, the providers under a usage-limit hold, "older" or not."""
+        self.ready, self.hold, self.resolve = list(ready), hold, resolve
 
     def env(self):
         env = super().env()
         if self.ps_bin:
             env["PATH"] = os.pathsep.join([self.ps_bin, env["PATH"]])
         env.update(FAKEWORK_MODE=self.work_mode, FAKEWORK_PID=str(self.work_pid),
-                   FAKEWORK_DISPATCH_SKIPS=json.dumps(self.dispatch_skips))
-        env.update(HARNESS_CLAUDE=self.claude, FAKECLAUDE_LOG=self.claude_log, FAKECLAUDE_MODE=self.mode)
+                   FAKEWORK_DISPATCH_SKIPS=json.dumps(self.dispatch_skips), FAKEWORK_READY=json.dumps(self.ready),
+                   FAKEWORK_HOLD=self.hold, FAKEWORK_RESOLVE=self.resolve, FAKEWORK_EVIDENCE=self.evidence)
+        env.update(HARNESS_CLAUDE=self.claude, FAKECLAUDE_LOG=self.claude_log, FAKECLAUDE_MODE=self.mode,
+                   FAKECLAUDE_EVIDENCE=self.evidence, FAKECLAUDE_HOOK=HOOK)
+        env.update(self.caller)          # the caller's own session environment, when a row gives one
         return env
+
+    def on_side(self, clone):
+        """The clone as an earlier run can leave it: on a side branch, with a Loop smoke worktree; its state."""
+        self.git("-C", clone, "switch", "-q", "-c", "side")
+        self.worktree(clone, os.path.join(clone, ".claude", "worktrees", "t-5-loop-smoke"), "t/5-loop-smoke")
+        return self.clone_state(clone)
+
+    def clone_state(self, clone):
+        return (self.git("-C", clone, "symbolic-ref", "--short", "HEAD"), self.git("-C", clone, "rev-parse", "HEAD"),
+                self.branches(clone), self.git("-C", clone, "worktree", "list", "--porcelain"),
+                os.path.isdir(os.path.join(clone, ".claude", "worktrees", "t-5-loop-smoke")))
+
+    def seen(self):
+        """What each harness-work call of the plugin saw (FAKE_WORK's work.seen), in order."""
+        path = os.path.join(self.home, "work.seen")
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh if line.strip()]
 
     def fresh_home(self):
         self.homes += 1
@@ -802,8 +973,11 @@ class Run(SandboxTest):
         p = self.codex_run(clone)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         with open(os.path.join(self.home, "work.calls")) as log:
-            selection, dispatch, *sweeps = [json.loads(line) for line in log]
-        self.assertEqual(selection[0][0], "driver")
+            found = [json.loads(line) for line in log]
+        first = [call[0][0] for call in found].index("dispatch")
+        # #667: the selection checks (driver, and any provider-status) come first, then one dispatch and the sweeps
+        selection, (dispatch, *sweeps) = found[:first], found[first:]
+        self.assertIn("driver", [call[0][0] for call in selection])
         self.assertEqual(dispatch[0][0], "dispatch")
         self.assertEqual(after(dispatch[0], "--only"), "41")
         self.assertEqual(after(dispatch[0], "--sweep-ticket"), "41")
@@ -855,10 +1029,7 @@ class Run(SandboxTest):
         p = self.run_script("run", "--sandbox", clone, "--driver", "claude")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assert_one_ticket_and_launch(p, 41, clone)
-        self.scenario([])
-        p = self.run_script("run", "--sandbox", clone, "--manual-land")
-        self.assertEqual(p.returncode, 2)
-        self.assertEqual(self.calls(), [])
+        # #667: --manual-land under the Claude host is test_manual_land_is_ready_and_never_merged_for_each_host's
 
     def test_codex_timeout_stops_run(self):
         self.ps_bin = os.path.join(self.tmp, "inspect")
@@ -972,6 +1143,192 @@ class Run(SandboxTest):
         self.assertEqual(len(fails), 1, p.stdout + p.stderr)
         self.assertTrue("launch" in fails[0].lower() or "no-such-claude" in fails[0], fails[0])
         self.assertEqual(self.launches(), [])
+
+    # ---------------------------------------------------------------------------------------- #667, mixed providers
+    def test_mixed_provider_selection_is_verified_before_reset(self):
+        """run --driver H --builder B --review-driver R asks the plugin with those selections before reset, and the
+        session or dispatch it launches acts on them, after the session's SessionStart hook too, though the caller's
+        session belongs to another project and carries other selections; a session that ran every stage on the host
+        fails the run. A route the plugin cannot run, or resolves otherwise, stops before reset: no gh call, the clone
+        as it was, nothing launched or dispatched."""
+        plugin = MOD["plugin"]
+        other, _ = self.sandbox()                   # the project the caller's own session belongs to
+        accepted = (
+            # (row, run's flags, the plugin's provider state, the caller's environment, the selections acted on)
+            ("a Claude host with a Codex builder and a Claude reviewer",
+             ("--driver", "claude", "--builder", "codex", "--review-driver", "claude"), {},
+             {"HARNESS_SESSION_PROJECT": other, "HARNESS_BUILD_DRIVER": "gemini", "HARNESS_REVIEW_DRIVER": "codex"},
+             {"HARNESS_BUILD_DRIVER": "codex", "HARNESS_REVIEW_DRIVER": "claude"}),
+            ("a Claude host with the gated Gemini reviewer", ("--driver", "claude", "--review-driver", "gemini"),
+             {"ready": READY + ["gemini:review"]}, {"HARNESS_SESSION_PROJECT": other},
+             {"HARNESS_REVIEW_DRIVER": "gemini"}),
+            ("a Codex host with a Claude reviewer", ("--driver", "codex", "--review-driver", "claude"), {},
+             {"HARNESS_SESSION_PROJECT": other}, {"HARNESS_DRIVER": "codex", "HARNESS_REVIEW_DRIVER": "claude"}),
+        )
+        for n, (row, flags, state, caller, selection) in enumerate(accepted, start=71):
+            with self.subTest(row=row):
+                self.fresh_home()
+                clone, _ = self.sandbox()
+                self.on_side(clone)
+                self.run_scenario(n)
+                self.plugin_says(**state)
+                self.caller, self.mode = caller, "session" if flags[1] == "claude" else ""
+                p = self.run_script("run", "--sandbox", clone, "--plugin", plugin, *flags)
+                self.assertNotIn("Traceback", p.stderr)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual(len(self.creates()), 1, self.calls())
+                seen = self.seen()
+                self.assertTrue(seen, "the plugin was never asked")
+                self.assertEqual((seen[0]["gh_calls"], seen[0]["branch"]), (0, "side"), "asked after reset began")
+                asked = [s["selection"] for s in seen if s["gh_calls"] == 0 and s["branch"] == "side"]
+                self.assertTrue(any(all(s.get(k) == v for k, v in selection.items()) for s in asked),
+                                (selection, asked))
+                dispatches = [s["selection"] for s in seen if s["argv"][0] == "dispatch"]
+                if flags[1] == "claude":                    # the Claude host's one session supervises the roles
+                    [launch] = self.launches()
+                    self.assertEqual(dispatches, [])
+                    acted = launch["selection"]             # after SessionStart, as the session's Bash calls see it
+                    self.assertIn(acted["HARNESS_DRIVER"], (None, "", "claude"), acted)
+                else:                                       # the Codex host: the one dispatch of the ticket
+                    self.assertEqual(self.launches(), [])
+                    self.assertEqual(len(dispatches), 1, seen)
+                    acted = dispatches[0]
+                self.assertEqual({k: acted.get(k) for k in selection}, selection, acted)
+
+        with self.subTest(row="a session that ran every stage on the Claude host"):
+            self.fresh_home()
+            clone, _ = self.sandbox()
+            self.run_scenario(79)
+            self.plugin_says()
+            self.caller, self.mode, self.evidence = {}, "", "host"
+            p = self.run_script("run", "--sandbox", clone, "--plugin", plugin, *accepted[0][1])
+            self.evidence = "selected"
+            self.assertNotIn("Traceback", p.stderr)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertEqual(len(self.launches()), 1)
+            # the issue, PR and worktree checks all pass: only the recorded providers fail the run
+            want = [line for line in self.run_script("check", "--sandbox", clone, "--ticket", "79").stdout.splitlines()
+                    if line.strip()]
+            self.assertEqual([line.startswith("ok ") for line in want], [True, True, True], want)
+            got = [line.strip() for line in p.stdout.splitlines()]
+            self.assertTrue([i for i in range(len(got) - 2) if got[i:i + 3] == want], (want, p.stdout))
+
+        refused = (
+            ("a Codex host with a Claude builder, which has no launch path",
+             ("--driver", "codex", "--builder", "claude"), {}),
+            ("an unverified Gemini builder", ("--driver", "claude", "--builder", "gemini"), {}),
+            ("the Gemini reviewer behind its closed gate", ("--driver", "claude", "--review-driver", "gemini"), {}),
+            ("a plugin that resolves the host's own builder and reviewer", accepted[0][1], {"resolve": "older"}),
+            ("the Claude reviewer held by its usage limit", ("--driver", "codex", "--review-driver", "claude"),
+             {"hold": "claude"}),
+        )
+        for row, flags, state in refused:
+            with self.subTest(row=row):
+                self.fresh_home()
+                clone, bare = self.sandbox()
+                before, refs = self.on_side(clone), self.refs(bare)
+                self.run_scenario(81)
+                self.plugin_says(**state)
+                self.caller, self.mode = {}, ""
+                p = self.run_script("run", "--sandbox", clone, "--plugin", plugin, *flags)
+                self.assertNotIn("Traceback", p.stderr)
+                self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual(self.calls(), [], "a gh call: reset or the ticket ran")
+                self.assertEqual(self.clone_state(clone), before)
+                self.assertEqual(self.launches(), [])
+                self.assertNotIn("dispatch", [s["argv"][0] for s in self.seen()])
+                self.assertEqual((self.refs(bare), self.pushes()), (refs, ""))
+
+    def test_manual_land_is_ready_and_never_merged_for_each_host(self):
+        """run --manual-land, under the Claude host as under the Codex host, labels the ticket manual-land and passes
+        only on an open issue in review with an open, ready PR from the ticket and none merged: a merged PR or a
+        blocked ticket fails it. No run merges, pushes or changes origin."""
+        plugin = MOD["plugin"]
+        for host in ("claude", "codex"):
+            for row, kwargs, code in (("an open issue in review with a ready PR", {}, 0),
+                                      ("a PR from the ticket merged", {"also_merged": True}, 1),
+                                      ("the ticket blocked", {"labels": ("status:in-review", "status:blocked")}, 1)):
+                with self.subTest(host=host, row=row):
+                    self.fresh_home()
+                    clone, bare = self.sandbox()
+                    refs = self.refs(bare)
+                    self.ready_scenario(**kwargs)
+                    if os.path.exists(self.claude_log):
+                        os.unlink(self.claude_log)
+                    p = self.run_script("run", "--sandbox", clone, "--plugin", plugin, "--driver", host,
+                                        "--manual-land")
+                    self.assertNotIn("Traceback", p.stderr)
+                    self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+                    [create] = self.creates()
+                    self.assertIn("manual-land", [create[i + 1] for i, a in enumerate(create[:-1]) if a == "--label"])
+                    merges = [c["argv"] for c in self.calls() if c["argv"][:2] == ["pr", "merge"]
+                              or (c["argv"][:1] == ["api"] and any(a.rstrip("/").endswith("/merge")
+                                                                   for a in c["argv"]))]
+                    self.assertEqual(merges, [])
+                    self.assertEqual((self.refs(bare), self.pushes()), (refs, ""))
+                    if host == "claude":
+                        [launch] = self.launches()
+                        self.assertIn("/harness:work 41", launch["argv"])
+                    else:
+                        self.assertEqual(self.launches(), [])
+                        self.assertEqual(self.dispatch_targets(), ["41"])
+
+    def test_sandbox_lease_prevents_overlapping_reset(self):
+        """While one run owns the sandbox (its session still running), a second run on the same clone or on another
+        clone of the sandbox repository, and a reset, refuse: no gh call, no session, both clones as they were. When
+        the first run's timeout has stopped its own session, the sandbox is free again."""
+        plugin = MOD["plugin"]
+        self.fresh_home()
+        clone, bare = self.sandbox()
+        self.run_scenario(61)
+        self.mode = "hang"
+        out, err = os.path.join(self.tmp, "first.out"), os.path.join(self.tmp, "first.err")
+        with open(out, "w") as fh_out, open(err, "w") as fh_err:
+            first = subprocess.Popen([sys.executable, SCRIPT, "run", "--sandbox", clone, "--plugin", plugin,
+                                      "--timeout", "0.15"], cwd=self.cwd, env=self.env(), stdin=subprocess.DEVNULL,
+                                     stdout=fh_out, stderr=fh_err)
+        self.addCleanup(self.stop_quietly, first)
+        self.ran_a_process = True
+
+        def first_said():
+            with open(out) as fh_out, open(err) as fh_err:
+                return fh_out.read() + fh_err.read()
+
+        deadline = time.monotonic() + 60
+        while first.poll() is None and not self.launches() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(len(self.launches()), 1, first_said())
+
+        second, _ = self.sandbox(origin=bare)       # another clone of the same sandbox repository
+        second_before, first_before = self.on_side(second), self.clone_state(clone)
+        self.mode = ""
+        self.log = os.path.join(self.tmp, "gh-second.log")
+        self.claude_log = os.path.join(self.tmp, "claude-second.log")
+        for row, args in (("a run on the same clone", ("run", "--sandbox", clone, "--plugin", plugin)),
+                          ("a run on another clone", ("run", "--sandbox", second, "--plugin", plugin)),
+                          ("a reset of the same clone", ("reset", "--sandbox", clone))):
+            with self.subTest(row=row):
+                self.assertIsNone(first.poll(), "the first run ended before this row: " + first_said())
+                p = self.run_script(*args)
+                self.assertNotIn("Traceback", p.stderr)
+                self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+                self.assertEqual(self.calls(), [], "a gh call while the sandbox is leased")
+                self.assertEqual(self.launches(), [])
+                self.assertEqual((self.clone_state(clone), self.clone_state(second)), (first_before, second_before))
+                self.assertEqual(self.pushes(), "")
+
+        self.assertEqual(first.wait(timeout=60), 1, first_said())       # its own timeout
+        self.run_scenario(62)
+        p = self.run_script("run", "--sandbox", second, "--plugin", plugin)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.git("-C", second, "symbolic-ref", "--short", "HEAD"), "main")
+        self.assertEqual(len(self.launches()), 1)
+
+    @staticmethod
+    def stop_quietly(proc):
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
 
 if __name__ == "__main__":

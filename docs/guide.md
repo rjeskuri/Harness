@@ -200,7 +200,18 @@ A change to `plugins/harness/skills/work/SKILL.md` or `plugins/harness/agents/*.
 
 A run takes about 20 minutes and uses some subscription quota. `claude -p` with no `apiKeyHelper` runs on your login (`apiKeySource` is `none`), so it does not use the API key. The harness's own headless dispatch adds `apiKeyHelper`; this run does not. `--timeout` (minutes, default 45) kills a session that runs too long, and the session's output is in `~/.claude/harness/smoke/<stamp>.log`. The run never pushes to the sandbox and never adds it to `projects.json`.
 
-To exercise the Codex launcher, run `python3 scripts/loop_smoke.py run --sandbox <sandbox> --driver codex` against a plugin with Codex dispatch support. This dispatches one ticket and checks that it lands. Add `--manual-land` to exercise a ticket that must stop with an open, ready PR. Inspect that result later with `python3 scripts/loop_smoke.py check --sandbox <sandbox> --ticket N --expect ready`. The same `--plugin` and `--timeout` options apply.
+To exercise the Codex launcher, run `python3 scripts/loop_smoke.py run --sandbox <sandbox> --driver codex` against a plugin with Codex dispatch support. This dispatches one ticket and checks that it lands. Add `--manual-land`, under either host, to exercise a ticket that must stop with an open, ready PR; no smoke run merges that PR. Inspect that result later with `python3 scripts/loop_smoke.py check --sandbox <sandbox> --ticket N --expect ready`. The same `--plugin` and `--timeout` options apply.
+
+To exercise a mixed route, keep `--driver` for the host and add `--builder claude|codex|gemini` and `--review-driver claude|codex|gemini|auto` for the roles. The representative combinations:
+
+- the default: no role flags, every stage on the host
+- a Claude host with a Codex builder and a Claude reviewer: `--driver claude --builder codex --review-driver claude`
+- a Codex host with a Claude reviewer: `--driver codex --review-driver claude`
+- the Gemini reviewer, behind its gate: `--review-driver gemini`, refused until Gemini is ready for review
+
+A Codex host with a Claude builder is refused (it has no launch path), and so is a Gemini builder until `harness-work provider-status gemini --purpose writer` reports ready. Before it resets anything, the run asks the plugin to resolve the route. It stops with exit 2, with nothing reset, created or launched, when the plugin cannot satisfy the route (an unready or held provider) or resolves another host, builder or reviewer, for instance because a setting in `~/.claude/settings.json` selects one the flags do not. The role flags replace any `HARNESS_BUILD_DRIVER` or `HARNESS_REVIEW_DRIVER` your own session carries, and the run removes one you did not pass. The run passes only when the ticket's recorded attempts show the stages ran on the builder and the reviewer: a passing tests and code attempt and a review. To check that evidence for a ticket yourself, add `--builder B --reviewer R` to `check`, which adds a `providers` line.
+
+One smoke run or reset at a time: a second one, on any clone of the sandbox, exits 2 at once while the first holds `~/.claude/harness/loop-smoke.lock`. The lock frees itself when the first run exits, including after its timeout or a kill.
 
 One-time setup, as done on 2026-11-23 after your OK:
 

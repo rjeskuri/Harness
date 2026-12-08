@@ -3,8 +3,10 @@
 a headless `/harness:work`, and `check` and `reset` are its deterministic half.
 
 Usage:
-    python3 scripts/loop_smoke.py run --sandbox PATH [--driver claude|codex] [--manual-land] [--plugin DIR] [--timeout MINUTES]
-    python3 scripts/loop_smoke.py check --sandbox PATH --ticket N [--expect landed|ready] [--json]
+    python3 scripts/loop_smoke.py run --sandbox PATH [--driver claude|codex] [--builder claude|codex|gemini]
+        [--review-driver claude|codex|gemini|auto] [--manual-land] [--plugin DIR] [--timeout MINUTES]
+    python3 scripts/loop_smoke.py check --sandbox PATH --ticket N [--expect landed|ready]
+        [--builder B --reviewer R] [--json]
     python3 scripts/loop_smoke.py reset --sandbox PATH [--json]
 
 Guard, every command: PATH must be a git clone whose `origin` URL's last path part, without `.git`, is
@@ -12,16 +14,33 @@ Guard, every command: PATH must be a git clone whose `origin` URL's last path pa
 gh is HARNESS_GH, else `gh`, run with PATH as its working directory, with `-R OWNER/REPO` when origin is a
 github.com URL (gh then works on the repository the guard checked; a local origin gets no -R).
 
+Lease: run (from start to exit) and reset hold one machine-wide lease, an flock on
+~/.claude/harness/loop-smoke.lock that the OS frees however the process ends; check takes none. While another
+process holds it, run and reset print one line and exit 2, calling no gh and changing nothing.
+
 check: three assertions, one stdout line each, starting `ok ` or `FAIL `: issue N is CLOSED; a pull request
 whose head branch starts `t/N-` is MERGED; no worktree of `t/N-*` remains (none registered in
 `git worktree list`, no folder PATH/.claude/worktrees/t-N-*). Exit 0 when all three hold, else 1.
---json prints {"ticket": N, "ok": bool, "checks": [{"name", "ok", "detail"}]} instead.
+--json prints {"ticket": N, "ok": bool, "checks": [{"name", "ok", "detail"}]} instead. --builder and
+--reviewer add a last check, `providers`, on the stages ticket N recorded in the sandbox's ticket cache
+(~/.claude/harness/repos/<repo key of its main checkout>/tickets/N.json): a passing tests and code attempt, at least
+one review attempt, every review attempt's `provider` the reviewer and every other one's the builder.
 
 reset: `git switch main`; then for each OPEN issue whose title starts `Loop smoke`, remove its local worktrees
 (--force), close its open pull requests from `t/<n>-*` (deleting their branches), delete its local branches
 and close the issue with the comment `Closed by loop smoke reset`; then `git pull --ff-only`. One line per
 action; exit 0, or 1 when any action failed (the remaining actions still run). It never pushes and never
 touches an issue whose title does not start `Loop smoke`. --json prints {"ok": bool, "actions": [...]}.
+
+run, first, with the lease taken and before reset: `DIR/bin/harness-work driver --stage code --json` with
+HARNESS_DRIVER the --driver host and HARNESS_BUILD_DRIVER / HARNESS_REVIEW_DRIVER exactly from --builder and
+--review-driver (one without its flag is removed from the environment), plus `provider-status B --purpose writer
+--json` for a builder other than the host. The route must be satisfied and resolve the requested host, builder
+(default the host) and reviewer (default the builder; `auto` any other family); anything else, and a Codex host with
+a Claude builder (no launch path), prints one line and exits 2 with nothing reset, created or launched. The session
+or dispatch gets the same environment, with HARNESS_SESSION_PROJECT and CLAUDE_PROJECT_DIR the sandbox, so the
+sandbox session's SessionStart hook keeps the selections, and run's check always adds providers for the resolved
+builder and reviewer.
 
 run: (a) reset, its lines printed (a failed reset stops here, exit 1); (b) `DIR/bin/harness-board task create
 --repo PATH --title "Loop smoke <UTC stamp>" --body-file - --size S --risk low` (status:ready), the body asking that
@@ -37,15 +56,16 @@ registers the sandbox in projects.json; it runs on the claude login (no apiKeyHe
 With --driver codex, run checks driver selection, creates the ticket and dispatches only that ticket. An empty
 launch list with a `not ready,` skip reason for the ticket allows retries every 3 seconds for up to 60 seconds
 within the smoke timeout. If dispatch skips the ticket through its final attempt, the FAIL line includes its
-reason. After launch, run polls the record through harness-work runs --sweep --json. --manual-land labels the
-ticket and checks for an open issue in review with a ready PR and no merged PR or blocked label. A timeout
-stops the sandbox run's process group.
+reason. After launch, run polls the record through harness-work runs --sweep --json. A timeout stops the sandbox
+run's process group. --manual-land, under either host, labels the ticket manual-land and checks with --expect
+ready: an open issue in review with a ready PR and no merged PR or blocked label. No path of run merges.
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
 from __future__ import annotations
 
 import argparse
+import fcntl
 import glob
 import json
 import math
@@ -54,6 +74,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 SANDBOX = "harness-sandbox"
@@ -64,6 +85,13 @@ REFUSED = 2
 DEFAULT_PLUGIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "plugins", "harness")
 DISABLE_INSTALLED = json.dumps({"enabledPlugins": {"harness@ryan": False}})
 KILL_GRACE = 10
+FAMILIES = ("claude", "codex", "gemini")
+ROLE_SELECTIONS = ("HARNESS_BUILD_DRIVER", "HARNESS_REVIEW_DRIVER")
+LEASE = os.path.join(".claude", "harness", "loop-smoke.lock")
+
+sys.path.insert(0, os.path.join(DEFAULT_PLUGIN, "lib"))
+from harness_lib.paths import repo_key  # noqa: E402
+from harness_lib.repo import main_checkout  # noqa: E402
 
 
 class Refused(Exception):
@@ -201,11 +229,52 @@ def check_worktree(path: str, n: int, repo: str | None) -> tuple[bool, str]:
     return True, f"no worktree of t/{n}-* left"
 
 
-def check(path: str, repo: str | None, n: int, as_json: bool, expect: str = "landed") -> int:
+def check_providers(path: str, n: int, builder: str, reviewer: str) -> tuple[bool, str]:
+    """The providers ticket N's stages recorded in the sandbox's ticket cache, under the plugin's repo key of its main
+    checkout: ok only with a passing tests and code attempt and a review attempt among them, every review attempt's
+    provider `reviewer` and every other one's `builder`. The selection alone never passes it."""
+    main = main_checkout(path)
+    if main is None:
+        return False, f"providers of #{n}: no main checkout of {path}"
+    cache = os.path.join(os.path.expanduser("~"), ".claude", "harness", "repos", repo_key(main), "tickets", f"{n}.json")
+    try:
+        with open(cache, encoding="utf-8") as fh:
+            attempts = json.load(fh)["attempts"]
+        if not isinstance(attempts, list):
+            raise TypeError("its attempts are not a list")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return False, f"no recorded stages of #{n} in {cache}: {exc}"
+    problems, ran, passed, reviewed = [], [], set(), False
+    for entry in attempts:
+        if not isinstance(entry, dict):
+            problems.append(f"an unreadable attempt {entry!r}")
+            continue
+        stage, provider, result = entry.get("stage"), entry.get("provider"), entry.get("result")
+        want = reviewer if stage == "review" else builder
+        ran.append(f"{stage} {result} on {provider}")
+        if provider != want:
+            problems.append(f"{stage} ran on {provider or 'no recorded provider'}, not {want}")
+        if result == "pass":
+            passed.add(stage)
+        reviewed = reviewed or stage == "review"
+    problems += [f"no passing {stage} attempt" for stage in ("tests", "code") if stage not in passed]
+    if not reviewed:
+        problems.append("no review attempt")
+    route = f"builder {builder} and reviewer {reviewer}"
+    if problems:
+        return False, f"#{n}'s recorded stages miss the {route}: {'; '.join(problems)}"
+    return True, f"#{n}'s recorded stages ran on the {route}: {', '.join(ran)}"
+
+
+def check(path: str, repo: str | None, n: int, as_json: bool, expect: str = "landed",
+          roles: tuple[str, str] | None = None) -> int:
+    """issue, pr and (for landed) worktree; with roles (builder, reviewer), providers last."""
     ready = expect == "ready"
     results = [("issue", check_issue(path, n, repo, ready)), ("pr", check_pr(path, n, repo, ready))]
     if not ready:
         results.append(("worktree", check_worktree(path, n, repo)))
+    if roles is not None:
+        results.append(("providers", check_providers(path, n, *roles)))
     checks = [{"name": name, "ok": ok, "detail": detail} for name, (ok, detail) in results]
     all_ok = all(c["ok"] for c in checks)
     if as_json:
@@ -333,6 +402,85 @@ def session_env(plugin: str) -> dict:
     return env
 
 
+def smoke_env(plugin: str, path: str, host: str, builder: str | None, review: str | None) -> dict:
+    """session_env with the route run's flags select: HARNESS_DRIVER the host, the role selections exactly the flags
+    given (a caller's own without its flag removed), and the sandbox as the session's project, so the sandbox
+    session's SessionStart hook (session_brief's drop_strays) sees no other project's session and keeps them. The
+    plugin query, the Claude session and every Codex harness-work call get this one environment."""
+    env = session_env(plugin)
+    for key in ROLE_SELECTIONS:
+        env.pop(key, None)
+    env.update(HARNESS_DRIVER=host, HARNESS_SESSION_PROJECT=path, CLAUDE_PROJECT_DIR=path)
+    for key, value in zip(ROLE_SELECTIONS, (builder, review)):
+        if value:
+            env[key] = value
+    return env
+
+
+@contextmanager
+def sandbox_lease():
+    """The machine-wide sandbox lease: an exclusive flock on ~/.claude/harness/loop-smoke.lock, held while the block
+    runs. The OS frees it when the file closes, however this process ends (no file is created per holder), and the
+    descriptor is not inherited, so a launched session never holds it. Refused while another process holds it."""
+    lease = os.path.join(os.path.expanduser("~"), LEASE)
+    try:
+        os.makedirs(os.path.dirname(lease), exist_ok=True)
+        fh = open(lease, "a")
+    except OSError as exc:
+        raise Refused(f"cannot open the sandbox lease {lease}: {exc}") from None
+    with fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused(f"refused: another loop smoke run or reset holds the sandbox lease {lease}") from None
+        except OSError as exc:
+            raise Refused(f"cannot take the sandbox lease {lease}: {exc}") from None
+        yield
+
+
+def plugin_answer(path: str, plugin: str, args: list[str], env: dict) -> tuple[int, dict | None, str]:
+    """(exit code, the JSON object `DIR/bin/harness-work ARGS --json` printed or None, its last output line)."""
+    argv = [os.path.join(plugin, "bin", "harness-work"), *args, "--json"]
+    try:
+        p = subprocess.run(argv, cwd=path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, None, str(exc)
+    try:
+        found = json.loads(p.stdout)
+    except ValueError:
+        found = None
+    return p.returncode, found if isinstance(found, dict) else None, one_line(p.stderr or p.stdout)
+
+
+def verify_route(path: str, plugin: str, env: dict, host: str, builder: str, review: str | None) -> str:
+    """The reviewer the plugin resolves for the requested route, asked before reset in the environment the session
+    or dispatch gets. Refused when the preview is not satisfied or resolves another host, builder or reviewer (none
+    requested: the builder; `auto`: any family but the builder's), or a builder other than the host is not ready to
+    write (provider-status: consent, availability, capability, budget hold)."""
+    code, found, said = plugin_answer(path, plugin, ["driver", "--stage", "code"], env)
+    if found is None:
+        raise Refused(f"refused: harness-work driver --stage code printed no route: {said or f'exit {code}'}")
+    if code != 0 or found.get("satisfied") is not True:
+        raise Refused(f"refused: the plugin cannot run this route: {found.get('problem') or said or f'exit {code}'}")
+    got = (found.get("host"), found.get("builder"), found.get("reviewer"))
+    reviewer = got[2]
+    if review == "auto":
+        same = reviewer in FAMILIES and reviewer != builder
+    else:
+        same = reviewer == (review or builder)
+    if got[:2] != (host, builder) or not same:
+        raise Refused(f"refused: the plugin resolves host {got[0]}, builder {got[1]}, reviewer {reviewer}, not the "
+                      f"requested host {host}, builder {builder}, reviewer {review or builder}; a setting outside "
+                      f"the flags selects them, or the plugin predates them")
+    if builder != host:
+        code, state, said = plugin_answer(path, plugin, ["provider-status", builder, "--purpose", "writer"], env)
+        if code != 0 or state is None or state.get("ready") is not True:
+            why = (state or {}).get("reason") or said or f"exit {code}"
+            raise Refused(f"refused: the {builder} builder is not ready to write: {why}")
+    return reviewer
+
+
 def create_ticket(path: str, plugin: str, stamp: str, manual_land: bool = False) -> tuple[int | None, str]:
     """(the new issue's number, its URL), or (None, why not)."""
     argv = [os.path.join(plugin, "bin", "harness-board"), "task", "create", "--repo", path,
@@ -375,9 +523,7 @@ def since(start: float) -> str:
     return f"{seconds // 60}m{seconds % 60:02d}s"
 
 
-def codex_work(path, plugin, args, timeout):
-    env = session_env(plugin)
-    env.update(HARNESS_DRIVER="codex", CLAUDE_PROJECT_DIR=path, HARNESS_SESSION_PROJECT=path)
+def codex_work(path, plugin, args, timeout, env):
     argv = [os.path.join(plugin, "bin", "harness-work"), *args, "--json"]
     p = subprocess.run(argv, cwd=path, env=env, stdin=subprocess.DEVNULL, capture_output=True,
                        text=True, timeout=timeout)
@@ -458,7 +604,7 @@ def stop_codex_run(path, n, launched):
             pass
 
 
-def run_codex(path, repo, plugin, n, minutes, manual_land):
+def run_codex(path, repo, plugin, n, minutes, manual_land, env, roles):
     start = time.monotonic()
     deadline = start + minutes * 60
     readiness_deadline = min(start + 60, deadline)
@@ -467,7 +613,7 @@ def run_codex(path, repo, plugin, n, minutes, manual_land):
     try:
         while True:
             result = codex_work(path, plugin, ["dispatch", "--only", str(n), *scope],
-                                max(0, deadline - time.monotonic()))
+                                max(0, deadline - time.monotonic()), env)
             raw_launches = result["launched"]
             launched = list(smoke_records(raw_launches, path, n))
             if raw_launches:
@@ -487,9 +633,9 @@ def run_codex(path, repo, plugin, n, minutes, manual_land):
         run_id = receipt["id"]
         print(f"launched Codex run {run_id} for #{n}", flush=True)
         while time.monotonic() < deadline:
-            rows = codex_work(path, plugin, ["runs", "--sweep", *scope], max(0, deadline - time.monotonic()))
+            rows = codex_work(path, plugin, ["runs", "--sweep", *scope], max(0, deadline - time.monotonic()), env)
             if any(r.get("ended_at") for r in smoke_records(rows, path, n, run_id)):
-                return check(path, repo, n, False, "ready" if manual_land else "landed")
+                return check(path, repo, n, False, "ready" if manual_land else "landed", roles)
             time.sleep(max(0, min(2, deadline - time.monotonic())))
         raise TimeoutError
     except (subprocess.TimeoutExpired, TimeoutError):
@@ -508,17 +654,13 @@ def run_codex(path, repo, plugin, n, minutes, manual_land):
 
 
 def run_smoke(path: str, repo: str | None, plugin: str, plugin_dir: bool, minutes: float,
-              driver: str = "claude", manual_land: bool = False) -> int:
+              driver: str = "claude", manual_land: bool = False, builder: str | None = None,
+              review: str | None = None) -> int:
+    """Refused, before reset, when the plugin does not resolve the requested route (verify_route)."""
     start = time.monotonic()
-    if driver == "codex":
-        # Older plugins ignore HARNESS_DRIVER and would dispatch Claude.
-        try:
-            choice = codex_work(path, plugin, ["driver"], TIMEOUT)
-            if not isinstance(choice, dict) or choice.get("driver") != "codex":
-                raise ValueError("the selected plugin did not resolve the Codex driver")
-        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
-            print(f"FAIL Codex driver selection: {exc}")
-            return 1
+    env = smoke_env(plugin, path, driver, builder, review)
+    roles = (builder or driver, verify_route(path, plugin, env, driver, builder or driver, review))
+    print(f"ok route: host {driver}, builder {roles[0]}, reviewer {roles[1]}", flush=True)
     if reset(path, repo, False) != 0:
         print("loop_smoke: reset failed, so no ticket was created", file=sys.stderr)
         return 1
@@ -530,7 +672,7 @@ def run_smoke(path: str, repo: str | None, plugin: str, plugin_dir: bool, minute
     print(f"ok created #{n} {detail}".rstrip(), flush=True)
 
     if driver == "codex":
-        result = run_codex(path, repo, plugin, n, minutes, manual_land)
+        result = run_codex(path, repo, plugin, n, minutes, manual_land, env, roles)
         print(f"elapsed {since(start)}")
         return result
 
@@ -545,7 +687,7 @@ def run_smoke(path: str, repo: str | None, plugin: str, plugin_dir: bool, minute
     with open(log, "w", encoding="utf-8") as out:
         try:
             # a session of its own, so a timeout kills its whole process group and never this process
-            proc = subprocess.Popen(argv, cwd=path, env=session_env(plugin), stdin=subprocess.DEVNULL,
+            proc = subprocess.Popen(argv, cwd=path, env=env, stdin=subprocess.DEVNULL,
                                     stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
         except OSError as exc:
             failed = f"FAIL could not launch {claude}: {exc}"
@@ -561,7 +703,7 @@ def run_smoke(path: str, repo: str | None, plugin: str, plugin_dir: bool, minute
         result = 1
     else:
         print(f"session exited {code}", flush=True)
-        result = check(path, repo, n, False)
+        result = check(path, repo, n, False, "ready" if manual_land else "landed", roles)
     print(f"log {log}")
     print(f"elapsed {since(start)}")
     return result
@@ -583,33 +725,55 @@ def main() -> int:
     p_check = sub.add_parser("check", help="assert ticket N's issue closed, PR merged and worktree gone")
     p_check.add_argument("--sandbox", required=True, help="the local harness-sandbox clone")
     p_check.add_argument("--ticket", required=True, type=int, help="the issue number")
-    p_check.add_argument("--expect", choices=("landed", "ready"), default="landed")
+    p_check.add_argument("--expect", choices=("landed", "ready"), default="landed",
+                         help="landed (default): issue closed, PR merged, worktree gone; ready: issue open in review "
+                              "with an open, ready PR and none merged")
+    p_check.add_argument("--builder", choices=FAMILIES,
+                         help="with --reviewer, add the providers check: every stage but review recorded on this "
+                              "builder")
+    p_check.add_argument("--reviewer", choices=FAMILIES,
+                         help="with --builder: every review attempt recorded on this reviewer")
     p_check.add_argument("--json", action="store_true")
-    p_reset = sub.add_parser("reset", help="close the open Loop smoke issues, their PRs and worktrees")
+    p_reset = sub.add_parser("reset", help="close the open Loop smoke issues, their PRs and worktrees "
+                                           "(takes the sandbox lease)")
     p_reset.add_argument("--sandbox", required=True, help="the local harness-sandbox clone")
     p_reset.add_argument("--json", action="store_true")
-    p_run = sub.add_parser("run", help="reset, create a Loop smoke ticket, run /harness:work on it headless, check")
+    p_run = sub.add_parser("run", help="verify the route, reset, create a Loop smoke ticket, run /harness:work on it "
+                                       "headless, check (holds the sandbox lease; a busy one exits 2)")
     p_run.add_argument("--sandbox", required=True, help="the local harness-sandbox clone")
-    p_run.add_argument("--driver", choices=("claude", "codex"), default="claude")
-    p_run.add_argument("--manual-land", action="store_true", help="expect the Codex ticket to stop at review")
+    p_run.add_argument("--driver", choices=("claude", "codex"), default="claude",
+                       help="the host: a Claude session (default) or a Codex dispatch")
+    p_run.add_argument("--builder", choices=FAMILIES,
+                       help="the builder family for every stage but review (HARNESS_BUILD_DRIVER; default the host); "
+                            "a Codex host has no Claude builder, and gemini needs provider-status ready for writer")
+    p_run.add_argument("--review-driver", choices=("auto",) + FAMILIES,
+                       help="the independent reviewer (HARNESS_REVIEW_DRIVER; auto: the first ready family other "
+                            "than the builder's); default none, the builder reviews")
+    p_run.add_argument("--manual-land", action="store_true",
+                       help="label the ticket manual-land and expect it to stop at review with a ready PR")
     p_run.add_argument("--plugin", metavar="DIR", help="load this plugin folder (a branch's plugins/harness) in "
                        "place of the installed harness")
     p_run.add_argument("--timeout", type=minutes_arg, default=45.0, metavar="MINUTES",
                        help="kill the session after this many minutes (decimals allowed, default 45)")
     args = parser.parse_args()
-    if args.command == "run" and args.manual_land and args.driver != "codex":
-        parser.error("--manual-land requires --driver codex")
+    if args.command == "check" and (args.builder is None) != (args.reviewer is None):
+        parser.error("--builder and --reviewer go together")
+    if args.command == "run" and args.driver == "codex" and args.builder == "claude":
+        parser.error("--builder claude needs --driver claude: a Codex host has no Claude builder launch path")
     try:
         path, repo = guard(args.sandbox)
+        if args.command == "check":
+            roles = (args.builder, args.reviewer) if args.builder else None
+            return check(path, repo, args.ticket, args.json, args.expect, roles)
+        with sandbox_lease():
+            if args.command == "run":
+                plugin = os.path.abspath(os.path.expanduser(args.plugin)) if args.plugin else DEFAULT_PLUGIN
+                return run_smoke(path, repo, plugin, bool(args.plugin), args.timeout, args.driver,
+                                 args.manual_land, args.builder, args.review_driver)
+            return reset(path, repo, args.json)
     except Refused as exc:
         print(f"loop_smoke: {exc}", file=sys.stderr)
         return REFUSED
-    if args.command == "check":
-        return check(path, repo, args.ticket, args.json, args.expect)
-    if args.command == "run":
-        plugin = os.path.abspath(os.path.expanduser(args.plugin)) if args.plugin else DEFAULT_PLUGIN
-        return run_smoke(path, repo, plugin, bool(args.plugin), args.timeout, args.driver, args.manual_land)
-    return reset(path, repo, args.json)
 
 
 if __name__ == "__main__":
