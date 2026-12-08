@@ -3,11 +3,12 @@ test_gpt_council_rounds.py and test_gpt_followup.py. Not collected.
 
 The native CLIs are the role tests' synthetic ones (test_work_roles_claude's CLAUDE, test_work_roles_bundles' CODEX,
 test_work_roles_gemini's AGY and host CHECKER), each behind WRAPPER. The wrapper records the member's model call (a
-Claude print session, a Codex exec, an agy print), can hold the model calls at a barrier that only concurrent starts
-pass, can hang with a descendant holding a lease (one that ignores hangup and termination when stubborn), and can report
-a signed-out Claude. A copied plugin bin (harness-gpt, harness-work and the synthetic harness-gemini) stands in for the
-installed one, and a fake cmux records each call's argv as one JSON line in cmux.calls and exits with the code in
-cmux.exit (0 without one).
+Claude print session, a Codex tool-free app-server session or checkout exec, an agy print), can hold the model calls at
+a barrier that only concurrent starts pass, can hang with a descendant holding a lease (one that ignores hangup and
+termination when stubborn), and can report a signed-out Claude. A copied plugin bin (harness-gpt, harness-work and the
+synthetic harness-gemini) stands in for the installed one, and a fake cmux records each call's argv as one JSON line in
+cmux.calls and exits with the code in cmux.exit (0 without one). The harness state record verifies the tool-free launch
+of the Codex CLI (#699), as a passed live capture would.
 """
 from __future__ import annotations
 
@@ -24,7 +25,8 @@ import tempfile
 from unittest.mock import patch
 
 from gitrepo_support import run_in_process
-from test_work_roles_bundles import CODEX
+from test_work_roles_bundles import (CODEX, sessions_of, requests, sign_in, toolfree_delivery, toolfree_record,
+                                     write_toolfree_record)
 from test_work_roles_claude import ACCOUNT, CALLER_USER, CLAUDE, STOCK_AGENTS, STOCK_PLUGINS, VERSION
 from test_work_roles_gemini import AGY, CHECKER, MODELS, PLANNING_MODEL, READER_CHECKS
 from work_roles_support import PLUGIN
@@ -73,7 +75,7 @@ if NAME in control["logged_out"] and NAME == "claude" and args[:2] == ["auth", "
     sys.exit(1)
 flags = {arg.lstrip("-").partition("=")[0] for arg in args if arg.startswith("-")}
 model_call = {"claude": bool(flags & {"p", "print"}),
-              "codex": "exec" in args and "app-server" not in args,
+              "codex": ("exec" in args and "app-server" not in args) or {"app-server", "--strict-config"} <= set(args),
               "gemini": bool(flags & {"p", "print", "prompt"})}[NAME]
 if model_call:
     with open(markers / "model.calls", "a") as out:
@@ -170,6 +172,8 @@ class CouncilFixture(CopiedProject, WorkTest):
             self.cli[member] = Path(executable(str(self.root / f"{member}-cli"),
                                                f"#!{sys.executable} -IS\n" + constants + WRAPPER))
         self.providers()
+        sign_in(self.home)
+        write_toolfree_record(self.home, toolfree_record(self.cli["codex"]))
 
         # The host check's saved observation of the planning tuple, fresh at the harness clock.
         self.now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -209,7 +213,8 @@ class CouncilFixture(CopiedProject, WorkTest):
             version=VERSION, account=ACCOUNT, reinit={},    # the verified 2.1.339 login and init (#733)
             stock_agents=STOCK_AGENTS, stock_plugins=STOCK_PLUGINS, payload=[QUESTION, EVIDENCE, *MARKS.values()])))
         write(str(self.root / "provider.json"), json.dumps(
-            {"mode": "ok", "reply": reply["codex"], "observed_model": None, "profile_override": None}))
+            {"mode": "ok", "reply": reply["codex"], "observed_model": None, "profile_override": None, "version": None,
+             "bundled": None, "config_override": None}))
         write(str(self.root / "agy-state.json"), json.dumps(
             dict(models=models, auth="ok", behavior="ok", reply=reply["gemini"], emit_label=None)))
 
@@ -315,9 +320,10 @@ class CouncilFixture(CopiedProject, WorkTest):
         return {path.relative_to(folder).as_posix(): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
 
     def delivered(self, member, marker=QUESTION):
-        """(prompt, {path: text}) of the member's one model call: the files Codex and agy found in their working
-        folder, or the quoted bundle files Claude received inline. `marker` tells Claude's council prompt from its
-        other sessions."""
+        """(prompt, {path: text}) of the member's one model call: the files agy found in its working folder, or the
+        quoted bundle files Claude received inline and Codex in its one tool-free turn (#699; its prompt is the
+        thread's baseInstructions and the turn's text). `marker` tells Claude's council prompt from its other
+        sessions."""
         if member == "claude":
             calls = [c for c in self.rows(self.root / "native.calls") if c.get("query") and marker in c["stdin"]]
             self.assertEqual(len(calls), 1, "Claude did not receive the council prompt exactly once")
@@ -331,9 +337,10 @@ class CouncilFixture(CopiedProject, WorkTest):
                     files[row["path"]] = row["text"]
             return prompt, files
         if member == "codex":
-            calls = [c for c in self.rows(self.root / "calls") if isinstance(c, dict) and "exec" in c["args"]]
-            self.assertEqual(len(calls), 1, "Codex did not receive the council prompt exactly once")
-            return calls[0]["prompt"], calls[0]["files"]
+            sessions = [s for s in sessions_of(self.root / "calls") if requests(s, "turn/start")]
+            self.assertEqual(len(sessions), 1, "Codex did not receive the council prompt in exactly one tool-free turn")
+            base, text, files = toolfree_delivery(sessions[0])
+            return base + "\n\n" + text, files
         calls = [c for c in self.rows(self.root / "agy.calls") if c.get("prompt") is not None]
         self.assertEqual(len(calls), 1, "agy did not receive the council prompt exactly once")
         return calls[0]["prompt"], {(k[2:] if k.startswith("./") else k): v for k, v in calls[0]["files"].items()}

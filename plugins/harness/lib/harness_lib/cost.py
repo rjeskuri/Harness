@@ -186,13 +186,26 @@ def _zero():
     return {key: 0 for key in TOTAL_KEYS}
 
 
+def _codex_events(record, log):
+    """A Codex run's turn events: its log's, or for a tool-free bundle run (#699, `toolfree_launch`), whose log holds
+    its adapter's result, the one turn's app-server usage its record keeps, in the log's shape."""
+    if "toolfree_launch" not in record:
+        yield from codex.iter_events(log)
+        return
+    usage = record.get("usage")
+    if isinstance(usage, dict):
+        yield {"type": "turn.completed", "usage": {"input_tokens": usage.get("inputTokens"),
+                                                   "cached_input_tokens": usage.get("cachedInputTokens", 0),
+                                                   "output_tokens": usage.get("outputTokens")}}
+
+
 def _codex_turns(record):
     """One usage entry per completed turn in the recorded log, including live or failed runs."""
     log, model = record.get("log"), record.get("model")
     if record.get("driver") != "codex" or not isinstance(log, str) or not isinstance(model, str) or not model:
         return
     try:
-        for event in codex.iter_events(log):
+        for event in _codex_events(record, log):
             usage = event.get("usage")
             if event.get("type") != "turn.completed" or not isinstance(usage, dict):
                 continue

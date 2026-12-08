@@ -6,10 +6,10 @@ report's `run` in the current repository):
   - The council itself opens no pane. A followup opens exactly one `cmux new-split` on CMUX_WORKSPACE_ID beside
     CMUX_SURFACE_ID and prints one JSON object: run, member, continuation and, for a resumed one, conversation_id.
     continuation is "resume" when the member's own council conversation is resumed natively (Gemini: agy
-    --conversation, docs/research/gemini-driver.md section 6, under the run's verified planning tuple) and "new" when
-    the council turn left nothing to resume (Codex's bundle run was --ephemeral): a new bounded conversation over the same
-    pinned bundle, whose later turns resume its own thread (exec resume). Claude's council run kept no session and
-    Claude print-session resume is not verified, so Claude is unavailable for continuation.
+    --conversation, docs/research/gemini-driver.md section 6, under the run's verified planning tuple). Claude's
+    council run kept no session and Claude print-session resume is not verified, so Claude is unavailable for
+    continuation. So is Codex since #699: its council turn ran on the ephemeral tool-free launch, and the only
+    continuation it had (exec turns reading the bundle copy with tools) is not that verified launch.
   - A refusal (unknown run, no cmux workspace, a member without verified continuation, revoked consent, a hold, a
     changed execution tuple, a bundle that no longer reproduces the pinned digests) exits 1 with nothing on stdout, no
     split, no provider call and no material left. Nothing falls back to the live checkout.
@@ -42,7 +42,6 @@ THREAD = "550e8400-e29b-41d4-a716-446655440000"   # the thread every synthetic C
 FIRST = "Followup question: which consumers read the ledger export schema?"
 SECOND = "Second followup: which test pins the schema's version field?"
 GEMINI_REPLY = "Gemini followup marker: the exporter and the nightly report read the schema."
-CODEX_REPLY = "Codex followup marker: pin the version field in the schema test."
 LEAK = "Gemini answer quoting a credential " + AWS_KEY
 TAMPER = b"tampered_marker = 'changed after the council'\n"
 LEGACY = "Legacy architect question: where should the ledger keep its storage?"
@@ -262,40 +261,22 @@ class Followup(CouncilFixture):
         self.assertFalse(Path(turn["cwd"]).exists(), "the followup's material outlived /exit")
         self.assert_released()
 
-        # Codex: its council run was ephemeral, so a new bounded conversation over the same pinned bundle.
+        # Codex (#699): its council turn ran on the tool-free launch, which has no verified continuation. No pane, and
+        # no Codex process reads the pinned bundle with tools in its place.
         self.fresh_calls()
-        self.reply("codex", CODEX_REPLY)
-        result, pane = self.open_pane("codex")
-        self.assertEqual(result["continuation"], "new")
-        pane.send(FIRST)
-        pane.send(SECOND)
-        pane.send("/exit")
-        self.assertEqual(self.ended(pane), 0, pane.err())
-        self.assertIn(CODEX_REPLY, pane.out())
-        turns = self.codex_turns()
-        self.assertTrue(turns, "no Codex turn")
-        self.assertNotIn("resume", turns[0]["args"], "the council's ephemeral Codex thread cannot be resumed")
-        self.assertNotIn("--ephemeral", turns[0]["args"], "an ephemeral first turn leaves nothing to continue")
-        asked = {question: [t for t in turns if question in t["prompt"]] for question in (FIRST, SECOND)}
-        self.assertEqual([len(rows) for rows in asked.values()], [1, 1], [t["prompt"] for t in turns])
-        later = asked[SECOND][0]["args"]
-        self.assertIn("resume", later, "the second message started another conversation")
-        self.assertEqual(later[later.index("resume") + 1], THREAD)
-        for turn in turns:
-            self.assertEqual(option(turn["args"], "-m") or option(turn["args"], "--model"), "gpt-6-astra")
-            self.assert_pinned(turn)
-        self.assertEqual({call["member"] for call in self.model_calls()}, {"codex"})
-        self.assertFalse(Path(turns[0]["cwd"]).exists(), "the followup's material outlived /exit")
+        p = self.followup("codex")
+        self.assert_refused(p, "Codex continuation", splits=1, calls=0)
+        self.assertEqual(self.complete(self.root / "calls"), [], "a refused Codex followup reached Codex")
         self.assert_released()
 
         # Claude: no verified continuation, so no pane and no other provider's CLI in its place.
         self.fresh_calls()
         p = self.followup("claude")
-        self.assert_refused(p, "Claude continuation", splits=2, calls=0)
+        self.assert_refused(p, "Claude continuation", splits=1, calls=0)
         self.assertEqual([row for row in self.complete(self.root / "native.calls") if row.get("query")], [])
-        self.assertEqual((self.codex_turns(), self.agy_turns()), ([], []))
+        self.assertEqual((self.complete(self.root / "calls"), self.agy_turns()), ([], []))
         self.assert_released()
-        self.assertEqual(len(self.splits()), 2, "only the two requested panes opened")
+        self.assertEqual(len(self.splits()), 1, "only the requested Gemini pane opened")
 
     def test_followup_rechecks_scope_and_identity(self):
         # All three sources approved; the council's Gemini limit pins a bundle of a_small.py alone. The followups run

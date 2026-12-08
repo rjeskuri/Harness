@@ -3,9 +3,9 @@ named, consented and available members: Claude Fable, Codex GPT-6 Astra and the 
 
 The native CLIs are the role tests' synthetic ones (test_work_roles_claude's CLAUDE, test_work_roles_bundles' CODEX,
 test_work_roles_gemini's AGY and host CHECKER), each behind WRAPPER. The wrapper records the member's model call (a
-Claude print session, a Codex exec, an agy print), can hold the model calls at a barrier that only concurrent starts
-pass, can hang with a descendant holding a lease, and can report a signed-out Claude. A copied plugin bin
-(harness-gpt, harness-work and the synthetic harness-gemini) stands in for the installed one.
+Claude print session, a Codex tool-free app-server session (#699), an agy print), can hold the model calls at a barrier
+that only concurrent starts pass, can hang with a descendant holding a lease, and can report a signed-out Claude. A
+copied plugin bin (harness-gpt, harness-work and the synthetic harness-gemini) stands in for the installed one.
 
 The report this module pins (`harness-gpt council --bundle B --members M[,M...] --json`):
   run, head, input_digests {brief_sha256, manifest_sha256, evidence_sha256} of the one common bundle every member got,
@@ -51,10 +51,9 @@ class Council(CouncilFixture):
         # Byte-identical common evidence, pinned in the report, and no member's answer in another's input.
         digests = report["input_digests"]
         received = {member: self.delivered(member) for member in MEMBERS}
-        brief = received["codex"][1]["brief.txt"]
+        brief = received["gemini"][1]["brief.txt"]   # Claude and Codex get the brief in their prompt, not as a file
         self.assertIn(QUESTION, brief)
         self.assertEqual(digest(brief), digests["brief_sha256"])
-        self.assertEqual(received["gemini"][1]["brief.txt"], brief)
         evidence = {}
         for member, (prompt, files) in received.items():
             evidence[member] = self.evidence_of(files)
