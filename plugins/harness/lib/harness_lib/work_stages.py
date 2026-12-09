@@ -161,7 +161,7 @@ def selected_provider(repo, stage):
     """The provider selected for `stage` (providers.stage_provider: the reviewer for review, the builder for every
     other stage), Problem when the stage has no route."""
     provider, problem = providers.stage_provider(repo.main, stage, provider_hold,
-                                                 gemini_checker=Path(HERE) / "harness-gemini", clock=now())
+                                                 gemini_checker=Path(here_dir()) / "harness-gemini", clock=now())
     if problem:
         raise Problem(problem)
     return provider
@@ -465,7 +465,7 @@ def cmd_advance(repo, args):
 
 
 def cmd_run(repo, args):
-    deps = loop_runner.CliLoopDeps(repo.main, HERE, driver=args.driver)
+    deps = loop_runner.CliLoopDeps(repo.main, here_dir(), driver=args.driver)
     result = loop_runner.run_ticket_loop(
         args.number,
         deps=deps,

@@ -918,11 +918,11 @@ def launch_codex(repo, ticket, record, note):
     draft-PR `note`; its environment is a role's (codex.role_settings_env, credentials scrubbed) with
     HARNESS_DRIVER=codex, no role and the plugin's bin and shim first on PATH; a fallback launch (#574) adds
     HARNESS_DRIVER_FROM=fallback, so the session's own dispatches decide the driver from the owner's settings."""
-    plugin = Path(HERE).parent
+    plugin = Path(here_dir()).parent
     cwd, model, effort = ticket["worktree"], CODEX_CODER, CODEX_EFFORT
     env = codex.role_settings_env(child_env(repo), Path.home(), cwd)
     env.update(HARNESS_DRIVER="codex", HARNESS_SESSION_PROJECT=repo.main,
-               PATH=os.pathsep.join([HERE, str(plugin / "shim"), env.get("PATH", "")]))
+               PATH=os.pathsep.join([here_dir(), str(plugin / "shim"), env.get("PATH", "")]))
     env.pop("HARNESS_ROLE", None)
     env.pop("HARNESS_TICKET", None)
     env.pop(drivers.FALLBACK_MARK, None)
@@ -956,7 +956,7 @@ def gemini_preflight(repo):
     available, avail_detail, _ = providers.availability("gemini")
     if not available:
         raise Problem(f"Gemini not ready: {avail_detail}; nothing started")
-    _, cap_detail, verified_tuple = providers.gemini_observation(Path(HERE) / "harness-gemini", repo.main, "writer", now())
+    _, cap_detail, verified_tuple = providers.gemini_observation(Path(here_dir()) / "harness-gemini", repo.main, "writer", now())
     if verified_tuple is None:
         raise Problem(f"Gemini not ready: {cap_detail}; nothing started")
     return verified_tuple
@@ -964,7 +964,7 @@ def gemini_preflight(repo):
 
 def launch_gemini(repo, ticket, record, note, verified_tuple):
     """Launch a detached agy session on the verified writer tuple for a started ticket (#755)."""
-    plugin = Path(HERE).parent
+    plugin = Path(here_dir()).parent
     cwd = ticket["worktree"]
     if not isinstance(verified_tuple, dict):
         raise Problem("cannot prepare the Gemini launch: missing verified writer tuple")
@@ -977,7 +977,7 @@ def launch_gemini(repo, ticket, record, note, verified_tuple):
     env.update(
         HARNESS_DRIVER="gemini",
         HARNESS_SESSION_PROJECT=repo.main,
-        PATH=os.pathsep.join([HERE, str(plugin / "shim"), env.get("PATH", "")]),
+        PATH=os.pathsep.join([here_dir(), str(plugin / "shim"), env.get("PATH", "")]),
     )
     env.pop("HARNESS_ROLE", None)
     env.pop("HARNESS_TICKET", None)
@@ -1048,7 +1048,7 @@ def confirm_started(repo, pending):
     its log (a billing or auth failure marks the api budget and does not count toward the redispatch cap)."""
     wait = start_wait()
     waiting = [(record, before) for record, before in pending if before is not None]
-    bad, deadline = {}, time.monotonic() + wait
+    bad, deadline = {}, clock().monotonic() + wait
     while waiting:
         for item in list(waiting):
             record, before = item
@@ -1064,15 +1064,15 @@ def confirm_started(repo, pending):
                 waiting.remove(item)
                 bad[n] = (f"the session exited before it posted \"Started on\" on #{n}; its run record is left "
                           f"for the sweep to classify")
-        left = deadline - time.monotonic()
+        left = deadline - clock().monotonic()
         if not waiting or left <= 0:
             break
         try:
             poll = max(0.005, float(os.environ.get("HARNESS_POLL_SECONDS") or 0.25))
         except ValueError:
             poll = 0.25
-        time.sleep(min(poll, left))
-        if time.monotonic() > deadline:             # a round may still start exactly at the deadline
+        clock().sleep(min(poll, left))
+        if clock().monotonic() > deadline:             # a round may still start exactly at the deadline
             break
     for record, _ in waiting:
         n = record["ticket"]
@@ -1115,7 +1115,7 @@ def on_pty(argv, cwd, env, timeout):
     chunks, deadline, timed_out = [], time.monotonic() + timeout, False
     try:
         while True:
-            left = deadline - time.monotonic()
+            left = deadline - clock().monotonic()
             if left <= 0:
                 timed_out = True
                 break

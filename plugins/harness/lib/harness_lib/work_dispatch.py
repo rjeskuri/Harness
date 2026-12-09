@@ -90,7 +90,7 @@ def wake_handoffs():
             for name in (*PROJECT_ENV, "HARNESS_DRIVER", "HARNESS_DRIVER_FALLBACK", "HARNESS_DISPATCH_MAX",
                          "HARNESS_CODEX_DATA", "HARNESS_WORKTREE_SETUP"):
                 env.pop(name, None)
-            argv = [sys.executable, os.path.realpath(__file__), "dispatch", "--handoff-worker", str(lease.fileno())]
+            argv = [sys.executable, script_path(), "dispatch", "--handoff-worker", str(lease.fileno())]
             with (folder / "handoffs.log").open("ab") as log:
                 subprocess.Popen(argv, cwd=folder, env=env, start_new_session=True, pass_fds=(lease.fileno(),),
                                  stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
@@ -108,7 +108,7 @@ def recheck_handoffs(pending, limit, *, all_projects=False, deadline=None):
         warn(f"cannot recheck held dispatches: {err}")
         return
     for request in pending:
-        if deadline is not None and time.monotonic() >= deadline:
+        if deadline is not None and clock().monotonic() >= deadline:
             return
         if deadline is not None and time.time() >= request["expires"]:
             continue
@@ -128,19 +128,19 @@ def recheck_handoffs(pending, limit, *, all_projects=False, deadline=None):
 
 def retry_handoffs(args):
     """One waiter per machine. New requests cannot extend this process's polling window."""
-    deadline = time.monotonic() + HANDOFF_SECONDS
+    deadline = clock().monotonic() + HANDOFF_SECONDS
     delay = 2
-    while time.monotonic() < deadline:
+    while clock().monotonic() < deadline:
         with dispatch_lock():
             pending = list(waiting_handoffs())
             if not pending:
                 os.close(args.handoff_worker)  # release the lease before another producer can enqueue
                 return
         recheck_handoffs(pending, args.max, deadline=deadline)
-        left = deadline - time.monotonic()
+        left = deadline - clock().monotonic()
         if left <= 0:
             return
-        time.sleep(min(delay, left))
+        clock().sleep(min(delay, left))
         delay = min(10, delay * 2)
 
 
@@ -391,7 +391,7 @@ def reserve_run(repo, n, venue, args, env_limit, observed, inactive, driver_from
         if request is not None and n != request["ticket"]:
             return None, f"post-land dispatch is saved for #{request['ticket']}", None
         if args.handoff_deadline is not None and (request is None or time.time() >= request["expires"]
-                                                 or time.monotonic() >= args.handoff_deadline):
+                                                 or clock().monotonic() >= args.handoff_deadline):
             return None, f"automatic recheck window ended; retry with harness-work dispatch --after {args.after}", None
         records = load_runs(strict=True)
         live = active_runs(records, inactive)

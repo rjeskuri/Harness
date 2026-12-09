@@ -17,6 +17,7 @@ import tempfile
 import time
 import uuid
 
+from harness_lib.active_plugin import publish_snapshot as publish_active_plugin
 from harness_lib.pr_core import *
 from harness_lib.pr_gates import *
 from harness_lib.pr_review import *
@@ -922,6 +923,12 @@ def cmd_land(args, repo, landing, *, worktree_for_fn=None):
                 problems.append(f"git pull --ff-only failed: {last_line(pulled.stderr)}")
             pulled_main = pulled.returncode == 0
             main_line = "fetched and fast-forwarded main" if pulled.returncode == 0 else "fetched; main not pulled"
+            if pulled_main and os.path.isdir(os.path.join(main, "plugins", "harness")):
+                try:
+                    head_sha = git(main, "rev-parse", "--short=12", "HEAD").stdout.strip() or None
+                    publish_active_plugin(main, commit_sha=head_sha)
+                except OSError as err:
+                    warn("harness-pr", f"could not refresh active-plugin snapshot: {err}")
     else:
         main_line = f"fetched; on {on or 'a detached HEAD'}, so main was not pulled"
     summary.append(f"Main checkout: {main_line if fetched.returncode == 0 else 'fetch failed'}.")

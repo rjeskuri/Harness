@@ -51,15 +51,29 @@ from harness_lib.issues import Issues, Rest
 
 
 _WORK_HOST: contextvars.ContextVar = contextvars.ContextVar("_WORK_HOST", default=None)
+_WORK_STATE: contextvars.ContextVar = contextvars.ContextVar("_WORK_STATE", default=None)
+
+
+def _fresh_state():
+    return {"reported": set(), "rest": {}, "issues": {}, "without_pr": {}, "landing": {}, "pressure_warned": []}
+
+
+def repo_caches():
+    state = _WORK_STATE.get() or _fresh_state()
+    return (state["reported"], state["rest"], state["issues"],
+            state["without_pr"], state["landing"], state["pressure_warned"])
 
 
 def bind_host(fn, host_fn):
     """Wrap `fn` so calls through the thin `bin/harness-work` shim resolve live host bindings."""
     def wrapped(*args, **kwargs):
         token = _WORK_HOST.set(host_fn())
+        state_token = _WORK_STATE.set(_fresh_state()) if _WORK_STATE.get() is None else None
         try:
             return fn(*args, **kwargs)
         finally:
+            if state_token is not None:
+                _WORK_STATE.reset(state_token)
             _WORK_HOST.reset(token)
     wrapped.__name__ = getattr(fn, "__name__", "wrapped")
     return wrapped
@@ -70,6 +84,18 @@ def _host_fn(name, fallback):
     if host is not None and name in host:
         return host[name]
     return fallback
+
+
+def here_dir():
+    return _host_fn("here", lambda: HERE)()
+
+
+def script_path():
+    return _host_fn("script_path", lambda: os.path.join(HERE, "harness-work"))()
+
+
+def clock():
+    return _host_fn("time", time)
 
 
 def worktree_entries(*args, **kwargs):
@@ -316,10 +342,11 @@ def sibling(name):
     found = shutil.which(name)
     if found:
         return found
-    here = os.path.join(HERE, name)
+    base = here_dir()
+    here = os.path.join(base, name)
     if os.path.isfile(here) and os.access(here, os.X_OK):
         return here
-    raise Problem(f"{name} not found on PATH or in {HERE}")
+    raise Problem(f"{name} not found on PATH or in {base}")
 
 
 def claude_exe():
@@ -356,12 +383,13 @@ class Repo:
             raise Problem(str(exc)) from None
         self.name = os.path.basename(self.main)
         self.worktrees_dir = os.path.join(self.main, ".claude", "worktrees")
-        self._reported = set()
-        self._rest = {}
-        self._issues = {}
-        self._without_pr = {}
-        self._landing = {}
-        self._pressure_warned = []
+        state = _WORK_STATE.get() or _fresh_state()
+        self._reported = state["reported"]
+        self._rest = state["rest"]
+        self._issues = state["issues"]
+        self._without_pr = state["without_pr"]
+        self._landing = state["landing"]
+        self._pressure_warned = state["pressure_warned"]
 
     def ticket_path(self, number):
         return harness_home("repos", self.key, "tickets", f"{number}.json")
@@ -486,7 +514,7 @@ def ensure_exclude(repo):
     except FileNotFoundError:
         text = ""
     except OSError as err:
-        raise Problem(f"cannot read {path}: {err.strerror or err}") from None
+        raise Problem(f"cannot read file {path}: {err.strerror or err}") from None
     wanted = {EXCLUDE_LINE, EXCLUDE_LINE.rstrip("/"), "/" + EXCLUDE_LINE, "/" + EXCLUDE_LINE.rstrip("/")}
     if any(line.strip() in wanted for line in text.splitlines()):
         return

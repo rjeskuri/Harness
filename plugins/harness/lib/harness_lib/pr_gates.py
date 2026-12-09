@@ -15,6 +15,7 @@ import time
 import uuid
 
 from harness_lib.pr_core import *
+from harness_lib.pr_core import _host_fn
 
 CHECK_WORDS = {"success": "green", "failure": "red", "pending": "pending", "none": "none"}
 
@@ -499,6 +500,9 @@ def awaiting_in(repo, project=None):
 
 
 def registry_projects():
+    fn = _host_fn("registry_projects", None)
+    if fn is not None:
+        return fn()
     path = harness_home("projects.json")
     try:
         with open(path, encoding="utf-8") as fh:
@@ -506,7 +510,7 @@ def registry_projects():
     except FileNotFoundError:
         return []
     except (OSError, ValueError) as err:
-        raise Problem(f"cannot read {path}: {err}") from None
+        raise Problem(f"cannot read file {path}: {err}") from None
     projects = data.get("projects") if isinstance(data, dict) else None
     out = []
     for p in projects if isinstance(projects, list) else []:

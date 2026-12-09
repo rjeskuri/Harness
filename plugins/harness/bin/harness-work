@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 
 _LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 if _LIB not in sys.path:
@@ -17,11 +18,12 @@ try:
         parse_iso, parse_iso_seconds, read_json, write_json as _write_json,
     )
     from harness_lib.repo import NotARepository, RepoError, git_index_transaction, repo_facts, worktree_entries
+    from harness_lib.settings import setting, settings_env
     from harness_lib.gh import gh_json as _lib_gh_json
     from harness_lib.work_cli import (
         BUDGETS, GH_TIMEOUT, GIT_TIMEOUT, WORK_GH_TEXTS, Repo as _Repo, bind_host, budgets_path, cmd_budget,
         cmd_worktree_remove as _cmd_worktree_remove, cmd_worktrees as _cmd_worktrees, exhausted_until, git,
-        load_budgets, main as _work_main, make_worktree as _make_worktree, open_repo, parser, save_run,
+        load_budgets, main as _work_main, make_worktree as _make_worktree, open_repo, parser, repo_caches, save_run,
     )
 except Exception as exc:
     sys.exit(f"harness-work: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
@@ -35,20 +37,24 @@ class Repo(_Repo):
             raise Problem(str(exc)) from None
         self.name = os.path.basename(self.main)
         self.worktrees_dir = os.path.join(self.main, ".claude", "worktrees")
-        self._reported = set()
-        self._rest = {}
-        self._issues = {}
-        self._without_pr = {}
-        self._landing = {}
-        self._pressure_warned = []
+        (self._reported, self._rest, self._issues,
+         self._without_pr, self._landing, self._pressure_warned) = repo_caches()
 
 
 def _list_worktrees(path):
     return worktree_entries(path, git)
 
 
+def _here():
+    return os.path.dirname(os.path.realpath(__file__))
+
+
+def _script_path():
+    return os.path.realpath(os.path.abspath(__file__))
+
+
 def _host():
-    return {"worktree_entries": worktree_entries}
+    return {"worktree_entries": worktree_entries, "here": _here, "script_path": _script_path, "time": time}
 
 
 cmd_worktrees = bind_host(_cmd_worktrees, _host)

@@ -2,7 +2,9 @@
 """harness-pr: thin CLI entrypoint delegating to focused `harness_lib/pr_*.py` modules (#787)."""
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -22,15 +24,14 @@ try:
     from harness_lib.canary import SMOKE, run_canary
     from harness_lib.autoland import overall
     from harness_lib.pr_cli import (
-        COMMANDS, GH_TIMEOUT, TOOL_TIMEOUT, Repo as _Repo, age as _age, api_list as _api_list, awaiting_in,
-        bind_host, check_entries as _check_entries, closing_numbers as _closing_numbers,
-        cmd_awaiting as _cmd_awaiting, cmd_checks as _cmd_checks, cmd_comments, cmd_findings,
-        cmd_gate, cmd_gpt_status, cmd_land as _cmd_land, cmd_learn, cmd_open, cmd_ready, cmd_revert,
-        cmd_review, created_pr as _created_pr, evidence as _evidence, git, git_ok as _git_ok,
-        land_command as _land_command, latest_harness_review as _latest_harness_review, load_findings as _load_findings,
-        main as _pr_main, newer as _newer, open_repo, parser, pr_body as _pr_body, pr_view as _pr_view,
-        registry_projects as _registry_projects, short as _short, sibling,
-        ticket_parent as _ticket_parent, view_files as _view_files, worktree_for as _worktree_for,
+        COMMANDS, GH_TIMEOUT, TOOL_TIMEOUT, Repo as _Repo, age as _age, api_list as _api_list, awaiting_in, bind_host,
+        check_entries as _check_entries, closing_numbers as _closing_numbers, cmd_awaiting as _cmd_awaiting,
+        cmd_checks as _cmd_checks, cmd_comments, cmd_findings, cmd_gate, cmd_gpt_status, cmd_land as _cmd_land,
+        cmd_learn, cmd_open, cmd_ready, cmd_revert, cmd_review, created_pr as _created_pr, evidence as _evidence, git,
+        git_ok as _git_ok, land_command as _land_command, latest_harness_review as _latest_harness_review,
+        load_findings as _load_findings, main as _pr_main, newer as _newer, open_repo, parser, pr_body as _pr_body,
+        pr_view as _pr_view, short as _short, sibling as _sibling, ticket_parent as _ticket_parent,
+        view_files as _view_files, worktree_for as _worktree_for,
     )
 except Exception as exc:
     sys.exit(f"harness-pr: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
@@ -48,17 +49,24 @@ class Repo(_Repo):
         return harness_home("repos", self.key, *parts)
 
 
-def _list_worktrees(path):
-    return worktree_entries(path, git)
+def _list_worktrees(path): return worktree_entries(path, git)
+def gh(args, cwd, stdin=None, timeout=GH_TIMEOUT): return lib_gh(args, cwd, stdin, timeout, pick=first_line, run=gh_run)
+def gh_json(args, cwd): return lib_gh_json(args, cwd, pick=first_line, via=gh)
+def _warn_pr(message): return warn("harness-pr", message)
+def _here(): return Path(__file__).resolve().parent
 
-def gh(args, cwd, stdin=None, timeout=GH_TIMEOUT):
-    return lib_gh(args, cwd, stdin, timeout, pick=first_line, run=gh_run)
-
-def gh_json(args, cwd):
-    return lib_gh_json(args, cwd, pick=first_line, via=gh)
-
-def _warn_pr(message):
-    return warn("harness-pr", message)
+def registry_projects():
+    path = harness_home("projects.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as err:
+        raise Problem(f"cannot read {path}: {err}") from None
+    projects = data.get("projects") if isinstance(data, dict) else None
+    return [(p.get("name") or os.path.basename(p["path"].rstrip("/")), os.path.expanduser(p["path"]))
+            for p in (projects if isinstance(projects, list) else []) if isinstance(p, dict) and isinstance(p.get("path"), str)]
 
 def _host():
     return {
@@ -66,7 +74,7 @@ def _host():
         "harness_home": harness_home, "home": home, "last_line": last_line, "now_iso": now_iso,
         "one_line": one_line, "parse_iso": parse_iso, "read_json": read_json, "read_text": read_text,
         "write_json": write_json, "write_text": write_text, "gh": gh, "gh_json": gh_json, "tool": tool,
-        "worktree_entries": worktree_entries,
+        "worktree_entries": worktree_entries, "here": _here, "registry_projects": registry_projects,
     }
 
 def git_ok(path, *args, timeout=60):
@@ -83,8 +91,7 @@ def cmd_land(args, repo, landing):
     return bind_host(_cmd_land, _host)(args, repo, landing, worktree_for_fn=lambda main, branch: worktree_for(main, branch))
 
 land_command = bind_host(_land_command, _host)
-
-
+sibling = bind_host(_sibling, _host)
 age = bind_host(_age, _host)
 api_list = bind_host(_api_list, _host)
 check_entries = bind_host(_check_entries, _host)
@@ -96,12 +103,10 @@ load_findings = bind_host(_load_findings, _host)
 newer = bind_host(_newer, _host)
 pr_body = bind_host(_pr_body, _host)
 pr_view = bind_host(_pr_view, _host)
-registry_projects = bind_host(_registry_projects, _host)
 short = bind_host(_short, _host)
 ticket_parent = bind_host(_ticket_parent, _host)
 view_files = bind_host(_view_files, _host)
 worktree_for = bind_host(_worktree_for, _host)
-
 
 def tool(name, args, cwd, check=True, stdin=None, timeout=TOOL_TIMEOUT):
     import harness_lib.cli as _cli
@@ -119,15 +124,13 @@ def tool(name, args, cwd, check=True, stdin=None, timeout=TOOL_TIMEOUT):
         raise Problem(f"{name} {' '.join(str(a) for a in args[:2])} failed: {why}")
     return done
 
-
 def _pass_board_warnings(stderr_text):
     for line in (stderr_text or "").splitlines():
         if line.startswith("harness-board: warning:"):
             print(line, file=sys.stderr)
 
-
 def main():
-    _pr_main(
+    bind_host(_pr_main, _host)(
         parser_cls=Parser, problem_cls=Problem, emit_fn=emit, table_fn=table, as_list_fn=as_list,
         first_line_fn=first_line, harness_home_fn=harness_home, home_fn=home, last_line_fn=last_line,
         now_iso_fn=now_iso, one_line_fn=one_line, parse_iso_fn=parse_iso, read_json_fn=read_json,
@@ -136,7 +139,6 @@ def main():
         cmd_checks_fn=cmd_checks, cmd_awaiting_fn=cmd_awaiting, cmd_land_fn=cmd_land, tool_fn=tool, repo_cls=Repo,
         repo_state_fn=Repo.state, list_worktrees_fn=_list_worktrees, pass_warnings_fn=_pass_board_warnings,
     )
-
 
 if __name__ == "__main__":
     run_main("harness-pr", main)

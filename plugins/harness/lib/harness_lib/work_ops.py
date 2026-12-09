@@ -353,7 +353,7 @@ def install_launchd():
     """Write the LaunchAgent that runs `dispatch --all-projects --max 8` at minute 0 of every hour and load it.
     StartCalendarInterval, not StartInterval: launchd runs a calendar job missed while the Mac slept once on wake."""
     path = plist_path()
-    script = os.path.realpath(os.path.abspath(__file__))
+    script = script_path()
     job_path = ":".join(["/opt/homebrew/bin", "/usr/local/bin", os.path.join(os.path.expanduser("~"), ".local", "bin"),
                          "/usr/bin", "/bin"])
     python = shutil.which("python3", path=job_path) or sys.executable    # the python3 the job's own PATH finds

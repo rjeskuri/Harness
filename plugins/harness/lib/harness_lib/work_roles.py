@@ -122,7 +122,7 @@ def clean_role_head(cwd, expected):
 def codex_unready(repo, env, *more):
     """What `harness-codex check --json --repo <main> [more]` (beside this tool) says is not ready, as `name: detail`
     texts; [] when it is ready. Problem when its reply cannot be read."""
-    checker = str(Path(HERE) / "harness-codex")
+    checker = str(Path(here_dir()) / "harness-codex")
     # Include up to two 90-second guard probes in addition to the prerequisites.
     result = run([checker, "check", "--json", "--repo", repo.main, *more], cwd=repo.main, env=env, timeout=270)
     try:
@@ -351,7 +351,7 @@ def gemini_role_refusal(repo, role):
 def cmd_provider_status(repo, args):
     observed = None
     if args.provider == "gemini":
-        observed = providers.gemini_capability(Path(HERE) / "harness-gemini", repo.root, args.purpose, now())
+        observed = providers.gemini_capability(Path(here_dir()) / "harness-gemini", repo.root, args.purpose, now())
     state = providers.status(repo.main, args.provider, args.purpose, provider_hold(args.provider),
                              observed_capability=observed)
     hold, details = state["hold"], state["details"]
@@ -430,7 +430,7 @@ def start_bundle_role(repo, args):
                 raise Problem("approved brief does not bind the requested ticket, revisions and stage")
             base = review["base"]
             snapshot.git(repo.main, "merge-base", "--is-ancestor", base, head)
-        prompt = render_role(Path(HERE).parent, args.role) + (
+        prompt = render_role(Path(here_dir()).parent, args.role) + (
             "\n\nUse only the approved brief and the evidence in manifest.json, evidence.json and source/. "
             "These replace checkout, diff, test and external lookup instructions. Report gaps in the evidence.\n\n"
         ) + text
@@ -455,7 +455,7 @@ def start_bundle_role(repo, args):
         execution = None
         if gemini:
             # A fresh host check for this start (#656): no earlier observation or run authorizes this tuple.
-            execution = gemini_role.authorize(Path(HERE) / "harness-gemini", repo.root, args.role, purpose, now(),
+            execution = gemini_role.authorize(Path(here_dir()) / "harness-gemini", repo.root, args.role, purpose, now(),
                                               args.model, root)
             model, binary = execution["model"], execution["executable"]
         record = dict(id=rid, ticket=args.ticket, role=args.role, stage=args.stage, driver=driver, base=base,
@@ -516,7 +516,7 @@ def start_gemini_writer(repo, args):
         raise Problem(f"{refused}: {detail}")
     head = writer_head(cwd, args.head)
     brief = Path(args.brief_file).read_bytes().decode("utf-8")
-    prompt = render_role(Path(HERE).parent, args.role, "gemini") + "\n\n" + brief
+    prompt = render_role(Path(here_dir()).parent, args.role, "gemini") + "\n\n" + brief
     rid = roles.new_role_id(args.ticket, args.role)
     folder = Path(runs_dir()) / rid
     with ExitStack() as owned:
@@ -526,7 +526,7 @@ def start_gemini_writer(repo, args):
         if any(root.is_relative_to(Path(tree).resolve()) for tree in (repo.main, settings_tree, cwd)):
             raise Problem(f"{refused}: its private temporary folder must be outside the project checkouts")
         # A fresh host check for this start: no earlier observation or run authorizes this tuple.
-        execution = gemini_role.authorize(Path(HERE) / "harness-gemini", repo.root, args.role, "writer", now(),
+        execution = gemini_role.authorize(Path(here_dir()) / "harness-gemini", repo.root, args.role, "writer", now(),
                                           args.model, root)
         record = dict(id=rid, ticket=args.ticket, role=args.role, stage=args.stage, driver="gemini",
                       model=execution["model"], effort=None, observed_model=None, sandbox=execution["mode"],
@@ -584,11 +584,11 @@ def cmd_role(repo, args):
         check_head = writer_head if writer else clean_role_head
         head = check_head(cwd, args.head)
         brief = Path(args.brief_file).read_bytes().decode("utf-8")
-        plugin = Path(HERE).parent
+        plugin = Path(here_dir()).parent
         prompt = render_role(plugin, args.role) + "\n\n" + brief
         env = codex.role_settings_env(child_env(repo), Path.home(), settings_tree)
         env.update(HARNESS_ROLE=args.role, HARNESS_DRIVER="codex", HARNESS_SESSION_PROJECT=repo.main,
-                   PATH=os.pathsep.join([HERE, str(plugin / "shim"), env.get("PATH", "")]))
+                   PATH=os.pathsep.join([here_dir(), str(plugin / "shim"), env.get("PATH", "")]))
         env.pop("HARNESS_TICKET", None)
         if args.ticket is not None:
             env["HARNESS_TICKET"] = str(args.ticket)
@@ -686,7 +686,7 @@ def stage_preview(repo, args):
     preview = {
         "stage": args.stage,
         "ticket": args.ticket,
-        **providers.stage_preview(repo.main, provider_hold, gemini_checker=Path(HERE) / "harness-gemini", clock=now()),
+        **providers.stage_preview(repo.main, provider_hold, gemini_checker=Path(here_dir()) / "harness-gemini", clock=now()),
     }
     if preview["problem"] and not args.json:
         raise Problem(preview["problem"])

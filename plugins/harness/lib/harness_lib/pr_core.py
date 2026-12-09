@@ -116,6 +116,10 @@ def worktree_entries(*args, **kwargs):
     return _host_fn("worktree_entries", _repo.worktree_entries)(*args, **kwargs)
 
 
+def here_dir():
+    return Path(_host_fn("here", lambda: HERE)())
+
+
 from harness_lib.issues import Issues, Rest
 from harness_lib.repo import RepoError, repo_facts
 from harness_lib.canary import SMOKE, run_canary
@@ -382,10 +386,11 @@ def sibling(name):
     found = shutil.which(name)
     if found:
         return found
-    here = HERE / name
+    base = here_dir()
+    here = base / name
     if here.is_file() and os.access(here, os.X_OK):
         return str(here)
-    raise Problem(f"{name} not found on PATH or in {HERE}")
+    raise Problem(f"{name} not found on PATH or in {base}")
 
 
 def tool(name, args, cwd, check=True, stdin=None, timeout=TOOL_TIMEOUT):

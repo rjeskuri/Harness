@@ -22,7 +22,7 @@ import re
 import subprocess
 import sys
 
-from harness_lib import context_pack, epic_contracts, redproof, roles, routing
+from harness_lib import context_pack, epic_contracts, provider_failover, redproof, roles, routing
 from harness_lib.cli import Problem
 from harness_lib.text import last_line, read_json, write_json
 
@@ -517,6 +517,21 @@ def _stage_route(stage: str, size: str, risk: str, driver: str, attempt: int,
         return None, None
 
 
+def _try_failover(deps, active_driver: str, stage: str, reason: str,
+                  state_dir: str | Path, ticket: int, cp: dict) -> tuple[str | None, dict | None]:
+    """Attempt cross-CLI failover on `usage-limit` (#786); returns (next_driver, decision)."""
+    fn = getattr(deps, "failover_provider", None)
+    if fn is None:
+        return None, None
+    decision = fn(active_driver, stage, reason)
+    if isinstance(decision, dict) and decision.get("action") == "failover" and decision.get("to_provider"):
+        nxt = str(decision["to_provider"])
+        cp["driver"] = nxt
+        save_checkpoint(state_dir, ticket, cp)
+        return nxt, decision
+    return None, decision if isinstance(decision, dict) else None
+
+
 def run_ticket_loop(
     ticket: int,
     *,
@@ -601,6 +616,15 @@ def run_ticket_loop(
                 if question:
                     deps.post_needs_input(ticket, question, res.get("output") or "")
                     return _terminal(state_dir, ticket, cp, "needs-input", question=question)
+                if res.get("outcome") == "usage-limit":
+                    nxt, _ = _try_failover(deps, active_driver, "tests", res.get("output") or "usage-limit",
+                                           state_dir, ticket, cp)
+                    if nxt:
+                        active_driver = nxt
+                        continue
+                    reason = f"tests stage hit usage-limit on {active_driver} with no ready failover provider"
+                    deps.park_ticket(ticket, reason, res.get("output") or "")
+                    return _terminal(state_dir, ticket, cp, "park", reason=reason)
                 if res.get("outcome") != "ok":
                     ans = deps.record_stage(ticket, "tests", "fail", run_id=res.get("id"))
                     if ans.get("action") == "park":
@@ -684,6 +708,15 @@ def run_ticket_loop(
                 if question:
                     deps.post_needs_input(ticket, question, res.get("output") or "")
                     return _terminal(state_dir, ticket, cp, "needs-input", question=question)
+                if res.get("outcome") == "usage-limit":
+                    nxt, _ = _try_failover(deps, active_driver, "code", res.get("output") or "usage-limit",
+                                           state_dir, ticket, cp)
+                    if nxt:
+                        active_driver = nxt
+                        continue
+                    reason = f"code stage hit usage-limit on {active_driver} with no ready failover provider"
+                    deps.park_ticket(ticket, reason, res.get("output") or "")
+                    return _terminal(state_dir, ticket, cp, "park", reason=reason)
                 if res.get("outcome") != "ok":
                     ans = deps.record_stage(ticket, "code", "fail", run_id=res.get("id"))
                     if ans.get("action") == "park":
@@ -772,6 +805,15 @@ def run_ticket_loop(
                 if question:
                     deps.post_needs_input(ticket, question, res.get("output") or "")
                     return _terminal(state_dir, ticket, cp, "needs-input", question=question)
+                if res.get("outcome") == "usage-limit":
+                    nxt, _ = _try_failover(deps, active_driver, "fix", res.get("output") or "usage-limit",
+                                           state_dir, ticket, cp)
+                    if nxt:
+                        active_driver = nxt
+                        continue
+                    reason = f"fix stage hit usage-limit on {active_driver} with no ready failover provider"
+                    deps.park_ticket(ticket, reason, res.get("output") or "")
+                    return _terminal(state_dir, ticket, cp, "park", reason=reason)
                 if res.get("outcome") != "ok":
                     ans = deps.record_stage(ticket, "fix", "fail", run_id=res.get("id"))
                     if ans.get("action") == "park":
@@ -849,6 +891,15 @@ def run_ticket_loop(
             if question:
                 deps.post_needs_input(ticket, question, rev.get("output") or "")
                 return _terminal(state_dir, ticket, cp, "needs-input", question=question)
+            if rev.get("outcome") == "usage-limit":
+                nxt, _ = _try_failover(deps, active_driver, review_stage, rev.get("output") or "usage-limit",
+                                       state_dir, ticket, cp)
+                if nxt:
+                    active_driver = nxt
+                    continue
+                reason = f"{review_stage} stage hit usage-limit on {active_driver} with no ready failover provider"
+                deps.park_ticket(ticket, reason, rev.get("output") or "")
+                return _terminal(state_dir, ticket, cp, "park", reason=reason)
             if rev.get("outcome") != "ok":
                 ans = deps.record_stage(ticket, review_stage, "fail", run_id=rev.get("id"))
                 if ans.get("action") == "park":
@@ -1091,3 +1142,15 @@ class CliLoopDeps:
         if evidence:
             cmd += ["--evidence", _truncate(evidence, 2000)]
         return self._run_json(cmd)
+
+    def failover_provider(self, current_driver: str, stage: str, reason: str = "") -> dict:
+        purpose = "review" if stage == "review" else "writer"
+        decision = provider_failover.failover_on_usage_limit(
+            current_driver,
+            purpose=purpose,
+            reason=reason or "usage-limit",
+            main=self.repo_main,
+        )
+        if decision.get("action") == "failover" and decision.get("to_provider"):
+            self.driver = decision["to_provider"]
+        return decision
