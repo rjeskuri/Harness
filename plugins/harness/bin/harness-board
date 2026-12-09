@@ -11,6 +11,7 @@ Usage:
     harness-board task create --title T --body-file F [--parent N] [--type task|bug|chore|refactor|ops]
                               [--size S|M|L] [--risk low|high] [--blocked-by N[,N]]
                               [--no-tests] [--needs-local] [--priority] [--proposed] [--label NAME ...]
+    harness-board plan apply --file F
     harness-board show N [--markdown]
     harness-board retype N --type task|bug|chore|refactor --reason TEXT   # an ops ticket that needs code after all
     harness-board ready
@@ -44,6 +45,8 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
+import json
 import os
 import re
 import subprocess
@@ -104,6 +107,10 @@ STATUSES = ("ready", "in-progress", "in-review", "blocked", "needs-input", "prop
 STATUS_TITLES = {"ready": "Ready", "in-progress": "In progress", "in-review": "In review", "blocked": "Blocked",
                  "needs-input": "Needs input", "proposed": "Proposed"}
 FLAGS = ("no-tests", "needs-local", "priority:high")
+PLAN_FLAGS = FLAGS + ("manual-land",)
+SIZES = ("S", "M", "L")
+RISKS = ("low", "high")
+PLAN_MARKER_RE = re.compile(r"<!--\s*harness-plan:\s*([0-9a-f]{16})\s+(epic|task:(\d+))\s*-->")
 TIERS = ("sonnet", "opus", "fable")
 SECTIONS = [("Request", "request"), ("Outline", "outline"), ("Definition of done", "definition_of_done"),
             ("Tests that must pass", "tests"), ("Context", "context")]
@@ -678,6 +685,320 @@ def cmd_task_create(repo, args):
     emit(args.json, result, f"#{number} {url}")
 
 
+def _nonblank_str(val, field):
+    if not isinstance(val, str) or not val.strip():
+        raise Problem(f"plan {field} must be a non-empty string")
+    return val
+
+
+def validate_plan(raw_text, source):
+    """Validate canonical planner JSON completely before any local or remote write (#697)."""
+    try:
+        data = json.loads(raw_text)
+    except ValueError as err:
+        raise Problem(f"{source}: invalid plan JSON ({err})") from None
+    if not isinstance(data, dict):
+        raise Problem(f"{source}: plan must be a JSON object")
+    extra_top = sorted(set(data) - {"epic", "tasks", "open_questions"})
+    if extra_top:
+        raise Problem(f"{source}: unknown plan fields: {', '.join(extra_top)}")
+
+    raw_epic = data.get("epic")
+    if not isinstance(raw_epic, dict):
+        raise Problem(f"{source}: plan.epic must be an object")
+    extra_epic = sorted(set(raw_epic) - {"title", "body", "size", "risk"})
+    if extra_epic:
+        raise Problem(f"{source}: unknown epic fields: {', '.join(extra_epic)}")
+    epic_title = _nonblank_str(raw_epic.get("title"), "epic.title").strip()
+    epic_body = _nonblank_str(raw_epic.get("body"), "epic.body")
+    epic_size = raw_epic.get("size")
+    epic_risk = raw_epic.get("risk")
+    if epic_size not in SIZES:
+        raise Problem(f"{source}: epic.size must be S, M or L, got {epic_size!r}")
+    if epic_risk not in RISKS:
+        raise Problem(f"{source}: epic.risk must be low or high, got {epic_risk!r}")
+
+    raw_questions = data.get("open_questions", [])
+    if not isinstance(raw_questions, list) or any(not isinstance(q, str) or not q.strip() for q in raw_questions):
+        raise Problem(f"{source}: open_questions must be a list of non-empty strings")
+    open_questions = [q.strip() for q in raw_questions]
+
+    raw_tasks = data.get("tasks")
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+        raise Problem(f"{source}: plan.tasks must be a non-empty list")
+
+    tasks = []
+    by_index = {}
+    for pos, item in enumerate(raw_tasks, 1):
+        if not isinstance(item, dict):
+            raise Problem(f"{source}: tasks[{pos}] must be an object")
+        extra_task = sorted(set(item) - {"index", "title", "body", "type", "size", "risk", "flags", "blocked_by"})
+        if extra_task:
+            raise Problem(f"{source}: tasks[{pos}] has unknown fields: {', '.join(extra_task)}")
+        idx = item.get("index")
+        if type(idx) is not int or idx <= 0:
+            raise Problem(f"{source}: tasks[{pos}].index must be a positive integer, got {idx!r}")
+        if idx in by_index:
+            raise Problem(f"{source}: duplicate task index {idx}")
+        t_title = _nonblank_str(item.get("title"), f"task {idx} title").strip()
+        t_body = _nonblank_str(item.get("body"), f"task {idx} body")
+        t_type = item.get("type")
+        if t_type not in CREATE_TYPES:
+            raise Problem(f"{source}: task {idx} type must be one of {', '.join(CREATE_TYPES)}, got {t_type!r}")
+        t_size = item.get("size")
+        if t_size not in SIZES:
+            raise Problem(f"{source}: task {idx} size must be S, M or L, got {t_size!r}")
+        t_risk = item.get("risk")
+        if t_risk not in RISKS:
+            raise Problem(f"{source}: task {idx} risk must be low or high, got {t_risk!r}")
+        raw_flags = item.get("flags", [])
+        if not isinstance(raw_flags, list) or any(not isinstance(f, str) or f not in PLAN_FLAGS for f in raw_flags):
+            raise Problem(f"{source}: task {idx} flags must be chosen from {', '.join(PLAN_FLAGS)}")
+        flags = list(dict.fromkeys(raw_flags))
+        raw_deps = item.get("blocked_by", [])
+        if not isinstance(raw_deps, list) or any(type(b) is not int or b <= 0 for b in raw_deps):
+            raise Problem(f"{source}: task {idx} blocked_by must be a list of positive integer task indexes")
+        deps = list(dict.fromkeys(raw_deps))
+        norm = {
+            "index": idx,
+            "title": t_title,
+            "body": t_body,
+            "type": t_type,
+            "size": t_size,
+            "risk": t_risk,
+            "flags": flags,
+            "blocked_by": deps,
+        }
+        tasks.append(norm)
+        by_index[idx] = norm
+
+    in_degree = {t["index"]: 0 for t in tasks}
+    dependents = {t["index"]: [] for t in tasks}
+    for t in tasks:
+        idx = t["index"]
+        for b in t["blocked_by"]:
+            if b == idx:
+                raise Problem(f"{source}: task {idx} cannot be blocked by itself")
+            if b not in by_index:
+                raise Problem(f"{source}: task {idx} references unknown blocker index {b}")
+            in_degree[idx] += 1
+            dependents[b].append(idx)
+
+    # Topological sort (Kahn's algorithm) preserving input order among ready tasks.
+    ready = [t["index"] for t in tasks if in_degree[t["index"]] == 0]
+    topo_indices = []
+    while ready:
+        cur = ready.pop(0)
+        topo_indices.append(cur)
+        for dep in dependents[cur]:
+            in_degree[dep] -= 1
+            if in_degree[dep] == 0:
+                ready.append(dep)
+    if len(topo_indices) != len(tasks):
+        raise Problem(f"{source}: plan tasks contain a dependency cycle")
+
+    epic = {"title": epic_title, "body": epic_body, "size": epic_size, "risk": epic_risk}
+    canonical = json.dumps(
+        {"epic": epic, "tasks": sorted(tasks, key=lambda x: x["index"]), "open_questions": open_questions},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    plan_id = hashlib.sha256(canonical).hexdigest()[:16]
+    return {
+        "plan_id": plan_id,
+        "epic": epic,
+        "tasks": tasks,
+        "topo": [by_index[i] for i in topo_indices],
+        "open_questions": open_questions,
+    }
+
+
+def _with_open_questions(body, questions):
+    text = body.rstrip()
+    missing = [q for q in questions if q not in text]
+    if not missing:
+        return text
+    bullet_lines = [f"- {q}" for q in missing]
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        m = HEADING.match(line)
+        if m and m.group(1).strip().lower() == "decisions and open questions":
+            insert_at = len(lines)
+            for j in range(i + 1, len(lines)):
+                if HEADING.match(lines[j]):
+                    insert_at = j
+                    break
+            while insert_at > i + 1 and not lines[insert_at - 1].strip():
+                insert_at -= 1
+            lines[insert_at:insert_at] = bullet_lines
+            return "\n".join(lines).rstrip()
+    return text + "\n\n## Decisions and open questions\n" + "\n".join(bullet_lines)
+
+
+def _append_plan_marker(body, plan_id, tag):
+    marker = f"<!-- harness-plan: {plan_id} {tag} -->"
+    text = body.rstrip()
+    if marker in text:
+        return text + "\n"
+    return f"{text}\n\n{marker}\n"
+
+
+def cmd_plan_apply(repo, args):
+    path, stdin = body_file(args.file)
+    raw = stdin if path == "-" else read_text(path, "plan file")
+    spec = validate_plan(raw, args.file)
+    plan_id = spec["plan_id"]
+    epic = spec["epic"]
+    open_questions = spec["open_questions"]
+
+    slug = repo.slug()
+    receipt_path = harness_home("repos", repo.key, "plans", f"{plan_id}.json")
+    saved = read_json(receipt_path)
+    saved = saved if isinstance(saved, dict) and saved.get("plan_id") == plan_id else {}
+
+    epic_num = saved.get("epic_number") if isinstance(saved.get("epic_number"), int) else None
+    epic_url = saved.get("epic_url") if isinstance(saved.get("epic_url"), str) else None
+    task_nums = {}
+    task_urls = {}
+    for k, v in (saved.get("task_numbers") or {}).items():
+        if str(k).isdigit() and isinstance(v, int):
+            task_nums[int(k)] = v
+    for k, v in (saved.get("task_urls") or {}).items():
+        if str(k).isdigit() and isinstance(v, str):
+            task_urls[int(k)] = v
+
+    epic_existed_remotely = False
+    tasks_existed_remotely = set()
+    for row in issues(repo).list(state="all"):
+        body = row.get("body") or ""
+        num = row.get("number")
+        if not isinstance(num, int):
+            continue
+        url = row.get("url") or f"https://github.com/{slug}/issues/{num}"
+        for m in PLAN_MARKER_RE.finditer(body):
+            if m.group(1) != plan_id:
+                continue
+            tag = m.group(2)
+            if tag == "epic":
+                epic_num, epic_url = num, url
+                epic_existed_remotely = True
+            elif m.group(3):
+                idx = int(m.group(3))
+                task_nums[idx], task_urls[idx] = num, url
+                tasks_existed_remotely.add(idx)
+
+    def save_progress():
+        write_json(
+            receipt_path,
+            {
+                "plan_id": plan_id,
+                "epic_number": epic_num,
+                "epic_url": epic_url,
+                "task_numbers": {str(k): v for k, v in sorted(task_nums.items())},
+                "task_urls": {str(k): v for k, v in sorted(task_urls.items())},
+            },
+            prefix=".plan-",
+        )
+
+    def fail_progress(msg):
+        save_progress()
+        done_parts = []
+        if epic_num:
+            done_parts.append(f"epic #{epic_num}")
+        if task_nums:
+            done_parts.append("tasks " + ", ".join(f"{k}->#{v}" for k, v in sorted(task_nums.items())))
+        progress = f" ({'; '.join(done_parts)}; rerun plan apply to resume)" if done_parts else ""
+        raise Problem(f"{msg}{progress}")
+
+    if epic_num is None:
+        e_labels = ["epic", "status:proposed", f"size:{epic['size']}", f"risk:{epic['risk']}"]
+        e_body = _append_plan_marker(_with_open_questions(epic["body"], open_questions), plan_id, "epic")
+        epic_num, epic_url = create_issue(repo, epic["title"], "-", e_body, e_labels)
+        save_progress()
+
+    for t in spec["topo"]:
+        idx = t["index"]
+        if idx in task_nums:
+            continue
+        needs_local = ("needs-local" in t["flags"]) or (t["type"] == "ops")
+        t_labels = [t["type"], "status:proposed", f"size:{t['size']}", f"risk:{t['risk']}"]
+        if "no-tests" in t["flags"]:
+            t_labels.append("no-tests")
+        if needs_local:
+            t_labels.append("needs-local")
+        if "priority:high" in t["flags"]:
+            t_labels.append("priority:high")
+        if "manual-land" in t["flags"]:
+            t_labels.append("manual-land")
+        t_body = _append_plan_marker(t["body"], plan_id, f"task:{idx}")
+        try:
+            num, url = create_issue(repo, t["title"], "-", t_body, t_labels)
+        except Problem as err:
+            fail_progress(f"task {idx} creation failed: {err}")
+        task_nums[idx], task_urls[idx] = num, url
+        save_progress()
+
+    already_linked = set()
+    if epic_existed_remotely:
+        already_linked = {int(s["number"]) for s in issues(repo).sub_issues(epic_num) if s.get("number")}
+    for t in spec["topo"]:
+        num = task_nums[t["index"]]
+        if num in already_linked:
+            continue
+        error, _issue_id = link_sub_issue(repo, epic_num, num)
+        if error is not None:
+            fail_progress(f"could not link #{num} under epic #{epic_num}: {error}")
+        already_linked.add(num)
+        save_progress()
+
+    for t in spec["topo"]:
+        if not t["blocked_by"]:
+            continue
+        idx = t["index"]
+        num = task_nums[idx]
+        have_blockers = set()
+        if idx in tasks_existed_remotely:
+            have_blockers = {int(b["number"]) for b in issues(repo).blocked_by(num) if b.get("number")}
+        for b_idx in t["blocked_by"]:
+            b_num = task_nums[b_idx]
+            if b_num in have_blockers:
+                continue
+            try:
+                gh(repo, ["issue", "edit", str(num), "--add-blocked-by", str(b_num)])
+            except Problem as err:
+                fail_progress(f"could not mark #{num} blocked by #{b_num}: {err}")
+            have_blockers.add(b_num)
+            save_progress()
+
+    ordered_tasks = sorted(spec["tasks"], key=lambda x: x["index"])
+    tasks_out = [
+        {
+            "index": t["index"],
+            "number": task_nums[t["index"]],
+            "url": task_urls[t["index"]],
+            "title": t["title"],
+            "type": t["type"],
+            "size": t["size"],
+            "risk": t["risk"],
+            "flags": t["flags"],
+            "blocked_by": [task_nums[b] for b in t["blocked_by"]],
+        }
+        for t in ordered_tasks
+    ]
+    index_map = {str(t["index"]): task_nums[t["index"]] for t in ordered_tasks}
+    out = {
+        "plan_id": plan_id,
+        "epic": {"number": epic_num, "url": epic_url, "title": epic["title"], "size": epic["size"], "risk": epic["risk"]},
+        "tasks": tasks_out,
+        "index_map": index_map,
+        "open_questions": open_questions,
+    }
+    lines = [f"epic #{epic_num} {epic_url}"] + [
+        f"task {t['index']} -> #{t['number']} {t['title']}" for t in tasks_out
+    ]
+    emit(args.json, out, "\n".join(lines))
+
+
 def cmd_show(repo, args):
     record = fetch_record(repo, args.number)       # first, so a missing issue is the one error printed
     owner, why = owner_login(repo)                 # one gh api user per show, shared with the tasks' Resolutions
@@ -1065,7 +1386,7 @@ def parser():
     ap = Parser(prog="harness-board", description="The board: GitHub Issues as tickets (epics, tasks, status labels).")
     ap.add_argument("--repo", metavar="PATH", help=repo_help)
     ap.add_argument("--json", action="store_true", help="print JSON")
-    sub = ap.add_subparsers(dest="cmd", metavar="{labels,epic,task,show,retype,ready,status,promote,comment,"
+    sub = ap.add_subparsers(dest="cmd", metavar="{labels,epic,task,plan,show,retype,ready,status,promote,comment,"
                                                "needs-input,park,answers,close,epic-check,board,tier}")
     sub.required = True
 
@@ -1103,6 +1424,13 @@ def parser():
     tc.add_argument("--proposed", action="store_true", help="label status:proposed in place of status:ready")
     tc.add_argument("--label", action="append", default=[], metavar="NAME",
                     help="a further label the issue is created with (repeatable; e.g. manual-land)")
+
+    plan = sub.add_parser("plan", help="proposed board plans from planner JSON")
+    plan_sub = plan.add_subparsers(dest="action", metavar="{apply}")
+    plan_sub.required = True
+    pa = plan_sub.add_parser("apply", parents=[common],
+                             help="validate and publish planner JSON as a proposed epic and linked sub-issues")
+    pa.add_argument("--file", required=True, metavar="F", help="planner JSON file (- for stdin)")
 
     show = sub.add_parser("show", parents=[common], help="fetch a ticket, write its cache, print it")
     show.add_argument("number", type=issue_number, metavar="N")
@@ -1174,6 +1502,7 @@ def parser():
 
 
 COMMANDS = {"labels ensure": cmd_labels_ensure, "epic create": cmd_epic_create, "task create": cmd_task_create,
+            "plan apply": cmd_plan_apply,
             "show": cmd_show, "retype": cmd_retype, "ready": cmd_ready, "status": cmd_status, "promote": cmd_promote,
             "comment": cmd_comment,
             "needs-input": cmd_needs_input, "park": cmd_park, "answers": cmd_answers, "close": cmd_close,

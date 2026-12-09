@@ -95,7 +95,7 @@ Hooks run outside the sandbox with your permissions. Point `CLAUDE_VERIFY_CMD` a
 
 | Tool | What it does |
 |---|---|
-| `harness-board` | The board: labels, epics, tasks, status, comments, needs-input, tier |
+| `harness-board` | The board: labels, epics, tasks, `plan apply`, status, comments, needs-input, tier |
 | `harness-work` | Start a ticket's branch and worktree, record attempts, finish a reviewed PR, dispatch runs, budgets, worktrees |
 | `harness-red` | Prove the branch's tests fail before the implementation; the breaker's scratch copy |
 | `harness-codex` | Install Codex guard hooks and check whether a project is ready for a writable Codex run |
