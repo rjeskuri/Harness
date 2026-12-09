@@ -14,10 +14,35 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  verify-smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: Verify
-        run: scripts/verify.sh
+      - name: Smoke
+        run: scripts/smoke.sh
+
+  verify-shard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify shard ${{ matrix.shard }}/10
+        run: python3 scripts/run_suite.py --shard ${{ matrix.shard }}/10
+
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [verify-smoke, verify-shard]
+    if: always()
+    steps:
+      - name: Check shard results
+        run: |
+          if [ "${{ needs.verify-smoke.result }}" != "success" ] || [ "${{ needs.verify-shard.result }}" != "success" ]; then
+            echo "verify-smoke=${{ needs.verify-smoke.result }} verify-shard=${{ needs.verify-shard.result }}" >&2
+            exit 1
+          fi

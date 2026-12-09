@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -45,18 +46,39 @@ def child_env() -> dict:
     return env
 
 
-def run_hook(name: str, event: dict, timeout: float):
-    return subprocess.run(
+def run_hook(name: str, event: dict, timeout: float, *, extra_env: dict | None = None):
+    env = child_env()
+    if extra_env:
+        env.update(extra_env)
+    proc = subprocess.Popen(
         [sys.executable, str(HOOKS / name)],
-        input=json.dumps(event),
-        capture_output=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
-        env=child_env(),
-        check=False,
+        start_new_session=True,
+        env=env,
     )
+    try:
+        stdout, stderr = proc.communicate(json.dumps(event), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # Send SIGTERM first so verify_on_stop.py can terminate its own child process group cleanly.
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            proc.communicate()
+        raise
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
 
 
 def session_start(data: dict) -> None:
@@ -144,7 +166,13 @@ def stop_event(data: dict) -> None:
         "stop_hook_active": bool(data.get("continuationActive")),
     }
     try:
-        result = run_hook("verify_on_stop.py", event, STOP_SECONDS)
+        # Bound verify_on_stop below STOP_SECONDS so it cleans up its own child process group before we time out.
+        result = run_hook(
+            "verify_on_stop.py",
+            event,
+            STOP_SECONDS,
+            extra_env={"CLAUDE_VERIFY_TIMEOUT": str(max(10, STOP_SECONDS - 10))},
+        )
     except subprocess.TimeoutExpired:
         emit({})
         return

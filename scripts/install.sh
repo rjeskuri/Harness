@@ -208,10 +208,10 @@ from harness_lib.active_plugin import link_local_bin, publish_snapshot
 sha = None
 try:
     out = subprocess.run(["git", "-C", str(checkout), "rev-parse", "--short=12", "HEAD"],
-                         capture_output=True, text=True, timeout=5)
+                         capture_output=True, text=True, timeout=15)
     if out.returncode == 0:
         sha = out.stdout.strip() or None
-except OSError:
+except (OSError, subprocess.SubprocessError):
     pass
 publish_snapshot(checkout, harness_root=harness_root, commit_sha=sha)
 print("~/.claude/harness/active-plugin: published")

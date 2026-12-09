@@ -14,6 +14,8 @@ automatically. Standard library only, Python 3.9+ compatible.
 from __future__ import annotations
 
 import argparse
+import ast
+import functools
 import io
 import json
 import os
@@ -33,6 +35,8 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 TESTS = os.path.join(ROOT, "plugins", "harness", "tests")
 LIB = os.path.join(ROOT, "plugins", "harness", "lib")
+WEIGHTS_PATH = os.path.join(ROOT, "scripts", "suite_weights.json")
+CHUNK_RE = re.compile(r"^([^.\[]+)\.([^.\[]+)\[(\d+)/(\d+)\]$")
 RAN = re.compile(r"^Ran (\d+) tests? in ([\d.]+)s", re.M)
 TALLY = re.compile(r"\b(failures|errors|skipped|expected failures|unexpected successes)=(\d+)")
 SIGNALS = tuple(
@@ -55,6 +59,211 @@ def modules(names: list[str]) -> list[str]:
     return sorted(found, key=lambda m: -os.path.getsize(os.path.join(TESTS, m + ".py")))
 
 
+def load_weights(path: str = WEIGHTS_PATH) -> dict[str, float]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return {str(k): float(v) for k, v in data.items() if isinstance(v, (int, float)) and v >= 0}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _base_name(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+@functools.lru_cache(maxsize=None)
+def _analyze_module_ast(mod_name: str) -> tuple[bool, list[tuple[str, list[str]]]]:
+    """Inspect `<TESTS>/<mod_name>.py` via AST; return `(splittable, [(class_name, sorted_test_methods)])`."""
+    path = os.path.join(TESTS, mod_name + ".py")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), path)
+    except (OSError, SyntaxError):
+        return False, []
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "load_tests":
+            return False, []
+
+    # Reject dynamic test_* injection via setattr.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr":
+            if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                if node.args[1].value.startswith("test_"):
+                    return False, []
+
+    class_nodes: dict[str, ast.ClassDef] = {}
+    class_methods: dict[str, list[str]] = {}
+    class_bases: dict[str, list[str]] = {}
+    top_test_ids: set[int] = set()
+
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            class_nodes[node.name] = node
+            meths = sorted(
+                ch.name for ch in node.body
+                if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)) and ch.name.startswith("test_")
+            )
+            class_methods[node.name] = meths
+            for ch in node.body:
+                if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)) and ch.name.startswith("test_"):
+                    top_test_ids.add(id(ch))
+            class_bases[node.name] = [b for b in (_base_name(x) for x in node.bases) if b]
+
+    # Ensure no test_* function lives outside top-level ClassDefs.
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            if id(node) not in top_test_ids:
+                return False, []
+
+    # Find classes subclassed within the same file.
+    subclassed_locally: set[str] = set()
+    for bases in class_bases.values():
+        for b in bases:
+            if b in class_nodes:
+                subclassed_locally.add(b)
+
+    # If any locally-subclassed class defines test_* methods, keep module indivisible to avoid duplicate/missed runs.
+    for b in subclassed_locally:
+        if class_methods.get(b):
+            return False, []
+
+    leaves: list[tuple[str, list[str]]] = []
+    for cname, meths in class_methods.items():
+        if cname in subclassed_locally:
+            continue
+        if meths:
+            leaves.append((cname, meths))
+        else:
+            # A leaf class with 0 direct test_* methods inheriting from an external base might inherit tests.
+            external_bases = [b for b in class_bases[cname] if b not in class_nodes and b not in ("object", "TestCase")]
+            if external_bases:
+                return False, []
+
+    return bool(leaves), leaves
+
+
+def _class_methods_for(mod_name: str, cls_name: str) -> list[str]:
+    _, leaves = _analyze_module_ast(mod_name)
+    for cname, meths in leaves:
+        if cname == cls_name:
+            return meths
+    return []
+
+
+def discover_targets(
+    names: list[str],
+    *,
+    weights: dict[str, float] | None = None,
+    split_classes: bool = False,
+) -> list[str]:
+    base_mods = modules(names)
+    if not split_classes:
+        return base_mods
+    wmap = weights if weights is not None else load_weights()
+    targets: list[str] = []
+    for mod in base_mods:
+        splittable, leaves = _analyze_module_ast(mod)
+        if not splittable:
+            targets.append(mod)
+            continue
+        mod_w = float(wmap.get(mod, 5.0))
+        total_meths = sum(len(ms) for _, ms in leaves)
+        for cls_name, meths in leaves:
+            cls_key = f"{mod}.{cls_name}"
+            cls_w = float(wmap.get(cls_key, mod_w * (len(meths) / max(1, total_meths))))
+            if cls_w >= 45.0 and len(meths) >= 4:
+                chunks = min(4, len(meths), max(2, int(cls_w // 28)))
+                for idx in range(1, chunks + 1):
+                    targets.append(f"{cls_key}[{idx}/{chunks}]")
+            elif len(leaves) >= 2:
+                targets.append(cls_key)
+            else:
+                targets.append(mod)
+    return targets
+
+
+def target_weight(target: str, weights: dict[str, float] | None = None) -> float:
+    wmap = weights or {}
+    if target in wmap:
+        return float(wmap[target])
+    m = CHUNK_RE.match(target)
+    if m:
+        mod, cls_name, _idx, total = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+        cls_key = f"{mod}.{cls_name}"
+        if cls_key in wmap:
+            return float(wmap[cls_key]) / max(1, total)
+        _, leaves = _analyze_module_ast(mod)
+        total_meths = sum(len(ms) for _, ms in leaves)
+        cls_meths = next((len(ms) for c, ms in leaves if c == cls_name), 1)
+        mod_w = float(wmap.get(mod, 5.0))
+        return (mod_w * (cls_meths / max(1, total_meths))) / max(1, total)
+    if "." in target:
+        mod, cls_name = target.split(".", 1)
+        _, leaves = _analyze_module_ast(mod)
+        total_meths = sum(len(ms) for _, ms in leaves)
+        cls_meths = next((len(ms) for c, ms in leaves if c == cls_name), 1)
+        mod_w = float(wmap.get(mod, 5.0))
+        return mod_w * (cls_meths / max(1, total_meths))
+    return float(wmap.get(target, 5.0))
+
+
+def parse_shard(spec: str) -> tuple[int, int]:
+    parts = spec.strip().split("/")
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        raise ValueError(f"invalid --shard {spec!r}; expected K/N (e.g. 1/8)")
+    idx, total = int(parts[0]), int(parts[1])
+    if total < 1 or idx < 1 or idx > total:
+        raise ValueError(f"invalid --shard {spec!r}; require 1 <= K <= N")
+    return idx, total
+
+
+def select_shard(
+    targets: list[str],
+    shard_index: int,
+    shard_count: int,
+    weights: dict[str, float] | None = None,
+) -> list[str]:
+    if shard_count < 1 or shard_index < 1 or shard_index > shard_count:
+        raise ValueError(f"invalid shard {shard_index}/{shard_count}")
+    wmap = weights if weights is not None else load_weights()
+    scored = sorted(
+        ((target_weight(t, wmap), t) for t in targets),
+        key=lambda item: (-item[0], item[1]),
+    )
+    loads = [0.0] * shard_count
+    buckets: list[list[str]] = [[] for _ in range(shard_count)]
+    for w, target in scored:
+        best = min(range(shard_count), key=lambda i: (loads[i], i))
+        buckets[best].append(target)
+        loads[best] += w
+    return buckets[shard_index - 1]
+
+
+def expand_target_names(target: str) -> list[str]:
+    m = CHUNK_RE.match(target)
+    if not m:
+        return [target]
+    mod, cls_name, idx, total = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+    meths = _class_methods_for(mod, cls_name)
+    chunk = meths[idx - 1 :: total]
+    return [f"{mod}.{cls_name}.{meth}" for meth in chunk]
+
+
+def load_target_suite(target: str) -> unittest.TestSuite:
+    names = expand_target_names(target)
+    if len(names) == 1:
+        return unittest.defaultTestLoader.loadTestsFromName(names[0])
+    return unittest.defaultTestLoader.loadTestsFromNames(names)
+
+
 def _worker_env(pycache_dir: str) -> dict[str, str]:
     env = dict(os.environ)
     env.pop("PYTHONDONTWRITEBYTECODE", None)
@@ -64,7 +273,8 @@ def _worker_env(pycache_dir: str) -> dict[str, str]:
 
 def run_module_isolated(module: str, verbose: bool, pycache_dir: str) -> dict:
     started = time.monotonic()
-    argv = [sys.executable, "-m", "unittest"] + (["-v"] if verbose else []) + [module]
+    names = expand_target_names(module)
+    argv = [sys.executable, "-m", "unittest"] + (["-v"] if verbose else []) + names
     env = _worker_env(pycache_dir)
     try:
         proc = subprocess.run(argv, cwd=TESTS, capture_output=True, text=True, errors="replace", env=env)
@@ -177,7 +387,7 @@ def worker_loop(pycache_dir: str) -> int:
             os.environ.update(base_env)
             sys.path[:] = list(base_path)
 
-            suite = unittest.defaultTestLoader.loadTestsFromName(module_name)
+            suite = load_target_suite(module_name)
             runner = unittest.TextTestRunner(stream=buf, verbosity=2 if verbose else 1)
             res = runner.run(suite)
             code = 0 if res.wasSuccessful() else 1
@@ -262,6 +472,7 @@ class WarmWorker:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            start_new_session=True,
             env=_worker_env(self.pycache_dir),
         )
 
@@ -318,13 +529,16 @@ class WarmWorker:
                     pass
         if self.proc.poll() is None:
             try:
-                self.proc.terminate()
+                os.killpg(self.proc.pid, signal.SIGTERM)
                 self.proc.wait(timeout=2)
             except (OSError, subprocess.SubprocessError):
                 try:
-                    self.proc.kill()
+                    os.killpg(self.proc.pid, signal.SIGKILL)
                 except OSError:
-                    pass
+                    try:
+                        self.proc.kill()
+                    except OSError:
+                        pass
         self.proc = None
 
 
@@ -333,6 +547,21 @@ def run_warm_pool(todo: list[str], jobs: int, verbose: bool, pycache_dir: str):
         return
     n_workers = min(len(todo), max(1, jobs))
     workers = [WarmWorker(pycache_dir) for _ in range(n_workers)]
+
+    def _cleanup_workers() -> None:
+        for w in workers:
+            w.close()
+
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_hup = signal.getsignal(signal.SIGHUP) if hasattr(signal, "SIGHUP") else None
+
+    def _on_signal(signum, _frame):
+        _cleanup_workers()
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, _on_signal)
     available: queue.Queue[WarmWorker] = queue.Queue()
     for w in workers:
         available.put(w)
@@ -346,23 +575,26 @@ def run_warm_pool(todo: list[str], jobs: int, verbose: bool, pycache_dir: str):
             available.put(w)
         results_q.put((idx, res))
 
-    threads = []
-    with ThreadPoolExecutor(max_workers=n_workers) as pool:
-        for idx, mod in enumerate(todo):
-            threads.append(pool.submit(_task, idx, mod))
-        delivered = 0
-        pending_by_idx: dict[int, dict] = {}
-        next_idx = 0
-        while delivered < len(todo):
-            idx, res = results_q.get()
-            pending_by_idx[idx] = res
-            delivered += 1
-            while next_idx in pending_by_idx:
-                yield pending_by_idx.pop(next_idx)
-                next_idx += 1
-
-    for w in workers:
-        w.close()
+    try:
+        threads = []
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            for idx, mod in enumerate(todo):
+                threads.append(pool.submit(_task, idx, mod))
+            delivered = 0
+            pending_by_idx: dict[int, dict] = {}
+            next_idx = 0
+            while delivered < len(todo):
+                idx, res = results_q.get()
+                pending_by_idx[idx] = res
+                delivered += 1
+                while next_idx in pending_by_idx:
+                    yield pending_by_idx.pop(next_idx)
+                    next_idx += 1
+    finally:
+        _cleanup_workers()
+        signal.signal(signal.SIGTERM, prev_term)
+        if hasattr(signal, "SIGHUP") and prev_hup is not None:
+            signal.signal(signal.SIGHUP, prev_hup)
 
 
 def main() -> int:
@@ -374,9 +606,27 @@ def main() -> int:
     parser.add_argument("-j", "--jobs", type=int, default=default_jobs(), help="modules at a time")
     parser.add_argument("-v", "--verbose", action="store_true", help="pass -v to unittest")
     parser.add_argument("--isolated", action="store_true", help="run each module in its own cold subprocess")
+    parser.add_argument("--shard", metavar="K/N", help="run shard K of N (1-indexed) using timing-balanced class splitting")
+    parser.add_argument("--list-targets", action="store_true", help="print selected test targets and exit 0")
+    parser.add_argument("--dump-timings", metavar="PATH", help="write measured per-target timings JSON to PATH")
     args = parser.parse_args()
 
-    todo = modules(args.modules)
+    weights = load_weights()
+    if args.shard:
+        try:
+            shard_idx, shard_total = parse_shard(args.shard)
+        except ValueError as exc:
+            sys.stderr.write(f"run_suite.py: {exc}\n")
+            return 2
+        all_targets = discover_targets(args.modules, weights=weights, split_classes=True)
+        todo = select_shard(all_targets, shard_idx, shard_total, weights)
+    else:
+        todo = discover_targets(args.modules, weights=weights, split_classes=False)
+
+    if args.list_targets:
+        for t in todo:
+            print(t)
+        return 0
     started = time.monotonic()
     results = []
     pycache_dir = tempfile.mkdtemp(prefix="harness-suite-pycache-")
@@ -393,6 +643,12 @@ def main() -> int:
                 _print_module_result(result)
     finally:
         shutil.rmtree(pycache_dir, ignore_errors=True)
+
+    if args.dump_timings:
+        timings = {r["module"]: round(r["seconds"], 2) for r in results}
+        with open(args.dump_timings, "w", encoding="utf-8") as fh:
+            json.dump(timings, fh, indent=2, sort_keys=True)
+            fh.write("\n")
 
     total = sum(r["tests"] for r in results)
     counts: dict[str, int] = {}
