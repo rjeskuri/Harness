@@ -75,6 +75,49 @@ def setUpModule():
     os.chmod(gh, os.stat(gh).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     os.symlink(sys.executable, os.path.join(fakebin, "python3"))
     BINS.update(root=root, fakebin=fakebin, gh=gh)
+    import gitrepo_support as _gs
+    _gs.register_inproc_fakegh(gh)
+    tmpl = os.path.join(root, "template")
+    t_origin, t_main, t_work = os.path.join(tmpl, "origin.git"), os.path.join(tmpl, "proj"), os.path.join(tmpl, "work")
+    os.makedirs(t_origin)
+    os.makedirs(t_main)
+    t_env = {k: v for k, v in os.environ.items()
+             if not k.startswith(("HARNESS_", "FAKEGH_", "GIT_", "CLAUDE_", "ANTIGRAVITY_", "CODEX_"))}
+    t_env.update(HOME=os.path.join(tmpl, "home"), PATH=os.pathsep.join([os.path.dirname(GIT), "/usr/bin", "/bin"]),
+                 GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@localhost",
+                 GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@localhost")
+
+    def _tgit(repo_dir, *gargs):
+        p = subprocess.run([GIT, "-C", repo_dir, "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false",
+                            "-c", "gc.auto=0", *gargs], env=t_env, check=True, capture_output=True, text=True)
+        return p.stdout.strip()
+
+    _tgit(t_origin, "init", "-q", "--bare", "-b", "main")
+    _tgit(t_origin, "config", "gc.auto", "0")
+    _tgit(t_origin, "config", "maintenance.auto", "false")
+    _tgit(t_main, "init", "-q", "-b", "main")
+    _tgit(t_main, "config", "gc.auto", "0")
+    _tgit(t_main, "config", "maintenance.auto", "false")
+    write(os.path.join(t_main, "README.md"), "# proj\n")
+    write(os.path.join(t_main, "src", "shared.py"), "VALUE = 1\n")
+    write(os.path.join(t_main, ".claude", "settings.json"), json.dumps({"env": ON}, indent=2) + "\n")
+    write(os.path.join(t_main, ".git", "info", "exclude"), ".claude/settings.local.json\n")
+    _tgit(t_main, "add", "-A")
+    _tgit(t_main, "commit", "-q", "-m", "First")
+    _tgit(t_main, "remote", "add", "origin", t_origin)
+    _tgit(t_main, "push", "-q", "-u", "origin", "main")
+    _tgit(tmpl, "clone", "-q", t_origin, t_work)
+    _tgit(t_work, "config", "gc.auto", "0")
+    _tgit(t_work, "config", "maintenance.auto", "false")
+    _tgit(t_work, "switch", "-q", "-c", BRANCH, "origin/main")
+    write(os.path.join(t_work, "src/widget.py"), "def frob():\n    return 2\n")
+    write(os.path.join(t_work, "tests/test_widget.py"), "def test_frob():\n    pass\n")
+    _tgit(t_work, "add", "-A")
+    _tgit(t_work, "commit", "-q", "-m", f"Work on {BRANCH}")
+    t_head = _tgit(t_work, "rev-parse", "HEAD")
+    _tgit(t_work, "push", "-q", "-f", "origin", f"HEAD:refs/heads/{BRANCH}")
+    _tgit(t_work, "fetch", "-q", "origin")
+    BINS.update(tmpl_origin=t_origin, tmpl_main=t_main, tmpl_work=t_work, tmpl_head=t_head)
 
 
 def tearDownModule():
@@ -164,27 +207,24 @@ def changed(name, additions=10, deletions=0, status="modified", previous=None):
 # ------------------------------------------------------------------ the fixture
 class GateFixture:
     def setUp(self):
+        import gitrepo_support as _gs
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="harness-autoland-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.home = self.mk("home")
         self.scenario_path = os.path.join(self.tmp, "scenario.json")
         self.gh_log = os.path.join(self.tmp, "gh.log")
-        self.origin = self.mk("origin.git")
-        self.git(self.origin, "init", "-q", "--bare", "-b", "main")
-        self.main = self.mk("proj")
-        self.git(self.main, "init", "-q", "-b", "main")
-        write(os.path.join(self.main, "README.md"), "# proj\n")
-        write(os.path.join(self.main, "src", "shared.py"), "VALUE = 1\n")
-        write(os.path.join(self.main, ".claude", "settings.json"), json.dumps({"env": ON}, indent=2) + "\n")
-        write(os.path.join(self.main, ".git", "info", "exclude"), ".claude/settings.local.json\n")
-        self.git(self.main, "add", "-A")
-        self.git(self.main, "commit", "-q", "-m", "First")
-        self.git(self.main, "remote", "add", "origin", self.origin)
-        self.git(self.main, "push", "-q", "-u", "origin", "main")
+        self.origin = os.path.join(self.tmp, "origin.git")
+        self.main = os.path.join(self.tmp, "proj")
         self.work = os.path.join(self.tmp, "work")
-        self.git(self.tmp, "clone", "-q", self.origin, self.work)
-        self.head = self.ticket_branch(BRANCH, {"src/widget.py": "def frob():\n    return 2\n",
-                                                "tests/test_widget.py": "def test_frob():\n    pass\n"})
+        _gs.copy_repo(BINS["tmpl_origin"], self.origin)
+        _gs.copy_repo(BINS["tmpl_main"], self.main)
+        _gs.copy_repo(BINS["tmpl_work"], self.work)
+        for repo_dir in (self.main, self.work):
+            cfg = os.path.join(repo_dir, ".git", "config")
+            with open(cfg, encoding="utf-8") as fh:
+                text = fh.read()
+            write(cfg, text.replace(BINS["tmpl_origin"], self.origin))
+        self.head = BINS["tmpl_head"]
 
     # -------------------------------------------------------------- git
     def mk(self, *parts):
@@ -193,7 +233,8 @@ class GateFixture:
         return path
 
     def env(self, **extra):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("HARNESS_", "FAKEGH_", "GIT_", "CLAUDE_"))}
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("HARNESS_", "FAKEGH_", "GIT_", "CLAUDE_", "ANTIGRAVITY_", "CODEX_"))}
         path = [BINS["fakebin"], os.path.dirname(GIT), "/usr/bin", "/bin"]
         env.update(HOME=self.home, PATH=os.pathsep.join(path), GIT_CEILING_DIRECTORIES=self.tmp,
                    GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@localhost",
@@ -330,8 +371,13 @@ class GateFixture:
 
     # -------------------------------------------------------------- running the gate
     def run_tool(self, *args, cwd=None, **env):
-        return subprocess.run([sys.executable, TOOL] + list(args), cwd=cwd or self.main, env=self.env(**env),
-                              capture_output=True, text=True, timeout=120)
+        cls = type(self)
+        if "_class_ran_process" not in cls.__dict__:
+            cls._class_ran_process = True
+            return subprocess.run([sys.executable, TOOL] + list(args), cwd=cwd or self.main, env=self.env(**env),
+                                  capture_output=True, text=True, timeout=120)
+        import gitrepo_support as _gs
+        return _gs.run_in_process(TOOL, args=args, cwd=cwd or self.main, env=self.env(**env))
 
     def gate(self, a, pr=PR, **env):
         """The plain run: (process, its one line)."""

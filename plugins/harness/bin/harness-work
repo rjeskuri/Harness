@@ -2122,7 +2122,11 @@ def confirm_started(repo, pending):
         left = deadline - time.monotonic()
         if not waiting or left <= 0:
             break
-        time.sleep(min(1.0, left))
+        try:
+            poll = max(0.005, float(os.environ.get("HARNESS_POLL_SECONDS") or 0.25))
+        except ValueError:
+            poll = 0.25
+        time.sleep(min(poll, left))
         if time.monotonic() > deadline:             # a round may still start exactly at the deadline
             break
     for record, _ in waiting:

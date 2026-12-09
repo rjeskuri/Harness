@@ -141,7 +141,17 @@ def setUpModule():
     for name in ("terminal-notifier", "osascript"):
         executable(os.path.join(fakebin, name), f'#!/bin/sh\nexec "{py}" "{recorder}" "$0" "$@"\n')
         executable(os.path.join(failbin, name), f'#!/bin/sh\nNOTIFY_EXIT=1 exec "{py}" "{recorder}" "$0" "$@"\n')
-    BINS.update(root=root, fakebin=fakebin, altbin=altbin, failbin=failbin)
+    tmpl_repo = os.path.join(root, "tmpl_proj")
+    os.makedirs(tmpl_repo)
+    subprocess.run([GIT, "-C", tmpl_repo, "-c", "init.defaultBranch=main", "init", "-q"],
+                   env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "HOME": root}, check=True, capture_output=True)
+    subprocess.run([GIT, "-C", tmpl_repo, "config", "gc.auto", "0"],
+                   env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "HOME": root}, check=True, capture_output=True)
+    subprocess.run([GIT, "-C", tmpl_repo, "config", "maintenance.auto", "false"],
+                   env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "HOME": root}, check=True, capture_output=True)
+    subprocess.run([GIT, "-C", tmpl_repo, "remote", "add", "origin", "https://github.com/o/r.git"],
+                   env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "HOME": root}, check=True, capture_output=True)
+    BINS.update(root=root, fakebin=fakebin, altbin=altbin, failbin=failbin, tmpl_repo=tmpl_repo)
     import gitrepo_support as _gs
     _gs.register_inproc_fakegh(os.path.join(fakebin, "gh"))
     if GIT:
@@ -193,13 +203,13 @@ class BoardTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.home = self.mk("home")
         self.fakebin = BINS["fakebin"]
-        self.repo = self.mk("proj")
+        self.repo = os.path.join(self.tmp, "proj")
         self.scenario_path = os.path.join(self.tmp, "scenario.json")
         self.log = os.path.join(self.tmp, "gh.log")
         self.notify_log = os.path.join(self.tmp, "notify.log")
-        self.ran_a_process = False                   # the test's first harness-board run is a real process
-        self.git("init", "-q")
-        self.git("remote", "add", "origin", "https://github.com/o/r.git")
+        self.ran_a_process = False                   # compatibility attribute
+        import gitrepo_support as _gs
+        _gs.copy_repo(BINS["tmpl_repo"], self.repo)
         self.scenario([])
 
     # ----------------------------------------------------------- helpers

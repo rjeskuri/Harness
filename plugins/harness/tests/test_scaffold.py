@@ -112,8 +112,9 @@ class ScaffoldTest(unittest.TestCase):
 
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items()
-               if k not in ("CLAUDE_PROJECT_DIR", "HARNESS_SESSION_PROJECT", "HARNESS_GH", "GIT_DIR", "GIT_WORK_TREE",
-                            "GIT_INDEX_FILE")}
+               if not k.startswith(("ANTIGRAVITY_", "CODEX_"))
+               and k not in ("CLAUDE_PROJECT_DIR", "HARNESS_SESSION_PROJECT", "HARNESS_GH", "GIT_DIR", "GIT_WORK_TREE",
+                             "GIT_INDEX_FILE")}
         path = [self.fakebin, self.toolbin] + ([GIT_BIN] if GIT_BIN not in ("/usr/bin", "/bin") else []) \
             + ["/usr/bin", "/bin"]
         env.update(HOME=self.home, PATH=os.pathsep.join(path), GIT_CEILING_DIRECTORIES=self.tmp,
@@ -125,11 +126,12 @@ class ScaffoldTest(unittest.TestCase):
         return env
 
     def scaffold(self, *args, env=None):
-        """harness-scaffold with these arguments in self.tmp: a real process the first time in a test, then in this
-        process (ticket #378); either way an object with returncode, stdout and stderr."""
-        if self.ran_a_process:
+        """harness-scaffold with these arguments in self.tmp: a real process the first time in a class, then in this
+        process (ticket #378, #785); either way an object with returncode, stdout and stderr."""
+        cls = type(self)
+        if "_class_ran_process" in cls.__dict__:
             return run_in_process(SCAFFOLD, args, cwd=self.tmp, env=env or self.env())
-        self.ran_a_process = True
+        cls._class_ran_process = True
         return subprocess.run([sys.executable, SCAFFOLD] + list(args), cwd=self.tmp, env=env or self.env(),
                               capture_output=True, text=True, timeout=120)
 

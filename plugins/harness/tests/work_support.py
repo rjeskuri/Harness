@@ -278,7 +278,8 @@ mode = (CONFIG.get("modes") or {}).get(str(number), "ok")
 entry = {"argv": args, "stdin": prompt, "cwd": os.getcwd(), "env": dict(os.environ), "pid": os.getpid(),
          "pgid": os.getpgid(0), "sid": os.getsid(0), "child": None}
 if mode == "no-start":
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.DEVNULL,
+    _ns_sleep = float(os.environ.get("FAKECODEX_NO_START_SLEEP", "2"))
+    child = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({_ns_sleep})"], stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     entry["child"] = child.pid
 with locked():
@@ -289,7 +290,7 @@ if number and mode != "no-start":
 event(type="thread.started", thread_id="fake-thread-" + str(number))
 event(type="turn.started")
 if mode == "no-start":
-    time.sleep(30)
+    time.sleep(float(os.environ.get("FAKECODEX_NO_START_SLEEP", "2")))
     sys.exit(0)
 if mode in ("ok", "crash"):
     event(type="item.completed", item={"id": "item_0", "type": "agent_message", "text": "PR #7 ready"})
@@ -375,8 +376,35 @@ def setUpModule():
     # harness_lib once, even under PYTHONDONTWRITEBYTECODE=1, and never into the checkout.
     pycache = os.path.join(root, "pycache")
     os.makedirs(pycache)
+    tmpl = os.path.join(root, "template")
+    tmpl_origin, tmpl_repo = os.path.join(tmpl, "origin.git"), os.path.join(tmpl, "proj")
+    os.makedirs(tmpl_origin)
+    os.makedirs(tmpl_repo)
+    tmpl_env = {k: v for k, v in os.environ.items()
+                if not k.startswith(("CLAUDE", "HARNESS_", "GIT_", "FAKEGH_", "FAKECLAUDE_", "CODEX_", "ANTIGRAVITY_"))}
+    tmpl_env.update(HOME=os.path.join(tmpl, "home"), PATH=os.pathsep.join(["/usr/bin", "/bin"]),
+                    GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@localhost",
+                    GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@localhost")
+
+    def _tgit(repo_dir, *gargs, **gextra):
+        subprocess.run([GIT, "-C", repo_dir, "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false",
+                        "-c", "gc.auto=0", *gargs], env=dict(tmpl_env, **gextra), check=True, capture_output=True)
+
+    _tgit(tmpl_origin, "init", "-q", "--bare", "-b", "main")
+    _tgit(tmpl_origin, "config", "gc.auto", "0")
+    _tgit(tmpl_origin, "config", "maintenance.auto", "false")
+    _tgit(tmpl_repo, "init", "-q", "-b", "main")
+    _tgit(tmpl_repo, "config", "gc.auto", "0")
+    _tgit(tmpl_repo, "config", "maintenance.auto", "false")
+    write(os.path.join(tmpl_repo, "README.md"), "# proj\n")
+    write(os.path.join(tmpl_repo, ".gitignore"), ".env\n*.log\n")
+    write(os.path.join(tmpl_repo, ".worktreeinclude"), "# copied into new worktrees\n.env\n.env.*\n")
+    _tgit(tmpl_repo, "add", "-A")
+    _tgit(tmpl_repo, "commit", "-q", "-m", "First", GIT_AUTHOR_DATE=TEN_DAYS_AGO, GIT_COMMITTER_DATE=TEN_DAYS_AGO)
+    _tgit(tmpl_repo, "remote", "add", "origin", tmpl_origin)
+    _tgit(tmpl_repo, "push", "-q", "-u", "origin", "main")
     BINS.update(root=root, fakebin=fakebin, toolbin=toolbin, noisybin=noisybin, pycache=pycache,
-                saved_prefix=sys.pycache_prefix)
+                tmpl_origin=tmpl_origin, tmpl_repo=tmpl_repo, saved_prefix=sys.pycache_prefix)
     sys.pycache_prefix = pycache
     gitrepo_support.register_inproc_fakegh(os.path.join(fakebin, "gh"))
 
@@ -486,20 +514,44 @@ class WorkTest(unittest.TestCase):
         self.scenario_path = os.path.join(self.tmp, "scenario.json")
         self.gh_log = os.path.join(self.tmp, "gh.log")
         self.claude_log = os.path.join(self.tmp, "claude.log")
-        self.origin = self.mk("origin.git")
-        self.git(self.origin, "init", "-q", "--bare", "-b", "main")
-        self.repo = self.mk("proj")
-        self.git(self.repo, "init", "-q", "-b", "main")
-        write(os.path.join(self.repo, "README.md"), "# proj\n")
-        write(os.path.join(self.repo, ".gitignore"), ".env\n*.log\n")
-        write(os.path.join(self.repo, ".worktreeinclude"), "# copied into new worktrees\n.env\n.env.*\n")
-        self.git(self.repo, "add", "-A")
-        self.git(self.repo, "commit", "-q", "-m", "First", env=dict(GIT_AUTHOR_DATE=TEN_DAYS_AGO,
-                                                                    GIT_COMMITTER_DATE=TEN_DAYS_AGO))
-        self.git(self.repo, "remote", "add", "origin", self.origin)
-        self.git(self.repo, "push", "-q", "-u", "origin", "main")
-        self.key = hashlib.sha1(os.path.realpath(self.repo).encode("utf-8")).hexdigest()[:12]
+        self._origin_path = os.path.join(self.tmp, "origin.git")
+        self._repo_path = os.path.join(self.tmp, "proj")
+        self._repos_materialized = False
+        self.key = hashlib.sha1(self._repo_path.encode("utf-8")).hexdigest()[:12]
         self.scenario()
+
+    def _materialize_repos(self):
+        if self._repos_materialized:
+            return
+        self._repos_materialized = True
+        copy_repo(BINS["tmpl_origin"], self._origin_path)
+        copy_repo(BINS["tmpl_repo"], self._repo_path)
+        cfg = os.path.join(self._repo_path, ".git", "config")
+        with open(cfg, encoding="utf-8") as fh:
+            text = fh.read()
+        write(cfg, text.replace(BINS["tmpl_origin"], self._origin_path))
+
+    @property
+    def origin(self):
+        if not self._repos_materialized:
+            self._materialize_repos()
+        return self._origin_path
+
+    @origin.setter
+    def origin(self, value):
+        self._origin_path = value
+        self._repos_materialized = True
+
+    @property
+    def repo(self):
+        if not self._repos_materialized:
+            self._materialize_repos()
+        return self._repo_path
+
+    @repo.setter
+    def repo(self, value):
+        self._repo_path = value
+        self._repos_materialized = True
 
     # ----------------------------------------------------------- helpers
     def mk(self, *parts):
@@ -536,7 +588,8 @@ class WorkTest(unittest.TestCase):
                    HARNESS_CLAUDE=os.path.join(BINS["fakebin"], "claude"),
                    HARNESS_SYSCTL=os.path.join(BINS["fakebin"], "sysctl"),     # #704: normal pressure by default
                    FAKEGH_SCENARIO=self.scenario_path, FAKEGH_LOG=self.gh_log, FAKECLAUDE_LOG=self.claude_log,
-                   HARNESS_START_WAIT="10")     # #367: seconds a launch waits for its session's "Started on"
+                   FAKECLAUDE_SLEEP="0.02", HARNESS_POLL_SECONDS="0.01",
+                   HARNESS_START_WAIT="0.6")     # #367, #785: fast default wait; timeout-math tests override explicitly
         env.update(extra)
         return env
 

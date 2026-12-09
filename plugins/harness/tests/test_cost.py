@@ -295,7 +295,17 @@ def setUpModule():
     os.makedirs(toolbin)
     os.symlink(GIT, os.path.join(toolbin, "git"))
     os.symlink(sys.executable, os.path.join(toolbin, "python3"))
-    BINS.update(root=root, fakebin=fakebin, toolbin=toolbin)
+    tmpl_repo = os.path.join(root, "tmpl_proj")
+    os.makedirs(tmpl_repo)
+    subprocess.run([GIT, "init", "-q", "-b", "main", tmpl_repo],
+                   env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "HOME": root}, check=True, capture_output=True)
+    subprocess.run([GIT, "-C", tmpl_repo, "config", "gc.auto", "0"],
+                   env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "HOME": root}, check=True, capture_output=True)
+    subprocess.run([GIT, "-C", tmpl_repo, "config", "maintenance.auto", "false"],
+                   env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "HOME": root}, check=True, capture_output=True)
+    BINS.update(root=root, fakebin=fakebin, toolbin=toolbin, tmpl_repo=tmpl_repo)
+    import gitrepo_support as _gs
+    _gs.register_inproc_fakegh(gh)
 
 
 def tearDownModule():
@@ -311,10 +321,8 @@ class CostBase(unittest.TestCase):
         self.home = os.path.join(self.tmp, "home")
         os.makedirs(self.home)
         self.repo = os.path.join(self.tmp, "proj")
-        os.makedirs(self.repo)
-        done = subprocess.run([GIT, "init", "-q", "-b", "main", self.repo], env=self.env(), capture_output=True,
-                              text=True)
-        self.assertEqual(done.returncode, 0, done.stderr)
+        import gitrepo_support as _gs
+        _gs.copy_repo(BINS["tmpl_repo"], self.repo)
         self.main = os.path.realpath(self.repo)
         self.key = hashlib.sha1(self.main.encode("utf-8")).hexdigest()[:12]
         self.projects = os.path.join(self.home, ".claude", "projects")
@@ -324,7 +332,7 @@ class CostBase(unittest.TestCase):
     # ----------------------------------------------------------- helpers
     def env(self, extra=None):
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("CLAUDE", "HARNESS_", "GIT_", "FAKEGH_"))}
+               if not k.startswith(("CLAUDE", "HARNESS_", "GIT_", "FAKEGH_", "ANTIGRAVITY_", "CODEX_"))}
         env.update(HOME=self.home, PATH=os.pathsep.join([BINS["fakebin"], BINS["toolbin"], "/usr/bin", "/bin"]),
                    GIT_CONFIG_NOSYSTEM="1", HARNESS_GH=os.path.join(BINS["fakebin"], "gh"),
                    FAKEGH_SCENARIO=os.path.join(self.tmp, "scenario.json"),
@@ -333,8 +341,14 @@ class CostBase(unittest.TestCase):
         return env
 
     def work(self, *args, env=None):
-        done = subprocess.run([sys.executable, TOOL] + [str(a) for a in args], cwd=self.tmp, env=self.env(env),
-                              capture_output=True, text=True, timeout=120)
+        cls = type(self)
+        str_args = [str(a) for a in args]
+        if "_class_ran_process" not in cls.__dict__:
+            cls._class_ran_process = True
+            done = subprocess.run([sys.executable, TOOL] + str_args, cwd=self.tmp, env=self.env(env),
+                                  capture_output=True, text=True, timeout=120)
+        else:
+            done = run_in_process(TOOL, args=str_args, cwd=self.tmp, env=self.env(env))
         self.assertNotIn("Traceback", done.stderr)
         return done
 
