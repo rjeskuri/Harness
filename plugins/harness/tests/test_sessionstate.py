@@ -1042,6 +1042,21 @@ class EndToEndTests(unittest.TestCase):
             },
         )
 
+    def test_stop_outside_a_repo_never_runs_verify(self):
+        """#719: when cwd is outside any git repository (e.g. a removed worktree falling back to $HOME),
+        verify_on_stop exits silently with no verify command run, no block, and no state written."""
+        plain = self.tmp / "plain-dir"
+        plain.mkdir()
+        sdir = expected_dir(self.tmpdir, plain)
+        sdir.mkdir(parents=True)
+        (sdir / "dirty-sess-1").write_text(f"{plain / 'app.py'}\n", encoding="utf-8")
+        marker = self.tmp / "verify-ran.txt"
+        cmd = f'printf ran > "{marker}" && exit 2'
+        out = self.stop(plain, cmd)
+        self.assertIsNone(out)
+        self.assertFalse(marker.exists(), "CLAUDE_VERIFY_CMD ran outside a git repository")
+        self.assertFalse((sdir / "verify-sess-1.json").exists(), "verify state was written outside a repo")
+
     def test_after_edit_and_notify_fail_open_with_todays_line(self):
         repo = self.make_repo()
         payload = {
