@@ -22,7 +22,7 @@ import re
 import subprocess
 import sys
 
-from harness_lib import context_pack, provider_failover, redproof, roles, routing
+from harness_lib import context_pack, epic_contracts, provider_failover, redproof, roles, routing
 from harness_lib.cli import Problem
 from harness_lib.text import last_line, read_json, write_json
 
@@ -122,6 +122,9 @@ def assemble_role_brief(
     ci_logs: list[dict] | None = None,
     worktree: str | None = None,
     target_files: list[str] | None = None,
+    state_dir: str | Path | None = None,
+    epic_number: int | None = None,
+    epic_body: str = "",
     max_chars: int = BRIEF_CHAR_LIMIT,
 ) -> str:
     """Build a bounded, deterministic role brief under `max_chars`."""
@@ -164,6 +167,22 @@ def assemble_role_brief(
         ctx_block = "## Ticket context\n" + _truncate(context.strip(), ctx_budget - 20)
         fixed = fixed + "\n\n" + ctx_block
         remaining = max_chars - len(fixed) - 4
+
+    if worktree and state_dir and remaining > 300:
+        try:
+            epic_bundle = epic_contracts.collect_epic_context(
+                worktree,
+                state_dir,
+                ticket,
+                epic_number=epic_number,
+                epic_body=epic_body,
+            )
+            epic_md = epic_contracts.render_epic_context(epic_bundle, max_chars=min(remaining - 16, 4000))
+            if epic_md:
+                fixed = fixed + "\n\n" + epic_md
+                remaining = max_chars - len(fixed) - 4
+        except Exception:
+            pass
 
     if worktree and target_files and remaining > 400:
         try:
@@ -331,6 +350,7 @@ def advance_ticket(
                 evidence=red_evidence,
                 worktree=worktree,
                 target_files=test_files,
+                state_dir=state_dir,
             )
             brief_file = str(_write_brief(state_dir, ticket, to_stage, head[:12], brief_text))
         return {
@@ -366,6 +386,7 @@ def advance_ticket(
                 evidence=red_evidence,
                 worktree=worktree,
                 target_files=test_files,
+                state_dir=state_dir,
             )
             brief_file = str(_write_brief(state_dir, ticket, to_stage, head[:12], brief_text))
             prior["brief_file"] = brief_file
@@ -395,6 +416,7 @@ def advance_ticket(
                 evidence=red_evidence,
                 worktree=worktree,
                 target_files=test_files,
+                state_dir=state_dir,
             )
             brief_file = str(_write_brief(state_dir, ticket, to_stage, head[:12], brief_text))
         return {
@@ -574,6 +596,7 @@ def run_ticket_loop(
                     context=context,
                     evidence=extra_evidence,
                     worktree=wt,
+                    state_dir=state_dir,
                 )
                 brief_file = str(_write_brief(state_dir, ticket, "tests", f"a{attempt}-{head[:8]}", brief))
                 cp["in_flight"] = {"role": "test-author", "stage": "tests", "base_head": head}
@@ -665,6 +688,7 @@ def run_ticket_loop(
                     evidence=extra_evidence,
                     worktree=wt,
                     target_files=test_files,
+                    state_dir=state_dir,
                 )
                 brief_file = str(_write_brief(state_dir, ticket, "code", f"a{attempt}-{head[:8]}", brief))
                 cp["in_flight"] = {"role": "coder", "stage": "code", "base_head": head}
@@ -761,6 +785,7 @@ def run_ticket_loop(
                     ci_logs=ci_logs,
                     worktree=wt,
                     target_files=test_files,
+                    state_dir=state_dir,
                 )
                 brief_file = str(_write_brief(state_dir, ticket, "fix", f"a{fix_iterations}-{head[:8]}", brief))
                 cp["in_flight"] = {"role": "coder", "stage": "fix", "base_head": head}

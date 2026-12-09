@@ -242,40 +242,36 @@ def _codex_entries(runs, role_runs):
 
 
 def _gemini_usage_dict(raw):
-    """Normalize an agy usage payload into {input, output, cache_read, cache_write}, or None."""
+    """Normalize an agy / Gemini usage payload into {input, output, cache_read, cache_write}, or None."""
     if not isinstance(raw, dict):
         return None
-    inp = raw.get("input_tokens")
-    if inp is None:
-        inp = raw.get("inputTokens")
-    if inp is None:
-        inp = raw.get("promptTokens")
-    out = raw.get("output_tokens")
-    if out is None:
-        out = raw.get("outputTokens")
-    if out is None:
-        out = raw.get("candidatesTokens")
-    cached = raw.get("cached_input_tokens")
-    if cached is None:
-        cached = raw.get("cache_read_tokens")
-    if cached is None:
-        cached = raw.get("cachedInputTokens", 0)
-    cache_write = raw.get("cache_write_input_tokens")
-    if cache_write is None:
-        cache_write = raw.get("cacheWriteInputTokens", 0)
+    if isinstance(raw.get("usageMetadata"), dict):
+        raw = raw["usageMetadata"]
+    inp = next((raw[k] for k in ("input_tokens", "inputTokens", "promptTokens",
+                                 "prompt_token_count", "promptTokenCount") if raw.get(k) is not None), None)
+    out = next((raw[k] for k in ("output_tokens", "outputTokens", "candidatesTokens",
+                                 "candidates_token_count", "candidatesTokenCount") if raw.get(k) is not None), None)
+    cached = next((raw[k] for k in ("cached_input_tokens", "cache_read_tokens", "cachedInputTokens",
+                                    "cached_content_token_count", "cachedContentTokenCount")
+                   if raw.get(k) is not None), 0)
+    cache_write = next((raw[k] for k in ("cache_write_input_tokens", "cache_write_tokens",
+                                         "cacheWriteInputTokens", "cacheWriteTokens")
+                        if raw.get(k) is not None), 0)
     if any(type(count) is not int or count < 0 for count in (inp, out, cached, cache_write)) or cached > inp:
         return None
     return {"input": inp - cached, "output": out, "cache_read": cached, "cache_write": cache_write}
 
 
 def _gemini_turns(record):
-    """Usage entries from a Gemini dispatch log or role record (#755)."""
+    """Usage entries from a Gemini dispatch log or role record (#755, #788)."""
     model = record.get("observed_model") or record.get("model")
     if record.get("driver") != "gemini" or not isinstance(model, str) or not model:
         return
+    start = parse_iso(record.get("started_at"))
+    end = parse_iso(record.get("ended_at"))
     direct = _gemini_usage_dict(record.get("usage"))
     if direct is not None:
-        yield {"model": model, "start": None, "end": None, "usage": direct}
+        yield {"model": model, "start": start, "end": end, "usage": direct}
         return
     log = record.get("log")
     if not isinstance(log, str) or not log:
@@ -289,19 +285,50 @@ def _gemini_turns(record):
                     continue
                 if not isinstance(event, dict):
                     continue
-                parsed = _gemini_usage_dict(event.get("usage"))
+                parsed = _gemini_usage_dict(event.get("usage") or event)
                 if parsed is not None:
-                    yield {"model": model, "start": None, "end": None, "usage": parsed}
+                    ev_start = parse_iso(event.get("created_at") or event.get("started_at")) or start
+                    ev_end = parse_iso(event.get("completed_at") or event.get("ended_at")) or end
+                    ev_model = event.get("model") if isinstance(event.get("model"), str) and event.get("model") else model
+                    yield {"model": ev_model, "start": ev_start, "end": ev_end, "usage": parsed}
     except OSError:
         return
 
 
-def _gemini_entries(runs, role_runs):
+def _agy_transcript_matches_ticket(path: str, main: str, number: int) -> bool:
+    """True when an Antigravity transcript mentions this repository's ticket worktree or branch."""
+    worktree_needle = f"t-{number}-".encode("utf-8")
+    branch_needle = f"t/{number}-".encode("utf-8")
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return False
+    if worktree_needle not in data and branch_needle not in data:
+        return False
+    # If main is specified and the transcript references another absolute repo worktree for this ticket,
+    # require main path (or case-insensitive repo path) to appear when worktree_needle matched.
+    if main:
+        main_bytes = main.encode("utf-8")
+        if b".claude/worktrees/t-" in data and main_bytes.lower() not in data.lower():
+            return False
+    return True
+
+
+def _gemini_entries(runs, role_runs, *, main: str | None = None, number: int | None = None,
+                    agy_dir: str | None = None):
+    counted_cids = set()
     for run in runs:
+        cid = run.get("conversation_id")
+        if isinstance(cid, str) and cid:
+            counted_cids.add(cid)
         for turn in _gemini_turns(run):
             yield "orchestrator", 1, "main", turn
     rounds = {}
     for run in role_runs:
+        cid = run.get("conversation_id")
+        if isinstance(cid, str) and cid:
+            counted_cids.add(cid)
         turns = list(_gemini_turns(run))
         if not turns:
             continue
@@ -313,6 +340,20 @@ def _gemini_entries(runs, role_runs):
         rounds[stage] = rounds.get(stage, 0) + 1
         for turn in turns:
             yield stage, rounds[stage], agent, turn
+    if number is not None:
+        for conv in transcripts.agy_transcripts(agy_dir):
+            if conv["id"] in counted_cids:
+                continue
+            if not _agy_transcript_matches_ticket(conv["path"], main or "", number):
+                continue
+            parsed = transcripts.read_agy_transcript(conv["path"])
+            for turn in parsed["turns"]:
+                yield "orchestrator", 1, "main", {
+                    "model": turn["model"],
+                    "start": parse_iso(turn["start"]),
+                    "end": parse_iso(turn["end"]),
+                    "usage": dict(turn["usage"]),
+                }
 
 
 def ticket_usage(main: str, number: int, dirs: list[str] | None = None, *, runs=(), role_runs=()) -> dict:
@@ -330,7 +371,7 @@ def ticket_usage(main: str, number: int, dirs: list[str] | None = None, *, runs=
     found = transcripts.sessions(transcripts.session_dirs(main) if dirs is None else dirs)
     entries, info = _attribute(number, found)
     codex_entries = list(_codex_entries(runs, role_runs))
-    gemini_entries = list(_gemini_entries(runs, role_runs))
+    gemini_entries = list(_gemini_entries(runs, role_runs, main=main, number=number))
 
     groups = {}
     for stage, rnd, agent, m in entries + codex_entries + gemini_entries:
