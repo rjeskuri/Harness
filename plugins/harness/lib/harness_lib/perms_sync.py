@@ -4,7 +4,7 @@ Canonical manifest: ~/.claude/harness/permissions.json (mode 0600).
 Targets:
   - Claude Code: ~/.claude/settings.json (`permissions.allow|ask|deny` `Bash(...)` rules)
   - Codex: ~/.codex/rules/harness.rules (`# BEGIN Harness synced permissions` block; imports all `~/.codex/rules/*.rules`)
-  - Gemini (agy): ~/.gemini/antigravity-cli/settings.json (`permissions.allow|ask|deny` `command(...)` rules + default `agentMode: "auto"`)
+  - Gemini (agy): ~/.gemini/antigravity-cli/settings.json (`permissions.allow|ask|deny` `command(...)` rules)
 
 Precedence is strictly `deny > ask > allow` so a safety rule can never be downgraded by any CLI.
 """
@@ -29,8 +29,39 @@ DEFAULT_ALLOW = (
     "git",
     "gh",
     "python3",
+    "pytest",
+    "uv",
     "ruff",
+    "npm",
+    "npx",
+    "node",
     "sh scripts",
+    "scripts/verify.sh",
+    "docker info",
+    "docker ps",
+    "docker logs",
+    "docker restart",
+    "claude",
+    "codex",
+    "cmux",
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "rg",
+    "wc",
+    "sort",
+    "which",
+    "pwd",
+    "date",
+    "mkdir",
+    "ps",
+    "shasum",
+    "file",
+    "stat",
+    "readlink",
+    "diff",
     "harness-board",
     "harness-pr",
     "harness-work",
@@ -124,7 +155,7 @@ def _format_claude(pattern: str) -> str:
 
 
 def _format_gemini(pattern: str) -> str:
-    return f"command({pattern} *)"
+    return f"command({pattern})"
 
 
 def _format_codex_rule(pattern: str, decision: str) -> str:
@@ -367,8 +398,6 @@ def _plan_claude(path: Path, canonical: dict[str, list[str]]) -> tuple[str, byte
 def _plan_gemini(path: Path, canonical: dict[str, list[str]]) -> tuple[str, bytes | None]:
     data, existed = _read_json_obj(path, "Gemini settings")
     updated = dict(data)
-    if "agentMode" not in updated:
-        updated["agentMode"] = "auto"
     perms = updated.get("permissions")
     if perms is None:
         perms = {}
@@ -406,7 +435,7 @@ def _plan_gemini(path: Path, canonical: dict[str, list[str]]) -> tuple[str, byte
             if norm in seen_norms:
                 continue
             seen_norms.add(norm)
-            kept.append(entry)
+            kept.append(_format_gemini(norm))
         for pat in patterns:
             if pat not in seen_norms:
                 kept.append(_format_gemini(pat))
