@@ -158,6 +158,7 @@ try:
     from harness_lib.gh import describe, gh_run, gh as lib_gh, gh_json as lib_gh_json
     from harness_lib.issues import Issues, Rest
     from harness_lib.repo import RepoError, repo_facts, worktree_entries
+    from harness_lib import active_plugin
     from harness_lib.canary import SMOKE, run_canary
     from harness_lib.dismissals import (apply as apply_dismissals, github_snapshots, read as read_dismissals,
                                         resolve as resolve_dismissals, review_comments as lib_review_comments,
@@ -3426,6 +3427,12 @@ def cmd_land(args, repo, landing):
                 problems.append(f"git pull --ff-only failed: {last_line(pulled.stderr)}")
             pulled_main = pulled.returncode == 0
             main_line = "fetched and fast-forwarded main" if pulled.returncode == 0 else "fetched; main not pulled"
+            if pulled_main and os.path.isdir(os.path.join(main, "plugins", "harness")):
+                try:
+                    head_sha = git(main, "rev-parse", "--short=12", "HEAD").stdout.strip() or None
+                    active_plugin.publish_snapshot(main, commit_sha=head_sha)
+                except OSError as err:
+                    warn(f"could not refresh active-plugin snapshot: {err}")
     else:
         main_line = f"fetched; on {on or 'a detached HEAD'}, so main was not pulled"
     summary.append(f"Main checkout: {main_line if fetched.returncode == 0 else 'fetch failed'}.")

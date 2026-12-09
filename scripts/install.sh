@@ -195,6 +195,28 @@ print(f"{name}: {'; '.join(what)}" + (f" (backup {os.path.basename(backup)})" if
 EOF
 settings_status=$?
 
+# Atomic versioned active-plugin snapshot (#786): keeps live hooks/tools insulated from branch checkouts.
+python3 -B - "$HERE" "$HOME/.claude/harness" <<'EOF' || exit 1
+from pathlib import Path
+import subprocess
+import sys
+
+checkout, harness_root = map(Path, sys.argv[1:])
+sys.path.insert(0, str(checkout / "plugins/harness/lib"))
+from harness_lib.active_plugin import publish_snapshot
+
+sha = None
+try:
+    out = subprocess.run(["git", "-C", str(checkout), "rev-parse", "--short=12", "HEAD"],
+                         capture_output=True, text=True, timeout=5)
+    if out.returncode == 0:
+        sha = out.stdout.strip() or None
+except OSError:
+    pass
+snap = publish_snapshot(checkout, harness_root=harness_root, commit_sha=sha)
+print(f"~/.claude/harness/active-plugin: published {snap['release_id']}")
+EOF
+
 # The daily digest at 08:30 (a LaunchAgent); a failure here never fails the install.
 "$HERE/plugins/harness/bin/harness-digest" --install-launchd ||
   echo "harness-digest: the LaunchAgent is not loaded; run $HERE/plugins/harness/bin/harness-digest --install-launchd again later"

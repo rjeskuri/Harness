@@ -1302,6 +1302,14 @@ class Install(unittest.TestCase):
         self.assertTrue(Path(self.home, ".gemini", "config", "GEMINI.md").is_file())
         self.assertTrue(Path(self.home, ".gemini", "config", "skills", "harness-work", "SKILL.md").is_file())
 
+    def test_install_publishes_active_plugin_snapshot(self):
+        p = self.install()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        active = Path(self.home, ".claude", "harness", "active-plugin")
+        self.assertTrue(active.is_symlink(), f"expected active-plugin symlink; stdout:\n{p.stdout}")
+        self.assertTrue((active / "bin" / "harness-work").is_file())
+        self.assertTrue((active / "hooks" / "gemini_pretool.py").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
