@@ -97,10 +97,11 @@ with a warning and posts nothing. Then, with an open PR, each high or medium
 outside finding of any recorded round not ticketed yet (by path and body, kept in tickets.json) becomes a proposed
 bug ticket under the ticket's epic (`harness-board task create`, the body on stdin, naming this round's PR), its
 number on the notes line; a failed create is a warning, and the next round with a PR tries it again.
---gpt-check (#534) runs harness-gpt check, saves Sol's unrated candidates and its prior-blocker calls in the
-receipt and stops at a `triage` result naming the candidates file, posting and recording nothing; --gpt-triage V
-then takes the reviewer's verdicts on them, publishes the accepted ones beside the Claude findings and records the
-round, the set-aside ones and the overridden calls in notes.md under Set aside.
+--gpt-check (#534, #695) runs harness-gpt check and saves Sol's unrated candidates and its prior-blocker calls in the
+receipt: when both candidates and prior blockers are empty it publishes and records the paired review in the same
+call; when either list is non-empty it stops at a `triage` result naming the candidates file, posting and recording
+nothing, and --gpt-triage V then takes the reviewer's verdicts on them, publishes the accepted ones beside the Claude
+findings and records the round, the set-aside ones and the overridden calls in notes.md under Set aside.
 --review-run ID (#566, #657) publishes a completed reviewer run as the primary review, with no Sol call: a Claude,
 Codex or Gemini bundle run whose record binds this ticket, --head, the round's review base, its receipt, its manifest
 copy (runs/<ID>/manifest.json) and its output (runs/<ID>/output.txt, output_sha256), the manifest covering every path
@@ -1676,35 +1677,43 @@ def record_findings(args, repo=None, fallback=None, fallback_pr=None):
         reviewers = receipt["reviewers"]
         rulings = list(dict.fromkeys(receipt.get("rulings", []) + rulings))
     elif args.gpt_check:
-        paired = previous and "gpt-6.2-sol" in previous.get("reviewers", [])
+        rounds_before = load_rounds(repo.key, number)
+        same_head_round = rounds_before[-1] if rounds_before and rounds_before[-1].get("head") == head else None
+        earlier_rounds = rounds_before[:-1] if same_head_round else rounds_before
+        prior_round = earlier_rounds[-1] if earlier_rounds else None
+        paired = prior_round and "gpt-6.2-sol" in prior_round.get("reviewers", [])
         refusal = None
-        if not args.review and not (previous and (previous.get("head") != head or receipt)):
+        if same_head_round and "gpt-6.2-sol" not in same_head_round.get("reviewers", []) and not args.review:
+            refusal = "previous review was local only; continue locally or obtain a fresh paired review"
+        elif not args.review and not (prior_round or receipt):
             refusal = "a first review requires the Claude findings file; check --latest before retrying"
-        elif previous and not paired and not args.review:
+        elif prior_round and not paired and not args.review:
             refusal = "previous review was local only; continue locally or obtain a fresh paired review"
         if refusal and not recovering:
             raise Problem(refusal)
-        if not (recovering and receipt["posted"]):                 # GitHub holds no review of this head yet
-            held, unmatched = owner_dismissals(repo, number, pr)    # before the brief: no dismissed prior blocker
-            ticket = show_ticket(repo, number)
-            prior_blockers = apply_dismissals(previous.get("blocking", []), held)[0] if paired else []
-            review_base = fork
-            if paired:
-                prior = previous.get("head") or ""
-                if re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", prior) and prior != head:
-                    base_covered = previous.get("fork") == fork or git(
-                        repo.root, "merge-base", "--is-ancestor", fork, prior).returncode == 0
-                    if base_covered and git(repo.root, "merge-base", "--is-ancestor", prior, head).returncode == 0:
-                        review_base = prior
-            review = {"mode": "full" if review_base == fork else "fix", "base": review_base}
-            brief = gpt_brief(repo, number, ticket, rulings, review, prior_blockers)
-            field = secret_field(brief)
-            if field:
-                raise Problem(f"the brief's {field} holds a secret-shaped value; GPT check incomplete")
-            text = fitted_brief(brief)
-            digest = text_sha256(text)
-            if recovering and receipt.get("brief_sha256") != digest and not checked_but_dismissed(brief, receipt, held):
-                if refusal:                                                # Sol checked other inputs: check again
+        held, unmatched = owner_dismissals(repo, number, pr)        # before the brief: no dismissed prior blocker
+        ticket = show_ticket(repo, number)
+        prior_blockers = apply_dismissals(prior_round.get("blocking", []), held)[0] if paired else []
+        review_base = fork
+        if paired:
+            prior = prior_round.get("head") or ""
+            if re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", prior) and prior != head:
+                base_covered = prior_round.get("fork") == fork or git(
+                    repo.root, "merge-base", "--is-ancestor", fork, prior).returncode == 0
+                if base_covered and git(repo.root, "merge-base", "--is-ancestor", prior, head).returncode == 0:
+                    review_base = prior
+        review = {"mode": "full" if review_base == fork else "fix", "base": review_base}
+        brief = gpt_brief(repo, number, ticket, rulings, review, prior_blockers)
+        field = secret_field(brief)
+        if field:
+            raise Problem(f"the brief's {field} holds a secret-shaped value; GPT check incomplete")
+        text = fitted_brief(brief)
+        digest = text_sha256(text)
+        if recovering:
+            same_brief = receipt.get("brief_sha256") == digest or checked_but_dismissed(brief, receipt, held)
+            same_primary = (not args.review) or (findings == receipt.get("findings"))
+            if not same_brief or not same_primary:
+                if refusal:                                            # Sol checked other inputs: check again
                     raise Problem(refusal)
                 recovering = False
         if not recovering:
@@ -1746,15 +1755,28 @@ def record_findings(args, repo=None, fallback=None, fallback_pr=None):
             Path(receipt_path + ".unavailable").unlink(missing_ok=True)
         if git_ok(repo.root, "rev-parse", "HEAD").strip() != head or dirty_files(repo.root):
             raise Problem("the reviewed head or working tree changed during the GPT check")
-        cands = triage_candidates(number, head, receipt)       # Opus's triage comes next: nothing posted yet
+        cands = triage_candidates(number, head, receipt)
         cands_path = str(Path(reviews_dir(repo.key, number)) / f"gpt-{pr}-{head}-candidates.json")
-        write_json(cands_path, cands, prefix=".gpt-")
-        out = {"ticket": number, "head": head, "pr": pr, "result": "triage", "candidates_file": cands_path}
-        emit(args.json, out, f"#{number} GPT check at {head[:7]}: {plural(len(cands['candidates']), 'candidate')} "
-                             f"and {plural(len(cands['prior']), 'prior blocker')} for the reviewer's triage; then "
-                             f"harness-pr findings {number} --head {head} --gpt-triage <verdicts>\n"
-                             f"candidates: {short_home(cands_path)}")
-        return 0
+        if cands["candidates"] or cands["prior"]:                      # Opus's triage comes next: nothing posted yet
+            write_json(cands_path, cands, prefix=".gpt-")
+            out = {"ticket": number, "head": head, "pr": pr, "result": "triage", "candidates_file": cands_path}
+            emit(args.json, out, f"#{number} GPT check at {head[:7]}: {plural(len(cands['candidates']), 'candidate')} "
+                                 f"and {plural(len(cands['prior']), 'prior blocker')} for the reviewer's triage; then "
+                                 f"harness-pr findings {number} --head {head} --gpt-triage <verdicts>\n"
+                                 f"candidates: {short_home(cands_path)}")
+            return 0
+        Path(cands_path).unlink(missing_ok=True)                       # #695: both empty -> publish paired review now
+        findings, unresolved, origins, set_aside = triaged_findings(repo, receipt, ({}, {}), head, fork)
+        receipt.update(unresolved=unresolved, unresolved_keys=origins)
+        mode = receipt["mode"]
+        if mode == "fix":
+            rounds = load_rounds(repo.key, number)
+            earlier = rounds[:-1] if rounds and rounds[-1].get("head") == head else rounds
+            prior_keys = {tuple(finding_key(f)) for f in as_findings(earlier[-1].get("blocking") if earlier else None)
+                          + unresolved}
+            findings = off_fix_demoted(findings, fix_lines(repo.root, receipt["base"], head), prior_keys)
+        reviewers = receipt["reviewers"]
+        rulings = list(dict.fromkeys(receipt.get("rulings", []) + rulings))
     if gpt:
         model = " + ".join(reviewers)
         checked += f" (reviewed by {model})"
@@ -3821,7 +3843,8 @@ def parser():
     fd.add_argument("--model", metavar="NAME",
                     help=f"the reviewer's model, named in the posted review ({DEFAULT_MODEL})")
     fd.add_argument("--gpt-check", action="store_true",
-                    help="run an independent Sol check and stop at its candidates for the reviewer's triage")
+                    help="run an independent Sol check: publish and record immediately when candidates and prior "
+                         "blockers are both empty, else stop at candidates for the reviewer's triage")
     fd.add_argument("--gpt-triage", metavar="V",
                     help="the reviewer's verdicts on the GPT check's candidates at --head: publish and record")
     fd.add_argument("--latest", action="store_true", help="print the latest recorded round; write nothing")

@@ -257,9 +257,11 @@ class DismissTest(PostTest):
         return json.loads(p.stdout), p
 
     def paired(self, review=None):
-        """The GPT check, then Opus's triage (#534) accepting each of Sol's findings at the severity `sol` gave it
-        and confirming Sol's calls: (the triage call's JSON, its process), the call that records the round."""
-        out, _p = self.check(review)
+        """The GPT check, publishing directly when secondary triage is empty (#695) or running Opus's triage (#534):
+        (the recording call's JSON, its process)."""
+        out, p = self.check(review)
+        if out.get("result") != "triage":
+            return out, p
         accept = {f["body"]: norm(f)["severity"] for f in getattr(self, "raised", [])}
         return self.triaged(support.opus_verdicts(self.candidates(out), accept=accept))
 

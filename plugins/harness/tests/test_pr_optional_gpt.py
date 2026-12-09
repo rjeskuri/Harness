@@ -111,7 +111,6 @@ class OptionalGPT(PostTest):
         args = ["findings", "12", "--head"]
         review = ["--review", self.review_file(blocker), "--model", "opus"]
         self.result(*args, head, "--gpt-check", *review)
-        self.triaged({"candidates": [], "prior": []})
         fix = self.commit("src/app.py", "changed = True\n")
         self.open_pr(34)
         executable(Path(BINS["fakebin"]) / "harness-gpt", "#!/bin/sh\nexit 75\n")
