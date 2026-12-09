@@ -999,6 +999,7 @@ def mark_codex_limit(record, reset):
     until = codex.usage_reset(reset, parse_iso(record["ended_at"]))
     with budget_lock():
         changed = extend_budget(load_budgets(), "codex", until, f"Codex usage limit (#{n} dispatch)")
+    record["usage_limit"] = {"at": record.get("ended_at"), "until": iso(until)}
     if changed:
         warn(f"#{n}: its Codex run hit the usage limit; the codex budget is exhausted until {iso(until)}")
 
@@ -1044,6 +1045,38 @@ def usage_limit_hold(records):
             mark = record.get("usage_limit")
             if isinstance(mark, dict) and parse_iso(mark.get("until")) == until:
                 return until
+    return None
+
+
+def driver_usage_limit_hold(driver, records):
+    """Live hold label when a verified usage-limit refusal holds `driver`'s budget (#756), else None.
+    Manual holds (`budget exhaust`) never trigger automatic spillover."""
+    if driver == "claude":
+        until = usage_limit_hold(records)
+        return f"exhausted until {iso(until)}" if until is not None else None
+    if driver == "codex":
+        until = exhausted_until(load_budgets()["codex"])
+        if until is not None:
+            for record in records:
+                if record.get("driver") != "codex":
+                    continue
+                mark = record.get("usage_limit")
+                if isinstance(mark, dict) and parse_iso(mark.get("until")) == until:
+                    return f"exhausted until {iso(until)}"
+                if record.get("outcome") == "usage-limit":
+                    ended = parse_iso(record.get("ended_at"))
+                    if ended is not None and ended <= until:
+                        return f"exhausted until {iso(until)}"
+        return None
+    if driver == "gemini":
+        hold = provider_hold("gemini")
+        if hold["exhausted"]:
+            for record in records:
+                if record.get("driver") == "gemini" and (
+                    record.get("outcome") == "usage-limit" or isinstance(record.get("usage_limit"), dict)
+                ):
+                    return f"exhausted until {hold['exhausted_until']}" if hold["exhausted_until"] else "exhausted"
+        return None
     return None
 
 
@@ -1545,6 +1578,7 @@ def sweep(records, agents, as_json=False, dry_run=False, protect=()):
                 if outcome == "usage-limit":
                     with budget_lock():
                         hold_open("gemini", reason or "Gemini usage limit (RESOURCE_EXHAUSTED)")
+                    record["usage_limit"] = {"at": record.get("ended_at"), "until": None}
             else:
                 outcome, reason = classify(log_tail(record.get("log")))
         # a bg `done` (or `blocked` stopped before the land) is judged like a headless `ok`; failed, stopped and the
@@ -4173,6 +4207,35 @@ def recover_handoffs(args, repo=None):
     recheck_handoffs(expired, args.max, all_projects=args.all_projects)
 
 
+def spillover_candidate_blocker(repo, candidate, dry_run):
+    """None when `candidate` is unheld and ready for spillover dispatch (#756), else a concise blocker reason."""
+    hold = provider_hold(candidate)
+    if hold["exhausted"]:
+        return providers.hold_text(hold)
+    if candidate == "claude":
+        if not dry_run and shutil.which(claude_exe()) is None:
+            return f"claude not found ({claude_exe()})"
+        return None
+    refusal = drivers.data_refusal(repo.main, candidate)
+    if refusal:
+        return refusal
+    if dry_run:
+        return None
+    if candidate == "codex":
+        try:
+            unready = codex_unready(repo, codex.codex_env(child_env(repo)))
+        except Problem as err:
+            return str(err)
+        return ", ".join(unready) if unready else None
+    if candidate == "gemini":
+        try:
+            gemini_preflight(repo)
+        except Problem as err:
+            return str(err)
+        return None
+    return f"unsupported driver {candidate}"
+
+
 def cmd_dispatch(repo, args, *, recheck=False):
     if args.max < 1:
         raise Problem("--max must be at least 1")
@@ -4180,6 +4243,7 @@ def cmd_dispatch(repo, args, *, recheck=False):
     if recheck and (args.handoff is None or args.handoff.get("served")):
         return
     ordinary = args.after is None and args.only is None and args.venue is None
+    explicit_venue = args.api or args.venue is not None
     driver = args.handoff.get("driver") if args.handoff is not None else None
     choice = ({"driver": driver, "problem": None} if driver else drivers.resolve_driver(repo.main, owner=True))
     if choice["problem"]:
@@ -4202,15 +4266,41 @@ def cmd_dispatch(repo, args, *, recheck=False):
     protect = [r["id"] for r in ticket_records(records, repo, args.after)] if args.defer_after else []
     if not served:
         sweep(to_sweep, agents, wants_json(args), dry_run=args.dry_run, protect=protect)
-    if not served and choice["driver"] == "claude" and args.venue is None:  # after the sweep, which can be what holds it
-        until = usage_limit_hold(records)
-        fallback = drivers.resolve_fallback(repo.main) if until else None
-        if fallback and fallback["problem"]:
-            warn(f"{fallback['problem']}; no fallback to Codex")
-        elif fallback and fallback["fallback"] == "codex":
-            warn(f"the subscription budget is exhausted until {iso(until)} by a usage limit; "
-                 f"HARNESS_DRIVER_FALLBACK=codex: this dispatch launches under Codex")
-            args.venue, args.driver_from = "codex", "fallback"
+    primary = choice["driver"]
+    if not served and not explicit_venue:  # after the sweep, which can be what holds it (#574, #756)
+        primary_limit = driver_usage_limit_hold(primary, records)
+        if primary_limit:
+            order_info = drivers.resolve_driver_order(repo.main)
+            if order_info["problem"]:
+                suffix = "no fallback to Codex" if order_info.get("legacy") else "no spillover"
+                warn(f"{order_info['problem']}; {suffix}")
+            elif order_info.get("legacy"):
+                if primary == "claude" and "codex" in order_info["order"]:
+                    warn(f"the subscription budget is {primary_limit} by a usage limit; "
+                         f"HARNESS_DRIVER_FALLBACK=codex: this dispatch launches under Codex")
+                    args.venue, args.driver_from = "codex", "fallback"
+            elif order_info["order"]:
+                candidates = [d for d in order_info["order"] if d != primary]
+                if candidates:
+                    blockers = [f"{primary}: {primary_limit}"]
+                    chosen = None
+                    for cand in candidates:
+                        why = spillover_candidate_blocker(repo, cand, args.dry_run)
+                        if why is None:
+                            chosen = cand
+                            break
+                        blockers.append(f"{cand}: {why}")
+                    if chosen is not None:
+                        warn(f"the {providers.BUDGETS[primary]} budget is {primary_limit} by a usage limit; "
+                             f"HARNESS_DRIVER_ORDER={','.join(order_info['order'])}: "
+                             f"this dispatch launches under {providers.NAMES[chosen]}")
+                        args.venue = "bg" if chosen == "claude" else chosen
+                        args.driver_from = "fallback"
+                    else:
+                        raise Problem(
+                            f"all providers in HARNESS_DRIVER_ORDER ({','.join(order_info['order'])}) are unavailable: "
+                            + "; ".join(blockers) + "; nothing started"
+                        )
     if not served:
         dispatch_budget(args.venue)
     env_limit = (None if args.all_projects or other_project(repo.main) else
@@ -4387,8 +4477,8 @@ def reserve_run(repo, n, venue, args, env_limit, observed, inactive, driver_from
                   "ended_at": None, "exit": None, "outcome": None, "dispatch_pid": os.getpid()}
         if venue in ("codex", "gemini"):
             record["driver"] = venue
-            if driver_from:
-                record["driver_from"] = driver_from
+        if driver_from:
+            record["driver_from"] = driver_from
         save_run(record)
         return record, None, None
 
@@ -4516,13 +4606,18 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
     extra.update(capacity=capacity, capacity_held=capacity_held, pressure=pressure)
     if after is not None:
         extra["after"] = after
-    driver_from = args.driver_from if venue in ("codex", "gemini") else None
+    driver_from = args.driver_from
     if venue in ("codex", "gemini"):
         extra["driver"] = venue
     if driver_from:
         extra["driver_from"] = driver_from
     if args.dry_run:
-        shown = (f"driver {venue}{' (fallback)' if driver_from else ''}, " if venue in ("codex", "gemini") else "")
+        if venue in ("codex", "gemini"):
+            shown = f"driver {venue}{' (fallback)' if driver_from else ''}, "
+        elif driver_from:
+            shown = "driver claude (fallback), "
+        else:
+            shown = ""
         shown += f"venue {venue}, "
         shown += f"effort {effort}, " if effort else ""
         lines = [f"Dry run: {shown}{binding['live']} live, {max(0, slots)} of {binding['max']} slots free."]

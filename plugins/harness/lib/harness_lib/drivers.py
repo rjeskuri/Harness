@@ -111,6 +111,31 @@ def resolve_fallback(main):
     return {"fallback": None, "from": source, "value": raw, "problem": f"HARNESS_DRIVER_FALLBACK={raw!r} is not codex"}
 
 
+def resolve_driver_order(main):
+    """Ordered spillover list from HARNESS_DRIVER_ORDER (#756), falling back to legacy HARNESS_DRIVER_FALLBACK=codex
+    when HARNESS_DRIVER_ORDER is unset. Returns {"order": tuple[str, ...], "from", "value", "problem", "legacy"}."""
+    found = _selection(main, "HARNESS_DRIVER_ORDER")
+    if found is None:
+        legacy = resolve_fallback(main)
+        if legacy["problem"]:
+            return {"order": (), "from": legacy["from"], "value": legacy["value"],
+                    "problem": legacy["problem"], "legacy": True}
+        if legacy["fallback"] == "codex":
+            return {"order": ("claude", "codex"), "from": legacy["from"], "value": legacy["value"],
+                    "problem": None, "legacy": True}
+        return {"order": (), "from": "default", "value": None, "problem": None, "legacy": False}
+    source, raw, text = found
+    if text is None:
+        return {"order": (), "from": source, "value": raw, "legacy": False,
+                "problem": f"HARNESS_DRIVER_ORDER={raw!r} must be a comma-separated list of {', '.join(DRIVERS)}"}
+    parts = [item.strip() for item in text.split(",")]
+    if not parts or any(item not in DRIVERS for item in parts):
+        return {"order": (), "from": source, "value": raw, "legacy": False,
+                "problem": f"HARNESS_DRIVER_ORDER={raw!r} must be a comma-separated list of {', '.join(DRIVERS)}"}
+    order = tuple(dict.fromkeys(parts))
+    return {"order": order, "from": source, "value": raw, "problem": None, "legacy": False}
+
+
 def data_refusal(main, provider, *, private=False):
     """None when `provider` (codex or gemini) may receive this project's data, else the reason naming its opt-in. A
     project that declares sensitive data requires that provider's own `allow`: consent to one provider never authorizes
