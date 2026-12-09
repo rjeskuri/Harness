@@ -184,3 +184,68 @@ def first_branch(path: str) -> str | None:
             if branch is not None:
                 return branch
     return None
+
+
+# --------------------------------------------------------------- Antigravity (agy) transcripts (#788)
+def agy_brain_dir() -> str:
+    """~/.gemini/antigravity-cli/brain (Antigravity CLI conversation logs)."""
+    return os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "brain")
+
+
+def agy_transcripts(brain_dir: str | None = None) -> list[dict]:
+    """One {"id", "path"} per Antigravity conversation transcript.jsonl under `brain_dir`, sorted by id."""
+    root = agy_brain_dir() if brain_dir is None else brain_dir
+    found = []
+    for cid in sorted(_listdir(root)):
+        path = os.path.join(root, cid, ".system_generated", "logs", "transcript.jsonl")
+        if os.path.isfile(path):
+            found.append({"id": cid, "path": path})
+    return found
+
+
+def read_agy_transcript(path: str) -> dict:
+    """{"turns": [...]} from one Antigravity `agy` transcript.jsonl.
+
+    Each PLANNER_RESPONSE model entry with token counts becomes one turn with `model`, `start`,
+    `end` (from completed_at or the next step's created_at), and normalized `usage`
+    (`input`, `output`, `cache_read`, `cache_write`). Never raises on missing or malformed files.
+    """
+    raw_entries = list(_entries(path))
+    turns = []
+    for idx, entry in enumerate(raw_entries):
+        if entry.get("source") != "MODEL" or entry.get("type") != "PLANNER_RESPONSE":
+            continue
+        model = entry.get("model")
+        if not isinstance(model, str) or not model.strip():
+            continue
+        inp = entry.get("input_tokens")
+        out = entry.get("output_tokens")
+        if inp is None or out is None:
+            continue
+        cached = entry.get("cache_read_tokens")
+        if cached is None:
+            cached = entry.get("cached_input_tokens", 0)
+        cache_write = entry.get("cache_write_tokens")
+        if cache_write is None:
+            cache_write = entry.get("cache_write_input_tokens", 0)
+        if any(type(v) is not int or v < 0 for v in (inp, out, cached, cache_write)) or cached > inp:
+            continue
+        start = entry.get("created_at") if isinstance(entry.get("created_at"), str) else None
+        end = entry.get("completed_at") if isinstance(entry.get("completed_at"), str) else None
+        if end is None and idx + 1 < len(raw_entries):
+            nxt = raw_entries[idx + 1].get("created_at")
+            if isinstance(nxt, str) and nxt:
+                end = nxt
+        turns.append({
+            "step_index": entry.get("step_index"),
+            "model": model.strip(),
+            "start": start,
+            "end": end or start,
+            "usage": {
+                "input": inp - cached,
+                "output": out,
+                "cache_read": cached,
+                "cache_write": cache_write,
+            },
+        })
+    return {"turns": turns}
