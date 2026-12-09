@@ -92,6 +92,14 @@ def _analyze_module_ast(mod_name: str) -> tuple[bool, list[tuple[str, list[str]]
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "load_tests":
             return False, []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "setUpModule":
+            # Modules that run all scenarios once inside setUpModule (e.g. test_canary's ThreadPoolExecutor)
+            # multiply total CPU time if chunked across workers; keep them as a single target.
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Attribute) and sub.attr in ("ThreadPoolExecutor", "ProcessPoolExecutor"):
+                    return False, []
+                if isinstance(sub, ast.Name) and sub.id in ("ThreadPoolExecutor", "ProcessPoolExecutor"):
+                    return False, []
 
     # Reject dynamic test_* injection via setattr.
     for node in ast.walk(tree):
