@@ -257,6 +257,8 @@ def _gemini_usage_dict(raw):
         out = raw.get("candidatesTokens")
     cached = raw.get("cached_input_tokens")
     if cached is None:
+        cached = raw.get("cache_read_tokens")
+    if cached is None:
         cached = raw.get("cachedInputTokens", 0)
     cache_write = raw.get("cache_write_input_tokens")
     if cache_write is None:

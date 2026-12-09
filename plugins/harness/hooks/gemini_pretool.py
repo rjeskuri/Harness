@@ -349,8 +349,8 @@ async def check_guards(jobs, role: str | None) -> None:
             chosen = ("ask", reason)
     await asyncio.gather(*tasks)
     if chosen is None:
-        emit({})
-    elif chosen[0] == "deny":
+        return
+    if chosen[0] == "deny":
         agy_deny(chosen[1])
     else:
         agy_ask(chosen[1])
@@ -378,8 +378,6 @@ def main() -> None:
         return
     if bash or files:
         asyncio.run(check_guards(guard_jobs(bash, files), role))
-    else:
-        emit({})
 
 
 if __name__ == "__main__":
