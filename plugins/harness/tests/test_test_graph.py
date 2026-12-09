@@ -53,7 +53,7 @@ class TestGraphAndCachedWorktreeTests(unittest.TestCase):
         self.assertIn("plugins/harness/tests/test_pr_findings_providers.py", supp_imp)
 
     def test_harness_red_impacted_cli_outputs_json_and_lines(self) -> None:
-        """`harness-red impacted` lists impacted runnable test files as text or JSON."""
+        """`harness-red impacted` lists impacted runnable test files as text or JSON, even on detached HEAD."""
         res = gs.run_in_process(
             RED_BIN,
             args=("impacted", "--json", "plugins/harness/hooks/gemini_pretool.py"),
@@ -63,9 +63,43 @@ class TestGraphAndCachedWorktreeTests(unittest.TestCase):
         payload = json.loads(res.stdout)
         self.assertIn("plugins/harness/tests/test_gemini_pretool.py", payload["files"])
 
+        # Simulate GitHub Actions detached-HEAD checkout.
+        detached = self.tmp / "detached"
+        detached.mkdir()
+        env = {
+            "HOME": str(self.tmp),
+            "PATH": f"{os.path.dirname(gs.GIT)}:{os.path.dirname(sys.executable)}:/usr/bin:/bin",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@localhost",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@localhost",
+        }
+        for cmd in (
+            ("init", "-q", "-b", "main"),
+            ("commit", "--allow-empty", "-q", "-m", "init"),
+            ("checkout", "-q", "--detach", "HEAD"),
+        ):
+            subprocess.run([gs.GIT, "-C", str(detached), "-c", "commit.gpgsign=false", *cmd],
+                           env=env, check=True, capture_output=True, text=True)
+        (detached / "plugins" / "harness" / "lib" / "harness_lib").mkdir(parents=True)
+        (detached / "plugins" / "harness" / "lib" / "harness_lib" / "foo.py").write_text("X = 1\n", encoding="utf-8")
+        (detached / "plugins" / "harness" / "tests").mkdir(parents=True)
+        (detached / "plugins" / "harness" / "tests" / "test_foo.py").write_text(
+            "from harness_lib import foo\n", encoding="utf-8"
+        )
+        det_res = gs.run_in_process(
+            RED_BIN,
+            args=("impacted", "--json", "plugins/harness/lib/harness_lib/foo.py"),
+            cwd=str(detached),
+            env=env,
+        )
+        self.assertEqual(det_res.returncode, 0, det_res.stdout + det_res.stderr)
+        self.assertEqual(json.loads(det_res.stdout)["files"], ["plugins/harness/tests/test_foo.py"])
+
     def test_reprove_creates_and_reuses_persistent_red_worktree(self) -> None:
-        """`harness-red reprove` maintains and cleans a reusable detached worktree under
-        ~/.claude/harness/repos/<key>/red-worktree instead of recreating one from scratch every run."""
+        """`harness-red reprove --reuse` maintains and cleans a reusable detached worktree under
+        ~/.claude/harness/repos/<key>/red-worktree without polluting `git worktree list`."""
         home = self.tmp / "home"
         home.mkdir()
         proj = self.tmp / "proj"
@@ -103,12 +137,14 @@ class TestGraphAndCachedWorktreeTests(unittest.TestCase):
         )
         git("add", "-A")
         git("commit", "-q", "-m", "Implement and test add")
+        wt_before = git("worktree", "list", "--porcelain")
 
         r1 = subprocess.run(
-            [sys.executable, RED_BIN, "reprove", "--base", "main", "--worktree", str(proj), "--json"],
+            [sys.executable, RED_BIN, "reprove", "--reuse", "--base", "main", "--worktree", str(proj), "--json"],
             env=env, capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertEqual(git("worktree", "list", "--porcelain"), wt_before)
         from harness_lib.paths import repo_key
         key = repo_key(str(proj))
         red_wt = home / ".claude" / "harness" / "repos" / key / "red-worktree"
@@ -126,10 +162,11 @@ class TestGraphAndCachedWorktreeTests(unittest.TestCase):
             encoding="utf-8",
         )
         r2 = subprocess.run(
-            [sys.executable, RED_BIN, "reprove", "--base", "main", "--worktree", str(proj), "--json"],
+            [sys.executable, RED_BIN, "reprove", "--reuse", "--base", "main", "--worktree", str(proj), "--json"],
             env=env, capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual(git("worktree", "list", "--porcelain"), wt_before)
         self.assertEqual(red_wt.stat().st_ino, ino_before)
         self.assertFalse((red_wt / "tests" / "test_calc.py").exists())
 
