@@ -83,6 +83,10 @@ class TestComputeExecAndSync(unittest.TestCase):
         ssh_calls = read_jsonl(self.env["FAKESSH_LOG"])
         self.assertGreaterEqual(len(ssh_calls), 1)
         self.assertTrue(any("uv run pytest -q" in " ".join(c["argv"]) for c in ssh_calls))
+        remote_cmd = ssh_calls[-1]["argv"][-1]
+        self.assertIn("/data/harness/plugins/harness/bin", remote_cmd)
+        self.assertIn("$HOME/.local/bin", remote_cmd)
+        self.assertIn("$HOME/.npm-global/bin", remote_cmd)
 
         # Lease must be released after exec finishes, AND VM stays running (not deallocated!).
         leases = json.loads(self._run_at("2026-12-07T00:01:00Z", ["lease", "list", "--json"]).stdout)["leases"]
