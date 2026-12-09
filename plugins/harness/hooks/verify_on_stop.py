@@ -10,6 +10,9 @@ Both are read from the environment first, then from `env` in .claude/settings.lo
 then .claude/settings.json, so they work whether or not settings `env` reaches hooks.
 
 When it runs
+  When the hook's cwd resolves to no git repository (`git rev-parse --show-toplevel` fails,
+  e.g. after a landed worktree was removed and cwd fell back to `$HOME`), it exits silently:
+  no verify run, no block and no state written.
   Only when files changed in this session, no background task is still in flight, and
   the code changed since the last green run. Files changed means after_edit.py recorded
   an edit (<state>/dirty-<session_id>), or the working tree that `git status` lists
@@ -313,7 +316,9 @@ def main() -> int:
     data = read_input()
     cwd = Path(hook_cwd(data))
     git_root = repo_root(cwd)
-    root = git_root or cwd
+    if git_root is None:
+        return 0
+    root = git_root
     if declares_stop_hook(root) or data.get("background_tasks"):
         return 0
     file_env = settings_env(root)
