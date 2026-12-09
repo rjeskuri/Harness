@@ -898,9 +898,16 @@ def sync_excludes(repo_path, extra=()):
     return out
 
 
-# --------------------------------------------------------------- remote Harness bootstrap (#713)
+# --------------------------------------------------------------- remote Harness bootstrap (#713, #724)
 DEFAULT_HARNESS_REPO_URL = "https://github.com/rjeskuri/Harness.git"
 DEFAULT_HARNESS_REF = "main"
+
+
+def remote_cli_path(data_mount=DEFAULT_DATA_MOUNT):
+    """Agnostic PATH prefix for non-interactive SSH commands so Harness bins plus claude, codex, and agy
+    installed in ~/.local/bin, ~/.npm-global/bin, or /usr/local/bin are always found (#724)."""
+    bin_dir = f"{data_mount.rstrip('/')}/harness/plugins/harness/bin"
+    return f"{bin_dir}:$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:$PATH"
 
 
 def build_bootstrap_script(*, data_mount=DEFAULT_DATA_MOUNT, repo_url=DEFAULT_HARNESS_REPO_URL,
@@ -913,10 +920,11 @@ def build_bootstrap_script(*, data_mount=DEFAULT_DATA_MOUNT, repo_url=DEFAULT_HA
         raise Problem(f"invalid --ref: {ref!r}")
     harness_dir = f"{data_mount.rstrip('/')}/harness"
     bin_dir = f"{harness_dir}/plugins/harness/bin"
+    cli_path = remote_cli_path(data_mount)
 
     lines = [
         "set -euo pipefail",
-        'export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"',
+        f'export PATH="{cli_path}"',
         f"mkdir -p {data_mount.rstrip('/')}/repos {data_mount.rstrip('/')}/shared",
         "command -v python3 >/dev/null 2>&1 || { echo 'python3 missing' >&2; exit 1; }",
         "command -v git >/dev/null 2>&1 || { echo 'git missing' >&2; exit 1; }",
@@ -939,7 +947,7 @@ def build_bootstrap_script(*, data_mount=DEFAULT_DATA_MOUNT, repo_url=DEFAULT_HA
         "python3 - <<'PY'",
         "import json, os, pathlib",
         "home = pathlib.Path.home()",
-        f"block = '# harness-compute:begin\\nexport PATH=\"{bin_dir}:/usr/local/bin:$HOME/.local/bin:$PATH\"\\nexport HARNESS_SKIP_LOCAL=1\\n# harness-compute:end\\n'",
+        f"block = '# harness-compute:begin\\nexport PATH=\"{cli_path}\"\\nexport HARNESS_SKIP_LOCAL=1\\n# harness-compute:end\\n'",
         "for rc in (home / '.bashrc', home / '.profile'):",
         "    text = rc.read_text(encoding='utf-8') if rc.exists() else ''",
         "    start = text.find('# harness-compute:begin')",
@@ -992,8 +1000,9 @@ def build_bootstrap_script(*, data_mount=DEFAULT_DATA_MOUNT, repo_url=DEFAULT_HA
 
     lines += [
         "echo '=== Harness VM bootstrap check ==='",
-        "for tool in python3 git rsync uv gh codex claude; do",
-        "  if command -v \"$tool\" >/dev/null 2>&1; then echo \"  $tool: ok\"; else echo \"  $tool: missing\"; fi",
+        "for tool in python3 git rsync uv gh claude codex agy; do",
+        "  if command -v \"$tool\" >/dev/null 2>&1; then echo \"  $tool: ok ($(command -v \"$tool\"))\"; else echo \"  $tool: missing\"; fi",
         "done",
+        f"echo 'To wire Harness for all installed CLIs on this VM: sh {harness_dir}/scripts/install.sh --all'",
     ]
     return "\n".join(lines) + "\n"

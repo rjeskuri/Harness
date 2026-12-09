@@ -179,6 +179,31 @@ class TestComputeBootstrapAndRemoteHarness(unittest.TestCase):
         self.assertIn(102, skipped2)
         self.assertIn(103, skipped2)
 
+    def test_remote_dispatch_and_bootstrap_are_3cli_agnostic_with_remote_path(self):
+        # #724: dispatch accepts claude, codex, and gemini and exports an agnostic PATH
+        # including ~/.local/bin and ~/.npm-global/bin over non-interactive SSH;
+        # bootstrap checks all 3 CLIs (claude, codex, agy).
+        dry = self._run_at("2026-12-07T00:00:00Z", ["bootstrap", "--dry-run", "--json"])
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        bd = json.loads(dry.stdout)
+        self.assertIn("$HOME/.local/bin", bd["script"])
+        self.assertIn("$HOME/.npm-global/bin", bd["script"])
+        for cli in ("claude", "codex", "agy"):
+            self.assertIn(cli, bd["script"])
+        self.assertTrue(any("agy" in step or "harness-gemini" in step for step in bd["next_steps"]))
+
+        for driver in ("claude", "codex", "gemini"):
+            with self.subTest(driver=driver):
+                res = self._run_at("2026-12-07T00:05:00Z", [
+                    "dispatch", "--repo", self.repo, "--driver", driver, "--dry-run",
+                ])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                remote = read_jsonl(self.env["FAKESSH_LOG"])[-1]["argv"][-1]
+                self.assertIn("/data/harness/plugins/harness/bin", remote)
+                self.assertIn("$HOME/.local/bin", remote)
+                self.assertIn("$HOME/.npm-global/bin", remote)
+                self.assertIn(f"HARNESS_DRIVER={driver}", remote)
+
 
 if __name__ == "__main__":
     unittest.main()
