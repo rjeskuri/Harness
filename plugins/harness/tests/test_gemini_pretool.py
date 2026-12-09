@@ -154,6 +154,31 @@ class GeminiPreToolTest(unittest.TestCase):
         nested, _ = self.run_hook("run_command", {"CommandLine": "agy --print hi"})
         self.assertEqual(nested.get("decision"), "deny")
 
+        writable_agy, _ = self.run_hook("run_command", {"CommandLine": "agy --print hi --mode accept-edits --model gemini-4-carbon-high"})
+        self.assertEqual(writable_agy.get("decision"), "deny")
+
+        danger_agy, _ = self.run_hook("run_command", {"CommandLine": "agy --print hi --mode plan --dangerously-skip-permissions --model gemini-4-carbon-high"})
+        self.assertEqual(danger_agy.get("decision"), "deny")
+
+        carbon_plan, _ = self.run_hook(
+            "run_command",
+            {"CommandLine": "agy --print 'review this' --output-format json --mode plan --model gemini-4-carbon-high"},
+        )
+        self.assertNotEqual(carbon_plan.get("decision"), "deny", carbon_plan)
+
+        neon_xhigh_plan, _ = self.run_hook(
+            "run_command",
+            {"CommandLine": "agy -p 'review this' --mode=plan --model gemini-4-neon-xhigh"},
+        )
+        self.assertNotEqual(neon_xhigh_plan.get("decision"), "deny", neon_xhigh_plan)
+
+        worker_carbon, _ = self.run_hook(
+            "run_command",
+            {"CommandLine": "agy --print 'review this' --mode plan --model gemini-4-carbon-high"},
+            cli_args=("--role", "coder"),
+        )
+        self.assertEqual(worker_carbon.get("decision"), "deny")
+
         safe_agy, _ = self.run_hook("run_command", {"CommandLine": "agy --version"})
         self.assertNotEqual(safe_agy.get("decision"), "deny", safe_agy)
 
@@ -161,8 +186,11 @@ class GeminiPreToolTest(unittest.TestCase):
         self.assertEqual(role_merge.get("decision"), "deny")
         self.assertIn("merge", role_merge.get("reason", "").lower())
 
-        # Switch to a ticket branch so branch_guard allows normal edits, then verify Gemini config stays protected.
+        # Switch to a ticket branch so branch_guard allows normal edits, then verify /dev/null allowed for writers
+        # and Gemini config stays protected.
         self.git("checkout", "-q", "-b", "t/750-test")
+        devnull, _ = self.run_hook("run_command", {"CommandLine": "git status 2>/dev/null"}, cli_args=("--role", "coder"))
+        self.assertNotEqual(devnull.get("decision"), "deny", devnull)
         for target in (
             self.home / ".gemini" / "config" / "hooks.json",
             self.home / ".gemini" / "config" / "config.json",

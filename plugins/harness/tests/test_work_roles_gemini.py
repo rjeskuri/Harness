@@ -31,9 +31,11 @@ ADVICE = "The approved answer comes from answer.py and the board capture."
 CREDENTIAL = "synthetic-provider-credential"
 # `agy models` ID and label pairs (research section 3). The verified models are neither agy's default (Neon High)
 # nor each other, so only the emitted label can name them.
-MODELS = [["gemini-4-neon-high", "Gemini 4 Neon (High)"], ["gemini-4-neon-low", "Gemini 4 Neon (Low)"],
+MODELS = [["gemini-4-neon-high", "Gemini 4 Neon (High)"], ["gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"],
+          ["gemini-4-neon-low", "Gemini 4 Neon (Low)"],
           ["gemini-4-carbon-low", "Gemini 4 Carbon (Low)"], ["gemini-4-carbon-high", "Gemini 4 Carbon (High)"],
-          ["gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"], ["gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"]]
+          ["gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"], ["gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"],
+          ["claude-opus-5-5-high", "Claude Opus 5.5 (High)"]]
 REVIEW_MODEL = "gemini-4-carbon-low"
 PLANNING_MODEL = "gemini-4-hydrogen-high"
 WRITER_MODEL = "gemini-4-neon-low"
@@ -480,8 +482,16 @@ class GeminiRoles(RoleFixture):
                     self.assert_refused(self.start(review))
                 finally:
                     path.write_text(original)
-        with self.subTest(request="a listed model the evidence does not cover"):
-            self.assert_refused(self.start(review, "--model", "gemini-4-carbon-high"))
+        with self.subTest(request="non-Gemini model via agy is still refused"):
+            self.assert_refused(self.start(review, "--model", "claude-opus-5-5-high"))
+        with self.subTest(request="unlisted Gemini model is still refused"):
+            self.assert_refused(self.start(review, "--model", "gemini-9-unlisted"))
+        with self.subTest(request="higher-effort Neon and Carbon models are allowed on verified plan boundary"):
+            for wanted_model in ("gemini-4-neon-xhigh", "gemini-4-carbon-high"):
+                rec = self.wait(self.started(self.start(review, "--model", wanted_model)), code=0)
+                self.assertEqual(rec["outcome"], "ok", rec)
+                self.assertEqual(rec["model"], wanted_model)
+                self.assertEqual(rec["observed_model"], wanted_model)
         with self.subTest(login="agy usage reports UNAUTHENTICATED"):
             self.agy_state(auth="missing")
             self.assert_refused(self.start(review))

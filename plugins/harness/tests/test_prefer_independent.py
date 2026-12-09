@@ -171,3 +171,93 @@ class PreferIndependentTest(WorkTest):
         }]))
         with patch.dict("os.environ", self.review_env(HARNESS_REVIEW_DRIVER="prefer-independent"), clear=True):
             self.assertIsNone(independence.requires_manual_land(self.repo, key, [12], head, {12: ["task", "risk:high"]}))
+
+    def test_pr_findings_allows_own_family_higher_effort_gemini_review_under_prefer_independent(self):
+        """Under HARNESS_REVIEW_DRIVER=prefer-independent, harness-pr findings --review-run publishes an own-family
+        higher-effort Gemini review (e.g. gemini-4-neon-xhigh reviewing a gemini build) with independent=False,
+        whereas strict HARNESS_REVIEW_DRIVER=auto still refuses it."""
+        from harness_lib.paths import repo_key
+        from harness_lib.snapshot import digest, json_bytes
+
+        self.put_ticket(risk="low")
+        key = repo_key(self.repo)
+        # Create a ticket branch with one changed file so harness-pr findings can verify the manifest.
+        self.git(self.repo, "checkout", "-q", "-b", "t/12-neon-review")
+        base_sha = self.git(self.repo, "rev-parse", "main").strip()
+        (Path(self.repo) / "hello.py").write_text("x = 1\n", encoding="utf-8")
+        self.git(self.repo, "add", "hello.py")
+        self.git(self.repo, "commit", "-q", "-m", "Add hello")
+        head_sha = self.git(self.repo, "rev-parse", "HEAD").strip()
+
+        # Record that Gemini built ticket #12.
+        tcache = Path(self.home, ".claude", "harness", "repos", key, "tickets", "12.json")
+        ticket_data = json.loads(tcache.read_text(encoding="utf-8"))
+        ticket_data["attempts"] = [{"stage": "code", "provider": "gemini"}]
+        tcache.write_text(json.dumps(ticket_data), encoding="utf-8")
+
+        # Create a completed Gemini bundle reviewer run (gemini-4-neon-xhigh).
+        run_id = "20261209T100000Z-12-reviewer-deadbeef12345678"
+        rdir = Path(self.home, ".claude", "harness", "runs", run_id)
+        rdir.mkdir(parents=True, exist_ok=True)
+        brief_sha = digest(b"brief")
+        ev_sha = digest(b"evidence")
+        manifest_bytes = json_bytes({"head": head_sha, "files": [{"path": "hello.py"}], "missing": []})
+        manifest_sha = digest(manifest_bytes)
+        (rdir / "manifest.json").write_bytes(manifest_bytes)
+        out_bytes = b"[]\n"
+        out_sha = digest(out_bytes)
+        (rdir / "output.txt").write_bytes(out_bytes)
+        binding = {"head": head_sha, "brief_sha256": brief_sha, "evidence_sha256": ev_sha, "manifest_sha256": manifest_sha}
+        receipt_sha = digest(json_bytes(binding))
+        record = {
+            "id": run_id,
+            "ticket": 12,
+            "role": "reviewer",
+            "stage": "review",
+            "driver": "gemini",
+            "head": head_sha,
+            "base": base_sha,
+            "model": "gemini-4-neon-xhigh",
+            "observed_model": "gemini-4-neon-xhigh",
+            "effort": None,
+            "outcome": "ok",
+            "exit": 0,
+            "ended_at": NOW,
+            "output": str(rdir / "output.txt"),
+            "output_sha256": out_sha,
+            "brief_sha256": brief_sha,
+            "evidence_sha256": ev_sha,
+            "manifest_sha256": manifest_sha,
+            "receipt_sha256": receipt_sha,
+        }
+        (rdir / "run.json").write_text(json.dumps(record), encoding="utf-8")
+        role_rec = Path(self.home, ".claude", "harness", "repos", key, "roles", f"{run_id}.json")
+        role_rec.parent.mkdir(parents=True, exist_ok=True)
+        role_rec.write_text(json.dumps(record), encoding="utf-8")
+
+        write(self.scenario_path, json.dumps({"calls": [
+            {"match": ["pr", "list"], "stdout_json": [{"number": 93, "url": "https://github.com/o/r/pull/93", "headRefOid": head_sha}]},
+            {"match": ["repo", "view"], "stdout_json": {"nameWithOwner": "o/r"}},
+            {"match": ["api", "repos/o/r/pulls/93/reviews"], "stdout_json": {"id": 501, "html_url": "https://github.com/o/r/pull/93#pullrequestreview-501"}},
+            {"match": ["api"], "stdout_json": []},
+        ]}))
+        pr_bin = PLUGIN_DIR / "bin" / "harness-pr"
+        # 1. Strict auto STILL refuses same-family gemini reviewing gemini.
+        strict = self.run_bin(
+            pr_bin, "findings", "12", "--head", head_sha, "--review-run", run_id, "--json",
+            HARNESS_REVIEW_DRIVER="auto",
+        )
+        self.assertEqual(strict.returncode, 1, strict.stdout + strict.stderr)
+        self.assertIn("independent", (strict.stdout + strict.stderr).lower())
+
+        # 2. prefer-independent ALLOWS publishing the higher-effort own-family Gemini review (independent=False).
+        pref = self.run_bin(
+            pr_bin, "findings", "12", "--head", head_sha, "--review-run", run_id, "--json",
+            HARNESS_REVIEW_DRIVER="prefer-independent",
+        )
+        self.assertEqual(pref.returncode, 0, pref.stdout + pref.stderr)
+        rounds = json.loads(
+            Path(self.home, ".claude", "harness", "repos", key, "reviews", "12", "rounds.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(rounds[-1]["primary"]["model"], "gemini-4-neon-xhigh")
+        self.assertIs(rounds[-1]["primary"]["independent"], False)

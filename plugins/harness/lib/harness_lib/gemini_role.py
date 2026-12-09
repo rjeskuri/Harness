@@ -71,16 +71,18 @@ def authorize(checker, checkout, role, purpose, clock, model, scratch):
     # A writer runs in the verified writer tuple's own mode, which gemini_observation already refuses as plan (#662).
     if purpose != "writer" and current["mode"] != MODE:
         raise Problem(f"{refused}: the verified {purpose} mode is not plan, the only read-only mode agy has shown")
-    if model is not None and model != current["model"]:
+    target_model = current["model"] if model is None else model
+    if (target_model != current["model"]
+            and (purpose != "review" or not (isinstance(target_model, str) and target_model.startswith("gemini-")))):
         raise Problem(f"{refused}: the requested model is not the verified {purpose} model {current['model']}")
     found = shutil.which(providers.agy_exe())
     if not found or str(Path(found).resolve()) != current["executable"]:
         raise Problem(f"{refused}: the verified executable is not the agy that HARNESS_AGY or PATH resolves")
     listed = listed_models(current["executable"], environment(scratch))
-    if not listed or current["model"] not in listed:
-        raise Problem(f"{refused}: agy models does not list the verified model {current['model']}, "
+    if not listed or target_model not in listed:
+        raise Problem(f"{refused}: agy models does not list the requested model {target_model}, "
                       "so the run's model cannot be observed")
-    return current
+    return dict(current, model=target_model)
 
 
 def normalize(code, out, err, log, model, labels, mode=MODE):

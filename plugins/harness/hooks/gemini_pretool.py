@@ -129,6 +129,8 @@ def check_write(path: str | None, protected: tuple[set[Path], set[Path]]) -> Non
 def check_writer_boundary(path: str | None, cwd: str) -> None:
     if path is None:
         return
+    if os.path.realpath(path) == "/dev/null":
+        return
     from tests_first import folded
 
     target = Path(folded(path))
@@ -180,6 +182,30 @@ def _resolve_file_path(tool_args: dict, cwd: str) -> str:
     return os.path.join(os.path.realpath(parent), name)
 
 
+def _is_safe_readonly_agy_print(args: list[str]) -> bool:
+    """Allow main-session read-only `agy --print ... --mode plan` consultations (e.g. Carbon or Neon xhigh)
+    while still denying writable spawns, missing --mode plan, or --dangerously-skip-permissions."""
+    if not args or "--dangerously-skip-permissions" in args:
+        return False
+    has_print = any(a in ("-p", "--print", "--prompt") or a.startswith(("--print=", "--prompt=")) for a in args)
+    if not has_print:
+        return False
+    modes: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--mode":
+            if i + 1 >= len(args):
+                return False
+            modes.append(args[i + 1].strip().lower())
+            i += 2
+            continue
+        if tok.startswith("--mode="):
+            modes.append(tok.split("=", 1)[1].strip().lower())
+        i += 1
+    return bool(modes) and all(m == "plan" for m in modes)
+
+
 def check_shell_parts(command: str, cwd: str, role: str | None, protected: tuple[set[Path], set[Path]]) -> None:
     import branch_guard
     from land_owner import landing, role_refusal
@@ -192,7 +218,7 @@ def check_shell_parts(command: str, cwd: str, role: str | None, protected: tuple
                 raise GeminiDenied(why)
             if landing(branch_guard, name, args):
                 raise GeminiDenied(f"Gemini role {role} cannot land or merge pull requests.")
-        if name == "agy" and args not in SAFE_AGY_PROBES:
+        if name == "agy" and args not in SAFE_AGY_PROBES and not (role is None and _is_safe_readonly_agy_print(args)):
             raise GeminiDenied("An agy session cannot start another agy process with these arguments.")
         if name == "harness-gemini" and args[:1] == ["probe"]:
             raise GeminiDenied("Harness guard hooks are active.")
