@@ -1,4 +1,4 @@
-"""Native Claude bundle roles through harness-work role start, wait and stop (#655)."""
+"""Native Claude bundle roles through harness-work role start, wait and stop (#655), and role verify-claude (#737)."""
 from __future__ import annotations
 
 import fcntl
@@ -26,6 +26,7 @@ STOCK_AGENTS = ("claude", "Explore", "general-purpose", "Plan")
 STOCK_PLUGINS = ("cc-plugin-agents-md@builtin", "cc-plugin-privacy@builtin",
                  "cc-plugin-plugin-authoring@builtin", "cc-plugin-verbs@builtin")
 VERSION = "2.1.339"                 # the Claude Code release verified live for #733
+UPDATE = "2.1.340"                  # an auto-update past the shipped pin, admitted only by local verification (#737)
 CALLER_USER = "role-fixture-user"   # the caller's USER, which the macOS CLI needs to find its keychain login
 # The print process's initialize account as 2.1.339 reports a subscription login: the plan's display name, no
 # tokenSource and no apiKeySource (while `auth status` reports the class, "max").
@@ -308,6 +309,28 @@ class ClaudeRoles(RowsInProcess, RoleFixture):
             for content in (QUESTION, SOURCE, EVIDENCE):
                 self.assertNotIn(content, self.input_to(call))
 
+    def verify(self):
+        """#737: the local, no-inference verification of the Claude Code that HARNESS_CLAUDE resolves to."""
+        return self.work("role", "verify-claude", "--json", env=self.environment)
+
+    def assert_refused(self, receipt):
+        """A bundle launch is refused (at start, or by its supervisor) before Claude gets any prompt frame."""
+        result = self.launch(receipt)
+        if result.returncode == 0:
+            record = self.wait(self.started(result), code=1)
+            self.assertNotEqual(record["outcome"], "ok")
+            self.assertFalse(Path(record["output"]).exists())
+        else:
+            self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual([call for call in self.invocations() if "query" in call], [], "a prompt was sent")
+        self.assert_no_bundle_input()
+
+    def assert_launches(self, receipt):
+        record = self.wait(self.started(self.launch(receipt)))
+        self.assertEqual(record["outcome"], "ok", record.get("error"))
+        self.assertEqual(Path(record["output"]).read_text().strip(), REVIEW)
+        self.assertIn(SOURCE, self.input_to(self.received()))
+
     def assert_requested(self, run, record, expected):
         call = self.received()
         argv = call["args"]
@@ -444,6 +467,57 @@ os.execv(str(native), [str(native), *sys.argv[1:]])
                 self.assertTrue(self.invocations(), "the fake CLI never ran")
                 self.assertEqual([call for call in self.invocations() if "query" in call], [], "a prompt was sent")
                 self.assert_no_bundle_input()
+
+    def test_verified_claude_update_runs_bundle_roles_without_a_code_change(self):
+        # #737: one verification command admits the update; it sends no query and no bundle content.
+        receipt = self.discover()
+        self.provider(version=UPDATE)
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        json.loads(result.stdout)
+        self.assertIn(UPDATE, result.stdout)
+        calls = self.invocations()
+        self.assertTrue(any(call.get("query") is False for call in calls), "no zero-inference inventory check ran")
+        self.assertEqual([call for call in calls if call.get("query") is True], [], "verification sent a query")
+        self.assert_no_bundle_input()
+        sessions = [call for call in calls if {"-p", "--print"} & set(call["args"])]
+        self.assertTrue(sessions, "verification never opened a print session")
+        for call in sessions:
+            cwd = Path(call["cwd"])
+            for tree in (self.repo, self.linked):
+                self.assertFalse(cwd.is_relative_to(Path(tree).resolve()), cwd)
+            self.assertFalse(cwd.exists(), "verification left its directory behind")
+        state = Path(self.home, ".claude", "harness")
+        self.assertTrue([path for path in state.rglob("*") if path.is_file() and UPDATE.encode() in path.read_bytes()],
+                        "the verified version is not recorded under ~/.claude/harness")
+        self.assert_launches(receipt)
+
+    def test_claude_refuses_a_verified_version_whose_binary_changed(self):
+        # The auto-updater rewrites the binary in place: refused until it is verified again.
+        receipt = self.discover()
+        self.provider(version=UPDATE)
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with Path(self.environment["HARNESS_CLAUDE"]).open("a", encoding="utf-8") as fake:
+            fake.write("# rewritten after verification\n")
+        self.provider(version=UPDATE)
+        self.assert_refused(receipt)
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_launches(receipt)
+
+    def test_failed_claude_verification_names_its_check_and_records_nothing(self):
+        receipt = self.discover()
+        for unsafe, check in (("late-mcp", r"continuation"), ("local-result", r"zero.inference")):
+            with self.subTest(unsafe=unsafe):
+                self.provider(version=UPDATE, unsafe=unsafe)
+                result = self.verify()
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertRegex((result.stdout + result.stderr).lower(), check)
+                self.assertEqual([call for call in self.invocations() if call.get("query") is True], [])
+                # The same binary, now safe: only a record of the failed verification could admit it.
+                self.provider(version=UPDATE)
+                self.assert_refused(receipt)
 
     def test_claude_publishes_nothing_when_the_query_turn_changes_its_init(self):
         # #733: 2.1.339 re-emits the verified init on the query turn; only its uuid and written_at may differ.
