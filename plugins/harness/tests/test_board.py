@@ -2588,12 +2588,351 @@ class Errors(BoardTest):
 
     def test_help_for_every_subcommand(self):
         for argv in (["--help"], ["labels", "ensure", "--help"], ["epic", "create", "--help"],
-                     ["task", "create", "--help"], ["show", "--help"], ["ready", "--help"], ["status", "--help"],
+                     ["task", "create", "--help"], ["plan", "apply", "--help"], ["show", "--help"],
+                     ["ready", "--help"], ["status", "--help"],
                      ["comment", "--help"], ["needs-input", "--help"], ["answers", "--help"], ["close", "--help"],
                      ["epic-check", "--help"], ["board", "--help"], ["tier", "--help"]):
             p = self.board(*argv)
             self.assertEqual(p.returncode, 0, (argv, p.stderr))
             self.assertIn("usage:", p.stdout)
+
+
+# ======================================================================= plan apply (#697)
+class PlanApply(BoardTest):
+    def sample_plan(self, **overrides):
+        plan = {
+            "epic": {
+                "title": "Streamline planner board creation",
+                "body": "## Goal\nPublish planner JSON in one command.\n\n## Why\nAvoid multi-turn board setup.\n",
+                "size": "M",
+                "risk": "low",
+            },
+            "tasks": [
+                {
+                    "index": 1,
+                    "title": "Wire plan skill to plan apply",
+                    "body": TASK_BODY,
+                    "type": "task",
+                    "size": "S",
+                    "risk": "low",
+                    "flags": ["no-tests"],
+                    "blocked_by": [2],  # forward dependency on task index 2!
+                },
+                {
+                    "index": 2,
+                    "title": "Implement harness-board plan apply",
+                    "body": TASK_BODY,
+                    "type": "task",
+                    "size": "M",
+                    "risk": "low",
+                    "flags": ["priority:high"],
+                    "blocked_by": [],
+                },
+                {
+                    "index": 3,
+                    "title": "Verify local board connectors",
+                    "body": TASK_BODY,
+                    "type": "ops",
+                    "size": "S",
+                    "risk": "high",
+                    "flags": [],
+                    "blocked_by": [1, 2],
+                },
+            ],
+            "open_questions": ["Should proposed plans expire automatically after 30 days?"],
+        }
+        plan.update(overrides)
+        return plan
+
+    def plan_file(self, data, name="plan.json"):
+        raw = data if isinstance(data, str) else json.dumps(data)
+        return write(os.path.join(self.tmp, name), raw)
+
+    def test_plan_apply_creates_proposed_graph(self):
+        """Canonical JSON with a forward dependency exits 0, returns index-to-number mapping, preserves content
+        and open questions, and creates proposed parent/blocker relationships in valid dependency order."""
+        plan = self.sample_plan()
+        pfile = self.plan_file(plan)
+        self.scenario([
+            REPO_VIEW,
+            fakegh.list_entry([]),
+            fakegh.issue_entry("*", {"state": "OPEN"}),
+            {"match": ["issue", "create"], "responses": [
+                {"stdout": "https://github.com/o/r/issues/50\n"},
+                {"stdout": "https://github.com/o/r/issues/51\n"},
+                {"stdout": "https://github.com/o/r/issues/52\n"},
+                {"stdout": "https://github.com/o/r/issues/53\n"},
+            ]},
+            {"contains": ["issue", "edit", "--add-blocked-by"], "stdout": ""},
+        ])
+        p = self.ok("plan", "apply", "--file", pfile, "--json")
+        out = json.loads(p.stdout)
+        self.assertEqual(out["epic"]["number"], 50)
+        # Task 2 has no blockers so it is created first (#51), then Task 1 (#52, blocked by #51), then Task 3 (#53).
+        self.assertEqual(out["index_map"], {"1": 52, "2": 51, "3": 53})
+        by_idx = {t["index"]: t for t in out["tasks"]}
+        self.assertEqual(by_idx[2]["number"], 51)
+        self.assertEqual(by_idx[1]["number"], 52)
+        self.assertEqual(by_idx[1]["blocked_by"], [51])
+        self.assertEqual(by_idx[3]["number"], 53)
+        self.assertEqual(by_idx[3]["blocked_by"], [52, 51])
+
+        creates = [e for e in self.entries() if e["argv"][:2] == ["issue", "create"]]
+        self.assertEqual(len(creates), 4)
+        # Epic body retains authored content, open questions, and stable plan marker; labeled epic + status:proposed.
+        self.assertIn("Publish planner JSON in one command.", creates[0]["stdin"])
+        self.assertIn("Should proposed plans expire automatically after 30 days?", creates[0]["stdin"])
+        self.assertIn("<!-- harness-plan:", creates[0]["stdin"])
+        self.assertIn("status:proposed", creates[0]["argv"])
+        self.assertNotIn("status:ready", creates[0]["argv"])
+        for c in creates[1:]:
+            self.assertIn("status:proposed", c["argv"])
+            self.assertNotIn("status:ready", c["argv"])
+            self.assertIn("<!-- harness-plan:", c["stdin"])
+        # Ops task automatically carries needs-local.
+        self.assertIn("needs-local", creates[3]["argv"])
+
+        # Sub-issue links under epic #50 and blocked-by links in valid resolved order.
+        sub_links = [c for c in self.calls() if c[:4] == ["api", "-X", "POST", "repos/o/r/issues/50/sub_issues"]]
+        self.assertEqual(len(sub_links), 3)
+        blocker_edits = [c for c in self.calls() if c[:2] == ["issue", "edit"] and "--add-blocked-by" in c]
+        self.assertEqual(blocker_edits, [
+            ["issue", "edit", "52", "--add-blocked-by", "51"],
+            ["issue", "edit", "53", "--add-blocked-by", "52"],
+            ["issue", "edit", "53", "--add-blocked-by", "51"],
+        ])
+
+    def test_plan_apply_validates_before_writes(self):
+        """Malformed JSON, invalid schema/labels and duplicate, missing, self or cyclic indexes produce a nonzero
+        result with zero local or remote writes."""
+        base = self.sample_plan()
+        dup_tasks = [dict(base["tasks"][0], index=1, blocked_by=[]), dict(base["tasks"][1], index=1, blocked_by=[])]
+        missing_dep = [dict(base["tasks"][1], index=1, blocked_by=[99])]
+        self_dep = [dict(base["tasks"][1], index=1, blocked_by=[1])]
+        cycle_2 = [
+            dict(base["tasks"][1], index=1, blocked_by=[2]),
+            dict(base["tasks"][1], index=2, blocked_by=[1]),
+        ]
+        cycle_3 = [
+            dict(base["tasks"][1], index=1, blocked_by=[2]),
+            dict(base["tasks"][1], index=2, blocked_by=[3]),
+            dict(base["tasks"][1], index=3, blocked_by=[1]),
+        ]
+        cases = [
+            ("malformed JSON", "{not valid json"),
+            ("non-object JSON", "[]"),
+            ("missing tasks", {"epic": base["epic"], "tasks": []}),
+            ("invalid epic size", dict(base, epic=dict(base["epic"], size="XL"))),
+            ("invalid epic risk", dict(base, epic=dict(base["epic"], risk="medium"))),
+            ("invalid task type", dict(base, tasks=[dict(base["tasks"][1], type="epic")])),
+            ("invalid task flag", dict(base, tasks=[dict(base["tasks"][1], flags=["status:ready"])])),
+            ("invalid open_questions", dict(base, open_questions="not a list")),
+            ("duplicate index", dict(base, tasks=dup_tasks)),
+            ("missing blocker index", dict(base, tasks=missing_dep)),
+            ("self dependency", dict(base, tasks=self_dep)),
+            ("2-node cycle", dict(base, tasks=cycle_2)),
+            ("3-node cycle", dict(base, tasks=cycle_3)),
+        ]
+        plans_dir = os.path.join(self.home, ".claude", "harness", "repos", self.key(), "plans")
+        for i, (name, bad) in enumerate(cases):
+            with self.subTest(name):
+                pfile = self.plan_file(bad, f"bad-{i}.json")
+                self.scenario([])
+                p = self.board("plan", "apply", "--file", pfile, "--json")
+                self.assertOneLineError(p)
+                self.assertEqual(self.entries(), [], f"{name} made gh calls")
+                self.assertFalse(os.path.exists(plans_dir), f"{name} wrote local plan state")
+
+    def test_plan_apply_recovers_created_issue_without_response(self):
+        """fakegh creates an issue on GitHub but loses its response; a rerun finds its marker remotely and
+        creates no duplicate."""
+        plan = self.sample_plan(tasks=[
+            {"index": 1, "title": "First task", "body": TASK_BODY, "type": "task",
+             "size": "S", "risk": "low", "flags": [], "blocked_by": []},
+            {"index": 2, "title": "Second task", "body": TASK_BODY, "type": "task",
+             "size": "S", "risk": "low", "flags": [], "blocked_by": [1]},
+        ])
+        pfile = self.plan_file(plan)
+        # Run 1: Epic (#60) succeeds; Task 1 is created on GitHub as #61, but gh exits 1 losing the response!
+        self.scenario([
+            REPO_VIEW,
+            fakegh.list_entry([]),
+            fakegh.issue_entry("*", {"state": "OPEN"}),
+            {"match": ["issue", "create"], "responses": [
+                {"stdout": "https://github.com/o/r/issues/60\n"},
+                {"stderr": "HTTP 502: Bad Gateway (connection reset after create)\n", "exit": 1},
+            ]},
+        ])
+        p1 = self.board("plan", "apply", "--file", pfile, "--json")
+        self.assertNotEqual(p1.returncode, 0)
+        creates_1 = [e for e in self.entries() if e["argv"][:2] == ["issue", "create"]]
+        self.assertEqual(len(creates_1), 2)
+        epic_body_sent = creates_1[0]["stdin"]
+        task1_body_sent = creates_1[1]["stdin"]
+
+        # Simulate GitHub holding both #60 (epic) and #61 (task:1 with its marker), even though #61's response was lost.
+        # Delete any local receipt too to prove pure remote marker reconciliation works!
+        shutil.rmtree(os.path.join(self.home, ".claude", "harness", "repos", self.key(), "plans"), True)
+        self.scenario([
+            REPO_VIEW,
+            fakegh.list_entry([
+                issue(60, labels=("epic", "status:proposed", "size:M", "risk:low"),
+                      body=epic_body_sent, title=plan["epic"]["title"]),
+                issue(61, labels=("task", "status:proposed", "size:S", "risk:low"),
+                      body=task1_body_sent, title="First task"),
+            ]),
+            fakegh.issue_entry(60, sub_issues=[]),
+            fakegh.issue_entry(61, blockedBy=[]),
+            fakegh.issue_entry(62, blockedBy=[]),
+            {"match": ["issue", "create"], "responses": [
+                {"stdout": "https://github.com/o/r/issues/62\n"},
+            ]},
+            {"contains": ["issue", "edit", "--add-blocked-by"], "stdout": ""},
+        ])
+        p2 = self.ok("plan", "apply", "--file", pfile, "--json")
+        out2 = json.loads(p2.stdout)
+        self.assertEqual(out2["epic"]["number"], 60)
+        self.assertEqual(out2["index_map"], {"1": 61, "2": 62})
+        # Only Task 2 (#62) was created on the rerun — zero duplicate epic or Task 1!
+        creates_2 = [e for e in self.entries() if e["argv"][:2] == ["issue", "create"]]
+        self.assertEqual(len(creates_2), 1)
+        self.assertIn("Second task", creates_2[0]["argv"])
+
+    def test_plan_apply_resumes_partial_creation_and_links(self):
+        """Interrupt after creation, parent linking, or blocker linking; rerun completes only missing work,
+        and a completed replay changes nothing."""
+        plan = self.sample_plan(tasks=[
+            {"index": 1, "title": "Base task", "body": TASK_BODY, "type": "task",
+             "size": "S", "risk": "low", "flags": [], "blocked_by": []},
+            {"index": 2, "title": "Dependent task", "body": TASK_BODY, "type": "task",
+             "size": "M", "risk": "low", "flags": [], "blocked_by": [1]},
+        ])
+        pfile = self.plan_file(plan)
+
+        # Phase 1: All 3 issues (#70, #71, #72) create, #71 links under #70, then #72 sub_issues link fails.
+        self.scenario([
+            REPO_VIEW,
+            fakegh.list_entry([]),
+            fakegh.issue_entry("*", {"state": "OPEN"}),
+            {"match": ["issue", "create"], "responses": [
+                {"stdout": "https://github.com/o/r/issues/70\n"},
+                {"stdout": "https://github.com/o/r/issues/71\n"},
+                {"stdout": "https://github.com/o/r/issues/72\n"},
+            ]},
+            {"match": ["api", "-X", "POST", "repos/o/r/issues/70/sub_issues"], "responses": [
+                {"stdout_json": {}},
+                {"stderr": "HTTP 502\n", "exit": 1},
+                {"stderr": "HTTP 502\n", "exit": 1},
+            ]},
+        ])
+        p1 = self.board("plan", "apply", "--file", pfile, "--json")
+        self.assertNotEqual(p1.returncode, 0)
+        c1 = [e for e in self.entries() if e["argv"][:2] == ["issue", "create"]]
+        epic_b, t1_b, t2_b = c1[0]["stdin"], c1[1]["stdin"], c1[2]["stdin"]
+
+        # Phase 2: #70, #71, #72 exist and #71 is already in #70's sub_issues; #72 links under #70, then blocker fails.
+        listed = [
+            issue(70, labels=("epic", "status:proposed", "size:M", "risk:low"), body=epic_b, title=plan["epic"]["title"]),
+            issue(71, labels=("task", "status:proposed", "size:S", "risk:low"), body=t1_b, title="Base task"),
+            issue(72, labels=("task", "status:proposed", "size:M", "risk:low"), body=t2_b, title="Dependent task"),
+        ]
+        self.scenario([
+            REPO_VIEW,
+            fakegh.list_entry(listed),
+            fakegh.issue_entry(70, sub_issues=[71]),
+            fakegh.issue_entry(71, blockedBy=[]),
+            fakegh.issue_entry(72, blockedBy=[]),
+            {"contains": ["issue", "edit", "--add-blocked-by"], "stderr": "HTTP 503\n", "exit": 1},
+        ])
+        p2 = self.board("plan", "apply", "--file", pfile, "--json")
+        self.assertNotEqual(p2.returncode, 0)
+        self.assertEqual([e for e in self.entries() if e["argv"][:2] == ["issue", "create"]], [])
+        sub_posts_2 = [c for c in self.calls() if c[:4] == ["api", "-X", "POST", "repos/o/r/issues/70/sub_issues"]]
+        self.assertEqual(len(sub_posts_2), 1)  # only #72 was linked, not #71 again!
+
+        # Phase 3: #71 and #72 are both in #70's sub_issues; rerun adds only the missing blocker #71 on #72.
+        self.scenario([
+            REPO_VIEW,
+            fakegh.list_entry(listed),
+            fakegh.issue_entry(70, sub_issues=[71, 72]),
+            fakegh.issue_entry(71, blockedBy=[]),
+            fakegh.issue_entry(72, blockedBy=[]),
+            {"contains": ["issue", "edit", "--add-blocked-by"], "stdout": ""},
+        ])
+        p3 = self.ok("plan", "apply", "--file", pfile, "--json")
+        self.assertEqual(json.loads(p3.stdout)["index_map"], {"1": 71, "2": 72})
+        self.assertEqual([e for e in self.entries() if e["argv"][:2] == ["issue", "create"]], [])
+        self.assertEqual([c for c in self.calls() if c[:4] == ["api", "-X", "POST", "repos/o/r/issues/70/sub_issues"]], [])
+        self.assertEqual(
+            [c for c in self.calls() if c[:2] == ["issue", "edit"] and "--add-blocked-by" in c],
+            [["issue", "edit", "72", "--add-blocked-by", "71"]],
+        )
+
+        # Phase 4: Completed replay changes nothing (zero creates, zero sub_issue POSTs, zero blocker edits).
+        self.scenario([
+            REPO_VIEW,
+            fakegh.list_entry(listed),
+            fakegh.issue_entry(70, sub_issues=[71, 72]),
+            fakegh.issue_entry(71, blockedBy=[]),
+            fakegh.issue_entry(72, blockedBy=[{"number": 71, "state": "OPEN"}]),
+        ])
+        p4 = self.ok("plan", "apply", "--file", pfile, "--json")
+        self.assertEqual(json.loads(p4.stdout)["index_map"], {"1": 71, "2": 72})
+        self.assertEqual([e for e in self.entries() if e["argv"][:2] == ["issue", "create"]], [])
+        self.assertEqual([c for c in self.calls() if c[:4] == ["api", "-X", "POST", "repos/o/r/issues/70/sub_issues"]], [])
+        self.assertEqual([c for c in self.calls() if c[:2] == ["issue", "edit"]], [])
+
+    def test_plan_apply_preserves_owner_promotion(self):
+        """Newly applied items are absent from `ready`; `promote <epic>` makes them eligible subject to blockers."""
+        plan = self.sample_plan(tasks=[
+            {"index": 1, "title": "Unblocked task", "body": TASK_BODY, "type": "task",
+             "size": "S", "risk": "low", "flags": [], "blocked_by": []},
+            {"index": 2, "title": "Blocked task", "body": TASK_BODY, "type": "task",
+             "size": "M", "risk": "low", "flags": [], "blocked_by": [1]},
+        ])
+        pfile = self.plan_file(plan)
+        self.scenario([
+            REPO_VIEW,
+            fakegh.list_entry([]),
+            fakegh.issue_entry("*", {"state": "OPEN"}),
+            {"match": ["issue", "create"], "responses": [
+                {"stdout": "https://github.com/o/r/issues/80\n"},
+                {"stdout": "https://github.com/o/r/issues/81\n"},
+                {"stdout": "https://github.com/o/r/issues/82\n"},
+            ]},
+            {"contains": ["issue", "edit", "--add-blocked-by"], "stdout": ""},
+        ])
+        self.ok("plan", "apply", "--file", pfile, "--json")
+        c = [e for e in self.entries() if e["argv"][:2] == ["issue", "create"]]
+        proposed_world = [
+            issue(80, labels=("epic", "status:proposed", "size:M", "risk:low"), body=c[0]["stdin"], title=plan["epic"]["title"]),
+            issue(81, labels=("task", "status:proposed", "size:S", "risk:low"), body=c[1]["stdin"], title="Unblocked task"),
+            issue(82, labels=("task", "status:proposed", "size:M", "risk:low"), body=c[2]["stdin"],
+                  blocked_by=[{"number": 81, "state": "OPEN"}], title="Blocked task"),
+        ]
+        # Before promotion: ready returns [].
+        self.scenario([fakegh.list_entry(proposed_world)])
+        r_before = json.loads(self.ok("ready", "--json").stdout)
+        self.assertEqual(r_before, [])
+
+        # Promote epic #80 -> promotes #81, #82, and #80 to status:ready.
+        self.scenario([
+            fakegh.list_entry(proposed_world),
+            fakegh.issue_entry(80, sub_issues=[proposed_world[1], proposed_world[2]]),
+        ])
+        prom = json.loads(self.ok("promote", "80", "--json").stdout)
+        self.assertEqual(prom, {"number": 80, "tasks": [81, 82]})
+
+        # After promotion: #81 is ready and unblocked; #82 is still held back by open blocker #81.
+        ready_world = [
+            issue(80, labels=("epic", "status:ready", "size:M", "risk:low"), body=c[0]["stdin"], title=plan["epic"]["title"]),
+            issue(81, labels=("task", "status:ready", "size:S", "risk:low"), body=c[1]["stdin"], title="Unblocked task"),
+            issue(82, labels=("task", "status:ready", "size:M", "risk:low"), body=c[2]["stdin"],
+                  blocked_by=[{"number": 81, "state": "OPEN"}], title="Blocked task"),
+        ]
+        self.scenario([fakegh.list_entry(ready_world)])
+        r_after = json.loads(self.ok("ready", "--json").stdout)
+        self.assertEqual([row["number"] for row in r_after], [81])
 
 
 if __name__ == "__main__":
