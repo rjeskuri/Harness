@@ -22,6 +22,7 @@ sys.dont_write_bytecode = True
 
 import gitrepo_support  # noqa: E402
 import fakegh  # noqa: E402  (#447: issue fixtures move to its REST layer; gh_view reads writes back)
+import inproc_runner  # noqa: E402  (#803: cached in-process CLI driver)
 from gitrepo_support import copy_repo, run_in_process  # noqa: E402  (RowsInProcess, CopiedWorktree)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -255,13 +256,11 @@ class PrTest(unittest.TestCase):
         write(self.stub_outputs, json.dumps(tools))
 
     def pr(self, *args, cwd=None, stubs=True, **env):
-        cls = type(self)
         run_env = self.env(stubs=stubs, **env)
-        if "_class_ran_process" not in cls.__dict__ or run_env.get("SMOKE_KILL") or run_env.get("LIVEGH_SCENARIO"):
-            cls._class_ran_process = True
+        if not inproc_runner.can_run_inproc(TOOL, args, run_env):
             return subprocess.run([sys.executable, TOOL] + list(args), cwd=cwd or self.main,
                                   env=run_env, capture_output=True, text=True, timeout=120)
-        return run_in_process(TOOL, args=args, cwd=cwd or self.main, env=run_env)
+        return inproc_runner.run_cli(TOOL, args=args, cwd=cwd or self.main, env=run_env)
 
     def ok(self, *args, **kw):
         p = self.pr(*args, **kw)

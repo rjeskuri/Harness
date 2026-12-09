@@ -659,6 +659,7 @@ class DispatchRunsByRepoField(WorkTest):
         self.assertIn("would start #12 Add the board tool (again after error) and launch bg", p.stdout)
 
     def test_a_run_of_a_directory_differing_only_in_case_is_not_ours_on_a_case_sensitive_file_system(self):
+        _ = self.repo  # materialize proj before checking whether PROJ aliases it on case-insensitive filesystems
         upper = os.path.join(self.tmp, "PROJ")
         if os.path.exists(upper):
             self.skipTest("PROJ is another spelling of proj on this (case-insensitive) file system")

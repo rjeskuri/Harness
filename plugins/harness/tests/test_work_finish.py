@@ -58,6 +58,7 @@ import sys
 import unittest
 
 import fakegh
+import inproc_runner
 import pr_support
 from gitrepo_support import run_in_process
 from pr_support import (BINS, BRANCH, EPIC_SAID, FAKEGH, FIXTURE_A, FIXTURE_B, GIT, GREEN, LAND_FIELDS, PENDING,
@@ -587,11 +588,11 @@ class FinishFixture(PrTest):
 
     def finish(self, *extra, number=12, pr=34, process=False, **env):
         args = ["finish", str(number), "--pr", str(pr), "--json", *extra]
-        if process or not self.ran_a_process:
-            self.ran_a_process = True
-            return subprocess.run([sys.executable, WORK, *args], cwd=self.main, env=self.env(**env),
+        run_env = self.env(**env)
+        if process or not inproc_runner.can_run_inproc(WORK, args, run_env):
+            return subprocess.run([sys.executable, WORK, *args], cwd=self.main, env=run_env,
                                   capture_output=True, text=True, timeout=300, start_new_session=True)
-        return run_in_process(WORK, args=args, cwd=self.main, env=self.env(**env))
+        return inproc_runner.run_cli(WORK, args=args, cwd=self.main, env=run_env)
 
     # ----------------------------------------------------------- what happened
     def answered(self):

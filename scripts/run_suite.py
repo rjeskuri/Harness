@@ -301,13 +301,17 @@ def _reset_between_modules(tests_real: str, pycache_dir: str) -> None:
         if isinstance(fakegh_exes, dict):
             fakegh_exes.clear()
         inproc_tools = getattr(gs, "_INPROC_TOOLS", None)
-        real_board = getattr(gs, "_REAL_BOARD_BIN", None)
-        board_runner = getattr(gs, "_run_real_board_inproc", None)
         if isinstance(inproc_tools, dict):
             inproc_tools.clear()
-            if real_board and board_runner:
-                inproc_tools[os.path.realpath(real_board)] = board_runner
-                inproc_tools[os.path.abspath(real_board)] = board_runner
+            reg_defaults = getattr(gs, "_register_default_inproc_tools", None)
+            if callable(reg_defaults):
+                reg_defaults()
+            else:
+                real_board = getattr(gs, "_REAL_BOARD_BIN", None)
+                board_runner = getattr(gs, "_run_real_board_inproc", None)
+                if real_board and board_runner:
+                    inproc_tools[os.path.realpath(real_board)] = board_runner
+                    inproc_tools[os.path.abspath(real_board)] = board_runner
         clear_fn = getattr(gs, "_clear_harness_lib_caches", None)
         if callable(clear_fn):
             clear_fn()
@@ -316,7 +320,7 @@ def _reset_between_modules(tests_real: str, pycache_dir: str) -> None:
             install_fn(import_if_needed=False)
 
     for name, mod in list(sys.modules.items()):
-        if name == "gitrepo_support" or name == "harness_lib" or name.startswith("harness_lib."):
+        if name in ("gitrepo_support", "inproc_runner") or name == "harness_lib" or name.startswith("harness_lib."):
             continue
         mfile = getattr(mod, "__file__", None)
         if isinstance(mfile, str):
