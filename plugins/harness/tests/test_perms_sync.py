@@ -86,7 +86,10 @@ class PermsSyncTest(unittest.TestCase):
         self.assertTrue(self.manifest.is_file())
         self.assertEqual(stat.S_IMODE(self.manifest.stat().st_mode), 0o600)
         manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
-        for rule in ("pytest", "uv run", "rg", "git", "gh", "harness-board"):
+        for rule in (
+            "pytest", "uv", "uv run", "rg", "git", "gh", "harness-board",
+            "ls", "cat", "grep", "docker ps", "docker restart", "scripts/verify.sh", "cmux",
+        ):
             self.assertIn(rule, manifest["allow"], manifest["allow"])
         self.assertIn("gh pr merge", manifest["ask"])
         self.assertIn("git push --force", manifest["deny"])
@@ -109,16 +112,19 @@ class PermsSyncTest(unittest.TestCase):
         self.assertIn('prefix_rule(pattern=["gh", "pr", "merge"], decision="prompt")', codex_text)
         self.assertIn('prefix_rule(pattern=["git", "push", "--force"], decision="forbidden")', codex_text)
 
-        # Gemini gained Claude's `pytest` and Codex's `uv run`, kept trustedWorkspaces, and defaulted agentMode=auto.
+        # Gemini gained Claude's `pytest` and Codex's `uv run`, rewrote legacy `command(rg *)` to `command(rg)`,
+        # kept trustedWorkspaces, and did not inject unknown keys like agentMode.
         gemini = json.loads(self.gemini_settings.read_text(encoding="utf-8"))
         self.assertEqual(gemini["trustedWorkspaces"], ["/Users/test/Projects"])
-        self.assertEqual(gemini["agentMode"], "auto")
-        self.assertIn("command(pytest *)", gemini["permissions"]["allow"])
-        self.assertIn("command(uv run *)", gemini["permissions"]["allow"])
-        self.assertIn("command(git *)", gemini["permissions"]["allow"])
-        self.assertIn("command(harness-board *)", gemini["permissions"]["allow"])
-        self.assertIn("command(gh pr merge *)", gemini["permissions"]["ask"])
-        self.assertIn("command(git push --force *)", gemini["permissions"]["deny"])
+        self.assertNotIn("agentMode", gemini)
+        self.assertIn("command(pytest)", gemini["permissions"]["allow"])
+        self.assertIn("command(uv run)", gemini["permissions"]["allow"])
+        self.assertIn("command(rg)", gemini["permissions"]["allow"])
+        self.assertNotIn("command(rg *)", gemini["permissions"]["allow"])
+        self.assertIn("command(git)", gemini["permissions"]["allow"])
+        self.assertIn("command(harness-board)", gemini["permissions"]["allow"])
+        self.assertIn("command(gh pr merge)", gemini["permissions"]["ask"])
+        self.assertIn("command(git push --force)", gemini["permissions"]["deny"])
 
         # Second sync is completely idempotent (unchanged, no extra backups).
         res2 = self.run_tool("sync", "--json")
@@ -143,11 +149,12 @@ class PermsSyncTest(unittest.TestCase):
         gemini = json.loads(self.gemini_settings.read_text(encoding="utf-8"))
         # Existing explicit agentMode is preserved.
         self.assertEqual(gemini["agentMode"], "accept-edits")
-        self.assertIn("command(make test *)", gemini["permissions"]["allow"])
-        self.assertNotIn("command(git push --force *)", gemini["permissions"]["allow"])
-        self.assertNotIn("command(gh pr merge *)", gemini["permissions"]["allow"])
-        self.assertIn("command(git push --force *)", gemini["permissions"]["deny"])
-        self.assertIn("command(gh pr merge *)", gemini["permissions"]["ask"])
+        self.assertIn("command(make test)", gemini["permissions"]["allow"])
+        self.assertNotIn("command(make test *)", gemini["permissions"]["allow"])
+        self.assertNotIn("command(git push --force)", gemini["permissions"]["allow"])
+        self.assertNotIn("command(gh pr merge)", gemini["permissions"]["allow"])
+        self.assertIn("command(git push --force)", gemini["permissions"]["deny"])
+        self.assertIn("command(gh pr merge)", gemini["permissions"]["ask"])
 
     def test_help_init_status_and_malformed_fails_closed(self):
         self.assertEqual(self.run_tool("--help").returncode, 0)
