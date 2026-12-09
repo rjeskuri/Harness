@@ -22,6 +22,7 @@ from harness_lib.text import first_line
 
 GH_ENV = {"GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"}
 LOGGED = "HARNESS_GH_LOGGED"   # "1" in each gh child's environment: logged here, so the gh shim logs it not again
+_INPROC_RUNNER = None          # test-only hook: (exe, args, cwd, stdin, env) -> CompletedProcess | None
 
 
 def gh_exe() -> str:
@@ -106,10 +107,17 @@ def gh_run(args, cwd, stdin=None, timeout=60, *, errors="replace", env=None, des
     exe = gh_exe()
     io = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
     extra = env if env is not None else {"GH_PROMPT_DISABLED": "1"}
+    merged_env = {**os.environ, **extra, LOGGED: "1"}
     started = time.monotonic()
+    if _INPROC_RUNNER is not None:
+        fast = _INPROC_RUNNER(exe, list(args), cwd, stdin, merged_env)
+        if fast is not None:
+            if log:
+                log_call(args, cwd=cwd, exit=fast.returncode, ms=ms_since(started))
+            return fast
     try:
         done = subprocess.run([exe] + list(args), cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                              errors=errors, timeout=timeout, env={**os.environ, **extra, LOGGED: "1"}, **io)
+                              errors=errors, timeout=timeout, env=merged_env, **io)
     except FileNotFoundError:
         raise Problem(_text(texts, "not_found", args, describe, exe)) from None
     except OSError as err:
@@ -157,10 +165,23 @@ class GhBatch:
     child gets GH_ENV and HARNESS_GH_LOGGED=1 over the caller's environment."""
 
     def __init__(self, gh, calls, cwd, deadline, *, budget_seconds, describe=describe_list_call):
-        self.calls, self.deadline, self.procs = calls, deadline, []
+        self.calls, self.deadline, self.procs, self.fast = calls, deadline, [], None
         self.budget_seconds, self.describe = budget_seconds, describe
         self.cwd, self.started, self.logged = cwd, [], set()
         env = {**os.environ, **GH_ENV, LOGGED: "1"}
+        if _INPROC_RUNNER is not None:
+            fast_rows = []
+            for args in calls:
+                t0 = time.monotonic()
+                res = _INPROC_RUNNER(gh, list(args), cwd, None, env)
+                if res is None:
+                    fast_rows = None
+                    break
+                fast_rows.append((t0, res))
+            if fast_rows is not None:
+                self.started = [t0 for t0, _ in fast_rows]
+                self.fast = [res for _, res in fast_rows]
+                return
         try:
             for args in calls:
                 self.started.append(time.monotonic())
@@ -174,6 +195,23 @@ class GhBatch:
     def results(self):
         """One list of objects per call, in order; Problem naming the first call that failed."""
         out = []
+        if self.fast is not None:
+            for i, (args, done) in enumerate(zip(self.calls, self.fast)):
+                self._log(i, done.returncode)
+                text = done.stdout
+                if done.returncode != 0:
+                    why = first_line(done.stderr) or f"exit {done.returncode}"
+                    raise Problem(f"{self.describe(args)} failed: {why}")
+                try:
+                    data = json.loads(text)
+                except ValueError:
+                    raise Problem(
+                        f"{self.describe(args)} printed something other than JSON: {first_line(text)[:80]}"
+                    ) from None
+                if not isinstance(data, list):
+                    raise Problem(f"{self.describe(args)} did not print a JSON list")
+                out.append([x for x in data if isinstance(x, dict)])
+            return out
         for i, (args, proc) in enumerate(zip(self.calls, self.procs)):
             try:
                 stdout, stderr = proc.communicate(timeout=max(0.1, self.deadline - time.monotonic()))
@@ -201,6 +239,10 @@ class GhBatch:
 
     def close(self):
         """Stop every call still running and release the pipes; log each call results() did not read."""
+        if self.fast is not None:
+            for i, done in enumerate(self.fast):
+                self._log(i, done.returncode)
+            return
         for i, proc in enumerate(self.procs):
             code = proc.poll()
             if code is None:

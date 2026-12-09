@@ -15,6 +15,8 @@ from typing import Callable, NoReturn
 
 from harness_lib.text import one_line
 
+_INPROC_SUBPROCESS = None  # test-only hook: (cmd, cwd, stdin, env) -> CompletedProcess | None
+
 
 class Problem(Exception):
     """A bad invocation, a failed precondition or a failed call: printed as one line, exit 1."""

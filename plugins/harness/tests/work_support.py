@@ -378,6 +378,47 @@ def setUpModule():
     BINS.update(root=root, fakebin=fakebin, toolbin=toolbin, noisybin=noisybin, pycache=pycache,
                 saved_prefix=sys.pycache_prefix)
     sys.pycache_prefix = pycache
+    gitrepo_support.register_inproc_fakegh(os.path.join(fakebin, "gh"))
+
+    def _fast_sysctl(cmd, cwd, stdin, env):
+        if env.get("FAKESYSCTL_LEVELS") or cmd[1:] != ["-n", "kern.memorystatus_vm_pressure_level"]:
+            return None
+        return subprocess.CompletedProcess(cmd, 0, "1\n", "")
+
+    def _fast_git(cmd, cwd, stdin, env):
+        # Fast-path top-level standard .git/HEAD directory queries (repo_facts + remote check) without fork+exec.
+        if len(cmd) < 4 or cmd[1] != "-C":
+            return None
+        target = os.path.realpath(cmd[2])
+        git_dir = os.path.join(target, ".git")
+        if not (os.path.isdir(git_dir) and not os.path.islink(git_dir) and os.path.isfile(os.path.join(git_dir, "HEAD"))):
+            return None
+        rest = cmd[3:]
+        if rest == ["rev-parse", "--show-toplevel"]:
+            return subprocess.CompletedProcess(cmd, 0, target + "\n", "")
+        if rest == ["rev-parse", "--git-common-dir"]:
+            return subprocess.CompletedProcess(cmd, 0, ".git\n", "")
+        if rest == ["show", "HEAD:.claude/settings.json"] and not os.path.exists(os.path.join(target, ".claude")):
+            head_log = os.path.join(git_dir, "logs", "HEAD")
+            if os.path.isfile(head_log):
+                lines = Path(head_log).read_text(encoding="utf-8", errors="replace").splitlines()
+                if len(lines) == 1 and "commit (initial):" in lines[0]:
+                    return subprocess.CompletedProcess(
+                        cmd, 128, "", "fatal: path '.claude/settings.json' does not exist in 'HEAD'\n"
+                    )
+        if rest == ["remote"]:
+            cfg = os.path.join(git_dir, "config")
+            if os.path.isfile(cfg):
+                names = [
+                    line.split('"')[1]
+                    for line in Path(cfg).read_text(encoding="utf-8", errors="replace").splitlines()
+                    if line.strip().startswith('[remote "') and '"' in line
+                ]
+                return subprocess.CompletedProcess(cmd, 0, ("\n".join(names) + "\n") if names else "", "")
+        return None
+
+    gitrepo_support.register_inproc_tool(os.path.join(fakebin, "sysctl"), _fast_sysctl)
+    gitrepo_support.register_inproc_tool(os.path.join(toolbin, "git"), _fast_git)
 
 
 def tearDownModule():
@@ -505,9 +546,21 @@ class WorkTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, f"git {' '.join(args)}: {p.stderr}")
         return p.stdout.strip()
 
+    @staticmethod
+    def _needs_own_process(args):
+        if tuple(args[:1]) == ("cloud",) or tuple(args[:2]) == ("role", "start"):
+            return True
+        return (tuple(args[:1]) == ("dispatch",) and "--dry-run" not in args
+                and any(a == "--api" or "headless" in str(a) for a in args))
+
     def work(self, *args, env=None, cwd=None):
-        p = subprocess.run([sys.executable, TOOL] + list(args), cwd=cwd or self.repo, env=env or self.env(),
-                           capture_output=True, text=True, timeout=120)
+        cls = type(self)
+        if "_class_ran_process" not in cls.__dict__ or self._needs_own_process(args):
+            cls._class_ran_process = True
+            p = subprocess.run([sys.executable, TOOL] + list(args), cwd=cwd or self.repo, env=env or self.env(),
+                               capture_output=True, text=True, timeout=120)
+        else:
+            p = run_in_process(TOOL, args=args, cwd=cwd or self.repo, env=env or self.env())
         self.assertNotIn("Traceback", p.stderr)
         return p
 
@@ -1213,29 +1266,14 @@ def epoch_iso(seconds):
 
 # ===================================================================== the rows of a test run in this process (#378)
 class RowsInProcess:
-    """A test's first `harness-work` run is a process of its own, as WorkTest.work runs it: the exit code and the
-    output of the process contract. Every later run, the rows of its table and the runs that only set up a later one,
-    runs the tool in this process (gitrepo_support.run_in_process) with the same argv, cwd and environment, so a row
-    pays for neither a Python start nor a compile of the tool; a call of setUp inside a test (a fresh project) does not
-    make the next run a process again. What the tool runs (git, gh, harness-board, the fake claude) is still its own
-    process either way, and a run that starts a headless session is always a process of its own: the `claude -p` it
-    launches (start_new_session) outlives the run and must not be left a child of this process."""
-
-    ran_a_process = False            # each test is a new instance, so each test's first run is a process
+    """Compatibility mixin (#378, #781): WorkTest.work now runs one real process per test class and dispatches
+    subsequent non-daemon calls in-process automatically."""
 
     @staticmethod
     def starts_a_headless_session(args):
         """`dispatch --venue headless` or `dispatch --api`, not a dry run: it may launch `claude -p` in the background."""
         return (tuple(args[:1]) == ("dispatch",) and "--dry-run" not in args
                 and any(a == "--api" or "headless" in a for a in args))
-
-    def work(self, *args, env=None, cwd=None):
-        if not self.ran_a_process or self.starts_a_headless_session(args):
-            self.ran_a_process = True
-            return super().work(*args, env=env, cwd=cwd)
-        p = run_in_process(TOOL, args=args, cwd=cwd or self.repo, env=env or self.env())
-        self.assertNotIn("Traceback", p.stderr)
-        return p
 
 
 # ===================================================================== the repositories, built once per class (#378)

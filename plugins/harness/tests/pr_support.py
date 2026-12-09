@@ -125,6 +125,37 @@ def setUpModule():
     os.makedirs(pycache)
     BINS.update(root=root, fakebin=fakebin, stubbin=stubbin, pycache=pycache, saved_prefix=sys.pycache_prefix)
     sys.pycache_prefix = pycache
+    import gitrepo_support as _gs
+    _gs.register_inproc_fakegh(os.path.join(fakebin, "gh"), order_log=True)
+
+    def _fast_sysctl(cmd, cwd, stdin, env):
+        if env.get("FAKESYSCTL_LEVELS") or cmd[1:] != ["-n", "kern.memorystatus_vm_pressure_level"]:
+            return None
+        return subprocess.CompletedProcess(cmd, 0, "1\n", "")
+
+    def _fast_stub(cmd, cwd, stdin, env):
+        name, argv = os.path.basename(cmd[0]), cmd[1:]
+        real_cwd = os.path.realpath(str(cwd)) if cwd is not None else os.getcwd()
+        with open(env["ORDER_LOG"], "a", encoding="utf-8") as fh:
+            fh.write(" ".join([name] + argv) + "\n")
+        with open(env["STUB_LOG"], "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"tool": name, "argv": argv, "cwd": real_cwd}) + "\n")
+        outputs = {}
+        path = env.get("STUB_OUTPUTS")
+        if path and os.path.exists(path):
+            with open(path, encoding="utf-8") as fh:
+                outputs = json.load(fh).get(name, {})
+        answer = outputs.get(" ".join(argv[:2]), outputs.get(argv[0] if argv else "", {}))
+        if answer.get("read_stdin"):
+            with open(answer["read_stdin"], "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(stdin or "") + "\n")
+        return subprocess.CompletedProcess(cmd, int(answer.get("exit", 0)),
+                                           answer.get("stdout", ""), answer.get("stderr", ""))
+
+    _gs.register_inproc_tool(os.path.join(fakebin, "sysctl"), _fast_sysctl)
+    for _name in ("harness-board", "harness-red"):
+        _gs.register_inproc_tool(os.path.join(stubbin, _name), _fast_stub)
+    _gs.register_inproc_tool(os.path.join(fakebin, "harness-work"), _fast_stub)
 
 
 def tearDownModule():
@@ -185,7 +216,8 @@ class PrTest(unittest.TestCase):
         return path
 
     def env(self, stubs=True, **extra):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("HARNESS_", "FAKEGH_", "GIT_", "CLAUDE_"))}
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("HARNESS_", "FAKEGH_", "GIT_", "CLAUDE_", "ANTIGRAVITY_", "CODEX_"))}
         env.pop("PYTHONDONTWRITEBYTECODE", None)
         env["PYTHONPYCACHEPREFIX"] = BINS["pycache"]
         path = ([BINS["stubbin"]] if stubs else []) + [BINS["fakebin"], "/usr/bin", "/bin"]
@@ -223,8 +255,13 @@ class PrTest(unittest.TestCase):
         write(self.stub_outputs, json.dumps(tools))
 
     def pr(self, *args, cwd=None, stubs=True, **env):
-        return subprocess.run([sys.executable, TOOL] + list(args), cwd=cwd or self.main,
-                              env=self.env(stubs=stubs, **env), capture_output=True, text=True, timeout=120)
+        cls = type(self)
+        run_env = self.env(stubs=stubs, **env)
+        if "_class_ran_process" not in cls.__dict__ or run_env.get("SMOKE_KILL") or run_env.get("LIVEGH_SCENARIO"):
+            cls._class_ran_process = True
+            return subprocess.run([sys.executable, TOOL] + list(args), cwd=cwd or self.main,
+                                  env=run_env, capture_output=True, text=True, timeout=120)
+        return run_in_process(TOOL, args=args, cwd=cwd or self.main, env=run_env)
 
     def ok(self, *args, **kw):
         p = self.pr(*args, **kw)
@@ -940,19 +977,8 @@ NOTES_TEXTS = [
 
 # ------------------------------------------------------------------ the rows of a test run in this process (#378)
 class RowsInProcess:
-    """A test's first `harness-pr` run is a process of its own, as PrTest.pr runs it: the exit code and the output of
-    the process contract. Every later run, the rows of its table and the runs that only set up a later one, runs the
-    tool in this process (gitrepo_support.run_in_process) with the same argv, cwd and environment, so a row pays for
-    neither a Python start nor a compile of the tool. What the tool runs (git, gh, harness-board and the stubs) is still
-    its own process either way."""
-
-    ran_a_process = False            # each test is a new instance, so each test's first run is a process
-
-    def pr(self, *args, cwd=None, stubs=True, **env):
-        if not self.ran_a_process:
-            self.ran_a_process = True
-            return super().pr(*args, cwd=cwd, stubs=stubs, **env)
-        return run_in_process(TOOL, args=args, cwd=cwd or self.main, env=self.env(stubs=stubs, **env))
+    """Compatibility mixin (#378, #781): PrTest.pr now runs one real process per test class and dispatches
+    subsequent calls in-process automatically."""
 
 
 # ------------------------------------------------------------------ the repositories, built once per class (#378)
@@ -976,7 +1002,8 @@ class CopiedWorktree:
         super().setUpClass()
         root = os.path.realpath(tempfile.mkdtemp(prefix="harness-pr-land-template-"))
         cls.addClassCleanup(shutil.rmtree, root, True)
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("HARNESS_", "FAKEGH_", "GIT_", "CLAUDE_"))}
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("HARNESS_", "FAKEGH_", "GIT_", "CLAUDE_", "ANTIGRAVITY_", "CODEX_"))}
         env.update(HOME=os.path.join(root, "home"), PATH=os.pathsep.join(["/usr/bin", "/bin"]),
                    GIT_CEILING_DIRECTORIES=root, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="Test",
                    GIT_AUTHOR_EMAIL="test@localhost", GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@localhost")
