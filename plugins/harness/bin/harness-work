@@ -297,7 +297,7 @@ try:
     from harness_lib.cli import Parser, Problem, emit, issue_number, run_main, table
     from harness_lib import autoland, backups, codex, codex_config, cost, dismissals, drivers, redproof, reviews
     from harness_lib import claude_role, codex_toolfree, gemini_role, independence, providers, roles, snapshot
-    from harness_lib import timeline, waves
+    from harness_lib import loop_runner, timeline, waves
     from harness_lib.driver_materials import render_role, render_skill
     from harness_lib.text import age_text as ago_text
     from harness_lib.text import first_line, harness_home, last_line, one_line, parse_iso, parse_iso_seconds
@@ -2815,6 +2815,115 @@ def cmd_stage(repo, args):
                     warn(f"could not record commit time: {err}")
     data["next"] = next_step(data, marks, found, args.breaker_required)
     emit(wants_json(args), data, f"{answer_text(data)}\nnext: {data['next']}")
+
+
+def _advance_route(repo, cache, to_stage, *, dry_run=False):
+    """Resolve (provider, tier, effort) for `advance`'s target stage."""
+    try:
+        provider = selected_provider(repo, to_stage)
+    except Problem:
+        if not dry_run:
+            raise
+        provider = drivers.resolve_driver(repo.main)["driver"]
+    if provider == "codex":
+        route = codex_ticket_route(cache, to_stage)
+        return provider, route["tier"], route["effort"]
+    if provider == "gemini":
+        route = gemini_ticket_route(cache, to_stage)
+        return provider, route["tier"], route["effort"]
+    route_tier, route_effort, default_tier = stage_route(repo, cache, to_stage)
+    return provider, default_tier, route_effort if default_tier == route_tier else None
+
+
+def cmd_advance(repo, args):
+    n = args.number
+    cache = ticket_cache(repo, n)
+    worktree = cache.get("worktree")
+    if not worktree or not os.path.isdir(worktree):
+        raise Problem(f"no worktree for #{n} ({worktree or 'unset'}); run harness-work start {n} first")
+    head_run = git(worktree, "rev-parse", "HEAD")
+    if head_run.returncode != 0:
+        raise Problem(f"cannot read HEAD in {worktree}: {last_line(head_run.stderr)}")
+    head = head_run.stdout.strip()
+    dirty_run = git(worktree, "status", "--porcelain")
+    dirty = dirty_run.returncode != 0 or bool(dirty_run.stdout.strip())
+    branch = cache.get("branch") or ""
+    slug = branch.replace("/", "-") if branch else ""
+    red_path = harness_home("repos", repo.key, "red", slug + ".json") if slug else None
+    red_record = read_json(red_path) if red_path and os.path.isfile(red_path) else None
+    existing = roles.roles_of(repo.key, n, strict=False, worktree=os.path.realpath(worktree))
+
+    attempts = cache.get("attempts") if isinstance(cache.get("attempts"), list) else []
+    latest = attempts[-1] if attempts and isinstance(attempts[-1], dict) else {}
+    from_stage = latest.get("stage")
+    marks = ticket_marks(cache)
+    if from_stage == "tests" and args.breaker_required and "risk:high" in marks:
+        to_stage = "breaker"
+    else:
+        to_stage = loop_runner.ADVANCE_TRANSITIONS.get(from_stage, ("code", "coder"))[0]
+    provider, tier, effort = _advance_route(repo, cache, to_stage, dry_run=args.dry_run)
+
+    def _launch_role(*, role, ticket, stage, brief_file, head, provider, tier, effort):
+        cmd = [
+            sibling("harness-work"), "role", "start", role,
+            "--ticket", str(ticket),
+            "--stage", stage,
+            "--brief-file", brief_file,
+            "--head", head,
+            "--json",
+        ]
+        if tier:
+            cmd += ["--model", tier]
+        if effort:
+            cmd += ["--effort", effort]
+        if provider:
+            cmd += ["--driver", provider]
+        env = dict(os.environ, CLAUDE_PROJECT_DIR=repo.main)
+        done = run(cmd, cwd=repo.main, env=env, timeout=TOOL_TIMEOUT)
+        try:
+            data = json.loads(done.stdout)
+        except ValueError:
+            data = None
+        if done.returncode != 0 or not isinstance(data, dict) or not data.get("id"):
+            raise Problem(f"harness-work role start {role}: {last_line(done.stderr) or f'exit {done.returncode}'}")
+        return data
+
+    result = loop_runner.advance_ticket(
+        n,
+        cache=cache,
+        worktree=worktree,
+        state_dir=harness_home("repos", repo.key),
+        head=head,
+        dirty=dirty,
+        red_record=red_record,
+        red_record_path=red_path,
+        existing_roles=existing,
+        provider=provider,
+        tier=tier,
+        effort=effort,
+        launch_fn=_launch_role,
+        dry_run=args.dry_run,
+        breaker_required=args.breaker_required,
+    )
+    status = "reused" if result["reused"] else ("dry-run" if result["dry_run"] else "launched")
+    text = (f"#{n} {result['from_stage']} -> {result['to_stage']} ({result['role']}, {status}): "
+            f"run={result['run_id']} head={result['head'][:7]} brief={result['brief_file']}")
+    emit(wants_json(args), result, text)
+
+
+def cmd_run(repo, args):
+    deps = loop_runner.CliLoopDeps(repo.main, HERE, driver=args.driver)
+    result = loop_runner.run_ticket_loop(
+        args.number,
+        deps=deps,
+        state_dir=harness_home("repos", repo.key),
+        driver=args.driver,
+    )
+    text = f"#{args.number}: {result['outcome']}" + (f" (PR #{result['pr']})" if result.get("pr") else "")
+    emit(wants_json(args), result, text)
+    code = int(result.get("exit_code") or 0)
+    if code:
+        sys.exit(code)
 
 
 # --------------------------------------------------------------- finish (#635)
@@ -5594,8 +5703,8 @@ def parser():
     nested_json.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print JSON")
     ap = Parser(prog="harness-work", description="Ticket worktrees, attempts, dispatch, runs and budgets.")
     sub = ap.add_subparsers(dest="cmd",
-                            metavar="{start,attempt,stage,cost,finish,driver,role,dispatch,cloud,runs,waves,wave,budget,"
-                                    "worktrees,branches,worktree,backup}")
+                            metavar="{start,attempt,stage,advance,run,cost,finish,driver,role,dispatch,cloud,runs,"
+                                    "waves,wave,budget,worktrees,branches,worktree,backup}")
     sub.required = True
 
     start = sub.add_parser("start", parents=[with_repo, with_json],
@@ -5687,6 +5796,20 @@ def parser():
                             help="a started ticket's CI wait, head review coverage, ready and land, resumable")
     finish.add_argument("number", type=issue_number, metavar="N")
     finish.add_argument("--pr", type=issue_number, metavar="P", required=True, help="the ticket's pull request")
+
+    adv = sub.add_parser("advance", parents=[with_repo, with_json],
+                         help="validate completed stage evidence and launch or reconcile the next routed role")
+    adv.add_argument("number", type=issue_number, metavar="N")
+    adv.add_argument("--dry-run", action="store_true",
+                     help="validate evidence, write the bounded brief, and record the handoff without launching")
+    adv.add_argument("--breaker-required", action="store_true",
+                     help="route tests -> breaker instead of tests -> code on a risk:high ticket")
+
+    runner = sub.add_parser("run", parents=[with_repo, with_json],
+                            help="execute the deterministic Python ticket loop end to end with checkpoint resume")
+    runner.add_argument("number", type=issue_number, metavar="N")
+    runner.add_argument("--driver", choices=("claude", "codex", "gemini"),
+                        help="override the active driver for role launches and stage routing")
 
     driver = sub.add_parser("driver", parents=[with_repo, with_json], help="show the selected ticket driver and its source")
     driver.add_argument("--stage", choices=("code", "review"),
@@ -5841,7 +5964,7 @@ def main():
             args.max = ALL_PROJECTS_MAX if args.all_projects else DISPATCH_MAX
     try:
         now()  # an unreadable HARNESS_NOW stops here, before any command has written anything
-        if args.cmd in ("role", "dispatch", "finish") and roles.bound_role():
+        if args.cmd in ("role", "dispatch", "finish", "advance", "run") and roles.bound_role():
             raise Problem(f"only the main session may run harness-work {args.cmd}")
         if args.cmd == "runs":
             cmd_runs(args)
@@ -5864,7 +5987,8 @@ def main():
             emit(args.json, verified, f"Verified Claude Code {verified['version']} at {verified['executable']} "
                                       f"(saved {verified['record']})")
         else:
-            command = {"start": cmd_start, "attempt": cmd_attempt, "stage": cmd_stage, "cost": cmd_cost, "dispatch": cmd_dispatch,
+            command = {"start": cmd_start, "attempt": cmd_attempt, "stage": cmd_stage, "advance": cmd_advance,
+                       "run": cmd_run, "cost": cmd_cost, "dispatch": cmd_dispatch,
                        "role": cmd_role, "driver": cmd_driver, "provider-status": cmd_provider_status, "cloud": cmd_cloud, "waves": cmd_waves, "wave": cmd_wave_drop, "worktrees": cmd_worktrees,
                        "branches": cmd_branches, "worktree": cmd_worktree_remove}[args.cmd]
             command(open_repo(args.repo), args)
