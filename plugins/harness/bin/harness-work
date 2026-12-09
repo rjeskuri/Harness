@@ -287,8 +287,8 @@ if _LIB not in sys.path:
 try:
     from harness_lib.paths import adopt_old_state, canonical_path, path_key, repo_key, same_entry
     from harness_lib.repo import NotARepository, RepoError, git_index_transaction, repo_facts, worktree_entries
-    from harness_lib.routing import (CODEX_CODER, CODEX_REVIEWER, codex_code_route, codex_planner_route,
-                                     codex_review_route)
+    from harness_lib.routing import (CODEX_CODER, CODEX_REVIEWER, GEMINI_LADDER, codex_code_route,
+                                     codex_planner_route, codex_review_route, gemini_code_route, gemini_review_route)
     from harness_lib.routing import EFFORTS, REVIEW_FABLE_EFFORT, cached_code_route, code_route, load_routing
     from harness_lib.routing import next_attempt_route, review_route
     from harness_lib.settings import DEFAULT_SOURCE_EXEMPT, DEFAULT_TEST_PATTERNS, patterns, setting, settings_env
@@ -2410,6 +2410,14 @@ def codex_ticket_route(cache, stage):
     return codex_code_route(fields["type"] or cache.get("type"), fields["size"] or cache.get("size"), risk)
 
 
+def gemini_ticket_route(cache, stage):
+    fields = cost.label_fields(ticket_marks(cache))
+    risk = fields["risk"] or cache.get("risk")
+    if stage == "review":
+        return gemini_review_route(risk)
+    return gemini_code_route(fields["type"] or cache.get("type"), fields["size"] or cache.get("size"), risk)
+
+
 def stage_route(repo, cache, stage):
     """(route tier, route effort, default tier) for `stage`: the route harness_lib.routing gives it from the cache's
     labels and the current settings (review_route for review, code_route for every other stage), and the tier an
@@ -2455,7 +2463,8 @@ STAGE_ROLES = {"tests": "test-author", "breaker": "test-breaker", "code": "coder
 def selected_provider(repo, stage):
     """The provider selected for `stage` (providers.stage_provider: the reviewer for review, the builder for every
     other stage), Problem when the stage has no route."""
-    provider, problem = providers.stage_provider(repo.main, stage, provider_hold)
+    provider, problem = providers.stage_provider(repo.main, stage, provider_hold,
+                                                 gemini_checker=Path(HERE) / "harness-gemini", clock=now())
     if problem:
         raise Problem(problem)
     return provider
@@ -2512,11 +2521,16 @@ def routed_identity(repo, cache, args):
                       f"this {host} host; run it as a {provider} {role} (`harness-work role start {role}`, then "
                       f"`role wait`) and record it with --run <that run's id>")
     codex = provider == "codex"
-    allowed = (CODEX_CODER, CODEX_REVIEWER) if codex else TIERS
+    gemini = provider == "gemini"
+    allowed = (CODEX_CODER, CODEX_REVIEWER) if codex else (GEMINI_LADDER if gemini else TIERS)
     if args.tier and args.tier not in allowed:
         raise Problem(f"invalid tier {args.tier!r} for {provider}: choose from {', '.join(allowed)}")
     if codex:
         route = codex_ticket_route(cache, args.stage)
+        route_tier = default_tier = route["tier"]
+        route_effort = route["effort"]
+    elif gemini:
+        route = gemini_ticket_route(cache, args.stage)
         route_tier = default_tier = route["tier"]
         route_effort = route["effort"]
     else:
@@ -3870,8 +3884,12 @@ def cmd_driver(repo, args):
 
 
 def stage_preview(repo, args):
-    """`driver --stage code|review` (#652): the requested host, builder and reviewer, never execution evidence."""
-    preview = {"stage": args.stage, "ticket": args.ticket, **providers.stage_preview(repo.main, provider_hold)}
+    """`driver --stage code|review` (#652, #752): the requested host, builder and reviewer, never execution evidence."""
+    preview = {
+        "stage": args.stage,
+        "ticket": args.ticket,
+        **providers.stage_preview(repo.main, provider_hold, gemini_checker=Path(HERE) / "harness-gemini", clock=now()),
+    }
     if preview["problem"] and not args.json:
         raise Problem(preview["problem"])
     source = preview["source"]

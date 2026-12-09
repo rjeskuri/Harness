@@ -254,32 +254,36 @@ def builder_choice(main):
     return host, builder, source, host["problem"] or problem
 
 
-def route_refusal(provider, stage):
-    """None when `provider` may run `stage`, else why that stage has no route (#653): the provider is unknown, or its
-    execution path for the stage's purpose (review for review, writer for every other stage) is unavailable."""
+def route_refusal(provider, stage, *, main=None, gemini_checker=None, clock=None):
+    """None when `provider` may run `stage`, else why that stage has no route (#653, #752): the provider is unknown,
+    or its execution path for the stage's purpose (review for review, writer for every other stage) is unavailable."""
     if provider not in PROVIDERS:
         return f"{provider!r} is not one of {', '.join(PROVIDERS)}; the {stage} stage has no route"
-    level, detail = capability(provider, "review" if stage == "review" else "writer")
+    purpose = "review" if stage == "review" else "writer"
+    if provider == "gemini" and gemini_checker is not None and main is not None and clock is not None:
+        level, detail = gemini_capability(gemini_checker, main, purpose, clock)
+    else:
+        level, detail = capability(provider, purpose)
     if level == "verified":
         return None
     return f"{detail}; the {stage} stage has no route, and no other family stands in"
 
 
-def stage_provider(main, stage, hold_of):
-    """(provider, problem): the provider that runs `stage` (#653), as `harness-work driver --stage` previews it: the
-    reviewer stage_preview selects for review (`hold_of` as there), the builder (builder_choice, no status probe) for
-    every other stage. A problem means the stage has no route: a setting that does not resolve, no independent
+def stage_provider(main, stage, hold_of, *, gemini_checker=None, clock=None):
+    """(provider, problem): the provider that runs `stage` (#653, #752), as `harness-work driver --stage` previews it:
+    the reviewer stage_preview selects for review (`hold_of` as there), the builder (builder_choice, no status probe)
+    for every other stage. A problem means the stage has no route: a setting that does not resolve, no independent
     reviewer, or a provider route_refusal refuses; no other family is chosen instead."""
     if stage == "review":
-        preview = stage_preview(main, hold_of)
+        preview = stage_preview(main, hold_of, gemini_checker=gemini_checker, clock=clock)
         provider, problem = preview["reviewer"], preview["problem"]
     else:
         _, provider, _, problem = builder_choice(main)
-    return provider, problem or route_refusal(provider, stage)
+    return provider, problem or route_refusal(provider, stage, main=main, gemini_checker=gemini_checker, clock=clock)
 
 
-def stage_preview(main, hold_of):
-    """The requested host, builder and reviewer (#652), policy only: never which provider or model actually ran.
+def stage_preview(main, hold_of, *, gemini_checker=None, clock=None):
+    """The requested host, builder and reviewer (#652, #752), policy only: never which provider or model actually ran.
     The host is HARNESS_DRIVER as `driver` resolves it; the builder HARNESS_BUILD_DRIVER, else the host; the reviewer,
     when HARNESS_REVIEW_DRIVER is unset, the builder's family. Any configured reviewer requires independence: the first
     candidate (the one named, or REVIEW_PRIORITY's for `auto`) outside the builder's family that status() finds ready
@@ -297,7 +301,10 @@ def stage_preview(main, hold_of):
             if provider == builder:
                 skipped.append({"provider": provider, "reason": f"{NAMES[provider]} is the builder's family"})
                 continue
-            state = status(main, provider, "review", hold_of(provider))
+            observed = None
+            if provider == "gemini" and gemini_checker is not None and clock is not None:
+                observed = gemini_capability(gemini_checker, main, "review", clock)
+            state = status(main, provider, "review", hold_of(provider), observed_capability=observed)
             if state["ready"]:
                 reviewer = provider
                 break

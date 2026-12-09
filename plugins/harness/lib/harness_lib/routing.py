@@ -16,6 +16,10 @@ from harness_lib.settings import setting, settings_env
 TIERS = ("sonnet", "opus", "fable")
 CODEX_CODER = "gpt-6.2-sol"
 CODEX_REVIEWER = "gpt-6-astra"
+GEMINI_CODER_SMALL = "gemini-4-neon-medium"
+GEMINI_CODER = "gemini-4-neon-high"
+GEMINI_REVIEWER = "gemini-4-neon-xhigh"
+GEMINI_LADDER = (GEMINI_CODER_SMALL, GEMINI_CODER, GEMINI_REVIEWER)
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 WAVE_EFFORT = "xhigh"
 REVIEW_FABLE_EFFORT = "xhigh"
@@ -167,8 +171,34 @@ def codex_next_route(model, effort):
     return None
 
 
+def _gemini_route(model):
+    return {"tier": model, "effort": None, "from": "labels", "labels_tier": model}
+
+
+def gemini_code_route(kind, size, risk):
+    if size == "S" and risk == "low" and kind != "bug":
+        return _gemini_route(GEMINI_CODER_SMALL)
+    if size == "L" or risk == "high":
+        return _gemini_route(GEMINI_REVIEWER)
+    return _gemini_route(GEMINI_CODER)
+
+
+def gemini_review_route(risk):
+    return _gemini_route(GEMINI_REVIEWER)
+
+
+def gemini_next_route(model, effort):
+    if model == GEMINI_CODER_SMALL:
+        return GEMINI_CODER, None
+    if model == GEMINI_CODER:
+        return GEMINI_REVIEWER, None
+    return None
+
+
 def next_attempt_route(tier, effort, driver):
     """Select the escalation ladder for a live or recorded attempt."""
     if driver == "codex" or tier in (CODEX_CODER, CODEX_REVIEWER):
         return codex_next_route(tier, effort)
+    if driver == "gemini" or tier in GEMINI_LADDER:
+        return gemini_next_route(tier, effort)
     return next_route(tier, effort)
