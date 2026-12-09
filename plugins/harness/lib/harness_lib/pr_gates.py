@@ -45,7 +45,9 @@ def pinned_to(observed, head):
 
 
 def cmd_checks(args, *, open_repo_fn=None, pr_view_fn=None):
-    repo = (open_repo_fn or open_repo)()
+    _open = open_repo_fn or open_repo
+    repo_arg = getattr(args, "repo", None)
+    repo = _open(repo_arg) if repo_arg else _open()
     _pr_view = pr_view_fn or pr_view
     number = args.number
     head = getattr(args, "head", None)        # --head H (#634): the head and its checks from one view
@@ -229,7 +231,8 @@ def unaddressed(number, review, blocking, unlisted, after="no commit after it"):
 
 
 def cmd_ready(args):
-    repo = open_repo()
+    repo_arg = getattr(args, "repo", None)
+    repo = open_repo(repo_arg) if repo_arg else open_repo()
     number = args.number
     try:
         review, blocking, lows, unlisted, reviews = review_gate(repo, number)
@@ -324,7 +327,8 @@ def quoted_body(body):
 
 
 def cmd_comments(args):
-    repo = open_repo()
+    repo_arg = getattr(args, "repo", None)
+    repo = open_repo(repo_arg) if repo_arg else open_repo()
     number = args.number
     since = None
     if args.since is not None:
@@ -443,7 +447,8 @@ def learn_text(data):
 
 
 def cmd_learn(args):
-    repo = open_repo()
+    repo_arg = getattr(args, "repo", None)
+    repo = open_repo(repo_arg) if repo_arg else open_repo()
     path = repo.state("learn.json")
     if args.mark:
         stamp = now_iso()
@@ -534,7 +539,8 @@ def cmd_awaiting(args, *, open_repo_fn=None, awaiting_in_fn=None, repo_cls=None,
             except Problem as err:
                 errors.append(f"{name}: {err}")
     else:
-        rows = _awaiting_in(_open_repo())
+        repo_arg = getattr(args, "repo", None)
+        rows = _awaiting_in(_open_repo(repo_arg) if repo_arg else _open_repo())
     if args.json:
         emit(True, rows, "")
     elif not rows:
@@ -554,7 +560,8 @@ def cmd_awaiting(args, *, open_repo_fn=None, awaiting_in_fn=None, repo_cls=None,
 def cmd_gate(args):
     """The auto-land verdict for PR P: `<verdict>: <reason>`, or with --json {pr, verdict, code, reason, rule, head,
     ticket}; exit 0 whatever the verdict. A gh or git call that fails gives wait/gh naming it (fail closed)."""
-    repo = open_repo()
+    repo_arg = getattr(args, "repo", None)
+    repo = open_repo(repo_arg) if repo_arg else open_repo()
     number, facts = args.number, {}
     try:
         fetch_origin(repo.main)

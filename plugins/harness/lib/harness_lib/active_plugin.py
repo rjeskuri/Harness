@@ -111,3 +111,44 @@ def resolve_active_plugin(fallback_root: str | Path, *, harness_root: str | Path
     except OSError:
         pass
     return Path(fallback_root).resolve()
+
+
+def link_local_bin(source_bin: str | Path, *, local_bin: str | Path | None = None) -> dict:
+    """Atomically symlink executable `harness-*` tools from `source_bin` into `~/.local/bin` (#779).
+
+    Never overwrites a non-symlink file in `local_bin`.
+    """
+    src_dir = Path(source_bin)
+    dst_dir = Path(local_bin) if local_bin is not None else (Path(os.path.expanduser("~")) / ".local" / "bin")
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    linked, unchanged, skipped = [], [], []
+    if not src_dir.is_dir():
+        return {"dir": str(dst_dir), "linked": linked, "unchanged": unchanged, "skipped": skipped}
+    for item in sorted(src_dir.iterdir(), key=lambda p: p.name):
+        if not item.name.startswith("harness-") or not item.is_file() or not os.access(item, os.X_OK):
+            continue
+        target = str(item)
+        dst = dst_dir / item.name
+        if dst.exists() and not dst.is_symlink():
+            skipped.append(item.name)
+            continue
+        if dst.is_symlink():
+            try:
+                if os.readlink(dst) == target:
+                    unchanged.append(item.name)
+                    continue
+            except OSError:
+                pass
+        tmp = dst_dir / f".{item.name}-{secrets.token_hex(4)}"
+        try:
+            os.symlink(target, str(tmp))
+            os.replace(str(tmp), str(dst))
+            linked.append(item.name)
+        except BaseException:
+            if tmp.is_symlink() or tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            raise
+    return {"dir": str(dst_dir), "linked": linked, "unchanged": unchanged, "skipped": skipped}

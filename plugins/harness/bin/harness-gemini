@@ -18,7 +18,7 @@ from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "lib"))
-from harness_lib import gemini_readiness, gemini_role, providers
+from harness_lib import active_plugin, gemini_readiness, gemini_role, perms_sync, providers
 from harness_lib.cli import Parser, Problem, emit, run_main, warn
 from harness_lib.driver_materials import (
     SUPPORTED_SKILLS,
@@ -315,6 +315,13 @@ def cmd_install(args):
         skills = install_skills(sdir)
         if block is not None:
             replace_file(ipath.resolve(), block, prefix=".harness-gemini-")
+    active_bin = Path(harness_home("active-plugin", "bin"))
+    source_bin = active_bin if (active_bin / "harness-gemini").is_file() else (PLUGIN / "bin")
+    bin_links = active_plugin.link_local_bin(source_bin)
+    default_gemini = Path(os.path.expanduser("~"), ".gemini").resolve()
+    perms_info = None
+    if not args.gemini_home or Path(args.gemini_home).expanduser().resolve() == default_gemini:
+        perms_info = perms_sync.sync()
     if "skipped" in skills:
         summary = f"skipped, {skills['skipped']}"
     else:
@@ -324,16 +331,22 @@ def cmd_install(args):
             if skills[key]
         ]
         summary = "; ".join([*parts, f"{len(skills['unchanged'])} unchanged"]) + f" in {skills['dir']}"
+    payload = {
+        "status": hooks_status,
+        "path": str(hpath),
+        "skills": skills,
+        "instructions": {"status": inst_status, "path": str(ipath)},
+        "local_bin": bin_links,
+    }
+    if perms_info is not None:
+        payload["permissions"] = perms_info
     emit(
         args.json,
-        {
-            "status": hooks_status,
-            "path": str(hpath),
-            "skills": skills,
-            "instructions": {"status": inst_status, "path": str(ipath)},
-        },
+        payload,
         f"hooks: {hooks_status} {hpath}\nskills: {summary}\ninstructions: {inst_status}"
-        + ("" if inst_status.startswith("skipped") else f" {ipath}"),
+        + ("" if inst_status.startswith("skipped") else f" {ipath}")
+        + f"\nlocal_bin: {len(bin_links['linked'])} linked, {len(bin_links['unchanged'])} unchanged in {bin_links['dir']}"
+        + ("" if perms_info is None else f"\npermissions: synced ({perms_info['counts']['allow']} allow)"),
     )
     path_warning()
     return 0

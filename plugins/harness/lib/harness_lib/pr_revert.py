@@ -275,7 +275,8 @@ def revert_landed(repo, sha, reason, evidence):
 
 
 def cmd_revert(args):
-    repo = open_repo()
+    repo_arg = getattr(args, "repo", None)
+    repo = open_repo(repo_arg) if repo_arg else open_repo()
     kind, target = args.target
     evidence = read_text(args.evidence_file, "evidence file") if args.evidence_file else None
     sha = merged_pr_sha(repo, target) if kind == "pr" else target

@@ -719,7 +719,8 @@ def land_command(args):
     stdout is one document (Landing.doc) whatever happens, its outcome giving the exit (LAND_EXITS, else 1)."""
     as_json = getattr(args, "json", False)
     try:
-        repo = open_repo()
+        repo_arg = getattr(args, "repo", None)
+        repo = open_repo(repo_arg) if repo_arg else open_repo()
     except Problem as err:
         if not as_json:
             raise
