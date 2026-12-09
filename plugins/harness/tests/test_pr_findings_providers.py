@@ -410,7 +410,7 @@ class ProviderFindings(PostTest):
             self.attempts(*claude_built)
             check = self.findings_call("--review", self.review_file([]), "--gpt-check")
             self.assertNotIn("Traceback", check.stderr)
-            if check.returncode == 0:
+            if check.returncode == 0 and json.loads(check.stdout).get("result") == "triage":
                 self.n += 1
                 verdicts = write(os.path.join(self.tmp, "verdicts-in", f"verdicts-{self.n}.json"),
                                  json.dumps(opus_verdicts(self.candidates(json.loads(check.stdout)))))

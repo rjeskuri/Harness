@@ -218,12 +218,13 @@ class BriefTest(PostTest):
         return self.pr(*args)
 
     def checked(self, **kw):
-        """A GPT check, then Opus's triage confirming Sol's calls (#534), so the round is recorded."""
+        """A GPT check, plus Opus's triage when secondary items exist (#534, #695), so the round is recorded."""
         p = self.check(**kw)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertNotIn("Traceback", p.stderr)
         out = json.loads(p.stdout)
-        self.triaged(opus_verdicts(self.candidates(out)))
+        if out.get("result") == "triage":
+            self.triaged(opus_verdicts(self.candidates(out)))
         return out
 
     def plain(self, review, given):

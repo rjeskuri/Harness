@@ -187,8 +187,14 @@ class TriageTest(PostTest):
         return out
 
     def paired(self, review=None, accept=None, prior=None, reason=support.SET_ASIDE):
-        """The check, then Opus's triage: (the triage call's JSON, its process)."""
-        cands = self.candidates(self.checked(review))
+        """The check, then Opus's triage when secondary items exist: (the recorded round's JSON, its process)."""
+        p = self.check(review)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        out = json.loads(p.stdout)
+        if out.get("result") != "triage":
+            return out, p
+        cands = self.candidates(out)
         return self.triaged(opus_verdicts(cands, accept=accept, prior=prior, reason=reason))
 
     def gpt_runs(self):
@@ -224,7 +230,6 @@ class Check(TriageTest):
     def test_gpt_check_stops_at_triage_with_sols_candidates(self):
         rows = [  # name, Sol's findings, Sol's fixed bodies on a fix re-check after a round blocking on F1 and F2
             ("three candidates on a first review", [S4, S1, S2], None),
-            ("no candidates on a first review", [], None),
             ("a fix re-check", [S3], [F2["body"]]),
         ]
         for name, raised, fixed in rows:
@@ -255,6 +260,162 @@ class Check(TriageTest):
                 self.assertEqual(sorted(p.get("id") for p in cands["prior"]), list(range(1, len(prior) + 1)))
                 self.assertEqual(bag({k: p.get(k) for k in ("path", "line", "severity", "body", "sol")}
                                      for p in cands["prior"]), bag(prior))
+
+    def test_empty_secondary_publishes_primary_findings(self):
+        """#695: When Sol returns no candidates and there are no prior blockers, --gpt-check publishes and records
+        the paired review in the same call for both empty primary findings and a primary blocker."""
+        for name, primary in (("empty primary findings", []), ("primary blocker and outside high", [F1, O1])):
+            with self.subTest(name):
+                self.fresh()
+                self.sol([])
+                self.serve(review_id=7401)
+                posts, creates = len(self.posts()), len(self.creates())
+                p = self.check(primary)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
+                out = json.loads(p.stdout)
+                self.assertNotEqual(out.get("result"), "triage", out)
+                self.assertNotIn("candidates_file", out)
+                self.assertEqual((out["round"], out["record"]), (1, {"stage": "review", "result": "pass"}))
+                self.assertEqual(out["review_id"], 7401 if primary else None)
+                for fkey in ("blocking", "review", "notes"):
+                    self.assertTrue(os.path.isfile(out["files"][fkey]), out["files"])
+                blocking, low, outside = split(primary)
+                rnd = self.load_rounds()[-1]
+                self.assertEqual(rnd["reviewers"], ["opus", "gpt-6.2-sol"])
+                for key, want in (("blocking", blocking), ("low", low), ("outside", outside)):
+                    self.assertEqual(bag(rnd.get(key, [])), bag(want))
+                    self.assertEqual(bag(out.get(key, [])), bag(want))
+                self.assertEqual(bag(self.stage_blocking()), bag(blocking))
+                self.assertEqual(len(self.posts()), posts + 1)
+                ticketed = [f for f in outside if f["severity"] in ("high", "medium")]
+                self.assertEqual(len(self.creates()) - creates, len(ticketed))
+
+    def test_candidate_or_prior_blocker_requires_triage(self):
+        """#695: Either a Sol candidate or a prior blocker (even when Sol calls the prior blocker fixed)
+        still stops at result:triage without publishing or recording a round."""
+        # 1. Nonempty candidates, empty prior.
+        self.fresh()
+        self.serve()
+        self.sol([S1])
+        before = self.state()
+        out1 = self.checked([F1])
+        self.assertEqual(out1["result"], "triage")
+        self.assertEqual(self.state(), before)
+        self.assertEqual(len(self.candidates(out1)["candidates"]), 1)
+
+        # 2. Empty candidates, nonempty prior blocker that Sol calls FIXED (fixed=True).
+        self.fresh()
+        self.serve(review_id=7402)
+        self.sol([])
+        r1, _ = self.paired([F1])                           # round 1 auto-publishes with primary blocker F1
+        self.assertEqual(r1["round"], 1)
+        self.advance()
+        self.sol([], fixed=True)                            # Sol raises 0 candidates and calls F1 fixed
+        before_fix = self.state()
+        out2 = self.checked()
+        self.assertEqual(out2["result"], "triage")
+        self.assertEqual(self.state(), before_fix, "prior blocker called fixed by Sol must still await triage")
+        cands2 = self.candidates(out2)
+        self.assertEqual(cands2["candidates"], [])
+        self.assertEqual([(p["body"], p["sol"]) for p in cands2["prior"]], [(F1["body"], "fixed")])
+
+    def test_empty_secondary_publication_recovers_once(self):
+        """#695: Replay after success and after interrupted POST (both failed before reaching GitHub and lost reply
+        after reaching GitHub) produces one marked review and one logical round retaining primary findings and id."""
+        failed = {"stderr": "gh: HTTP 502: Bad Gateway\n", "exit": 1}
+        for name, landed, rid in (("post failed", False, 9301), ("post landed but reply lost", True, 9302)):
+            with self.subTest(name):
+                self.fresh()
+                self.sol([])
+                post = {"match": ["api", "-X", "POST", "repos/o/r/pulls/34/reviews"],
+                        "responses": [failed] if landed else [failed, {"stdout_json": {"id": rid}}]}
+                self.serve(calls=[post])
+                head, runs, posts = self.head(), len(self.gpt_runs()), len(self.posts())
+
+                p1 = self.check([F1])
+                self.assertEqual(p1.returncode, 1, p1.stdout + p1.stderr)
+                self.assertEqual(len(self.gpt_runs()), runs + 1)
+                self.assertEqual(len(self.posts()), posts + 1)
+                self.assertEqual(self.load_rounds(), [])
+
+                sent = json.loads(self.posts()[-1]["stdin"])
+                review_obj = {"id": rid, "user": {"login": OWNER}, "body": sent["body"], "commit_id": head,
+                              "submitted_at": "2026-12-09T10:00:00Z", "state": "COMMENTED"}
+                if landed:
+                    self.serve(calls=[post], reviews=[review_obj])
+
+                # Replay recovers without re-running Sol; posts only if first POST didn't land.
+                p2 = self.check([F1])
+                self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+                out2 = json.loads(p2.stdout)
+                self.assertEqual(len(self.gpt_runs()), runs + 1)
+                self.assertEqual(len(self.posts()), posts + (1 if landed else 2))
+                if not landed:
+                    sent2 = json.loads(self.posts()[-1]["stdin"])
+                    review_obj = dict(review_obj, body=sent2["body"])
+                self.serve(review_id=rid, reviews=[review_obj])
+
+                # Replay AGAIN after full success (both with and without --review): 0 new Sol runs, 0 new posts, 1 round.
+                for replay_review in ([F1], None):
+                    p3 = self.check(replay_review)
+                    self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
+                    out3 = json.loads(p3.stdout)
+                    self.assertEqual(len(self.gpt_runs()), runs + 1)
+                    self.assertEqual(len(self.posts()), posts + (1 if landed else 2))
+                    self.assertEqual([(r["round"], r["head"], r["review_id"]) for r in self.load_rounds()],
+                                     [(1, head, rid)])
+                    self.assertEqual(bag(out3["blocking"]), bag([norm(F1)]))
+                    self.assertEqual(out2["review_id"], rid)
+                    self.assertEqual(out3["review_id"], rid)
+
+    def test_empty_secondary_requires_current_complete_evidence(self):
+        """#695: Stale head or failed check/coverage exits unsuccessfully without publication; a changed brief
+        requires a fresh check."""
+        self.fresh()
+        self.sol([])
+        self.serve(review_id=7405)
+        before = self.state()
+
+        # 1. Stale --head exits nonzero without posting or recording.
+        stale = self.pr("findings", "12", "--worktree", self.wt, "--gpt-check", "--json",
+                        "--head", "0" * 40, "--review", self.review_file([F1]))
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertEqual(self.state(), before)
+
+        # 2. Failed secondary check / coverage (harness-gpt check exit 1) exits nonzero without publication.
+        bad_gpt = executable(os.path.join(self.tmp, "harness-gpt"), "#!/bin/sh\necho 'coverage incomplete' >&2\nexit 1\n")
+        env_bad = dict(self.env(), PATH=os.path.dirname(bad_gpt) + os.pathsep + self.env()["PATH"])
+        try:
+            fail_cov = run_in_process(
+                TOOL,
+                args=("findings", "12", "--worktree", self.wt, "--gpt-check", "--json",
+                      "--head", self.head(), "--review", self.review_file([F1])),
+                cwd=self.main,
+                env=env_bad,
+            )
+        finally:
+            os.unlink(bad_gpt)
+        self.assertNotEqual(fail_cov.returncode, 0)
+        self.assertEqual(self.state(), before)
+
+        # 3. Valid empty-secondary publication, then a changed brief (--rulings) forces a fresh check.
+        self.fresh()
+        self.sol([])
+        self.serve(review_id=7406)
+        p1 = self.check([F1])
+        self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+        sent1 = json.loads(self.posts()[-1]["stdin"])
+        self.serve(review_id=7407, reviews=[{
+            "id": 7406, "user": {"login": OWNER}, "body": sent1["body"], "commit_id": self.head(),
+            "submitted_at": "2026-12-09T10:00:00Z", "state": "COMMENTED",
+        }])
+        runs_after_1 = len(self.gpt_runs())
+        rulings_f = write(os.path.join(self.tmp, "new-rulings.md"), "Ruling: keep backwards-compatible JSON output\n")
+        p2 = self.pr("findings", "12", "--worktree", self.wt, "--gpt-check", "--json",
+                     "--head", self.head(), "--review", self.review_file([F1]), "--rulings", rulings_f)
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        self.assertEqual(len(self.gpt_runs()), runs_after_1 + 1, "changed brief must trigger a fresh GPT check")
 
 
 # =========================================================================== the triage publishes

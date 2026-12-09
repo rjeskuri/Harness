@@ -175,12 +175,15 @@ class ScopeTest(PostTest):
         return self.pr(*args)
 
     def run_paired(self, review=None):
-        """`--gpt-check`, which stops at triage, then Opus's `--gpt-triage` (each candidate accepted at the severity
-        the test wrote, each prior blocker as Sol called it): the triage call's process, which posts and records."""
+        """`--gpt-check`, publishing directly when secondary triage is empty (#695) or running Opus's `--gpt-triage`
+        otherwise: the call's process that posts and records."""
         p = self.run_check(review)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertNotIn("Traceback", p.stderr)
-        return self.triage(opus_verdicts(self.candidates(json.loads(p.stdout)), accept=self.accept))
+        out = json.loads(p.stdout)
+        if out.get("result") != "triage":
+            return p
+        return self.triage(opus_verdicts(self.candidates(out), accept=self.accept))
 
     def check(self, review=None, sol=None, unfixed=()):
         """`harness-pr findings 12 --gpt-check --head HEAD --json` (--review F when given), Sol answering `sol`, then
