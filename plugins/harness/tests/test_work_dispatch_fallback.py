@@ -18,6 +18,7 @@ Run: python3 -m unittest discover -s plugins/harness/tests -p "test_work_dispatc
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from work_support import *  # noqa: F401,F403
 
@@ -432,6 +433,191 @@ class FallbackDispatch(CodexDispatchFixture):
             [record] = self.records_of(15)
             self.assertEqual((record.get("driver"), record.get("venue")), ("codex", "codex"), record)
             self.assertNotEqual(record.get("driver_from"), "fallback", record)
+
+    # ----------------------------------------------------------- #756: ordered HARNESS_DRIVER_ORDER spillover
+    def _setup_fake_gemini(self, *, ready=True):
+        """Place a synthetic agy binary and verified writer observations in the fixture home."""
+        calls_log = os.path.join(self.tmp, "gemini-order-calls.jsonl")
+        fake_agy = executable(
+            os.path.join(self.tmp, "fake-order-agy"),
+            f"#!{sys.executable}\n"
+            f"import json, os, re, sys\n"
+            f"from pathlib import Path\n"
+            f"args = sys.argv[1:]\n"
+            f"if args == ['--version']:\n"
+            f"    print('1.5.25'); sys.exit(0)\n"
+            f"if args == ['models']:\n"
+            f"    print('gemini-4-neon-high  Gemini 4 Neon (High)'); sys.exit(0)\n"
+            f"if args == ['usage', '--json']:\n"
+            f"    print(json.dumps({{'command': {{'data': {{'groups': []}}}}}})); sys.exit(0)\n"
+            f"opts = {{}}\n"
+            f"i = 0\n"
+            f"while i < len(args):\n"
+            f"    if args[i].startswith('--') and i + 1 < len(args):\n"
+            f"        opts[args[i][2:]] = args[i + 1]; i += 2\n"
+            f"    else:\n"
+            f"        i += 1\n"
+            f"prompt = opts.get('print', '')\n"
+            f"m = re.search(r'Arguments:\\s*(\\d+)', prompt)\n"
+            f"if m and os.path.isfile({self.scenario_path!r}):\n"
+            f"    num = m.group(1)\n"
+            f"    branch = os.path.basename(os.getcwd()).replace('-', '/', 1)\n"
+            f"    sc = json.loads(Path({self.scenario_path!r}).read_text(encoding='utf-8'))\n"
+            f"    comment = {{'author': {{'login': 'rjeskuri'}}, 'createdAt': '2026-12-09T12:00:05Z',\n"
+            f"               'url': f'https://github.com/o/r/issues/{{num}}#c-gem', 'body': f'Started on {{branch}} (fakehost, gemini)\\n\\n<!-- harness -->'}}\n"
+            f"    for c in sc.get('calls', []):\n"
+            f"        t = c.get('stdout_json') if c.get('match') == ['issue', 'view', num] else (c.get('data') if str(c.get('issue')) == num else None)\n"
+            f"        if isinstance(t, dict):\n"
+            f"            t.setdefault('comments', []).append(comment)\n"
+            f"    Path({self.scenario_path!r}).write_text(json.dumps(sc), encoding='utf-8')\n"
+            f"with open({calls_log!r}, 'a', encoding='utf-8') as fh:\n"
+            f"    fh.write(json.dumps({{'args': args, 'cwd': os.getcwd(), 'env': dict(os.environ)}}) + '\\n')\n"
+            f"print(json.dumps({{'status': 'SUCCESS', 'response': 'ok'}}))\n",
+        )
+        # Copy real harness-gemini + hooks/gemini_pretool.py into self.plugin if not already copied.
+        gemini_bin = self.plugin / "bin" / "harness-gemini"
+        if not gemini_bin.exists():
+            shutil.copy2(PLUGIN_DIR / "bin" / "harness-gemini", gemini_bin)
+        if not (self.plugin / "gemini").exists():
+            shutil.copytree(PLUGIN_DIR / "gemini", self.plugin / "gemini")
+        if not (self.plugin / "skills").exists():
+            shutil.copytree(PLUGIN_DIR / "skills", self.plugin / "skills")
+        g_home = Path(self.home, ".gemini")
+        write(g_home / "antigravity-cli" / "settings.json", json.dumps({"trustedWorkspaces": [os.path.realpath(self.repo)]}))
+        write(g_home / "config" / "config.json", json.dumps({"plugins": {}}))
+        write(g_home / "config" / "mcp_config.json", "")
+        if ready:
+            adapter = (self.plugin / "hooks" / "gemini_pretool.py").resolve()
+            write(
+                g_home / "config" / "hooks.json",
+                json.dumps({"harness": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": f"python3 {adapter}", "timeout": 40}]}]}}),
+            )
+            import hashlib
+            digest = hashlib.sha256(adapter.read_bytes()).hexdigest()
+            write(
+                Path(self.home, ".claude", "harness", "gemini", "canary.json"),
+                json.dumps({"agy_version": "1.5.25", "adapter_sha256": digest, "at": utc(minutes=-1), "ok": True, "detail": "ok"}),
+            )
+            chk = subprocess.run(
+                [sys.executable, str(gemini_bin), "check", "--repo", self.repo, "--purpose", "writer", "--json"],
+                cwd=self.repo,
+                env=self.claude_env(HARNESS_AGY=fake_agy),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            snap = json.loads(chk.stdout)
+            lib_dir = str(self.plugin / "lib")
+            if lib_dir not in sys.path:
+                sys.path.insert(0, lib_dir)
+            from harness_lib import providers as prov
+            obs_path = Path(self.home, ".claude", "harness", "repos", self.key, "gemini", "writer.json")
+            write(
+                obs_path,
+                json.dumps({
+                    "purpose": "writer",
+                    "repo": snap["repo"],
+                    "verified_at": utc(minutes=-1),
+                    "tuple": snap["current"],
+                    "checks": {name: {"ok": True} for name in prov.GEMINI_WRITER_CHECKS},
+                }),
+            )
+        return fake_agy, calls_log
+
+    def test_resolve_driver_order_validation_and_legacy_compat(self):
+        lib_dir = str(self.plugin / "lib")
+        if lib_dir not in sys.path:
+            sys.path.insert(0, lib_dir)
+        from harness_lib.drivers import resolve_driver_order
+
+        with patch.dict(os.environ, self.claude_env(HARNESS_DRIVER_ORDER="claude, codex, gemini, codex"), clear=True):
+            got = resolve_driver_order(self.repo)
+            self.assertEqual(got["order"], ("claude", "codex", "gemini"))
+            self.assertEqual(got["from"], "environment")
+            self.assertIsNone(got["problem"])
+
+        with patch.dict(os.environ, self.claude_env(HARNESS_DRIVER_ORDER="claude,bogus"), clear=True):
+            bad = resolve_driver_order(self.repo)
+            self.assertEqual(bad["order"], ())
+            self.assertIsNotNone(bad["problem"])
+
+        with patch.dict(os.environ, self.claude_env(HARNESS_DRIVER_FALLBACK="codex"), clear=True):
+            leg = resolve_driver_order(self.repo)
+            self.assertEqual(leg["order"], ("claude", "codex"))
+            self.assertTrue(leg["legacy"])
+            self.assertIsNone(leg["problem"])
+
+    def test_codex_primary_usage_limit_spills_over_to_gemini_or_claude(self):
+        fake_agy, _ = self._setup_fake_gemini(ready=True)
+        self.scenario(issues=[issue(12), issue(13, title="Second")], ready=[ready_row(12), ready_row(13, "Second")])
+        until = utc(hours=2)
+        self.put_budget("codex", until, "Codex usage limit (#88 dispatch)")
+        self.codex_run(88, ended_at=utc(minutes=-5), outcome="usage-limit", usage_limit={"at": utc(minutes=-5), "until": until})
+
+        env = self.codex_env(HARNESS_DRIVER_ORDER="codex,gemini,claude", HARNESS_AGY=fake_agy)
+        p = self.dispatch("--only", "12", env=env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        [rec] = self.records_of(12)
+        self.assertEqual((rec["driver"], rec["venue"], rec.get("driver_from")), ("gemini", "gemini", "fallback"))
+        self.assertTrue(wait_for(lambda: pid_gone(rec["pid"])))
+
+        # If Gemini is also held, spillover reaches Claude bg cleanly.
+        self.put_budget("gemini", utc(hours=2), "Gemini usage limit")
+        p2 = self.work("dispatch", "--json", "--only", "13", env=env)
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        [rec13] = self.records_of(13)
+        self.assertEqual((rec13["venue"], rec13.get("driver_from")), ("bg", "fallback"))
+
+    def test_three_way_spillover_skips_held_codex_to_gemini_and_recovers(self):
+        fake_agy, calls_log = self._setup_fake_gemini(ready=True)
+        self.scenario(issues=[issue(12), issue(13, title="Second")], ready=[ready_row(12), ready_row(13, "Second")])
+        self.verified_hold()
+        # Hold codex budget as well, so claude -> codex (held) -> gemini!
+        self.put_budget("codex", utc(hours=2), "Codex usage limit (#99 dispatch)")
+        env = self.claude_env(HARNESS_DRIVER_ORDER="claude,codex,gemini", HARNESS_AGY=fake_agy)
+
+        p = self.dispatch("--only", "12", env=env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        [rec] = self.records_of(12)
+        self.assertEqual(rec["driver"], "gemini")
+        self.assertEqual(rec["venue"], "gemini")
+        self.assertEqual(rec.get("driver_from"), "fallback")
+        self.assertEqual(self.exec_calls(), [])
+        self.assertTrue(os.path.isfile(calls_log))
+
+        # Wait for fake agy to finish, then clear Claude's hold -> ticket #13 returns to Claude!
+        self.assertTrue(wait_for(lambda: pid_gone(rec["pid"])))
+        self.ok("budget", "reset", "subscription", env=env)
+        p2 = self.work("dispatch", "--json", "--only", "13", env=env)
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        [rec13] = self.records_of(13)
+        self.assertEqual(rec13["venue"], "bg")
+        self.assertNotIn("driver_from", rec13)
+
+    def test_all_providers_held_or_unready_refuses_naming_each_blocker(self):
+        fake_agy, _ = self._setup_fake_gemini(ready=False)
+        self.scenario(issues=[issue(12)], ready=[ready_row(12)])
+        self.verified_hold()
+        self.put_budget("codex", utc(hours=2), "Codex usage limit")
+        env = self.claude_env(HARNESS_DRIVER_ORDER="claude,codex,gemini", HARNESS_AGY=fake_agy)
+
+        p = self.dispatch("--only", "12", env=env)
+        self.assertEqual(p.returncode, 1)
+        out = p.stdout + p.stderr
+        self.assertIn("claude", out.lower())
+        self.assertIn("codex", out.lower())
+        self.assertIn("gemini", out.lower())
+        self.assertEqual(self.records_of(12), [])
+
+    def test_manual_subscription_hold_never_spills_over(self):
+        fake_agy, _ = self._setup_fake_gemini(ready=True)
+        self.scenario(issues=[issue(12)], ready=[ready_row(12)])
+        self.hand_hold("manual maintenance")
+        env = self.claude_env(HARNESS_DRIVER_ORDER="claude,codex,gemini", HARNESS_AGY=fake_agy)
+
+        p = self.dispatch("--only", "12", env=env)
+        self.assertHeld(p)
+        self.assertEqual(self.exec_calls(), [])
 
 
 if __name__ == "__main__":
