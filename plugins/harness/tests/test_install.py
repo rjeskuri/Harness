@@ -105,8 +105,8 @@ SETTINGS = {
 # the "$defaults" sentinel (the prose entries are pinned by their opening words, from the ticket's outline, with
 # Asks last; no autoMode.allow entry allows landing).
 RAW_MERGE, LAND, AUTOLAND = "Bash(gh pr merge *)", "Bash(harness-pr land *)", "Bash(harness-pr autoland *)"
-ASK_RULES = [RAW_MERGE]
-RETIRED = {"permissions.ask": [LAND, AUTOLAND]}
+ASK_RULES = []
+RETIRED = {"permissions.ask": [LAND, AUTOLAND, RAW_MERGE]}
 # The three entries #393 rewords, as ~/.claude/settings.json holds them before it (the stale input of the replace
 # tests), and two older stale Review convention entries that earlier add-only merges left in that file.
 STALE_LAND_CONVENTION = (
@@ -156,7 +156,7 @@ AUTO_ALLOW_OPENINGS = ["Writing or loading a com.ryaneskuri.harness-* LaunchAgen
 DEFAULTS = "$defaults"
 LISTS = (("permissions", "allow"), ("permissions", "ask"), ("autoMode", "environment"), ("autoMode", "allow"))
 # What a merge into a file holding none of the snippet's entries reports: every entry counted, "$defaults" not.
-ADDED_ALL = (f"added 11 permissions.allow, {len(ASK_RULES)} permissions.ask, "
+ADDED_ALL = (f"added 11 permissions.allow, "
              f"{len(ENVIRONMENT_OPENINGS)} autoMode.environment, {len(AUTO_ALLOW_OPENINGS)} autoMode.allow")
 
 
@@ -321,7 +321,7 @@ class Install(unittest.TestCase):
         self.assertEqual(merged["permissions"]["deny"], [])
         self.assertEqual(merged["permissions"]["allow"][0], "Bash(ls:*)")
         self.assertEqual(sorted(merged["permissions"]["allow"][1:]), sorted(wanted["permissions", "allow"]))
-        self.assertEqual(merged["permissions"]["ask"], wanted["permissions", "ask"])
+        self.assertEqual(merged["permissions"].get("ask", []), wanted["permissions", "ask"])
         self.assertEqual(merged["autoMode"], {"environment": wanted["autoMode", "environment"],
                                               "allow": wanted["autoMode", "allow"]})
         with open(self.settings, encoding="utf-8") as fh:
@@ -334,7 +334,7 @@ class Install(unittest.TestCase):
         for piece in ("~/.claude/settings.json: set model, effortLevel; ",
                       f'set modelSettings for {", ".join(snippet["modelSettings"])}',
                       'removed enabledPlugins["companion@ryan"]', ADDED_ALL,
-                      "added 11 permissions.allow, 1 permissions.ask, 8 autoMode.environment, 1 autoMode.allow",
+                      "added 11 permissions.allow, 8 autoMode.environment, 1 autoMode.allow",
                       f"(backup settings.json.bak-{today})"):
             self.assertIn(piece, line)
         self.assert_line_counts(line, removed={}, replaced={})                       # nothing retired or stale
@@ -392,7 +392,7 @@ class Install(unittest.TestCase):
         snippet = read_json(SNIPPET)
         wanted = snippet_lists(self)
         expected = {k: snippet[k] for k in ("model", "effortLevel", "modelSettings")}
-        expected["permissions"] = {"allow": wanted["permissions", "allow"], "ask": wanted["permissions", "ask"]}
+        expected["permissions"] = {"allow": wanted["permissions", "allow"]}
         expected["autoMode"] = {"environment": wanted["autoMode", "environment"], "allow": wanted["autoMode", "allow"]}
         self.assertEqual(read_json(self.settings), expected)
         self.assertEqual(self.backups(), [])
@@ -400,7 +400,7 @@ class Install(unittest.TestCase):
         for piece in ("~/.claude/settings.json: set model, effortLevel; ",
                       f'set modelSettings for {", ".join(snippet["modelSettings"])}',
                       ADDED_ALL,
-                      "added 11 permissions.allow, 1 permissions.ask, 8 autoMode.environment, 1 autoMode.allow"):
+                      "added 11 permissions.allow, 8 autoMode.environment, 1 autoMode.allow"):
             self.assertIn(piece, line)
         self.assertTrue(line.endswith(" (created)"), line)
 
@@ -486,10 +486,10 @@ class Install(unittest.TestCase):
                 p = self.install()
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 merged = read_json(self.settings)
-                ask = merged["permissions"]["ask"]
-                self.assertEqual(ask.count(RAW_MERGE), 1, ask)
+                ask = merged.get("permissions", {}).get("ask", [])
+                self.assertNotIn(RAW_MERGE, ask, ask)
                 self.assertEqual([e for e in ask if re.search(r"harness-pr (auto)?land", e)], [], ask)
-                self.assertEqual([e for e in ask if e != RAW_MERGE], own, "own ask rules moved")
+                self.assertEqual(ask, own, "own ask rules moved")
                 self.assertIn("Bash(harness-pr:*)", merged["permissions"]["allow"])  # so landing runs unasked
                 for rule in (LAND, AUTOLAND):
                     self.assertNotIn(rule, merged["permissions"]["allow"])
@@ -503,8 +503,8 @@ class Install(unittest.TestCase):
 
     def test_the_snippet_asks_only_for_raw_merge(self):
         snippet = read_json(SNIPPET)
-        self.assertEqual(snippet["permissions"]["ask"], [RAW_MERGE])
-        self.assertEqual(snippet.get("retired"), {"permissions.ask": [LAND, AUTOLAND]})
+        self.assertEqual(snippet["permissions"]["ask"], [])
+        self.assertEqual(snippet.get("retired"), {"permissions.ask": [LAND, AUTOLAND, RAW_MERGE]})
         for entry in snippet["permissions"]["allow"]:
             self.assertIsNone(re.search(r"\bland\b|autoland|\bmerg", entry, re.IGNORECASE), entry)
         for entry in snippet["autoMode"]["allow"]:
@@ -678,9 +678,9 @@ class Install(unittest.TestCase):
         # The own lists already hold allow[3] and allow[0], env[2] (and the sentinel) and auto_allow[1]: fewer of the
         # first two are added, the ask list loses both retired rules and gains the raw-merge one, and autoMode.allow,
         # already holding its one prose entry, gains nothing and gets no count (only its sentinel moves).
-        self.assertIn(f"added {len(allow) - 2} permissions.allow, {len(ask)} permissions.ask, "
+        self.assertIn(f"added {len(allow) - 2} permissions.allow, "
                       f"{len(ENVIRONMENT_OPENINGS) - 1} autoMode.environment", line)
-        self.assertIn("added 9 permissions.allow, 1 permissions.ask, 7 autoMode.environment", line)
+        self.assertIn("added 9 permissions.allow, 7 autoMode.environment", line)
         self.assertNotRegex(line, r"\d+ autoMode\.allow")
         self.assert_line_counts(line, removed={"permissions.ask": 2}, replaced={})
         self.assertIn(" (backup settings.json.bak-", line)
@@ -797,9 +797,9 @@ class Install(unittest.TestCase):
         line = settings_line(p.stdout)
         self.assertNotIn("already up to date", line)
         self.assert_line_counts(line, added={"autoMode.environment": 1}, replaced={"autoMode.environment": 3})
-        self.assertEqual(counts(line, "removed").get("permissions.ask"), 2, line)
+        self.assertEqual(counts(line, "removed").get("permissions.ask"), 3, line)
         merged = read_json(self.settings)
-        self.assertEqual(merged["permissions"]["ask"], [RAW_MERGE, "Bash(git push --force:*)"])
+        self.assertEqual(merged["permissions"]["ask"], ["Bash(git push --force:*)"])
         self.assertEqual(merged["autoMode"]["environment"], env[:-1] + ["Mine too.", env[-1]])   # Asks appended
         backups = self.backups()
         self.assertEqual(len(backups), 1)
@@ -829,18 +829,18 @@ class Install(unittest.TestCase):
         own_allow = ["Bash(ls:*)"] + wanted["permissions", "allow"]
         auto = {"environment": wanted["autoMode", "environment"] + ["Mine."], "allow": wanted["autoMode", "allow"]}
         cases = {   # name: (ask before, ask after up to the appended entries, appended, removed count)
-            "one copy, alone": ([LAND], [], [RAW_MERGE], 1),
-            "two copies of each around the snippet's rule": ([LAND, AUTOLAND, RAW_MERGE, AUTOLAND, LAND], [RAW_MERGE],
-                                                             [], 4),
+            "one copy, alone": ([LAND], [], [], 1),
+            "two copies of each around the retired raw-merge rule": ([LAND, AUTOLAND, RAW_MERGE, AUTOLAND, LAND], [],
+                                                                     [], 5),
             "one of each between own rules": (["Bash(git push --force:*)", LAND, "Bash(npm publish:*)", AUTOLAND],
-                                              ["Bash(git push --force:*)", "Bash(npm publish:*)"], [RAW_MERGE], 2),
+                                              ["Bash(git push --force:*)", "Bash(npm publish:*)"], [], 2),
             "copies beside rules that only resemble them": (
                 [LAND, "Bash(harness-pr land 42)", RAW_MERGE, LAND, "Bash(git reset --hard:*)", AUTOLAND, LAND,
                  "Bash(harness-pr land:*)"],
-                ["Bash(harness-pr land 42)", RAW_MERGE, "Bash(git reset --hard:*)", "Bash(harness-pr land:*)"],
-                [], 4),
-            "none to remove": (["Bash(git push --force:*)", RAW_MERGE],
-                               ["Bash(git push --force:*)", RAW_MERGE], [], 0),
+                ["Bash(harness-pr land 42)", "Bash(git reset --hard:*)", "Bash(harness-pr land:*)"],
+                [], 5),
+            "none to remove": (["Bash(git push --force:*)"],
+                               ["Bash(git push --force:*)"], [], 0),
         }
         for name, (ask, kept, appended, removed) in cases.items():
             with self.subTest(case=name):
@@ -1121,7 +1121,7 @@ class Install(unittest.TestCase):
                 p = self.install()
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 merged = read_json(self.settings)
-                for obj, merged_keys in (("permissions", {"allow", "ask"}), ("autoMode", {"environment", "allow"})):
+                for obj, merged_keys in (("permissions", {"allow"}), ("autoMode", {"environment", "allow"})):
                     theirs = mine.get(obj, {})
                     self.assertEqual(set(merged[obj]), set(theirs) | merged_keys)        # nothing added beside
                     for key in set(theirs) - merged_keys:                                # deny, defaultMode, ...

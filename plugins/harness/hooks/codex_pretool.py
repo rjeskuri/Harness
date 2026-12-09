@@ -153,6 +153,8 @@ def check_shell_parts(command: str, cwd: str, role, protected):
             why = role_refusal(branch_guard, name, args)
             if why:
                 raise CodexDenied(why)
+            if landing(branch_guard, name, args):
+                raise CodexDenied(f"Codex role {role} cannot land or merge pull requests.")
         if name == "codex" and args not in (["--help"], ["--version"], ["login", "status"]):
             raise CodexDenied("A Codex session cannot start another Codex process with these arguments.")
         for _, path, _, _ in branch_guard.writes(part, name, args, state["cwd"]):
@@ -163,8 +165,6 @@ def check_shell_parts(command: str, cwd: str, role, protected):
                 check_write(branch_guard.absolute(word, where), protected)
         if name == "harness-codex" and args[:1] == ["probe"]:
             raise CodexDenied("Harness guard hooks are active.")
-        if name == "gh" and args[:1] != ["api"] and landing(branch_guard, name, args):
-            raise CodexDenied("Raw gh pr merge skips the Harness landing gates. Use harness-pr land.")
         if name in ("cd", "pushd", "popd"):
             # The shared walker removes quotes and expands directory variables.
             # Never treat its guess for a dynamic directory as a patch's target.

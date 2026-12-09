@@ -196,8 +196,6 @@ def check_shell_parts(command: str, cwd: str, role: str | None, protected: tuple
             raise GeminiDenied("An agy session cannot start another agy process with these arguments.")
         if name == "harness-gemini" and args[:1] == ["probe"]:
             raise GeminiDenied("Harness guard hooks are active.")
-        if name == "gh" and args[:1] != ["api"] and landing(branch_guard, name, args):
-            raise GeminiDenied("Raw gh pr merge skips the Harness landing gates. Use harness-pr land.")
         for _, path, _, _ in branch_guard.writes(part, name, args, state["cwd"]):
             check_write(path, protected)
             if role in WRITER_ROLES:

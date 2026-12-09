@@ -51,7 +51,7 @@ class PermsSyncTest(unittest.TestCase):
                 "model": "opus",
                 "permissions": {
                     "allow": ["Read(~/notes/**)", "Bash(pytest:*)"],
-                    "ask": ["Bash(gh pr merge *)"],
+                    "ask": ["Bash(gh pr merge *)", "Bash(npm publish *)"],
                     "deny": [],
                 },
             }, indent=2) + "\n",
@@ -91,16 +91,18 @@ class PermsSyncTest(unittest.TestCase):
             "ls", "cat", "grep", "docker ps", "docker restart", "scripts/verify.sh", "cmux",
         ):
             self.assertIn(rule, manifest["allow"], manifest["allow"])
-        self.assertIn("gh pr merge", manifest["ask"])
+        self.assertNotIn("gh pr merge", manifest["ask"])
+        self.assertIn("npm publish", manifest["ask"])
         self.assertIn("git push --force", manifest["deny"])
 
-        # Claude gained Codex's `uv run` and Gemini's `rg`, while preserving Read(~/notes/**) and model.
+        # Claude gained Codex's `uv run` and Gemini's `rg`, retired `gh pr merge` from ask, while preserving Read(~/notes/**) and model.
         claude = json.loads(self.claude_settings.read_text(encoding="utf-8"))
         self.assertEqual(claude["model"], "opus")
         self.assertIn("Read(~/notes/**)", claude["permissions"]["allow"])
         self.assertIn("Bash(uv run *)", claude["permissions"]["allow"])
         self.assertIn("Bash(rg:*)", claude["permissions"]["allow"])
-        self.assertIn("Bash(gh pr merge *)", claude["permissions"]["ask"])
+        self.assertNotIn("Bash(gh pr merge *)", claude["permissions"]["ask"])
+        self.assertIn("Bash(npm publish *)", claude["permissions"]["ask"])
 
         # Codex preserved terminal rules block and added synced permissions block.
         codex_text = self.codex_rules.read_text(encoding="utf-8")
@@ -109,7 +111,8 @@ class PermsSyncTest(unittest.TestCase):
         self.assertIn('prefix_rule(pattern=["pytest"], decision="allow")', codex_text)
         self.assertIn('prefix_rule(pattern=["rg"], decision="allow")', codex_text)
         self.assertIn('prefix_rule(pattern=["uv", "run"], decision="allow")', codex_text)
-        self.assertIn('prefix_rule(pattern=["gh", "pr", "merge"], decision="prompt")', codex_text)
+        self.assertNotIn('prefix_rule(pattern=["gh", "pr", "merge"], decision="prompt")', codex_text)
+        self.assertIn('prefix_rule(pattern=["npm", "publish"], decision="prompt")', codex_text)
         self.assertIn('prefix_rule(pattern=["git", "push", "--force"], decision="forbidden")', codex_text)
 
         # Gemini gained Claude's `pytest` and Codex's `uv run`, rewrote legacy `command(rg *)` to `command(rg)`,
@@ -123,7 +126,8 @@ class PermsSyncTest(unittest.TestCase):
         self.assertNotIn("command(rg *)", gemini["permissions"]["allow"])
         self.assertIn("command(git)", gemini["permissions"]["allow"])
         self.assertIn("command(harness-board)", gemini["permissions"]["allow"])
-        self.assertIn("command(gh pr merge)", gemini["permissions"]["ask"])
+        self.assertNotIn("command(gh pr merge)", gemini["permissions"]["ask"])
+        self.assertIn("command(npm publish)", gemini["permissions"]["ask"])
         self.assertIn("command(git push --force)", gemini["permissions"]["deny"])
 
         # Second sync is completely idempotent (unchanged, no extra backups).
@@ -139,7 +143,8 @@ class PermsSyncTest(unittest.TestCase):
             json.dumps({
                 "agentMode": "accept-edits",
                 "permissions": {
-                    "allow": ["command(git push --force *)", "command(gh pr merge *)", "command(make test *)"],
+                    "allow": ["command(git push --force *)", "command(npm publish *)", "command(make test *)"],
+                    "ask": ["command(npm publish *)"],
                 },
             }),
             encoding="utf-8",
@@ -152,9 +157,9 @@ class PermsSyncTest(unittest.TestCase):
         self.assertIn("command(make test)", gemini["permissions"]["allow"])
         self.assertNotIn("command(make test *)", gemini["permissions"]["allow"])
         self.assertNotIn("command(git push --force)", gemini["permissions"]["allow"])
-        self.assertNotIn("command(gh pr merge)", gemini["permissions"]["allow"])
+        self.assertNotIn("command(npm publish)", gemini["permissions"]["allow"])
         self.assertIn("command(git push --force)", gemini["permissions"]["deny"])
-        self.assertIn("command(gh pr merge)", gemini["permissions"]["ask"])
+        self.assertIn("command(npm publish)", gemini["permissions"]["ask"])
 
     def test_help_init_status_and_malformed_fails_closed(self):
         self.assertEqual(self.run_tool("--help").returncode, 0)

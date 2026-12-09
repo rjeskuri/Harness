@@ -79,9 +79,7 @@ DEFAULT_ALLOW = (
     "harness-perms",
     "harness-agents",
 )
-DEFAULT_ASK = (
-    "gh pr merge",
-)
+DEFAULT_ASK = ()
 DEFAULT_DENY = (
     "git push --force",
     "git push -f",
@@ -93,7 +91,7 @@ DEFAULT_DENY = (
     "security add-generic-password",
     "security delete-generic-password",
 )
-RETIRED_ASK = frozenset({"harness-pr land", "harness-pr autoland"})
+RETIRED_ASK = frozenset({"harness-pr land", "harness-pr autoland", "gh pr merge"})
 
 SYNC_BEGIN = "# BEGIN Harness synced permissions"
 SYNC_END = "# END Harness synced permissions"

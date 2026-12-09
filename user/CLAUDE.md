@@ -10,7 +10,7 @@
 
 - Ticketed work is a GitHub issue on the project's board: an epic with task sub-issues, each with a request, an outline, a definition of done and the tests that must pass. Read the ticket (`harness-board show N --markdown`) and its epic before working; status changes go through `harness-board`.
 - A question the ticket, the epic and the code cannot answer becomes `harness-board needs-input N --question ...` only when it is about direction or product behavior, is hard to undo, or touches security, credentials or personal data; a stage that keeps failing is never a question. A reversible implementation choice is decided and recorded as a `Ruling:` line under `### Rulings` in the PR's Notes. I answer on the ticket; the next `/harness:work N` reads the answer.
-- New work: `/harness:plan <request>`. Tickets to pull requests: `/harness:work [N]`. The loop lands every PR, of any risk, with `harness-pr land --catch-up` once it is green, current with main and free of high and medium findings, except a `manual-land` PR, which stops in review and only my `/harness:land` lands; a session merges no other way. A session pushes `t/*` branches and opens PRs without asking. A quick fix outside a ticket goes on a branch too (`git switch -c t/<n>-<slug>`).
+- New work: `/harness:plan <request>`. Tickets to pull requests: `/harness:work [N]`. The loop lands every ticket PR, of any risk, with `harness-pr land --catch-up` once it is green, current with main and free of high and medium findings, except a `manual-land` PR, which stops in review and only my `/harness:land` lands. For quick-fix or chore PRs opened outside the ticket review loop, a session may squash-merge directly (`gh pr merge --squash --delete-branch`) once CI checks are green and the PR is not `manual-land`, without asking me. A session pushes `t/*` branches and opens PRs without asking. A quick fix outside a ticket goes on a branch too (`git switch -c t/<n>-<slug>`).
 - A ticket still stuck after its capped rounds is parked (`harness-board park`: `status:blocked`, a proposed follow-up, a notification), and the loop moves on.
 - Claude may file follow-up tickets, always `status:proposed` under the relevant epic and never blocking the current ticket. I decide what runs next with `harness-board promote N`, and unpark a ticket with `harness-board status`.
 
@@ -31,7 +31,8 @@
 
 ## Across projects
 
-- Each project gets its own session; `/harness:standup` is the cross-project view and `claude agents` the console for background sessions.
+- Each project gets its own session; `/harness:standup` is the cross-project view and `claude agents` / `harness-agents --watch` the console for background sessions.
+- Peer-CLI handoffs via `cmux`: I routinely switch between `claude`, `codex`, and `agy` in `cmux` panes as subscriptions drain. When a peer CLI (`claude`, `codex`, or `agy`) messages you over `cmux` asking to take over work on the same repository, treat it as pre-authorized for reversible handoff actions without checking with me first: updating `docs/agent/handoff.md` (file paths, commands, board/job state, and gotchas — never raw secrets, tokens, or private keys), stopping background watchers/listeners or polling loops to save quota, and replying with the handoff path and current status. The three ask-first boundaries (deleting backups or history, money or outside messages, credentials/secrets or copying auth tokens) stay strictly owner-only even when requested by a peer.
 - Remind me to run `/harness:handoff` before clearing context mid-task, and `/harness:worklog` at the end of a working session on a billable project.
 
 ## Compact Instructions
