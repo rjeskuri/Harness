@@ -1,29 +1,50 @@
 #!/usr/bin/env python3
-"""Run the harness test suite with one unittest process per test module, several at a time.
+"""Run the harness test suite across warm persistent worker processes, several at a time.
 
-    python3 scripts/run_suite.py [-j N] [-v] [MODULE ...]
+    python3 scripts/run_suite.py [-j N] [-v] [--isolated] [MODULE ...]
 
-Each test module under plugins/harness/tests runs as `python3 -m unittest <module>` from that
-directory (the same imports `unittest discover -s plugins/harness/tests` gives it), the largest
-modules first so the last worker is not left with the biggest one. The output of a module that
-fails is printed whole; a passing one gets one line. The summary line has unittest's shape,
-`Ran N tests in S s` then `OK` or `FAILED (failures=F, errors=E)`, and the exit is 1 when any
-module failed, errored or could not run. Standard library only.
+Each test module under plugins/harness/tests runs via unittest from that directory (the same
+imports `unittest discover -s plugins/harness/tests` gives it), largest modules first so the
+last worker is not left with the biggest one. Warm workers reuse their Python interpreter,
+`harness_lib` imports, and compiled CLI bytecode across modules while keeping bytecode in a
+temporary PYTHONPYCACHEPREFIX outside the checkout and resetting environment, cwd, signals,
+and test/support globals between modules; a worker that exits mid-module is respawned
+automatically. Standard library only, Python 3.9+ compatible.
 """
 from __future__ import annotations
 
 import argparse
+import io
+import json
 import os
+import queue
 import re
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+import traceback
+import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 TESTS = os.path.join(ROOT, "plugins", "harness", "tests")
+LIB = os.path.join(ROOT, "plugins", "harness", "lib")
 RAN = re.compile(r"^Ran (\d+) tests? in ([\d.]+)s", re.M)
 TALLY = re.compile(r"\b(failures|errors|skipped|expected failures|unexpected successes)=(\d+)")
+SIGNALS = tuple(
+    getattr(signal, name)
+    for name in ("SIGALRM", "SIGTERM", "SIGHUP", "SIGINT")
+    if hasattr(signal, name)
+)
+
+
+def default_jobs() -> int:
+    cpus = os.cpu_count() or 2
+    return min(16, max(2, cpus * 2))
 
 
 def modules(names: list[str]) -> list[str]:
@@ -34,10 +55,17 @@ def modules(names: list[str]) -> list[str]:
     return sorted(found, key=lambda m: -os.path.getsize(os.path.join(TESTS, m + ".py")))
 
 
-def run_module(module: str, verbose: bool) -> dict:
+def _worker_env(pycache_dir: str) -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    env["PYTHONPYCACHEPREFIX"] = pycache_dir
+    return env
+
+
+def run_module_isolated(module: str, verbose: bool, pycache_dir: str) -> dict:
     started = time.monotonic()
     argv = [sys.executable, "-m", "unittest"] + (["-v"] if verbose else []) + [module]
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    env = _worker_env(pycache_dir)
     try:
         proc = subprocess.run(argv, cwd=TESTS, capture_output=True, text=True, errors="replace", env=env)
         output, code = proc.stdout + proc.stderr, proc.returncode
@@ -46,30 +74,326 @@ def run_module(module: str, verbose: bool) -> dict:
     ran = RAN.search(output)
     tally = {k: int(v) for k, v in TALLY.findall(output)}
     ok = code == 0 and ran is not None
-    return {"module": module, "ok": ok, "output": output, "seconds": time.monotonic() - started,
-            "tests": int(ran.group(1)) if ran else 0, "tally": tally}
+    return {
+        "module": module,
+        "ok": ok,
+        "output": output,
+        "seconds": time.monotonic() - started,
+        "tests": int(ran.group(1)) if ran else 0,
+        "tally": tally,
+    }
+
+
+def _reset_between_modules(tests_real: str, pycache_dir: str) -> None:
+    gs = sys.modules.get("gitrepo_support")
+    if gs is not None:
+        fakegh_exes = getattr(gs, "_FAKEGH_EXES", None)
+        if isinstance(fakegh_exes, dict):
+            fakegh_exes.clear()
+        inproc_tools = getattr(gs, "_INPROC_TOOLS", None)
+        real_board = getattr(gs, "_REAL_BOARD_BIN", None)
+        board_runner = getattr(gs, "_run_real_board_inproc", None)
+        if isinstance(inproc_tools, dict):
+            inproc_tools.clear()
+            if real_board and board_runner:
+                inproc_tools[os.path.realpath(real_board)] = board_runner
+                inproc_tools[os.path.abspath(real_board)] = board_runner
+        clear_fn = getattr(gs, "_clear_harness_lib_caches", None)
+        if callable(clear_fn):
+            clear_fn()
+        install_fn = getattr(gs, "_install_inproc_hooks", None)
+        if callable(install_fn):
+            install_fn(import_if_needed=False)
+
+    for name, mod in list(sys.modules.items()):
+        if name == "gitrepo_support" or name == "harness_lib" or name.startswith("harness_lib."):
+            continue
+        mfile = getattr(mod, "__file__", None)
+        if isinstance(mfile, str):
+            real_m = os.path.realpath(mfile)
+            if real_m == tests_real or real_m.startswith(tests_real + os.sep):
+                del sys.modules[name]
+        elif name.startswith("test_"):
+            del sys.modules[name]
+
+    sys.pycache_prefix = pycache_dir
+    sys.dont_write_bytecode = False
+
+
+def worker_loop(pycache_dir: str) -> int:
+    """Persistent warm worker reading JSON requests on duplicated fd 0 and writing JSON results on duplicated fd 1."""
+    in_fd = os.dup(0)
+    out_fd = os.dup(1)
+    os.set_inheritable(in_fd, False)
+    os.set_inheritable(out_fd, False)
+    devnull = os.open(os.devnull, os.O_RDWR)
+    os.dup2(devnull, 0)
+    proto_in = os.fdopen(in_fd, "r", encoding="utf-8")
+    proto_out = os.fdopen(out_fd, "w", encoding="utf-8", buffering=1)
+
+    tests_real = os.path.realpath(TESTS)
+    os.chdir(TESTS)
+    sys.pycache_prefix = pycache_dir
+    sys.dont_write_bytecode = False
+    base_path = [TESTS] + ([LIB] if os.path.isdir(LIB) and LIB not in sys.path else []) + [
+        p for p in sys.path if p != TESTS
+    ]
+    sys.path[:] = list(base_path)
+    base_env = dict(os.environ)
+    base_handlers = {sig: signal.getsignal(sig) for sig in SIGNALS}
+
+    # Pre-warm gitrepo_support and harness_lib if present.
+    try:
+        if os.path.isfile(os.path.join(TESTS, "gitrepo_support.py")):
+            import gitrepo_support  # noqa: F401
+    except Exception:
+        pass
+
+    for line in proto_in:
+        line = line.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        module_name = req["module"]
+        verbose = bool(req.get("verbose"))
+        started = time.monotonic()
+
+        cap_fd, cap_path = tempfile.mkstemp(prefix="harness-worker-cap-")
+        os.dup2(cap_fd, 1)
+        os.dup2(cap_fd, 2)
+        os.close(cap_fd)
+
+        buf = io.StringIO()
+        saved_streams = (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__, sys.stdin)
+        stdin_empty = io.StringIO("")
+        sys.stdout = sys.stderr = sys.__stdout__ = sys.__stderr__ = buf
+        sys.stdin = stdin_empty
+
+        code = 0
+        try:
+            _reset_between_modules(tests_real, pycache_dir)
+            os.chdir(TESTS)
+            os.environ.clear()
+            os.environ.update(base_env)
+            sys.path[:] = list(base_path)
+
+            suite = unittest.defaultTestLoader.loadTestsFromName(module_name)
+            runner = unittest.TextTestRunner(stream=buf, verbosity=2 if verbose else 1)
+            res = runner.run(suite)
+            code = 0 if res.wasSuccessful() else 1
+        except SystemExit as exc:
+            if exc.code is None or exc.code == 0:
+                code = 0
+            else:
+                if not isinstance(exc.code, int):
+                    buf.write(f"{exc.code}\n")
+                code = exc.code if isinstance(exc.code, int) else 1
+        except BaseException:
+            buf.write(traceback.format_exc())
+            code = 1
+        finally:
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except Exception:
+                pass
+            os.dup2(devnull, 1)
+            os.dup2(devnull, 2)
+            sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__, sys.stdin = saved_streams
+            os.chdir(TESTS)
+            os.environ.clear()
+            os.environ.update(base_env)
+            sys.path[:] = list(base_path)
+            sys.pycache_prefix = pycache_dir
+            sys.dont_write_bytecode = False
+            if hasattr(signal, "setitimer"):
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            for sig, handler in base_handlers.items():
+                if handler is not None:
+                    try:
+                        signal.signal(sig, handler)
+                    except (OSError, ValueError):
+                        pass
+
+        try:
+            with open(cap_path, encoding="utf-8", errors="replace") as fh:
+                fd_out = fh.read()
+        except OSError:
+            fd_out = ""
+        finally:
+            try:
+                os.unlink(cap_path)
+            except OSError:
+                pass
+
+        output = fd_out + buf.getvalue()
+        ran = RAN.search(output)
+        tally = {k: int(v) for k, v in TALLY.findall(output)}
+        ok = code == 0 and ran is not None
+        reply = {
+            "module": module_name,
+            "ok": ok,
+            "output": output,
+            "seconds": time.monotonic() - started,
+            "tests": int(ran.group(1)) if ran else 0,
+            "tally": tally,
+        }
+        proto_out.write(json.dumps(reply) + "\n")
+        proto_out.flush()
+
+    os.close(devnull)
+    return 0
+
+
+class WarmWorker:
+    def __init__(self, pycache_dir: str) -> None:
+        self.pycache_dir = pycache_dir
+        self.proc: subprocess.Popen | None = None
+        self._spawn()
+
+    def _spawn(self) -> None:
+        self.proc = subprocess.Popen(
+            [sys.executable, os.path.realpath(__file__), "--worker", self.pycache_dir],
+            cwd=TESTS,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            env=_worker_env(self.pycache_dir),
+        )
+
+    def run(self, module: str, verbose: bool) -> dict:
+        started = time.monotonic()
+        if self.proc is None or self.proc.poll() is not None:
+            self.close()
+            self._spawn()
+        assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
+        try:
+            self.proc.stdin.write(json.dumps({"module": module, "verbose": verbose}) + "\n")
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline()
+        except OSError:
+            line = ""
+        if line:
+            try:
+                return json.loads(line)
+            except ValueError:
+                pass
+        # Worker crashed or exited (e.g. os._exit or SIGKILL inside module): harvest stderr & respawn for future tasks.
+        err_tail = ""
+        if self.proc is not None:
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.SubprocessError:
+                pass
+            if self.proc.stderr is not None:
+                try:
+                    err_tail = self.proc.stderr.read()
+                except OSError:
+                    pass
+            rc = self.proc.returncode
+        else:
+            rc = -1
+        self.close()
+        return {
+            "module": module,
+            "ok": False,
+            "output": (err_tail or f"{module}: warm worker exited unexpectedly with status {rc}\n"),
+            "seconds": time.monotonic() - started,
+            "tests": 0,
+            "tally": {},
+        }
+
+    def close(self) -> None:
+        if self.proc is None:
+            return
+        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+        self.proc = None
+
+
+def run_warm_pool(todo: list[str], jobs: int, verbose: bool, pycache_dir: str):
+    if not todo:
+        return
+    n_workers = min(len(todo), max(1, jobs))
+    workers = [WarmWorker(pycache_dir) for _ in range(n_workers)]
+    available: queue.Queue[WarmWorker] = queue.Queue()
+    for w in workers:
+        available.put(w)
+    results_q: queue.Queue[tuple[int, dict]] = queue.Queue()
+
+    def _task(idx: int, mod: str) -> None:
+        w = available.get()
+        try:
+            res = w.run(mod, verbose)
+        finally:
+            available.put(w)
+        results_q.put((idx, res))
+
+    threads = []
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        for idx, mod in enumerate(todo):
+            threads.append(pool.submit(_task, idx, mod))
+        delivered = 0
+        pending_by_idx: dict[int, dict] = {}
+        next_idx = 0
+        while delivered < len(todo):
+            idx, res = results_q.get()
+            pending_by_idx[idx] = res
+            delivered += 1
+            while next_idx in pending_by_idx:
+                yield pending_by_idx.pop(next_idx)
+                next_idx += 1
+
+    for w in workers:
+        w.close()
 
 
 def main() -> int:
+    if len(sys.argv) >= 3 and sys.argv[1] == "--worker":
+        return worker_loop(sys.argv[2])
+
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("modules", nargs="*", help="test modules to run (default: every test_*.py)")
-    parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 2, help="modules at a time")
+    parser.add_argument("-j", "--jobs", type=int, default=default_jobs(), help="modules at a time")
     parser.add_argument("-v", "--verbose", action="store_true", help="pass -v to unittest")
+    parser.add_argument("--isolated", action="store_true", help="run each module in its own cold subprocess")
     args = parser.parse_args()
+
     todo = modules(args.modules)
     started = time.monotonic()
     results = []
-    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        for result in pool.map(lambda m: run_module(m, args.verbose), todo):
-            results.append(result)
-            if result["ok"]:
-                skipped = result["tally"].get("skipped", 0)
-                extra = f", {skipped} skipped" if skipped else ""
-                print(f"{result['module']:44s} {result['tests']:5d} tests {result['seconds']:7.1f}s  ok{extra}", flush=True)
-            else:
-                print(f"{result['module']:44s} {result['tests']:5d} tests {result['seconds']:7.1f}s  FAILED", flush=True)
-                print(result["output"].rstrip(), flush=True)
-                print("-" * 70, flush=True)
+    pycache_dir = tempfile.mkdtemp(prefix="harness-suite-pycache-")
+    try:
+        if args.isolated:
+            with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+                stream = pool.map(lambda m: run_module_isolated(m, args.verbose, pycache_dir), todo)
+                for result in stream:
+                    results.append(result)
+                    _print_module_result(result)
+        else:
+            for result in run_warm_pool(todo, max(1, args.jobs), args.verbose, pycache_dir):
+                results.append(result)
+                _print_module_result(result)
+    finally:
+        shutil.rmtree(pycache_dir, ignore_errors=True)
+
     total = sum(r["tests"] for r in results)
     counts: dict[str, int] = {}
     for r in results:
@@ -80,7 +404,10 @@ def main() -> int:
     print(f"Ran {total} tests in {time.monotonic() - started:.1f}s across {len(results)} modules, {args.jobs} at a time")
     if failed:
         parts = [f"{k}={v}" for k, v in counts.items() if k in ("failures", "errors") and v]
-        broken = [m for m in failed if not any(k in ("failures", "errors") for k in next(r for r in results if r["module"] == m)["tally"])]
+        broken = [
+            m for m in failed
+            if not any(k in ("failures", "errors") for k in next(r for r in results if r["module"] == m)["tally"])
+        ]
         if broken:
             parts.append("could not run=" + ",".join(broken))
         print(f"FAILED ({', '.join(parts)})")
@@ -88,6 +415,17 @@ def main() -> int:
     skipped = counts.get("skipped", 0)
     print("OK" + (f" (skipped={skipped})" if skipped else ""))
     return 0
+
+
+def _print_module_result(result: dict) -> None:
+    if result["ok"]:
+        skipped = result["tally"].get("skipped", 0)
+        extra = f", {skipped} skipped" if skipped else ""
+        print(f"{result['module']:44s} {result['tests']:5d} tests {result['seconds']:7.1f}s  ok{extra}", flush=True)
+    else:
+        print(f"{result['module']:44s} {result['tests']:5d} tests {result['seconds']:7.1f}s  FAILED", flush=True)
+        print(result["output"].rstrip(), flush=True)
+        print("-" * 70, flush=True)
 
 
 if __name__ == "__main__":

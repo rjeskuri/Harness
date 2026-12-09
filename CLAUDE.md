@@ -3,7 +3,8 @@
 Ryan's Claude Code harness: one plugin (agents, skills, hooks, command-line tools) that every project on this Mac loads in place from this checkout. Correct means the hooks deny exactly what `docs/design.md` says and the tools keep its contracts.
 
 ## Commands
-- Verify, the whole suite, one process per test module in parallel (CI runs the same): `python3 scripts/run_suite.py`
+- Verify, the whole suite, warm persistent workers in parallel (CI runs the same; `--isolated` for cold processes): `python3 scripts/run_suite.py`
+- Impacted tests for changed files via AST import graph: `plugins/harness/bin/harness-red impacted [--base main]`
 - One module: `python3 -m unittest discover -s plugins/harness/tests -p test_work.py`
 - Canary, is the plugin every project loads still working: `sh scripts/smoke.sh`
 - Loop smoke, one ticket through `/harness:work` in the sandbox repo (about 20 minutes): `python3 scripts/loop_smoke.py run --sandbox <path> [--plugin <worktree>/plugins/harness]`
