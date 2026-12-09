@@ -519,10 +519,141 @@ class Stage(tw.WorkTest):
                     if argv[0] == "breaker":
                         self.assertEqual((data["action"], data["next_tier"]), ("done", None))
                     self.assertEqual(data["number"], n)
-                    self.assertEqual({k: v for k, v in data.items() if k not in ("next", "number")},
+                    self.assertEqual({k: v for k, v in data.items() if k != "next" and k != "number"},
                                      {k: v for k, v in theirs.items() if k != "number"})
                     actions.add(data["action"])
         self.assertEqual(actions, {"done", "retry", "escalate", "park"})
+
+
+class Advance(tw.WorkTest):
+    """Tests for `harness-work advance N --json` (#696)."""
+
+    def _setup_ticket_worktree(self, number=340, risk="low", size="M"):
+        wt = os.path.join(self.repo, ".claude", "worktrees", f"t-{number}-adv")
+        self.git(self.repo, "worktree", "add", "-q", "-b", f"t/{number}-adv", wt, "origin/main")
+        tw.write(os.path.join(wt, "tests", "test_adv.py"), "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): self.assertTrue(False)\n")
+        self.git(wt, "add", "-A")
+        self.git(wt, "commit", "-q", "-m", "Add red test")
+        head = self.git(wt, "rev-parse", "HEAD")
+        base_sha = self.git(wt, "merge-base", "HEAD", "origin/main")
+        # Write a current red record for this branch.
+        import hashlib
+        with open(os.path.join(wt, "tests", "test_adv.py"), "rb") as fh:
+            data = fh.read()
+        test_hash = hashlib.sha256(b"tests/test_adv.py\n" + data).hexdigest()
+        slug = f"t-{number}-adv"
+        tw.write(
+            os.path.join(self.home, ".claude", "harness", "repos", self.key, "red", slug + ".json"),
+            json.dumps({
+                "branch": f"t/{number}-adv", "base_sha": base_sha, "kind": "assertion", "exit": 1,
+                "test_files": ["tests/test_adv.py"], "run_files": ["tests/test_adv.py"],
+                "test_hash": test_hash, "cmd": "python3 -m unittest tests/test_adv.py", "tail": "AssertionError",
+            }),
+        )
+        labels = ["task", "status:in-progress", f"size:{size}", f"risk:{risk}"]
+        tw.write(
+            self.cache_path(number),
+            json.dumps({
+                "number": number, "title": "Advance ticket", "type": "task", "size": size, "risk": risk,
+                "flags": [], "labels": labels, "tier": tw.route_of("task", size, risk)[0],
+                "branch": f"t/{number}-adv", "worktree": wt, "attempts": [],
+                "sections": {"request": "Advance handoff.", "definition_of_done": ["- [ ] Works"]},
+            }),
+        )
+        return wt, head
+
+    def _put_role_record(self, number, wt, role, stage, head, *, role_id, outcome="ok", commit=None, ended=True):
+        rec = {
+            "id": role_id, "ticket": number, "role": role, "stage": stage, "driver": "claude",
+            "model": "opus", "effort": None, "worktree": wt, "head": head,
+            "commit": commit or head, "outcome": outcome,
+            "started_at": "2026-12-09T10:00:00Z",
+            "ended_at": "2026-12-09T10:01:00Z" if ended else None,
+        }
+        tw.write(os.path.join(self.home, ".claude", "harness", "repos", self.key, "roles", role_id + ".json"), json.dumps(rec))
+        return rec
+
+    def test_advance_launches_the_next_routed_role(self):
+        """Completed tests/code evidence yields one coder/reviewer launch, its run ID, and a bounded brief."""
+        wt, head = self._setup_ticket_worktree(341)
+        self.ok("stage", "341", "tests", "pass")
+        p = self.work("advance", "341", "--dry-run", "--json")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        out = json.loads(p.stdout)
+        self.assertEqual((out["from_stage"], out["to_stage"], out["role"], out["head"]), ("tests", "code", "coder", head))
+        self.assertTrue(out.get("run_id"))
+        self.assertTrue(os.path.isfile(out["brief_file"]))
+        brief_text = open(out["brief_file"], encoding="utf-8").read()
+        self.assertIn(head, brief_text)
+        self.assertIn("tests/test_adv.py", brief_text)
+        self.assertLessEqual(len(brief_text), 24000)
+
+        # Now complete code stage -> advance transitions code -> review pinned to head.
+        self.ok("stage", "341", "code", "pass")
+        p2 = self.work("advance", "341", "--dry-run", "--json")
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        out2 = json.loads(p2.stdout)
+        self.assertEqual((out2["from_stage"], out2["to_stage"], out2["role"], out2["head"]), ("code", "review", "reviewer", head))
+        self.assertTrue(out2.get("run_id"))
+
+    def test_advance_recovers_interrupted_and_replayed_handoffs(self):
+        """Repeating advance reconciles the existing pending/completed role run without duplicate launches or attempts."""
+        wt, head = self._setup_ticket_worktree(342)
+        self.ok("stage", "342", "tests", "pass")
+        attempts_before = len(self.read_json(self.cache_path(342))["attempts"])
+        out1 = json.loads(self.ok("advance", "342", "--dry-run", "--json").stdout)
+        out2 = json.loads(self.ok("advance", "342", "--dry-run", "--json").stdout)
+        self.assertEqual(out2["run_id"], out1["run_id"])
+        self.assertTrue(out2["reused"])
+        self.assertEqual(len(self.read_json(self.cache_path(342))["attempts"]), attempts_before)
+
+        # Also reconciles a pre-existing role record on disk even if loop checkpoint was missing.
+        wt2, head2 = self._setup_ticket_worktree(343)
+        self.ok("stage", "343", "tests", "pass")
+        self._put_role_record(343, wt2, "coder", "code", head2, role_id="20261209T100000Z-343-coder-aabbccdd11223344", ended=False)
+        out3 = json.loads(self.ok("advance", "343", "--dry-run", "--json").stdout)
+        self.assertEqual(out3["run_id"], "20261209T100000Z-343-coder-aabbccdd11223344")
+        self.assertTrue(out3["reused"])
+
+    def test_advance_refuses_changed_or_ambiguous_evidence(self):
+        """Changed head, stale red proof, dirty worktree, or conflicting role records exits nonzero and launches nothing."""
+        # 1. Stale red proof (test file modified after red record).
+        wt, _head = self._setup_ticket_worktree(344)
+        self.ok("stage", "344", "tests", "pass")
+        tw.write(os.path.join(wt, "tests", "test_adv.py"), "import unittest\n# modified after red!\n")
+        self.git(wt, "add", "-A")
+        self.git(wt, "commit", "-q", "-m", "Edit test after red")
+        p_stale = self.work("advance", "344", "--dry-run", "--json")
+        self.assertNotEqual(p_stale.returncode, 0, p_stale.stdout + p_stale.stderr)
+
+        # 2. Dirty worktree.
+        wt2, _head2 = self._setup_ticket_worktree(345)
+        self.ok("stage", "345", "tests", "pass")
+        tw.write(os.path.join(wt2, "untracked.txt"), "dirty\n")
+        p_dirty = self.work("advance", "345", "--dry-run", "--json")
+        self.assertNotEqual(p_dirty.returncode, 0, p_dirty.stdout + p_dirty.stderr)
+
+        # 3. Conflicting active role records for same ticket + stage.
+        wt3, head3 = self._setup_ticket_worktree(346)
+        self.ok("stage", "346", "tests", "pass")
+        self._put_role_record(346, wt3, "coder", "code", head3, role_id="20261209T100000Z-346-coder-1111111111111111", ended=False)
+        self._put_role_record(346, wt3, "coder", "code", head3, role_id="20261209T100001Z-346-coder-2222222222222222", ended=False)
+        p_ambig = self.work("advance", "346", "--dry-run", "--json")
+        self.assertNotEqual(p_ambig.returncode, 0, p_ambig.stdout + p_ambig.stderr)
+
+        # 4. Changed HEAD after a completed stage's recorded role commit.
+        wt4, head4 = self._setup_ticket_worktree(347)
+        self._put_role_record(347, wt4, "coder", "code", head4, role_id="20261209T100000Z-347-coder-3333333333333333", commit=head4, ended=True)
+        cache4 = self.read_json(self.cache_path(347))
+        cache4["attempts"].append({"stage": "code", "result": "pass", "tier": "opus", "effort": None,
+                                    "provider": "claude", "run": "20261209T100000Z-347-coder-3333333333333333",
+                                    "at": "2026-12-09T10:01:00Z"})
+        tw.write(self.cache_path(347), json.dumps(cache4))
+        tw.write(os.path.join(wt4, "extra.py"), "X = 1\n")
+        self.git(wt4, "add", "-A")
+        self.git(wt4, "commit", "-q", "-m", "Unrecorded move")
+        p_moved = self.work("advance", "347", "--dry-run", "--json")
+        self.assertNotEqual(p_moved.returncode, 0, p_moved.stdout + p_moved.stderr)
 
 
 if __name__ == "__main__":
