@@ -76,6 +76,7 @@ try:
     from harness_lib.settings import DEFAULT_TEST_PATTERNS as TEST_PATTERNS  # also read by tests/test_red.py
     from harness_lib.settings import DEFAULT_SOURCE_EXEMPT as SOURCE_EXEMPT  # also read by tests/test_red.py
     from harness_lib.cli import Parser, Problem, run_main, warn  # Problem also caught by tests/test_red.py
+    from harness_lib.test_graph import impacted_tests
     from harness_lib.text import harness_home, last_line, now_iso, parse_iso_seconds, read_json, write_json
 except Exception as exc:  # one line, exit 1, like the __main__ wrapper below
     sys.exit(f"harness-red: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
@@ -823,9 +824,67 @@ def cmd_check(repo, args):
     return 0
 
 
+def _prepare_persistent_red_worktree(repo, merge_base):
+    """Acquire non-blocking lock on `~/.claude/harness/repos/<key>/red-worktree.lock` and prepare
+    `red-worktree` at `merge_base`. Returns (path, lock_fh, persistent_bool)."""
+    lock_path = harness_home("repos", repo.key, "red-worktree.lock")
+    red_wt = harness_home("repos", repo.key, "red-worktree")
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    lock_fh = open(lock_path, "a", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_fh.close()
+        tmp = tempfile.mkdtemp(prefix="harness-red-reprove-")
+        path = os.path.join(tmp, repo.slug)
+        git(repo.top, "worktree", "add", "--detach", path, merge_base)
+        return path, tmp, False
+
+    try:
+        valid = (
+            os.path.isdir(red_wt)
+            and os.path.exists(os.path.join(red_wt, ".git"))
+            and git(red_wt, "rev-parse", "--is-inside-work-tree", check=False).returncode == 0
+        )
+        if valid:
+            co = git(red_wt, "checkout", "--detach", "-f", merge_base, check=False)
+            if co.returncode == 0:
+                git(red_wt, "clean", "-fd", check=False)
+                return red_wt, lock_fh, True
+        shutil.rmtree(red_wt, ignore_errors=True)
+        git(repo.top, "worktree", "prune", check=False)
+        git(repo.top, "worktree", "add", "--detach", red_wt, merge_base)
+        return red_wt, lock_fh, True
+    except BaseException:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_fh.close()
+        raise
+
+
+def _release_red_worktree(repo, merge_base, path, handle, persistent):
+    if persistent:
+        try:
+            git(path, "checkout", "--detach", "-f", merge_base, check=False)
+            git(path, "clean", "-fd", check=False)
+        finally:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            handle.close()
+    else:
+        if git(repo.top, "worktree", "remove", "--force", path, check=False).returncode != 0:
+            shutil.rmtree(path, ignore_errors=True)
+            git(repo.top, "worktree", "prune", check=False)
+        shutil.rmtree(handle, ignore_errors=True)
+
+
 def cmd_reprove(repo, args):
     """check for a branch that already has source: the branch's test files as they are now, run against main's
-    code at the merge base in a temporary detached worktree. Only a red run writes the record; it needs no earlier
+    code at the merge base in a reusable detached worktree. Only a red run writes the record; it needs no earlier
     one (a branch brought home from a cloud session has none) and ignores a corrupt one."""
     note = no_tests_message(repo)
     if note:
@@ -837,10 +896,8 @@ def cmd_reprove(repo, args):
     run_files = runnable(tests)
     contents = read_files(repo.top, tests)
     gone = deleted_tests(repo, changed)
-    tmp = tempfile.mkdtemp(prefix="harness-red-reprove-")
-    path = os.path.join(tmp, repo.slug)
+    path, handle, persistent = _prepare_persistent_red_worktree(repo, merge_base)
     try:
-        git(repo.top, "worktree", "add", "--detach", path, merge_base)
         for name, data in contents.items():        # the bytes hashed are the bytes run
             dst = os.path.join(path, name)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -851,10 +908,7 @@ def cmd_reprove(repo, args):
                 os.remove(os.path.join(path, name))
         cmd, code, output = run_red(repo, args, tests, run_files, path, "reprove")
     finally:
-        if git(repo.top, "worktree", "remove", "--force", path, check=False).returncode != 0:
-            shutil.rmtree(path, ignore_errors=True)
-            git(repo.top, "worktree", "prune", check=False)
-        shutil.rmtree(tmp, ignore_errors=True)
+        _release_red_worktree(repo, merge_base, path, handle, persistent)
     if code == 0:
         print_refused(args, "green", tests, cmd, code, output)
         raise Problem(f"Tests pass against main's code at the merge base {merge_base[:12]}: they prove nothing; "
@@ -888,6 +942,35 @@ def cmd_status(repo, args):
     print(f"test files: {', '.join(record['test_files'])}")
     print(f"run files: {', '.join(record.get('run_files') or [])}")
     print(f"current: {'yes' if fresh else 'no'}")
+    return 0
+
+
+def cmd_impacted(repo, args):
+    """List runnable test files transitively impacted by explicit paths or branch changes via AST graph + own_files."""
+    given = getattr(args, "paths", None) or []
+    if given:
+        norm = []
+        for raw in given:
+            full = os.path.abspath(raw) if os.path.isabs(raw) else os.path.abspath(os.path.join(repo.top, raw))
+            try:
+                rel = os.path.relpath(full, repo.top)
+            except ValueError:
+                rel = raw
+            norm.append(rel.replace(os.sep, "/"))
+        ast_files = impacted_tests(repo.top, norm)
+        merged = sorted(dict.fromkeys(ast_files))
+        payload = {"paths": norm, "files": merged}
+    else:
+        base_ref = repo.resolve_base(args.base)
+        own = own_files(repo, base_ref)
+        changed = repo.changed_paths(own["base_sha"])
+        ast_files = impacted_tests(repo.top, changed)
+        merged = sorted(dict.fromkeys(list(own["files"]) + ast_files))
+        payload = {"base": own["base"], "base_sha": own["base_sha"], "paths": changed, "files": merged}
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        sys.stdout.write("".join(f + "\n" for f in payload["files"]))
     return 0
 
 
@@ -981,7 +1064,7 @@ def parser():
     ap = Parser(prog="harness-red", description="Proves a ticket's tests fail before the implementation exists.")
     ap.add_argument("--worktree", metavar="PATH", help="the ticket worktree (default: the cwd)")
     ap.add_argument("--json", action="store_true", help="print JSON (check, reprove, status, files)")
-    sub = ap.add_subparsers(dest="cmd", metavar="{check,reprove,status,files,run,scratch}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{check,reprove,status,files,impacted,run,scratch}")
     check = sub.add_parser("check", parents=[common, as_json], help="run the branch's test changes and record red")
     check.add_argument("--reuse", action="store_true", help="reuse an identical successful red proof")
     check.add_argument("--base", metavar="REF", help="default: origin/main when it exists, else main")
@@ -991,6 +1074,10 @@ def parser():
     sub.add_parser("status", parents=[common, as_json], help="the red record for this branch")
     files = sub.add_parser("files", parents=[common, as_json], help="the branch's own test files")
     files.add_argument("--base", metavar="REF", help="default: origin/main when it exists, else main")
+    impacted = sub.add_parser("impacted", parents=[common, as_json],
+                              help="transitively impacted runnable test files via AST import graph")
+    impacted.add_argument("--base", metavar="REF", help="default: origin/main when it exists, else main")
+    impacted.add_argument("paths", nargs="*", help="repo paths to resolve (default: branch changes since base)")
     run = sub.add_parser("run", parents=[common], help="run the branch's own test files; writes no record")
     run.add_argument("--base", metavar="REF", help="default: origin/main when it exists, else main")
     scratch = sub.add_parser("scratch", parents=[common], help="the test-breaker's working copy")
@@ -1005,12 +1092,13 @@ def main():
     ap = parser()
     args = ap.parse_args()
     if not args.cmd:
-        ap.error("choose a subcommand: check, reprove, status, files, run or scratch")
+        ap.error("choose a subcommand: check, reprove, status, files, impacted, run or scratch")
     if args.cmd == "scratch" and not args.scratch_cmd:
         ap.error("choose scratch create, run or remove")
     for sig in (signal.SIGTERM, signal.SIGHUP):             # unwind, so a running test command is killed too
         signal.signal(sig, lambda signum, frame: sys.exit(128 + signum))
-    commands = {"check": cmd_check, "reprove": cmd_reprove, "status": cmd_status, "files": cmd_files, "run": cmd_run,
+    commands = {"check": cmd_check, "reprove": cmd_reprove, "status": cmd_status, "files": cmd_files,
+                "impacted": cmd_impacted, "run": cmd_run,
                 "scratch create": cmd_scratch_create, "scratch run": cmd_scratch_run,
                 "scratch remove": cmd_scratch_remove}
     try:
