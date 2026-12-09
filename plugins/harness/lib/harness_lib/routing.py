@@ -202,3 +202,44 @@ def next_attempt_route(tier, effort, driver):
     if driver == "gemini" or tier in GEMINI_LADDER:
         return gemini_next_route(tier, effort)
     return next_route(tier, effort)
+
+
+def stage_route(stage, kind, size, risk, routing=None, *, driver="claude", attempt=1):
+    """Asymmetric stage-aware model routing (#783).
+
+    Attempt-1 `tests` and `code` on `size:S` and `size:M` `risk:low` tickets (including bugs, tasks,
+    chores, refactors) route to Mid-Tier (`sonnet` / `gemini-4-neon-high` or `neon-medium` /
+    `gpt-6.2-sol`), escalating to Frontier (`opus` / `gemini-4-neon-xhigh` / `gpt-6-astra`) on
+    Attempt 2+. `review`, `breaker`, `size:L`, and `risk:high` stay on Frontier from Attempt 1.
+    Explicit project routing overrides (`HARNESS_CODE_TIER`, `HARNESS_REVIEW_TIER`) still win.
+    """
+    routing = routing or {}
+    attempt = max(1, int(attempt or 1))
+    is_mid_eligible = stage in ("tests", "code") and attempt == 1 and size in ("S", "M") and risk == "low"
+
+    if driver == "codex":
+        if stage == "review":
+            return codex_review_route(risk)
+        if is_mid_eligible:
+            return _codex_route(CODEX_CODER, "high")
+        eff = LABEL_EFFORT if (size == "L" or risk == "high" or attempt >= 3) else "high"
+        return _codex_route(CODEX_REVIEWER, eff)
+
+    if driver == "gemini":
+        if stage == "review":
+            return gemini_review_route(risk)
+        if is_mid_eligible:
+            if size == "S" and kind != "bug":
+                return _gemini_route(GEMINI_CODER_SMALL)
+            return _gemini_route(GEMINI_CODER)
+        return _gemini_route(GEMINI_REVIEWER)
+
+    if stage == "review":
+        return review_route(risk, routing)
+    if is_mid_eligible:
+        return _code("sonnet", None, routing)
+    if stage == "breaker":
+        return _code("opus", LABEL_EFFORT if (size == "L" or risk == "high") else None, routing)
+    # Escalated retry (attempt >= 2) or size:L / risk:high on tests/code -> Frontier opus.
+    eff = LABEL_EFFORT if (size == "L" or risk == "high" or attempt >= 3) else None
+    return _code("opus", eff, routing)

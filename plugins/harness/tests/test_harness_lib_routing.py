@@ -918,5 +918,94 @@ class CodexRoutes(RoutingCase):
                 self.assertIsNone(self.routing.codex_next_route(model, effort))
 
 
+class AsymmetricStageRoute(RoutingCase):
+    def test_claude_asymmetric_stage_routing_and_escalations(self):
+        """#783: Attempt-1 tests/code on size:S and size:M risk:low (tasks, bugs, refactors) use sonnet;
+        review, breaker, size:L, risk:high, and Attempt-2+ escalations use opus."""
+        for stage in ("tests", "code"):
+            for kind in ("task", "bug", "chore", "refactor"):
+                for size in ("S", "M"):
+                    with self.subTest(stage=stage, kind=kind, size=size):
+                        r1 = self.routing.stage_route(stage, kind, size, "low", DEFAULTS, driver="claude", attempt=1)
+                        self.assertEqual((r1["tier"], r1["effort"]), ("sonnet", None))
+                        r2 = self.routing.stage_route(stage, kind, size, "low", DEFAULTS, driver="claude", attempt=2)
+                        self.assertEqual((r2["tier"], r2["effort"]), ("opus", None))
+                        r3 = self.routing.stage_route(stage, kind, size, "low", DEFAULTS, driver="claude", attempt=3)
+                        self.assertEqual((r3["tier"], r3["effort"]), ("opus", "xhigh"))
+            # size:L and risk:high stay on opus xhigh even on Attempt 1.
+            self.assertEqual(
+                self.routing.stage_route(stage, "task", "L", "low", DEFAULTS, driver="claude", attempt=1)["tier"],
+                "opus",
+            )
+            self.assertEqual(
+                self.routing.stage_route(stage, "task", "L", "low", DEFAULTS, driver="claude", attempt=1)["effort"],
+                "xhigh",
+            )
+            self.assertEqual(
+                self.routing.stage_route(stage, "task", "S", "high", DEFAULTS, driver="claude", attempt=1)["tier"],
+                "opus",
+            )
+            self.assertEqual(
+                self.routing.stage_route(stage, "task", "S", "high", DEFAULTS, driver="claude", attempt=1)["effort"],
+                "xhigh",
+            )
+        # breaker and review stay on Frontier (opus) even for size:S risk:low Attempt 1.
+        self.assertEqual(
+            self.routing.stage_route("breaker", "task", "S", "low", DEFAULTS, driver="claude", attempt=1)["tier"],
+            "opus",
+        )
+        self.assertEqual(
+            self.routing.stage_route("review", "task", "S", "low", DEFAULTS, driver="claude", attempt=1)["tier"],
+            "opus",
+        )
+        self.assertEqual(
+            self.routing.stage_route("review", "task", "S", "high", DEFAULTS, driver="claude", attempt=1)["effort"],
+            "xhigh",
+        )
+        # Explicit project override still wins.
+        pinned = dict(DEFAULTS, code_tier="opus")
+        self.assertEqual(
+            self.routing.stage_route("code", "task", "M", "low", pinned, driver="claude", attempt=1)["tier"],
+            "opus",
+        )
+
+    def test_codex_and_gemini_asymmetric_stage_routing(self):
+        # Codex: Mid-Tier gpt-6.2-sol on S/M low Attempt 1; Frontier gpt-6-astra on Attempt 2+, breaker, review, L/high.
+        self.assertEqual(
+            self.routing.stage_route("code", "bug", "M", "low", driver="codex", attempt=1)["tier"],
+            "gpt-6.2-sol",
+        )
+        self.assertEqual(
+            self.routing.stage_route("code", "bug", "M", "low", driver="codex", attempt=2)["tier"],
+            "gpt-6-astra",
+        )
+        self.assertEqual(
+            self.routing.stage_route("review", "task", "S", "low", driver="codex", attempt=1)["tier"],
+            "gpt-6-astra",
+        )
+        self.assertEqual(
+            self.routing.stage_route("breaker", "task", "S", "low", driver="codex", attempt=1)["tier"],
+            "gpt-6-astra",
+        )
+
+        # Gemini: Mid-Tier neon-high (or neon-medium on S non-bug) on Attempt 1; Frontier neon-xhigh on Attempt 2+/review/L/high.
+        self.assertEqual(
+            self.routing.stage_route("tests", "bug", "M", "low", driver="gemini", attempt=1)["tier"],
+            "gemini-4-neon-high",
+        )
+        self.assertEqual(
+            self.routing.stage_route("tests", "bug", "M", "low", driver="gemini", attempt=2)["tier"],
+            "gemini-4-neon-xhigh",
+        )
+        self.assertEqual(
+            self.routing.stage_route("review", "task", "S", "low", driver="gemini", attempt=1)["tier"],
+            "gemini-4-neon-xhigh",
+        )
+        self.assertEqual(
+            self.routing.stage_route("code", "task", "L", "low", driver="gemini", attempt=1)["tier"],
+            "gemini-4-neon-xhigh",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2534,6 +2534,20 @@ class TierEffort(BoardTest):
                 self.assertNotIn("fable", self.tier_out(12) + self.tier_out(12, "--stage", "review"))
                 self.assertNotIn("fable", json.dumps([self.tier_json(12), self.tier_json(12, "--stage", "review")]))
 
+    def test_tier_asymmetric_stage_routing(self):
+        """#783: --role tests|code|breaker|review and --attempt N apply asymmetric stage tier routing."""
+        self.put_cache(42, {"number": 42, "labels": ["bug", "size:M", "risk:low"]})
+        t_tests = self.tier_json(42, "--role", "tests")
+        self.assertEqual((t_tests["tier"], t_tests["effort"], t_tests["stage"]), ("sonnet", None, "tests"))
+        t_code = self.tier_json(42, "--role", "code")
+        self.assertEqual((t_code["tier"], t_code["effort"], t_code["stage"]), ("sonnet", None, "code"))
+        t_code_retry = self.tier_json(42, "--role", "code", "--attempt", "2")
+        self.assertEqual((t_code_retry["tier"], t_code_retry["effort"]), ("opus", None))
+        t_breaker = self.tier_json(42, "--role", "breaker")
+        self.assertEqual((t_breaker["tier"], t_breaker["stage"]), ("opus", "breaker"))
+        t_review = self.tier_json(42, "--role", "review")
+        self.assertEqual((t_review["tier"], t_review["stage"]), ("opus", "review"))
+
 
 # ======================================================================= errors, repo resolution, help
 class Errors(BoardTest):
