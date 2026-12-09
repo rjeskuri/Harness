@@ -213,8 +213,8 @@ try:
         sha = out.stdout.strip() or None
 except OSError:
     pass
-snap = publish_snapshot(checkout, harness_root=harness_root, commit_sha=sha)
-print(f"~/.claude/harness/active-plugin: published {snap['release_id']}")
+publish_snapshot(checkout, harness_root=harness_root, commit_sha=sha)
+print("~/.claude/harness/active-plugin: published")
 EOF
 
 # The daily digest at 08:30 (a LaunchAgent); a failure here never fails the install.
