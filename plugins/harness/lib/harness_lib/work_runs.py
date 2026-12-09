@@ -132,10 +132,15 @@ def pid_alive(pid, launched=None):
 
 def claude_agents(include_done=False):
     """{id: entry} from `claude agents --json`, or None when it cannot be read."""
+    import harness_lib.cli as _cli
     cmd = [claude_exe(), "agents", "--json"] + (["--all"] if include_done else [])
+    run_env = child_env()
     try:
-        done = subprocess.run(cmd, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
-                              timeout=AGENTS_TIMEOUT, env=child_env())
+        fast = _cli._INPROC_SUBPROCESS([str(a) for a in cmd], None, None, run_env) if _cli._INPROC_SUBPROCESS else None
+        done = fast if fast is not None else subprocess.run(
+            cmd, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
+            timeout=AGENTS_TIMEOUT, env=run_env,
+        )
         data = json.loads(done.stdout) if done.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
@@ -891,9 +896,17 @@ def launch(repo, ticket, record, effort=None, model=None, mcp=None, *, gemini_tu
         if ticket["type"] != "ops":         # an ops ticket needs the account's connectors
             argv += mcp_argv(mcp, True, record["id"])
         argv.append(prompt)
+        import harness_lib.cli as _cli
+        run_env = child_env(repo)
         try:
-            done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, errors="replace",
-                                  stdin=subprocess.DEVNULL, timeout=LAUNCH_TIMEOUT, env=child_env(repo))
+            fast = (
+                _cli._INPROC_SUBPROCESS([str(a) for a in argv], cwd, None, run_env)
+                if _cli._INPROC_SUBPROCESS else None
+            )
+            done = fast if fast is not None else subprocess.run(
+                argv, cwd=cwd, capture_output=True, text=True, errors="replace",
+                stdin=subprocess.DEVNULL, timeout=LAUNCH_TIMEOUT, env=run_env,
+            )
         except (OSError, subprocess.SubprocessError) as err:
             return failed(record, f"cannot launch {argv[0]} --bg: {err}")
         try:

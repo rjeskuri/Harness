@@ -144,6 +144,8 @@ _INPROC_TOOLS: dict[str, object] = {}  # registered helper executable path -> ca
 _REAL_PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _REAL_LIB_DIR = os.path.join(_REAL_PLUGIN_DIR, "lib")
 _REAL_BOARD_BIN = os.path.join(_REAL_PLUGIN_DIR, "bin", "harness-board")
+_REAL_WORK_BIN = os.path.join(_REAL_PLUGIN_DIR, "bin", "harness-work")
+_REAL_PR_BIN = os.path.join(_REAL_PLUGIN_DIR, "bin", "harness-pr")
 
 
 def _clear_harness_lib_caches() -> None:
@@ -235,7 +237,29 @@ def _run_real_board_inproc(cmd: list[str], cwd, stdin: str | None, env: dict):
     return subprocess.CompletedProcess(cmd, res.returncode, res.stdout, res.stderr)
 
 
-register_inproc_tool(_REAL_BOARD_BIN, _run_real_board_inproc)
+def _run_real_work_inproc(cmd: list[str], cwd, stdin: str | None, env: dict):
+    import inproc_runner
+    if not inproc_runner.can_run_inproc(_REAL_WORK_BIN, cmd[1:], env, stdin=stdin):
+        return None
+    res = inproc_runner.run_cli(_REAL_WORK_BIN, args=cmd[1:], stdin=stdin or "", cwd=cwd, env=env)
+    return subprocess.CompletedProcess(cmd, res.returncode, res.stdout, res.stderr)
+
+
+def _run_real_pr_inproc(cmd: list[str], cwd, stdin: str | None, env: dict):
+    import inproc_runner
+    if not inproc_runner.can_run_inproc(_REAL_PR_BIN, cmd[1:], env, stdin=stdin):
+        return None
+    res = inproc_runner.run_cli(_REAL_PR_BIN, args=cmd[1:], stdin=stdin or "", cwd=cwd, env=env)
+    return subprocess.CompletedProcess(cmd, res.returncode, res.stdout, res.stderr)
+
+
+def _register_default_inproc_tools() -> None:
+    register_inproc_tool(_REAL_BOARD_BIN, _run_real_board_inproc)
+    register_inproc_tool(_REAL_WORK_BIN, _run_real_work_inproc)
+    register_inproc_tool(_REAL_PR_BIN, _run_real_pr_inproc)
+
+
+_register_default_inproc_tools()
 
 
 def _drop_imports(script: str) -> dict:
@@ -298,7 +322,11 @@ def run_in_process(script, args=(), stdin: str = "", cwd=None, env: dict | None 
     )
     out, err = io.StringIO(), io.StringIO()
     stdin_file = io.TextIOWrapper(io.BytesIO(stdin.encode("utf-8")), encoding="utf-8")
-    status, here = 0, os.getcwd()
+    status = 0
+    try:
+        here = os.getcwd()
+    except OSError:
+        here = None
     handlers = {sig: signal.getsignal(sig) for sig in _SIGNALS}
     saved_main = sys.modules.get("__main__")
     try:
@@ -344,7 +372,8 @@ def run_in_process(script, args=(), stdin: str = "", cwd=None, env: dict | None 
             sys.modules.pop("__main__", None)
         else:
             sys.modules["__main__"] = saved_main
-        os.chdir(here)
+        if here is not None and os.path.isdir(here):
+            os.chdir(here)
         if hasattr(signal, "setitimer"):
             signal.setitimer(signal.ITIMER_REAL, 0)
         for sig, handler in handlers.items():

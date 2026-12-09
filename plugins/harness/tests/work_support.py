@@ -26,6 +26,7 @@ sys.dont_write_bytecode = True
 
 import gitrepo_support  # noqa: E402
 import fakegh  # noqa: E402  (#447: issue and pull request reads through gh api REST, and gh_view to read writes)
+import inproc_runner  # noqa: E402  (#803: cached in-process CLI driver)
 from gitrepo_support import copy_repo, run_in_process  # noqa: E402  (RowsInProcess, CopiedProject)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -445,6 +446,71 @@ def setUpModule():
                 return subprocess.CompletedProcess(cmd, 0, ("\n".join(names) + "\n") if names else "", "")
         return None
 
+    def _fast_claude(cmd, cwd, stdin, env):
+        argv = cmd[1:]
+        if "--cloud" in argv or "-p" in argv:
+            return None
+        if argv[:1] not in (["agents"], ["stop"]) and "--bg" not in argv:
+            return None
+        real_cwd = os.path.realpath(str(cwd)) if cwd is not None else os.getcwd()
+        log = env.get("FAKECLAUDE_LOG")
+        entry = {"argv": argv, "cwd": real_cwd, "env": dict(env)}
+        for arg in argv:
+            if arg.startswith("--mcp-config=") and os.path.isfile(arg[len("--mcp-config="):]):
+                with open(arg[len("--mcp-config="):], encoding="utf-8") as fh:
+                    entry["mcp_config"] = fh.read()
+        if log:
+            with open(log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry) + "\n")
+        if argv[:1] == ["agents"]:
+            return subprocess.CompletedProcess(cmd, 0, env.get("FAKECLAUDE_AGENTS", "[]"), "")
+        if argv[:1] == ["stop"]:
+            failing = [x for x in env.get("FAKECLAUDE_STOP_FAIL", "").split(",") if x]
+            named = [a for a in argv[1:] if not a.startswith("-")]
+            if not named:
+                return subprocess.CompletedProcess(cmd, 2, "", "error: missing session id\n")
+            if any(a in failing for a in named):
+                return subprocess.CompletedProcess(
+                    cmd, 1, "",
+                    "Error: could not stop background session " + named[0] + ": supervisor not reachable\n",
+                )
+            return subprocess.CompletedProcess(cmd, 0, "Stopped " + named[0] + "\n", "")
+        if "--bg" in argv:
+            path = env.get("FAKEGH_SCENARIO")
+            found = re.search(r"/harness:work (\d+)", " ".join(argv))
+            if not env.get("FAKECLAUDE_NO_START") and path and found and os.path.exists(path):
+                number = found.group(1)
+                branch = os.path.basename(real_cwd).replace("-", "/", 1)
+                when = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=2)
+                with open(path, encoding="utf-8") as fh:
+                    scenario = json.load(fh)
+                for call in scenario.get("calls", []):
+                    target = None
+                    if call.get("match") == ["issue", "view", number] and isinstance(call.get("stdout_json"), dict):
+                        target = call["stdout_json"]
+                    elif str(call.get("issue")) == number and isinstance(call.get("data"), dict):
+                        target = call["data"]
+                    if target is not None:
+                        target.setdefault("comments", []).append({
+                            "author": {"login": "rjeskuri"},
+                            "createdAt": when.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "url": "https://github.com/o/r/issues/" + number + "#issuecomment-started",
+                            "body": "Started on " + branch + " (fakehost, session)\n\n<!-- harness -->",
+                        })
+                with open(path + ".claude", "w", encoding="utf-8") as fh:
+                    json.dump(scenario, fh)
+                os.replace(path + ".claude", path)
+            out = (
+                "backgrounded \u00b7 "
+                + env.get("FAKECLAUDE_BG_ID", "abc123")
+                + " \u00b7 "
+                + argv[argv.index("-n") + 1]
+                + "\n"
+            )
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+        return None
+
+    gitrepo_support.register_inproc_tool(os.path.join(fakebin, "claude"), _fast_claude)
     gitrepo_support.register_inproc_tool(os.path.join(fakebin, "sysctl"), _fast_sysctl)
     gitrepo_support.register_inproc_tool(os.path.join(toolbin, "git"), _fast_git)
 
@@ -607,13 +673,12 @@ class WorkTest(unittest.TestCase):
                 and any(a == "--api" or "headless" in str(a) for a in args))
 
     def work(self, *args, env=None, cwd=None):
-        cls = type(self)
-        if "_class_ran_process" not in cls.__dict__ or self._needs_own_process(args):
-            cls._class_ran_process = True
-            p = subprocess.run([sys.executable, TOOL] + list(args), cwd=cwd or self.repo, env=env or self.env(),
+        run_env = env or self.env()
+        if not inproc_runner.can_run_inproc(TOOL, args, run_env) or self._needs_own_process(args):
+            p = subprocess.run([sys.executable, TOOL] + list(args), cwd=cwd or self.repo, env=run_env,
                                capture_output=True, text=True, timeout=120)
         else:
-            p = run_in_process(TOOL, args=args, cwd=cwd or self.repo, env=env or self.env())
+            p = inproc_runner.run_cli(TOOL, args=args, cwd=cwd or self.repo, env=run_env)
         self.assertNotIn("Traceback", p.stderr)
         return p
 
