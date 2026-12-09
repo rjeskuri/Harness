@@ -1,14 +1,17 @@
 #!/bin/sh
 # Install (or re-install) the harness on this machine: the marketplace, the plugin at user
 # scope, the personal CLAUDE.md, the model settings (merged into ~/.claude/settings.json) and the
-# daily digest's LaunchAgent. Safe to run again; each step says what it did. With --codex it then runs
-# `harness-codex install` (the Codex guard, skills, AGENTS.md block and rules); neither install needs the Codex CLI.
+# daily digest's LaunchAgent. Safe to run again; each step says what it did. With --codex it runs
+# `harness-codex install`; with --gemini it runs `harness-gemini install`; with --all it runs both.
 set -u
 CODEX=0
+GEMINI=0
 for arg in "$@"; do
   case "$arg" in
     --codex) CODEX=1 ;;
-    *) echo "usage: sh scripts/install.sh [--codex]" >&2; exit 2 ;;
+    --gemini) GEMINI=1 ;;
+    --all) CODEX=1; GEMINI=1 ;;
+    *) echo "usage: sh scripts/install.sh [--codex] [--gemini] [--all]" >&2; exit 2 ;;
   esac
 done
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -207,6 +210,17 @@ if [ "$CODEX" -eq 1 ]; then
   fi
 fi
 
+# --gemini: the Gemini (agy) side, after Claude (and optional Codex) steps; a failure here fails the install at the end.
+gemini_status=0
+if [ "$GEMINI" -eq 1 ]; then
+  "$HERE/plugins/harness/bin/harness-gemini" install || gemini_status=$?
+  if [ "$gemini_status" -eq 0 ]; then
+    echo "Gemini: run harness-gemini canary and harness-gemini verify-planning --repo <checkout>"
+  else
+    echo "Gemini: harness-gemini install failed (see above); fix it and run $HERE/plugins/harness/bin/harness-gemini install"
+  fi
+fi
+
 echo
 if [ "$settings_status" -eq 0 ]; then
   echo "Done. Start a new session (or run /reload-plugins in an open one), then:"
@@ -223,7 +237,10 @@ echo "Once, for /harness:work --api runs billed to the API key: store the API ke
 echo '  security add-generic-password -a "$USER" -s harness-anthropic -w'
 echo "It prompts for the key, so the key never touches a command line or your shell history."
 echo "Outside Claude Code the tools are in $HERE/plugins/harness/bin (harness-projects discover, for one)."
-if [ "$settings_status" -eq 0 ]; then
+if [ "$settings_status" -ne 0 ]; then
+  exit "$settings_status"
+fi
+if [ "$codex_status" -ne 0 ]; then
   exit "$codex_status"
 fi
-exit "$settings_status"
+exit "$gemini_status"

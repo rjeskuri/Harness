@@ -1273,6 +1273,35 @@ class Install(unittest.TestCase):
                         steps = [a[:2] for a in self.lines(own["CLAUDE_LOG"]) if a[:1] == ["plugin"]]
                         self.assertEqual(steps[-1], ["plugin", step], "the install went on past its failed step")
 
+    def test_gemini_and_all_flags(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("HARNESS_", "CLAUDE_", "LAUNCHCTL_"))}
+        env.update(
+            HOME=self.home,
+            PATH=os.pathsep.join([W["fakebin"], "/usr/bin", "/bin"]),
+            CLAUDE_BIN=os.path.join(W["fakebin"], "claude"),
+            CLAUDE_LOG=self.claude_log,
+            CLAUDE_STATE=self.state,
+            HARNESS_LAUNCHCTL=os.path.join(W["fakebin"], "launchctl"),
+            LAUNCHCTL_LOG=self.launch_log,
+        )
+        bad = subprocess.run(
+            ["sh", INSTALL, "--unknown"], cwd=self.tmp, env=env, capture_output=True, text=True, check=False
+        )
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("--gemini", bad.stderr)
+        self.assertIn("--all", bad.stderr)
+
+        res = subprocess.run(
+            ["sh", INSTALL, "--gemini"], cwd=self.tmp, env=env, capture_output=True, text=True, timeout=120, check=False
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("Gemini:", res.stdout)
+        hooks_path = Path(self.home, ".gemini", "config", "hooks.json")
+        self.assertTrue(hooks_path.is_file())
+        self.assertIn("harness", read_json(str(hooks_path)))
+        self.assertTrue(Path(self.home, ".gemini", "config", "GEMINI.md").is_file())
+        self.assertTrue(Path(self.home, ".gemini", "config", "skills", "harness-work", "SKILL.md").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
