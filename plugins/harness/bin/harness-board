@@ -45,7 +45,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import hashlib
 import json
 import os
 import re
@@ -67,6 +66,7 @@ try:
     from harness_lib.issues import Issues, Rest
     from harness_lib.owner_comments import BOT_LOGINS, MARKER, NEEDS_INPUT, question_times, replies_since
     from harness_lib.providers import BUDGETS, stage_preview, stage_provider
+    from harness_lib.reviews import text_sha256
     from harness_lib.routing import (codex_code_route, codex_review_route,
                                      gemini_code_route, gemini_review_route)
     from harness_lib.routing import cached_code_route, code_route, label_tier, load_routing, review_route
@@ -802,8 +802,8 @@ def validate_plan(raw_text, source):
         {"epic": epic, "tasks": sorted(tasks, key=lambda x: x["index"]), "open_questions": open_questions},
         sort_keys=True,
         separators=(",", ":"),
-    ).encode("utf-8")
-    plan_id = hashlib.sha256(canonical).hexdigest()[:16]
+    )
+    plan_id = text_sha256(canonical)[:16]
     return {
         "plan_id": plan_id,
         "epic": epic,
