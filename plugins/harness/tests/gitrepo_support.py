@@ -159,22 +159,28 @@ def _clear_harness_lib_caches() -> None:
                         pass
 
 
-def _install_inproc_hooks() -> None:
-    """Ensure registered in-memory fakegh and sibling tool runners stay attached to loaded harness_lib."""
-    if _REAL_LIB_DIR not in sys.path:
+def _install_inproc_hooks(*, import_if_needed: bool = False) -> None:
+    """Attach registered in-memory fakegh and sibling tool runners to harness_lib when loaded."""
+    if import_if_needed and _REAL_LIB_DIR not in sys.path:
         sys.path.insert(0, _REAL_LIB_DIR)
     if _FAKEGH_EXES:
-        try:
-            import harness_lib.gh as gh_mod
+        gh_mod = sys.modules.get("harness_lib.gh")
+        if gh_mod is None and import_if_needed:
+            try:
+                import harness_lib.gh as gh_mod
+            except Exception:
+                gh_mod = None
+        if gh_mod is not None:
             gh_mod._INPROC_RUNNER = _dispatch_inproc_fakegh
-        except Exception:
-            pass
     if _INPROC_TOOLS:
-        try:
-            import harness_lib.cli as cli_mod
+        cli_mod = sys.modules.get("harness_lib.cli")
+        if cli_mod is None and import_if_needed:
+            try:
+                import harness_lib.cli as cli_mod
+            except Exception:
+                cli_mod = None
+        if cli_mod is not None:
             cli_mod._INPROC_SUBPROCESS = _dispatch_inproc_subprocess
-        except Exception:
-            pass
 
 
 def _resolve_exe(exe: str, env: dict | None) -> str:
@@ -214,14 +220,14 @@ def register_inproc_fakegh(gh_exe: str, *, order_log: bool = False) -> None:
     """Route harness_lib.gh calls targeting `gh_exe` directly to fakegh.invoke() in memory."""
     _FAKEGH_EXES[os.path.realpath(gh_exe)] = bool(order_log)
     _FAKEGH_EXES[os.path.abspath(gh_exe)] = bool(order_log)
-    _install_inproc_hooks()
+    _install_inproc_hooks(import_if_needed=True)
 
 
 def register_inproc_tool(exe_path: str, handler) -> None:
     """Route harness_lib.cli._INPROC_SUBPROCESS calls targeting `exe_path` to `handler(cmd, cwd, stdin, env)`."""
     _INPROC_TOOLS[os.path.realpath(exe_path)] = handler
     _INPROC_TOOLS[os.path.abspath(exe_path)] = handler
-    _install_inproc_hooks()
+    _install_inproc_hooks(import_if_needed=True)
 
 
 def _run_real_board_inproc(cmd: list[str], cwd, stdin: str | None, env: dict):
@@ -232,33 +238,29 @@ def _run_real_board_inproc(cmd: list[str], cwd, stdin: str | None, env: dict):
 register_inproc_tool(_REAL_BOARD_BIN, _run_real_board_inproc)
 
 
-def _drop_imports(script: str) -> None:
-    """Keep harness_lib imported across runs on the same lib root (clearing @lru_cache functions), dropping
-    harness_lib only when `script` belongs to a different copied plugin tree; always drop sibling hook modules."""
+def _drop_imports(script: str) -> dict:
+    """Keep stock harness_lib imported across runs (clearing @lru_cache functions). When `script` sits outside
+    the stock plugin tree (a copied plugin or a bare hook without its lib), temporarily remove harness_lib from
+    sys.modules and return the saved entries so run_in_process restores them on exit."""
     real_script = os.path.realpath(script)
     folders = {
         os.path.dirname(os.path.abspath(script)),
         os.path.dirname(real_script),
     }
     candidate_lib = os.path.realpath(os.path.join(os.path.dirname(real_script), os.pardir, "lib"))
-    loaded_hl = sys.modules.get("harness_lib")
-    loaded_hl_file = getattr(loaded_hl, "__file__", None) if loaded_hl is not None else None
-    loaded_lib = os.path.dirname(os.path.dirname(os.path.realpath(loaded_hl_file))) if loaded_hl_file else None
-    drop_hl = bool(
-        loaded_lib is not None
-        and os.path.isdir(os.path.join(candidate_lib, "harness_lib"))
-        and candidate_lib != loaded_lib
-    )
+    foreign_lib = candidate_lib != _REAL_LIB_DIR
+    saved_hl = {}
     for name, module in list(sys.modules.items()):
         path = getattr(module, "__file__", None)
         is_hl = name == "harness_lib" or name.startswith("harness_lib.")
-        if (is_hl and drop_hl) or (
-            not is_hl and isinstance(path, str) and os.path.dirname(os.path.abspath(path)) in folders
-        ):
+        if is_hl and foreign_lib:
+            saved_hl[name] = sys.modules.pop(name)
+        elif not is_hl and isinstance(path, str) and os.path.dirname(os.path.abspath(path)) in folders:
             del sys.modules[name]
-    if not drop_hl:
+    if not foreign_lib:
         _clear_harness_lib_caches()
-    _install_inproc_hooks()
+        _install_inproc_hooks(import_if_needed=False)
+    return saved_hl
 
 
 def run_in_process(script, args=(), stdin: str = "", cwd=None, env: dict | None = None):
@@ -284,7 +286,7 @@ def run_in_process(script, args=(), stdin: str = "", cwd=None, env: dict | None 
     prefix = run_env.get("PYTHONPYCACHEPREFIX") or sys.pycache_prefix or _bytecode_folder()
     prefix = os.path.abspath(prefix)
     code = _code(path)
-    _drop_imports(path)
+    saved_hl = _drop_imports(path)
     main = types.ModuleType("__main__")
     main.__dict__.update(
         __file__=path,
@@ -331,6 +333,13 @@ def run_in_process(script, args=(), stdin: str = "", cwd=None, env: dict | None 
                     err.write(f"{exc.code}\n")
                     status = 1
     finally:
+        if saved_hl:
+            for name in list(sys.modules):
+                if name == "harness_lib" or name.startswith("harness_lib."):
+                    del sys.modules[name]
+            sys.modules.update(saved_hl)
+            _clear_harness_lib_caches()
+            _install_inproc_hooks(import_if_needed=False)
         if saved_main is None:
             sys.modules.pop("__main__", None)
         else:

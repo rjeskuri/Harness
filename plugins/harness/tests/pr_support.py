@@ -256,11 +256,12 @@ class PrTest(unittest.TestCase):
 
     def pr(self, *args, cwd=None, stubs=True, **env):
         cls = type(self)
-        if "_class_ran_process" not in cls.__dict__:
+        run_env = self.env(stubs=stubs, **env)
+        if "_class_ran_process" not in cls.__dict__ or run_env.get("SMOKE_KILL") or run_env.get("LIVEGH_SCENARIO"):
             cls._class_ran_process = True
             return subprocess.run([sys.executable, TOOL] + list(args), cwd=cwd or self.main,
-                                  env=self.env(stubs=stubs, **env), capture_output=True, text=True, timeout=120)
-        return run_in_process(TOOL, args=args, cwd=cwd or self.main, env=self.env(stubs=stubs, **env))
+                                  env=run_env, capture_output=True, text=True, timeout=120)
+        return run_in_process(TOOL, args=args, cwd=cwd or self.main, env=run_env)
 
     def ok(self, *args, **kw):
         p = self.pr(*args, **kw)
