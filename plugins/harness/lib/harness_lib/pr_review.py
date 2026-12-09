@@ -259,7 +259,8 @@ def update_review(repo, number, review_id, findings, inline, model, checked, rec
 
 
 def cmd_review(args):
-    repo = open_repo()
+    repo_arg = getattr(args, "repo", None)
+    repo = open_repo(repo_arg) if repo_arg else open_repo()
     number = args.number
     findings = load_findings(args.findings)
     _review_id, inline, outside = post_review(repo, number, findings, args.model, args.checked)

@@ -12,6 +12,7 @@ Usage:
     harness-compute down [--dry-run] [--json]
     harness-compute destroy --yes [--dry-run] [--json]
     harness-compute status [--json]
+    harness-compute probe [--log PATH] [--tail N] [--process PAT] [--json]
     harness-compute budget [--json]
     harness-compute budget set (--remaining USD | --credit USD) [--note TEXT] [--json]
     harness-compute budget check [--json]
@@ -23,7 +24,7 @@ Usage:
     harness-compute unhold [--json]
     harness-compute idle-check [--dry-run] [--no-board] [--enforce-floor] [--json]
     harness-compute watchdog --install-launchd | --uninstall-launchd | --print-systemd
-    harness-compute sync --repo PATH [--from PATH] [--to PATH] [--pull] [--exclude PAT ...] [--dry-run] [--json]
+    harness-compute sync [--repo PATH] [--shared SUBPATH] [--from PATH] [--to PATH] [--pull] [--exclude PAT ...] [--dry-run] [--json]
     harness-compute exec --repo PATH [--ticket N] [--ttl MIN] [--sync] [--pull REMOTE:LOCAL ...] [--workdir SUB] [--force] -- <command...>
     harness-compute bootstrap [--repo-url URL] [--ref main] [--install-systemd] [--ensure-up] [--force] [--dry-run] [--json]
     harness-compute dispatch --repo PATH_OR_NAME [--only N[,N...]] [--after N] [--max M] [--driver claude|codex|gemini] [--sync] [--dry-run] [--force] [--json]
@@ -86,13 +87,57 @@ def _ssh_rsh(cfg):
     ])
 
 
+def _redact_obj(obj):
+    if isinstance(obj, str):
+        return redact(obj)
+    if isinstance(obj, list):
+        return [_redact_obj(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _redact_obj(v) for k, v in obj.items()}
+    return obj
+
+
+def _validate_remote_log(path: str, data_mount: str) -> str:
+    text = (path or "").strip()
+    if not text or any(ch in text for ch in ("\n", "\r", "\0", ";", "|", "&", "`", "$", "(", ")")):
+        raise Problem(f"invalid --log path: {path!r}")
+    parts = [p for p in text.split("/") if p]
+    if ".." in parts:
+        raise Problem(f"--log path must not contain '..': {path!r}")
+    mount = data_mount.rstrip("/")
+    allowed_prefixes = (mount + "/", "/tmp/", "/var/log/", "~/")
+    if not text.startswith(allowed_prefixes):
+        raise Problem(f"--log path must be under {mount}/, /tmp/, /var/log/, or ~/: {path!r}")
+    return text
+
+
+def _run_shared_pull(cfg, ip, *, remote_path, dst_override, dry_run=False):
+    rsync = _rsync_binary()
+    if not rsync:
+        raise Problem("rsync not found on PATH")
+    argv = [rsync, "-azu", "--partial", "-e", _ssh_rsh(cfg)]
+    if dry_run:
+        argv.append("--dry-run")
+    local_dst = os.path.abspath(os.path.expanduser(dst_override or os.getcwd()))
+    if not dry_run:
+        target_dir = local_dst if (local_dst.endswith("/") or remote_path.endswith("/")) else os.path.dirname(local_dst)
+        if target_dir:
+            os.makedirs(target_dir, exist_ok=True)
+    argv += [f"{cfg['remote_user']}@{ip}:{remote_path}", local_dst]
+    done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          stdin=subprocess.DEVNULL, check=False)
+    if done.returncode != 0:
+        raise Problem(f"rsync pull failed (exit {done.returncode}): {redact(first_line(done.stderr))}")
+    return {"direction": "pull", "shared": True, "remote_path": remote_path, "local_path": local_dst, "dry_run": dry_run}
+
+
 def _run_rsync(cfg, ip, *, repo_path, pull=False, src_override=None, dst_override=None, excludes=(), dry_run=False):
     rsync = _rsync_binary()
     if not rsync:
         raise Problem("rsync not found on PATH")
     rname = repo_remote_name(repo_path)
     remote_root = f"{cfg['data_mount'].rstrip('/')}/repos/{rname}"
-    argv = [rsync, "-az", "--partial", "-e", _ssh_rsh(cfg)]
+    argv = [rsync, "-azu" if pull else "-az", "--partial", "-e", _ssh_rsh(cfg)]
     if dry_run:
         argv.append("--dry-run")
 
@@ -129,6 +174,33 @@ def _run_rsync(cfg, ip, *, repo_path, pull=False, src_override=None, dst_overrid
 
 def cmd_sync(args):
     cfg = load_config(_overrides(args))
+    mount = cfg["data_mount"].rstrip("/")
+    shared_arg = getattr(args, "shared", None)
+    abs_mount_pull = bool(args.pull and args.src and args.src.startswith(mount + "/"))
+    if shared_arg is not None or abs_mount_pull:
+        if not args.pull:
+            raise Problem("--shared sync currently supports --pull only")
+        if shared_arg is not None:
+            rel = safe_subpath(shared_arg)
+            trailing = "/" if shared_arg.endswith("/") else ""
+            remote_path = f"{mount}/shared/{rel}{trailing}" if rel else f"{mount}/shared/"
+        else:
+            raw_rel = args.src[len(mount) + 1:]
+            rel = safe_subpath(raw_rel)
+            trailing = "/" if args.src.endswith("/") else ""
+            remote_path = f"{mount}/{rel}{trailing}" if rel else f"{mount}/"
+        az = AzureCompute(cfg["resource_group"])
+        ip = az.address(cfg["vm_name"])
+        info = _run_shared_pull(cfg, ip, remote_path=remote_path, dst_override=args.dst, dry_run=args.dry_run)
+        if not args.dry_run:
+            with compute_lock():
+                touch_active()
+        text = f"harness-compute: rsync pull shared ({info['remote_path']} -> {info['local_path']})"
+        if args.dry_run:
+            text = f"[dry-run] {text}"
+        emit(args.json, info, text)
+        return
+
     repo_path = os.path.abspath(os.path.expanduser(args.repo or os.getcwd()))
     if not os.path.isdir(repo_path):
         raise Problem(f"repository path not found: {repo_path}")
@@ -146,6 +218,138 @@ def cmd_sync(args):
     if args.dry_run:
         text = f"[dry-run] {text}"
     emit(args.json, info, text)
+
+
+def _build_probe_script(data_mount: str, log_path: str | None, tail_n: int, proc_pattern: str | None) -> str:
+    params = json.dumps({
+        "mount": data_mount,
+        "log": log_path,
+        "tail": tail_n,
+        "pattern": proc_pattern or "",
+    })
+    return (
+        "import json, os, shutil, subprocess\n"
+        f"cfg = json.loads({params!r})\n"
+        "ram = {'total_mb': None, 'used_mb': None, 'avail_mb': None, 'used_pct': None}\n"
+        "try:\n"
+        "    mem = {}\n"
+        "    with open('/proc/meminfo', encoding='utf-8') as fh:\n"
+        "        for ln in fh:\n"
+        "            k, _, rest = ln.partition(':')\n"
+        "            toks = rest.split()\n"
+        "            if toks and toks[0].isdigit():\n"
+        "                mem[k] = int(toks[0])\n"
+        "    tot = mem.get('MemTotal', 0) / 1024.0\n"
+        "    avail = mem.get('MemAvailable', mem.get('MemFree', 0)) / 1024.0\n"
+        "    if tot > 0:\n"
+        "        used = max(0.0, tot - avail)\n"
+        "        ram = {'total_mb': round(tot, 1), 'used_mb': round(used, 1), 'avail_mb': round(avail, 1), 'used_pct': round(100.0 * used / tot, 1)}\n"
+        "except OSError:\n"
+        "    pass\n"
+        "load = os.getloadavg() if hasattr(os, 'getloadavg') else (None, None, None)\n"
+        "cpu = {'cores': os.cpu_count(), 'load_1m': round(load[0], 2) if load[0] is not None else None, 'load_5m': round(load[1], 2) if load[1] is not None else None, 'load_15m': round(load[2], 2) if load[2] is not None else None}\n"
+        "mp = cfg['mount']\n"
+        "mounted = os.path.ismount(mp)\n"
+        "try:\n"
+        "    fm = subprocess.run(['findmnt', '-n', '-o', 'TARGET', mp], capture_output=True, text=True, timeout=5, check=False)\n"
+        "    if fm.returncode == 0 and fm.stdout.strip():\n"
+        "        mounted = True\n"
+        "except OSError:\n"
+        "    pass\n"
+        "tot_gb = free_gb = None\n"
+        "if os.path.exists(mp):\n"
+        "    du = shutil.disk_usage(mp)\n"
+        "    tot_gb, free_gb = round(du.total / (1024**3), 1), round(du.free / (1024**3), 1)\n"
+        "data_mount = {'path': mp, 'mounted': mounted, 'total_gb': tot_gb, 'free_gb': free_gb}\n"
+        "agents, agents_err = [], None\n"
+        "try:\n"
+        "    ca = subprocess.run(['claude', 'agents', '--json'], capture_output=True, text=True, timeout=10, check=False)\n"
+        "    if ca.returncode == 0 and ca.stdout.strip():\n"
+        "        parsed = json.loads(ca.stdout)\n"
+        "        agents = parsed if isinstance(parsed, list) else parsed.get('agents', [])\n"
+        "    elif ca.returncode != 0:\n"
+        "        agents_err = (ca.stderr or ca.stdout or f'exit {ca.returncode}').strip().splitlines()[0]\n"
+        "except (OSError, ValueError, subprocess.TimeoutExpired) as err:\n"
+        "    agents_err = str(err)\n"
+        "procs = []\n"
+        "pat = cfg['pattern'].lower()\n"
+        "keys = (pat,) if pat else ('python', 'uv ', 'pytest', 'claude', 'codex', 'agy', 'harness-')\n"
+        "try:\n"
+        "    ps = subprocess.run(['ps', '-eo', 'pid=,pcpu=,pmem=,args='], capture_output=True, text=True, timeout=5, check=False)\n"
+        "    for ln in ps.stdout.splitlines():\n"
+        "        parts = ln.strip().split(None, 3)\n"
+        "        if len(parts) < 4 or int(parts[0]) == os.getpid():\n"
+        "            continue\n"
+        "        cmd = parts[3]\n"
+        "        if any(k in cmd.lower() for k in keys):\n"
+        "            procs.append({'pid': int(parts[0]), 'cpu_pct': float(parts[1]), 'mem_pct': float(parts[2]), 'cmd': cmd[:180]})\n"
+        "except (OSError, ValueError, subprocess.TimeoutExpired):\n"
+        "    pass\n"
+        "out = {'ram': ram, 'cpu': cpu, 'data_mount': data_mount, 'claude_agents': agents, 'processes': procs[:25]}\n"
+        "if agents_err:\n"
+        "    out['claude_agents_error'] = agents_err\n"
+        "if cfg['log']:\n"
+        "    lp = os.path.expanduser(cfg['log'])\n"
+        "    try:\n"
+        "        with open(lp, encoding='utf-8', errors='replace') as fh:\n"
+        "            lines = [l.rstrip('\\r\\n') for l in fh.readlines()[-cfg['tail']:]]\n"
+        "        out['log'] = {'path': cfg['log'], 'exists': True, 'tail_lines': cfg['tail'], 'lines': lines}\n"
+        "    except OSError as err:\n"
+        "        out['log'] = {'path': cfg['log'], 'exists': False, 'tail_lines': cfg['tail'], 'lines': [], 'error': str(err)}\n"
+        "print(json.dumps(out))\n"
+    )
+
+
+def cmd_probe(args):
+    cfg = load_config(_overrides(args))
+    tail_n = args.tail
+    if tail_n < 1 or tail_n > 500:
+        raise Problem(f"--tail must be between 1 and 500, got {tail_n}")
+    log_path = _validate_remote_log(args.log, cfg["data_mount"]) if args.log else None
+    ssh = _ssh_binary()
+    if not ssh:
+        raise Problem("ssh not found on PATH")
+    az = AzureCompute(cfg["resource_group"])
+    ip = az.address(cfg["vm_name"])
+    cli_path = remote_cli_path(cfg["data_mount"])
+    script = _build_probe_script(cfg["data_mount"], log_path, tail_n, args.process)
+    inner = f'export PATH="{cli_path}"; python3 -c {shlex.quote(script)}'
+    ssh_argv = [
+        ssh,
+        "-i", cfg["ssh_key"],
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ServerAliveInterval=30",
+        f"{cfg['remote_user']}@{ip}",
+        inner,
+    ]
+    done = subprocess.run(ssh_argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          stdin=subprocess.DEVNULL, timeout=30, check=False)
+    if done.returncode != 0:
+        why = redact(first_line(done.stderr) or first_line(done.stdout) or f"exit {done.returncode}")
+        raise Problem(f"remote probe failed (exit {done.returncode}): {why}")
+    try:
+        payload = json.loads(done.stdout)
+    except ValueError as err:
+        raise Problem(f"remote probe returned invalid JSON: {redact(str(err))}") from None
+    if not isinstance(payload, dict):
+        raise Problem("remote probe returned non-object JSON")
+    payload = _redact_obj(payload)
+    ram = payload.get("ram") or {}
+    cpu = payload.get("cpu") or {}
+    dm = payload.get("data_mount") or {}
+    lines = [
+        f"VM {cfg['vm_name']}: RAM {ram.get('used_pct')}% ({ram.get('used_mb')}/{ram.get('total_mb')} MB) | "
+        f"CPU load {cpu.get('load_1m')}/{cpu.get('load_5m')}/{cpu.get('load_15m')} ({cpu.get('cores')} cores) | "
+        f"{dm.get('path', cfg['data_mount'])} mounted={dm.get('mounted')} free={dm.get('free_gb')} GB",
+        f"  claude agents: {len(payload.get('claude_agents') or [])} | matching processes: {len(payload.get('processes') or [])}",
+    ]
+    log_info = payload.get("log")
+    if isinstance(log_info, dict):
+        lines.append(f"  log {log_info.get('path')} (last {len(log_info.get('lines') or [])} lines):")
+        for ln in (log_info.get("lines") or [])[-10:]:
+            lines.append(f"    {ln}")
+    emit(args.json, payload, "\n".join(lines))
 
 
 def cmd_exec(args):
@@ -896,6 +1100,13 @@ def build_parser():
     p_status = sub.add_parser("status", parents=[common], help="Show current VM status")
     p_status.set_defaults(func=cmd_status)
 
+    p_probe = sub.add_parser("probe", parents=[common],
+                             help="Inspect VM RAM/CPU, /data mount, claude agents, processes, and optional log tail")
+    p_probe.add_argument("--log", help="Remote log file path (under /data/, /tmp/, /var/log/, or ~/) to tail")
+    p_probe.add_argument("--tail", type=int, default=40, help="Number of trailing log lines to read (default 40, max 500)")
+    p_probe.add_argument("--process", help="Optional case-insensitive process substring filter")
+    p_probe.set_defaults(func=cmd_probe)
+
     p_budget = sub.add_parser("budget", parents=[common], help="Inspect or reconcile Azure compute credit budget")
     p_budget.set_defaults(func=cmd_budget, budget_cmd=None)
     b_sub = p_budget.add_subparsers(dest="budget_cmd")
@@ -958,7 +1169,8 @@ def build_parser():
 
     p_sync = sub.add_parser("sync", parents=[common], help="Sync repository files or outputs to/from the compute VM")
     p_sync.add_argument("--repo", help="Repository path (default: cwd)")
-    p_sync.add_argument("--from", dest="src", help="Source path (local on push, remote subpath on --pull)")
+    p_sync.add_argument("--shared", help="Shared data subpath under <data_mount>/shared/ (with --pull; never deletes)")
+    p_sync.add_argument("--from", dest="src", help="Source path (local on push, remote subpath or /data/... on --pull)")
     p_sync.add_argument("--to", dest="dst", help="Destination path (remote subpath on push, local path on --pull)")
     p_sync.add_argument("--pull", action="store_true", help="Pull from the VM instead of pushing")
     p_sync.add_argument("--exclude", action="append", help="Additional rsync exclude pattern (repeatable)")

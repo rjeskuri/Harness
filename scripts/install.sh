@@ -203,7 +203,7 @@ import sys
 
 checkout, harness_root = map(Path, sys.argv[1:])
 sys.path.insert(0, str(checkout / "plugins/harness/lib"))
-from harness_lib.active_plugin import publish_snapshot
+from harness_lib.active_plugin import link_local_bin, publish_snapshot
 
 sha = None
 try:
@@ -215,6 +215,8 @@ except OSError:
     pass
 publish_snapshot(checkout, harness_root=harness_root, commit_sha=sha)
 print("~/.claude/harness/active-plugin: published")
+link_local_bin(harness_root / "active-plugin" / "bin")
+print("~/.local/bin: linked harness-* tools")
 EOF
 
 # The daily digest at 08:30 (a LaunchAgent); a failure here never fails the install.

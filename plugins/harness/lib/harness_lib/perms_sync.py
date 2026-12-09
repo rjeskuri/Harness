@@ -78,6 +78,12 @@ DEFAULT_ALLOW = (
     "harness-mcp",
     "harness-perms",
     "harness-agents",
+    "harness-compute",
+    "harness-deadcode",
+    "harness-runner",
+    "az",
+    "ssh",
+    "rsync",
 )
 DEFAULT_ASK = ()
 DEFAULT_DENY = (
