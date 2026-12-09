@@ -46,6 +46,15 @@ class LazyFixtureTests(ws.WorkTest):
         self.assertEqual(self.git(repo_path, "config", "--get", "gc.auto"), "0")
         self.assertEqual(self.git(repo_path, "log", "-1", "--format=%s"), "First")
 
+    def test_precreated_subdir_under_proj_merges_cleanly_on_lazy_materialization(self):
+        """Tests that call self.mk('proj', 'docs', 'deep') before self.repo must still materialize cleanly."""
+        deep = self.mk("proj", "docs", "deep")
+        self.assertFalse(self._repos_materialized)
+        repo_path = self.repo
+        self.assertTrue(self._repos_materialized)
+        self.assertTrue(os.path.isdir(deep))
+        self.assertTrue(os.path.isdir(os.path.join(repo_path, ".git")))
+
     def test_default_env_uses_fast_poll_and_start_wait(self):
         env = self.env()
         self.assertLessEqual(float(env["HARNESS_START_WAIT"]), 0.6)

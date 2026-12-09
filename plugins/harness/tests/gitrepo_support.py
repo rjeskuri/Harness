@@ -61,7 +61,7 @@ def copy_repo(src: Path, dst: Path) -> None:
             return set()
         return {name for name in names if name.endswith(".lock")}
 
-    shutil.copytree(src, dst, symlinks=True, ignore=git_locks)
+    shutil.copytree(src, dst, symlinks=True, ignore=git_locks, dirs_exist_ok=True)
 
 
 # ------------------------------------------------------------------ the git binary itself (#378)
