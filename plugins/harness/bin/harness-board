@@ -63,7 +63,7 @@ try:
     from harness_lib.gh import describe, gh as lib_gh, gh_json as lib_gh_json
     from harness_lib.issues import Issues, Rest
     from harness_lib.owner_comments import BOT_LOGINS, MARKER, NEEDS_INPUT, question_times, replies_since
-    from harness_lib.providers import BUDGETS, stage_provider
+    from harness_lib.providers import BUDGETS, stage_preview, stage_provider
     from harness_lib.routing import (codex_code_route, codex_review_route,
                                      gemini_code_route, gemini_review_route)
     from harness_lib.routing import cached_code_route, code_route, label_tier, load_routing, review_route
@@ -995,16 +995,20 @@ def provider_hold(provider):
 
 
 def cmd_tier(repo, args):
-    # #653, #752: the stage's provider routes, as `harness-work driver --stage` previews it (the builder for code,
+    # #653, #752, #753: the stage's provider routes, as `harness-work driver --stage` previews it (the builder for code,
     # the reviewer for review); a stage with no route (unverified Gemini, or no independent reviewer) is refused
     from pathlib import Path
 
+    main_dir = repo.main if repo else os.getcwd()
     clock = parse_iso(os.environ.get("HARNESS_NOW")) or dt.datetime.now(dt.timezone.utc)
     checker = Path(__file__).resolve().parent / "harness-gemini"
-    provider, problem = stage_provider(repo.main if repo else os.getcwd(), args.stage or "code", provider_hold,
+    provider, problem = stage_provider(main_dir, args.stage or "code", provider_hold,
                                        gemini_checker=checker, clock=clock)
     if problem:
         raise Problem(problem)
+    fallback_self = False
+    if args.stage == "review":
+        fallback_self = bool(stage_preview(main_dir, provider_hold, gemini_checker=checker, clock=clock).get("fallback_self_review"))
     codex = provider == "codex"
     gemini = provider == "gemini"
     routing = None if (codex or gemini) else routing_for(repo)
@@ -1021,7 +1025,8 @@ def cmd_tier(repo, args):
                 return gemini_review_route(kind["risk"])
             return gemini_code_route(kind["type"], kind["size"], kind["risk"])
         if args.stage == "review":
-            return review_route(kind["risk"], routing)
+            # #753: on prefer-independent self-review fallback, escalate Claude review to opus xhigh (never auto-fable)
+            return review_route("high" if fallback_self else kind["risk"], routing)
         return code_route(kind["type"], kind["size"], kind["risk"], routing)
 
     cached = read_cache(repo, args.number)
@@ -1040,6 +1045,8 @@ def cmd_tier(repo, args):
         result["driver"] = "codex"
     elif gemini:
         result["driver"] = "gemini"
+    if fallback_self:
+        result["fallback_self_review"] = True
     emit(args.json, result, found["tier"])
 
 

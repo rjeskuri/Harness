@@ -283,21 +283,23 @@ def stage_provider(main, stage, hold_of, *, gemini_checker=None, clock=None):
 
 
 def stage_preview(main, hold_of, *, gemini_checker=None, clock=None):
-    """The requested host, builder and reviewer (#652, #752), policy only: never which provider or model actually ran.
+    """The requested host, builder and reviewer (#652, #752, #753), policy only: never which provider or model actually ran.
     The host is HARNESS_DRIVER as `driver` resolves it; the builder HARNESS_BUILD_DRIVER, else the host; the reviewer,
-    when HARNESS_REVIEW_DRIVER is unset, the builder's family. Any configured reviewer requires independence: the first
-    candidate (the one named, or REVIEW_PRIORITY's for `auto`) outside the builder's family that status() finds ready
-    for review, `hold_of(provider)` giving its budget's hold; none is a problem, never the builder's family instead."""
+    when HARNESS_REVIEW_DRIVER is unset, the builder's family. `auto` and named families require strict independence;
+    `prefer-independent` tries outside families first and falls back to the builder (`fallback_self_review: True`) when
+    none is ready."""
     host, builder, builder_from, builder_problem = builder_choice(main)
     review, review_from, review_problem = drivers.resolve_choice(main, "HARNESS_REVIEW_DRIVER",
                                                                  drivers.REVIEW_CHOICES)
+    prefer = review == drivers.PREFER_INDEPENDENT
     independent = review_from != "default"
     problem = builder_problem or review_problem
-    reviewer, skipped = None, []
+    reviewer, skipped, fallback_self_review = None, [], False
     if problem is None and not independent:
         reviewer = builder
     elif problem is None:
-        for provider in drivers.REVIEW_PRIORITY[builder] if review == "auto" else (review,):
+        candidates = drivers.REVIEW_PRIORITY[builder] if review in ("auto", drivers.PREFER_INDEPENDENT) else (review,)
+        for provider in candidates:
             if provider == builder:
                 skipped.append({"provider": provider, "reason": f"{NAMES[provider]} is the builder's family"})
                 continue
@@ -310,10 +312,15 @@ def stage_preview(main, hold_of, *, gemini_checker=None, clock=None):
                 break
             skipped.append({"provider": provider, "reason": state["reason"]})
         if reviewer is None:
-            problem = (f"no independent reviewer for a {builder} builder (HARNESS_REVIEW_DRIVER={review}): "
-                       + "; ".join(f"{s['provider']}: {s['reason']}" for s in skipped)
-                       + "; the builder's family never reviews instead")
+            if prefer:
+                reviewer = builder
+                fallback_self_review = True
+                independent = False
+            else:
+                problem = (f"no independent reviewer for a {builder} builder (HARNESS_REVIEW_DRIVER={review}): "
+                           + "; ".join(f"{s['provider']}: {s['reason']}" for s in skipped)
+                           + "; the builder's family never reviews instead")
     return {"host": host["driver"], "builder": builder, "reviewer": reviewer,
             "source": {"host": host["from"], "builder": builder_from, "reviewer": review_from},
-            "independent_required": independent, "satisfied": problem is None, "skipped": skipped,
-            "problem": problem}
+            "independent_required": independent, "fallback_self_review": fallback_self_review,
+            "satisfied": problem is None, "skipped": skipped, "problem": problem}
