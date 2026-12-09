@@ -3432,7 +3432,7 @@ def cmd_land(args, repo, landing):
                     head_sha = git(main, "rev-parse", "--short=12", "HEAD").stdout.strip() or None
                     active_plugin.publish_snapshot(main, commit_sha=head_sha)
                 except OSError as err:
-                    warn(f"could not refresh active-plugin snapshot: {err}")
+                    warn("harness-pr", f"could not refresh active-plugin snapshot: {err}")
     else:
         main_line = f"fetched; on {on or 'a detached HEAD'}, so main was not pulled"
     summary.append(f"Main checkout: {main_line if fetched.returncode == 0 else 'fetch failed'}.")
