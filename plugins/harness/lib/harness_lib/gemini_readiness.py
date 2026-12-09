@@ -30,10 +30,11 @@ HOST_CONFIG_FILES = (
     "config/mcp_config.json",
 )
 BOUNDARY_FILES = (
-    "bin/harness-gemini",
     "lib/harness_lib/gemini_readiness.py",
     "lib/harness_lib/gemini_role.py",
-    "lib/harness_lib/providers.py",
+)
+OPTIONAL_BOUNDARY_FILES = (
+    "hooks/gemini_pretool.py",
 )
 
 
@@ -245,7 +246,7 @@ def config_digest(checkout_canon: str, gemini_root: Path) -> str | None:
 
 
 def boundary_digest(plugin_root: Path) -> str | None:
-    """Canonical SHA-256 over the installed Harness Gemini boundary files."""
+    """Canonical SHA-256 over the installed Harness Gemini security-boundary contract files."""
     files: dict[str, str] = {}
     for rel in BOUNDARY_FILES:
         path = plugin_root / rel
@@ -255,6 +256,15 @@ def boundary_digest(plugin_root: Path) -> str | None:
             files[rel] = sha256_file(path)
         except OSError:
             return None
+    for rel in OPTIONAL_BOUNDARY_FILES:
+        path = plugin_root / rel
+        if path.exists():
+            if not _regular_file(path):
+                return None
+            try:
+                files[rel] = sha256_file(path)
+            except OSError:
+                return None
     payload = json.dumps(files, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
