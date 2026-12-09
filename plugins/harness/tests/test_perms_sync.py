@@ -1,0 +1,177 @@
+"""Tests for bidirectional 3-CLI permissions sync (harness-perms)."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+PLUGIN = TESTS.parent
+TOOL = PLUGIN / "bin" / "harness-perms"
+
+
+class PermsSyncTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="harness-perms-")
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name).resolve() / "home"
+        self.home.mkdir()
+        self.claude_settings = self.home / ".claude" / "settings.json"
+        self.codex_rules = self.home / ".codex" / "rules" / "harness.rules"
+        self.codex_personal = self.home / ".codex" / "rules" / "personal.rules"
+        self.gemini_settings = self.home / ".gemini" / "antigravity-cli" / "settings.json"
+        self.manifest = self.home / ".claude" / "harness" / "permissions.json"
+
+    def run_tool(self, *args):
+        env = {
+            "HOME": str(self.home),
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        res = subprocess.run(
+            [sys.executable, str(TOOL), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertNotIn("Traceback", res.stderr, res.stderr)
+        return res
+
+    def test_bidirectional_sync_mirrors_claude_codex_and_gemini(self):
+        self.claude_settings.parent.mkdir(parents=True)
+        self.claude_settings.write_text(
+            json.dumps({
+                "model": "opus",
+                "permissions": {
+                    "allow": ["Read(~/notes/**)", "Bash(pytest:*)"],
+                    "ask": ["Bash(gh pr merge *)"],
+                    "deny": [],
+                },
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        self.codex_rules.parent.mkdir(parents=True)
+        self.codex_rules.write_text(
+            '# BEGIN Harness terminal rules\nprefix_rule(pattern=[["git", "gh"]], decision="allow")\n# END Harness terminal rules\n',
+            encoding="utf-8",
+        )
+        self.codex_personal.write_text(
+            'prefix_rule(pattern=["uv", "run"], decision="allow")\n',
+            encoding="utf-8",
+        )
+        self.gemini_settings.parent.mkdir(parents=True)
+        self.gemini_settings.write_text(
+            json.dumps({
+                "trustedWorkspaces": ["/Users/test/Projects"],
+                "permissions": {"allow": ["command(rg *)"]},
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        res = self.run_tool("sync", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        payload = json.loads(res.stdout)
+        self.assertEqual(payload["targets"]["claude"]["status"], "updated")
+        self.assertEqual(payload["targets"]["codex"]["status"], "updated")
+        self.assertEqual(payload["targets"]["gemini"]["status"], "updated")
+
+        # Canonical manifest created with mode 0600 and merged rules from all 3 CLIs.
+        self.assertTrue(self.manifest.is_file())
+        self.assertEqual(stat.S_IMODE(self.manifest.stat().st_mode), 0o600)
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        for rule in ("pytest", "uv run", "rg", "git", "gh", "harness-board"):
+            self.assertIn(rule, manifest["allow"], manifest["allow"])
+        self.assertIn("gh pr merge", manifest["ask"])
+        self.assertIn("git push --force", manifest["deny"])
+
+        # Claude gained Codex's `uv run` and Gemini's `rg`, while preserving Read(~/notes/**) and model.
+        claude = json.loads(self.claude_settings.read_text(encoding="utf-8"))
+        self.assertEqual(claude["model"], "opus")
+        self.assertIn("Read(~/notes/**)", claude["permissions"]["allow"])
+        self.assertIn("Bash(uv run *)", claude["permissions"]["allow"])
+        self.assertIn("Bash(rg:*)", claude["permissions"]["allow"])
+        self.assertIn("Bash(gh pr merge *)", claude["permissions"]["ask"])
+
+        # Codex preserved terminal rules block and added synced permissions block.
+        codex_text = self.codex_rules.read_text(encoding="utf-8")
+        self.assertIn("# BEGIN Harness terminal rules", codex_text)
+        self.assertIn("# BEGIN Harness synced permissions", codex_text)
+        self.assertIn('prefix_rule(pattern=["pytest"], decision="allow")', codex_text)
+        self.assertIn('prefix_rule(pattern=["rg"], decision="allow")', codex_text)
+        self.assertIn('prefix_rule(pattern=["uv", "run"], decision="allow")', codex_text)
+        self.assertIn('prefix_rule(pattern=["gh", "pr", "merge"], decision="prompt")', codex_text)
+        self.assertIn('prefix_rule(pattern=["git", "push", "--force"], decision="forbidden")', codex_text)
+
+        # Gemini gained Claude's `pytest` and Codex's `uv run`, kept trustedWorkspaces, and defaulted agentMode=auto.
+        gemini = json.loads(self.gemini_settings.read_text(encoding="utf-8"))
+        self.assertEqual(gemini["trustedWorkspaces"], ["/Users/test/Projects"])
+        self.assertEqual(gemini["agentMode"], "auto")
+        self.assertIn("command(pytest *)", gemini["permissions"]["allow"])
+        self.assertIn("command(uv run *)", gemini["permissions"]["allow"])
+        self.assertIn("command(git *)", gemini["permissions"]["allow"])
+        self.assertIn("command(harness-board *)", gemini["permissions"]["allow"])
+        self.assertIn("command(gh pr merge *)", gemini["permissions"]["ask"])
+        self.assertIn("command(git push --force *)", gemini["permissions"]["deny"])
+
+        # Second sync is completely idempotent (unchanged, no extra backups).
+        res2 = self.run_tool("sync", "--json")
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        p2 = json.loads(res2.stdout)
+        for cli in ("claude", "codex", "gemini"):
+            self.assertEqual(p2["targets"][cli]["status"], "unchanged", cli)
+
+    def test_deny_and_ask_precedence_never_downgraded(self):
+        self.gemini_settings.parent.mkdir(parents=True)
+        self.gemini_settings.write_text(
+            json.dumps({
+                "agentMode": "accept-edits",
+                "permissions": {
+                    "allow": ["command(git push --force *)", "command(gh pr merge *)", "command(make test *)"],
+                },
+            }),
+            encoding="utf-8",
+        )
+        res = self.run_tool("sync", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        gemini = json.loads(self.gemini_settings.read_text(encoding="utf-8"))
+        # Existing explicit agentMode is preserved.
+        self.assertEqual(gemini["agentMode"], "accept-edits")
+        self.assertIn("command(make test *)", gemini["permissions"]["allow"])
+        self.assertNotIn("command(git push --force *)", gemini["permissions"]["allow"])
+        self.assertNotIn("command(gh pr merge *)", gemini["permissions"]["allow"])
+        self.assertIn("command(git push --force *)", gemini["permissions"]["deny"])
+        self.assertIn("command(gh pr merge *)", gemini["permissions"]["ask"])
+
+    def test_help_init_status_and_malformed_fails_closed(self):
+        self.assertEqual(self.run_tool("--help").returncode, 0)
+
+        init_res = self.run_tool("init", "--json")
+        self.assertEqual(init_res.returncode, 0, init_res.stderr)
+        self.assertTrue(self.manifest.is_file())
+        self.assertFalse(self.gemini_settings.exists())
+
+        st_before = self.run_tool("status", "--json")
+        self.assertEqual(st_before.returncode, 0, st_before.stderr)
+        self.assertIs(json.loads(st_before.stdout)["in_sync"], False)
+
+        self.assertEqual(self.run_tool("sync", "--json").returncode, 0)
+        st_after = self.run_tool("status", "--json")
+        self.assertEqual(st_after.returncode, 0, st_after.stderr)
+        self.assertIs(json.loads(st_after.stdout)["in_sync"], True)
+
+        # Malformed Gemini settings fails closed without overwriting.
+        self.gemini_settings.write_text("{broken", encoding="utf-8")
+        bad = self.run_tool("sync", "--json")
+        self.assertEqual(bad.returncode, 1)
+        self.assertEqual(self.gemini_settings.read_text(encoding="utf-8"), "{broken")
+
+
+if __name__ == "__main__":
+    unittest.main()

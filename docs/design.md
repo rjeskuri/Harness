@@ -552,6 +552,14 @@ The read-only `hooks/list` RPC must also identify the exact enabled, trusted com
 - `canary [--repo PATH] [--purpose planning|review|writer] [--gemini-home DIR] [--json]` (plus aliases `verify-planning --repo PATH`, `verify-review --repo PATH`, and `verify-writer --repo PATH`): proves `gemini_pretool.py` directly on a disposable `main` repo (branch-guard write denials, harmless `git status` allow, read-only role denials, and for `writer` every `GEMINI_WRITER_CHECKS` boundary in a temporary ticket worktree), runs credential-scrubbed `agy` availability and live write-denial probes (plus a live plan-mode read probe for readers), writes `~/.claude/harness/gemini/canary.json` (`ok` true only on a pass), and writes `~/.claude/harness/repos/<repo-key>/gemini/<purpose>.json` only when every required check passes with zero drift; failed checks record no observation.
 - `probe`: prints one line and exits 1 if the running session's `gemini_pretool.py` hook did not deny it.
 
+### harness-perms
+
+`harness-perms <init|status|sync> [--json]` (`harness_lib/perms_sync.py`) bidirectionally mirrors command permission rules (`allow`, `ask`, `deny`) across Claude Code (`~/.claude/settings.json` `Bash(...)`), Codex (`~/.codex/rules/harness.rules` `# BEGIN Harness synced permissions` block, importing all `~/.codex/rules/*.rules`), and Antigravity/Gemini (`~/.gemini/antigravity-cli/settings.json` `command(...)` + default `agentMode: "auto"` when unset), backed by the canonical mode-`0600` manifest `~/.claude/harness/permissions.json`. Precedence is strictly `deny > ask > allow`, non-command rules and owner settings (`trustedWorkspaces`, explicit `agentMode`, `model`, `# BEGIN Harness terminal rules`) are preserved untouched, dated backups are written on change, and malformed target files fail closed before any write.
+
+### harness-agents
+
+`harness-agents [--watch [SECONDS]] [--all] [--cli claude|codex|gemini] [--no-color] [--json]` (`harness_lib/fleet.py`) is a unified 3-CLI fleet console styled after `claude agents` with all three mascots (Claude, Codex, Gemini) across the top banner. It merges live Claude Code sessions (`claude agents --json`), Harness dispatched workers across Claude/Codex/Gemini (`~/.claude/harness/runs/*.json`, deduplicating `bg_id` with ticket enrichment), supervised role runs (`~/.claude/harness/repos/*/roles/*.json`), live interactive `codex`/`agy` processes, and active budget holds, sorting waiting/blocked sessions first.
+
 ### harness-board
 
 `harness-board <sub> [--repo PATH] [--json]`. Repo: `--repo`, else `CLAUDE_PROJECT_DIR`, else the toplevel of the cwd. `OWNER/REPO` from `gh repo view --json nameWithOwner` where a command names the repository (a sub-issue link); no remote or no `gh` login → one line, exit 1.
