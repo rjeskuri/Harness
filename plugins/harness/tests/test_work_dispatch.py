@@ -640,6 +640,26 @@ class Dispatch(RowsInProcess, CopiedProject, WorkTest):
         p = self.ok("dispatch", "--venue", "bg", "--dry-run")              # the control: the same board plans bg
         self.assertIn("would start #12 Add the board tool (tier sonnet) and launch bg", p.stdout)
 
+    def test_dispatch_defers_overlapping_file_tickets_to_next_wave(self):
+        """#787: tickets predicted to touch overlapping files serialize into sequential waves while disjoint tickets run concurrently."""
+        rows = [
+            ready_row(11, "Update plugins/harness/bin/harness-work parser"),
+            ready_row(12, "Refactor plugins/harness/bin/harness-work dispatch"),
+            ready_row(13, "Update plugins/harness/bin/harness-pr land"),
+        ]
+        issues = [
+            issue(11, title=rows[0]["title"]),
+            issue(12, title=rows[1]["title"]),
+            issue(13, title=rows[2]["title"]),
+        ]
+        self.scenario(issues=issues, ready=rows)
+        data = self.ok_json("dispatch", "--dry-run", "--json")
+        self.assertEqual([r["number"] for r in data["plan"]], [11, 13], data)
+        deferred = [s for s in data["skipped"] if s["number"] == 12]
+        self.assertEqual(len(deferred), 1, data["skipped"])
+        self.assertIn("wave 2", deferred[0]["why"])
+        self.assertIn("#11", deferred[0]["why"])
+
 
 class DispatchDefaultMax(RowsInProcess, CopiedProject, WorkTest):
     """Ticket #130: `harness-work dispatch` without `--max` allows ten live runs at once (it was three)."""

@@ -190,3 +190,103 @@ def wave_state(wave, statuses):
     if review.get("launched_at"):
         return "reviewing"
     return "due"
+
+
+# --------------------------------------------------------------- overlap wave scheduling (#787)
+_PATH_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])"
+    r"((?:plugins|scripts|docs|user|src|lib|tests|app|packages|config)/[A-Za-z0-9_./*-]+)"
+)
+_BARE_FILE_RE = re.compile(
+    r"`([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:py|sh|md|json|toml|yml|yaml|ts|tsx|js|jsx|sql))`"
+)
+
+
+def _clean_path(raw: str) -> str:
+    cleaned = raw.strip().strip("`'\"()[]{}.,;:")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def predict_touched_paths(text: str) -> set[str]:
+    """Extract normalized repository file paths referenced in a ticket title/body/outline."""
+    if not isinstance(text, str) or not text:
+        return set()
+    paths: set[str] = set()
+    for match in _PATH_TOKEN_RE.finditer(text):
+        p = _clean_path(match.group(1))
+        if p and not p.endswith("/") and "*" not in p:
+            paths.add(p)
+    for match in _BARE_FILE_RE.finditer(text):
+        p = _clean_path(match.group(1))
+        if p and not p.endswith("/") and "*" not in p:
+            paths.add(p)
+    return paths
+
+
+def _ticket_paths(row: dict, text_fn=None) -> set[str]:
+    explicit = row.get("paths")
+    if isinstance(explicit, (list, set, tuple)):
+        found = {_clean_path(str(p)) for p in explicit if isinstance(p, str) and p.strip()}
+        if found:
+            return found
+    parts = [str(row.get("title") or ""), str(row.get("body") or "")]
+    if text_fn is not None:
+        extra = text_fn(row)
+        if isinstance(extra, str) and extra:
+            parts.append(extra)
+    return predict_touched_paths("\n".join(parts))
+
+
+def partition_overlap_waves(tickets: list[dict], *, text_fn=None) -> list[list[dict]]:
+    """Group ordered ready tickets into sequential waves so overlapping predicted files never collide.
+
+    Tickets with disjoint predicted paths (or no predicted paths) stay concurrent in wave 0;
+    tickets overlapping an earlier wave's predicted files are placed into the first non-overlapping wave.
+    """
+    if not tickets:
+        return []
+    waves_out: list[list[dict]] = []
+    wave_paths: list[set[str]] = []
+    for row in tickets:
+        paths = _ticket_paths(row, text_fn=text_fn)
+        placed = False
+        for idx, used in enumerate(wave_paths):
+            if not paths or used.isdisjoint(paths):
+                waves_out[idx].append(row)
+                used.update(paths)
+                placed = True
+                break
+        if not placed:
+            waves_out.append([row])
+            wave_paths.append(set(paths))
+    return waves_out
+
+
+def overlap_deferrals(tickets: list[dict], *, text_fn=None) -> tuple[list[dict], list[dict]]:
+    """Return `(wave0_tickets, deferred_skips)` where overlapping tickets in waves 2+ carry skip reasons."""
+    if len(tickets) <= 1:
+        return list(tickets), []
+    grouped = partition_overlap_waves(tickets, text_fn=text_fn)
+    if len(grouped) <= 1:
+        return list(tickets), []
+    wave0 = grouped[0]
+    wave0_by_path: dict[str, int] = {}
+    for row in wave0:
+        for p in _ticket_paths(row, text_fn=text_fn):
+            wave0_by_path.setdefault(p, row.get("number"))
+    deferred: list[dict] = []
+    for wave_idx, group in enumerate(grouped[1:], start=2):
+        for row in group:
+            paths = _ticket_paths(row, text_fn=text_fn)
+            blockers = sorted({wave0_by_path[p] for p in paths if p in wave0_by_path and wave0_by_path[p] is not None})
+            shared = sorted(p for p in paths if p in wave0_by_path)
+            if blockers:
+                who = ", ".join(f"#{n}" for n in blockers[:2])
+                files = ", ".join(shared[:2])
+                why = f"deferred to wave {wave_idx}: predicted file overlap with {who} ({files})"
+            else:
+                why = f"deferred to wave {wave_idx}: predicted file overlap with earlier wave"
+            deferred.append({"number": row["number"], "why": why})
+    return wave0, deferred
