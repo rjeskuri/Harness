@@ -230,6 +230,60 @@ class TestComputeLeases(unittest.TestCase):
         self.assertIn("[Timer]", sd.stdout)
         self.assertIn("idle-check", sd.stdout)
 
+    def test_idle_check_keeps_vm_warm_for_live_remote_runs_and_deallocates_after_end_or_floor(self):
+        # #729: live dispatched ticket runs on the VM keep the VM warm with no hold;
+        # SSH probe failure fails warm; ended runs deallocate; credit floor still deallocates.
+        self._run_at("2026-12-07T00:00:00Z", ["up", "--json"])
+
+        # 1. Live remote runs on VM (no hold, no local leases, past 15-min cooldown) -> keep-warm.
+        live_out = json.dumps(["HorseTrackBetting#1300", "HorseTrackBetting#1278"]) + "\n"
+        ic_live = self._run_at(
+            "2026-12-07T01:00:00Z",
+            ["idle-check", "--json"],
+            extra={"FAKESSH_STDOUT": live_out},
+        )
+        self.assertEqual(ic_live.returncode, 0, ic_live.stderr)
+        dl = json.loads(ic_live.stdout)
+        self.assertEqual(dl["decision"], "keep-warm")
+        self.assertEqual(dl["reason"], "live-remote-run")
+        self.assertEqual(dl["runs"], ["HorseTrackBetting#1300", "HorseTrackBetting#1278"])
+
+        # 2. Transient SSH probe failure fails warm with warning rather than deallocating under active work.
+        ic_err = self._run_at(
+            "2026-12-07T01:30:00Z",
+            ["idle-check", "--json"],
+            extra={"FAKESSH_EXIT": "255", "FAKESSH_STDERR": "ssh: connect timed out\n"},
+        )
+        self.assertEqual(ic_err.returncode, 0, ic_err.stderr)
+        de = json.loads(ic_err.stdout)
+        self.assertEqual(de["decision"], "keep-warm")
+        self.assertEqual(de["reason"], "remote-check-error-fail-warm")
+        self.assertIn("warning", ic_err.stderr.lower())
+
+        # 3. Once remote runs have ended ([]) and cooldown elapsed, idle-check deallocates.
+        ic_done = self._run_at(
+            "2026-12-07T02:00:00Z",
+            ["idle-check", "--json"],
+            extra={"FAKESSH_STDOUT": "[]\n"},
+        )
+        self.assertEqual(ic_done.returncode, 0, ic_done.stderr)
+        dd = json.loads(ic_done.stdout)
+        self.assertEqual(dd["decision"], "deallocated")
+        self.assertEqual(dd["reason"], "idle-timeout")
+
+        # 4. Budget floor still deallocates even when live remote runs are reported.
+        self._run_at("2026-12-07T03:00:00Z", ["up", "--json"])
+        self._run_at("2026-12-07T03:01:00Z", ["budget", "set", "--remaining", "3.00", "--json"])
+        ic_floor = self._run_at(
+            "2026-12-07T03:05:00Z",
+            ["idle-check", "--json"],
+            extra={"FAKESSH_STDOUT": live_out},
+        )
+        self.assertEqual(ic_floor.returncode, 0, ic_floor.stderr)
+        df = json.loads(ic_floor.stdout)
+        self.assertEqual(df["decision"], "deallocated")
+        self.assertEqual(df["reason"], "budget-floor")
+
 
 if __name__ == "__main__":
     unittest.main()
