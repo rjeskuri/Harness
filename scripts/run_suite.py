@@ -18,6 +18,7 @@ import ast
 import functools
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -179,8 +180,8 @@ def discover_targets(
         for cls_name, meths in leaves:
             cls_key = f"{mod}.{cls_name}"
             cls_w = float(wmap.get(cls_key, mod_w * (len(meths) / max(1, total_meths))))
-            if cls_w >= 45.0 and len(meths) >= 4:
-                chunks = min(4, len(meths), max(2, int(cls_w // 28)))
+            if cls_w >= 28.0 and len(meths) >= 3:
+                chunks = min(6, len(meths), max(2, math.ceil(cls_w / 20.0)))
                 for idx in range(1, chunks + 1):
                     targets.append(f"{cls_key}[{idx}/{chunks}]")
             elif len(leaves) >= 2:

@@ -120,7 +120,7 @@ if os.path.exists({str(release)!r}):
 import os, time
 open({gate + ".waiting"!r}, "a").close()
 while not os.path.exists({gate!r}):
-    time.sleep(0.02)
+    time.sleep(0.01)
 """)
                 command = [work, "dispatch", "--after", "12", "--repo", self.main, "--json"]
                 env = self.env(**extra, FAKECLAUDE_AGENTS="[]")
@@ -168,7 +168,7 @@ if released and "--bg" in sys.argv:
         while not Path({str(finish)!r}).exists():
             if time.monotonic() >= deadline:
                 sys.exit("fixture did not release the launch")
-            time.sleep(0.02)
+            time.sleep(0.01)
 """ + body)
         self.addCleanup(finish.touch)
         log = folder / "launches.jsonl"
