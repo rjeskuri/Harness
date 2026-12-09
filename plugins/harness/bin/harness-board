@@ -66,7 +66,8 @@ try:
     from harness_lib.providers import BUDGETS, stage_preview, stage_provider
     from harness_lib.routing import (codex_code_route, codex_review_route,
                                      gemini_code_route, gemini_review_route)
-    from harness_lib.routing import cached_code_route, code_route, label_tier, load_routing, review_route
+    from harness_lib.routing import (cached_code_route, code_route, label_tier, load_routing,
+                                     review_route, stage_route)
 except Exception as exc:  # no state key can be guessed without the lib: one line, exit 1
     sys.exit(f"harness-board: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
 
@@ -1008,43 +1009,62 @@ def cmd_tier(repo, args):
     main_dir = repo.main if repo else os.getcwd()
     clock = parse_iso(os.environ.get("HARNESS_NOW")) or dt.datetime.now(dt.timezone.utc)
     checker = Path(__file__).resolve().parent / "harness-gemini"
-    provider, problem = stage_provider(main_dir, args.stage or "code", provider_hold,
+    role = getattr(args, "role", None)
+    if role and args.stage:
+        raise Problem("--role and --stage cannot be combined")
+    attempt = getattr(args, "attempt", 1) or 1
+    if attempt < 1:
+        raise Problem(f"--attempt must be >= 1, got {attempt}")
+    effective_stage = role or args.stage
+    provider_stage = "review" if effective_stage == "review" else "code"
+    provider, problem = stage_provider(main_dir, provider_stage, provider_hold,
                                        gemini_checker=checker, clock=clock)
     if problem:
         raise Problem(problem)
     fallback_self = False
-    if args.stage == "review":
+    if effective_stage == "review":
         fallback_self = bool(stage_preview(main_dir, provider_hold, gemini_checker=checker, clock=clock).get("fallback_self_review"))
     codex = provider == "codex"
     gemini = provider == "gemini"
     routing = None if (codex or gemini) else routing_for(repo)
 
     def route(names):
-        # harness_lib.routing: the labels decide unless HARNESS_CODE_TIER (code) or HARNESS_REVIEW_TIER (review) is set
+        # harness_lib.routing: explicit --role (tests|code|breaker|review) or --attempt > 1 uses asymmetric stage_route (#783);
+        # plain `harness-board tier N [--stage review]` keeps code_route / review_route for backwards compatibility.
         kind = label_kind(names)
-        if codex:
-            if args.stage == "review":
+        if effective_stage == "review":
+            if codex:
                 return codex_review_route(kind["risk"])
-            return codex_code_route(kind["type"], kind["size"], kind["risk"])
-        if gemini:
-            if args.stage == "review":
+            if gemini:
                 return gemini_review_route(kind["risk"])
-            return gemini_code_route(kind["type"], kind["size"], kind["risk"])
-        if args.stage == "review":
             # #753: on prefer-independent self-review fallback, escalate Claude review to opus xhigh (never auto-fable)
             return review_route("high" if fallback_self else kind["risk"], routing)
+        if role in ("tests", "code", "breaker") or attempt > 1:
+            return stage_route(
+                role or "code",
+                kind["type"],
+                kind["size"],
+                kind["risk"],
+                routing,
+                driver=provider,
+                attempt=attempt,
+            )
+        if codex:
+            return codex_code_route(kind["type"], kind["size"], kind["risk"])
+        if gemini:
+            return gemini_code_route(kind["type"], kind["size"], kind["risk"])
         return code_route(kind["type"], kind["size"], kind["risk"], routing)
 
     cached = read_cache(repo, args.number)
     if cached and isinstance(cached.get("labels"), list):
         found, source = route(label_names(cached["labels"])), "cache"
-    elif not (codex or gemini) and cached and cached.get("tier") in TIERS and not args.stage:
+    elif not (codex or gemini) and cached and cached.get("tier") in TIERS and not effective_stage and attempt == 1:
         # no labels to route: the cached tier stands in for the labels' tier, and the setting still decides
         found, source = cached_code_route(cached["tier"], routing), "cache"
     else:
         data = issues(repo).view(args.number, "labels")
         found, source = route(label_names(data.get("labels") if isinstance(data, dict) else None)), "github"
-    result = {"number": args.number, "tier": found["tier"], "source": source, "stage": args.stage or "code",
+    result = {"number": args.number, "tier": found["tier"], "source": source, "stage": effective_stage or "code",
               "from": found["from"], "labels_tier": found["labels_tier"], "effort": found["effort"],
               "provider": provider}
     if codex:
@@ -1170,6 +1190,11 @@ def parser():
     tier.add_argument("--stage", choices=("review",),
                       help="the review stage, routed by the reviewer: for Claude HARNESS_REVIEW_TIER when set, else "
                            "opus (at effort xhigh for a risk:high ticket); for Codex gpt-6-astra")
+    tier.add_argument("--role", choices=("tests", "code", "breaker", "review"),
+                      help="asymmetric stage route (#783): tests/code use Mid-Tier on size:S/M risk:low Attempt 1 "
+                           "and escalate to Frontier on retry; breaker and review stay Frontier")
+    tier.add_argument("--attempt", type=int, default=1, metavar="K",
+                      help="1-based stage attempt number for escalation routing (default: 1)")
     return ap
 
 
