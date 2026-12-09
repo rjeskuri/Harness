@@ -2,7 +2,8 @@
 
 The probe is HARNESS_SYSCTL, an executable read as `sysctl [-n] kern.memorystatus_vm_pressure_level` (1 normal,
 2 warning, 4 critical); the tests point it at fakesysctl.py, whose answers come from FAKESYSCTL_LEVELS. The owner's
-switch is HARNESS_MEM_GUARD=off in ~/.claude/settings.json; it turns off only the pressure gate."""
+switch is HARNESS_MEM_GUARD=off in ~/.claude/settings.json; it turns off only the pressure gate. Only critical holds:
+warning admits (owner, 2026-12-08)."""
 from __future__ import annotations
 
 import fcntl
@@ -85,7 +86,7 @@ class DispatchPressure(ProjectsTest):
                 self.assertNothingStarted(before)
                 self.assertTrue(self.probes(), "dispatch never read the pressure level")
                 self.assertTrue(all("kern.memorystatus_vm_pressure_level" in p["argv"] for p in self.probes()))
-                if level == "1":
+                if level in ("1", "2"):     # normal and warning admit; only critical holds
                     self.assertEqual([r["number"] for r in preview["plan"]], [21], preview)
                     data = json.loads(self.dispatch("alpha-app", *flags, "--json", env=env).stdout)
                     self.assertEqual(data["failed"], [], data)
@@ -110,23 +111,23 @@ class DispatchPressure(ProjectsTest):
                 self.assertNotIn("would start", text.stdout)
                 self.assertNothingStarted(before)
 
-    def test_healthy_plan_then_warning_at_reservation_admits_nothing(self):
-        """The reservation decides on a reading taken under the dispatch lock: `2@held` is normal outside the lock
-        and warning under it, so only a locked read at reservation holds #21 (owner's direction, 2026-12-07)."""
+    def test_healthy_plan_then_critical_at_reservation_admits_nothing(self):
+        """The reservation decides on a reading taken under the dispatch lock: `4@held` is normal outside the lock
+        and critical under it, so only a locked read at reservation holds #21 (owner's direction, 2026-12-07)."""
         self.board("alpha-app", ready=(21, 22))
-        for answers, flags in ((("1", "2"), ("--json",)), (("2@held",), ("--json",)), (("2@held",), ())):
+        for answers, flags in ((("1", "4"), ("--json",)), (("4@held",), ("--json",)), (("4@held",), ())):
             with self.subTest(answers=answers, flags=flags):
-                self.pressure(*answers)       # ("1", "2"): the first reading normal, every later one warning
+                self.pressure(*answers)       # ("1", "4"): the first reading normal, every later one critical
                 p = self.dispatch("alpha-app", "--max", "9", *flags)
                 self.assertNothingStarted({})
                 calls = self.probes()
                 self.assertGreaterEqual(len(calls), 2, "no recheck of the pressure level at reservation")
-                if answers == ("2@held",):
+                if answers == ("4@held",):
                     self.assertEqual(calls[-1]["lock"], "held", calls)
                 if flags:
                     data = json.loads(p.stdout)
                     self.assertEqual((data["launched"], data["failed"]), ([], []), data)
-                    self.assertPressureHold(data, [21, 22], "2")
+                    self.assertPressureHold(data, [21, 22], "4")
                     self.assertCountEqual(data["capacity_held"], [21, 22], data)
                 else:
                     self.assertRegex(p.stdout, r"(?im)^.*#21\b.*\bpressure\b", p.stdout)
@@ -139,13 +140,13 @@ class DispatchPressure(ProjectsTest):
                 self.setUp()
                 self.board("alpha-app", ready=(21,))
                 self.pressure("1")
-                self.lock_wait_then_warning(contended)
+                self.lock_wait_then_critical(contended)
 
-    def lock_wait_then_warning(self, contended):
+    def lock_wait_then_critical(self, contended):
         """Hold the dispatch lock while the dispatcher plans (normal) and waits for it. With `contended`, hand the
         lock over and take it back that many times (bounded, for a dispatcher that re-reads and retries after a
-        wait): while it is handed over a reading under the lock is warning and one outside it normal (`2@held`), and
-        while the test holds it every reading is normal. Before the final release every reading turns warning."""
+        wait): while it is handed over a reading under the lock is critical and one outside it normal (`4@held`), and
+        while the test holds it every reading is normal. Before the final release every reading turns critical."""
         level = os.path.join(self.tmp, "pressure")
         lock_path = write(os.path.join(self.home, ".claude", "harness", "dispatch.lock"), "")
         with open(lock_path) as lock:
@@ -162,7 +163,7 @@ class DispatchPressure(ProjectsTest):
                 self.assertTrue(waiting and proc.poll() is None, "dispatch is not waiting for the dispatch lock")
                 for _ in range(contended):
                     seen = len(self.probes())
-                    write(level, "2@held\n")
+                    write(level, "4@held\n")
                     fcntl.flock(lock, fcntl.LOCK_UN)
                     wait_for(lambda: len(self.probes()) > seen or proc.poll() is not None, timeout=3)
                     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -170,7 +171,7 @@ class DispatchPressure(ProjectsTest):
                     if proc.poll() is not None:
                         break
                     time.sleep(0.2)     # the dispatcher finds the lock busy again
-                write(level, "2\n")     # every later reading: warning
+                write(level, "4\n")     # every later reading: critical
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
             out, err = proc.communicate(timeout=60)
@@ -178,14 +179,14 @@ class DispatchPressure(ProjectsTest):
         data = json.loads(out)
         self.assertEqual((data["launched"], data["failed"]), ([], []), data)
         self.assertEqual(data["capacity_held"], [21], data)
-        self.assertPressureHold(data, [21], "2")
+        self.assertPressureHold(data, [21], "4")
         self.assertNothingStarted({})
 
     # ----------------------------------------------------------- recovery of a held post-land dispatch
     def test_held_after_request_resumes_once_after_recovery(self):
         self.board("alpha-app", ready=(13,))
         env = self.env(FAKECLAUDE_BG_ID="succ13", FAKECLAUDE_AGENTS=self.agents({"succ13": "working"}))
-        self.pressure("2@held")     # normal when planned, warning at the reservation under the dispatch lock
+        self.pressure("4@held")     # normal when planned, critical at the reservation under the dispatch lock
         # As harness-pr land asks after landing #12.
         land = self.dispatch("alpha-app", "--after", "12", "--defer-after", env=env)
         self.assertRegex(land.stdout, r"(?im)^.*#13\b.*\bpressure\b", land.stdout)
@@ -193,12 +194,12 @@ class DispatchPressure(ProjectsTest):
         saved = self.handoffs()
         self.assertTrue(saved, "the pressure hold queued no post-land recheck")
 
-        # A dry run at warning plans nothing and changes no recovery state.
-        self.pressure("2")
+        # A dry run at critical plans nothing and changes no recovery state.
+        self.pressure("4")
         preview = json.loads(self.dispatch("alpha-app", "--after", "12", "--dry-run", "--json", env=env).stdout)
         self.assertEqual(preview["plan"], [], preview)
         self.assertEqual(preview["after"].get("successor"), 13, preview)
-        self.assertPressureHold(preview, [13], "2")
+        self.assertPressureHold(preview, [13], "4")
         self.assertEqual(self.handoffs(), saved)
         self.assertNothingStarted({})
 
@@ -301,7 +302,7 @@ class DispatchPressure(ProjectsTest):
     def test_tick_holds_every_project_under_pressure_and_resumes_after(self):
         self.board("alpha-app", ready=(21,))
         self.board("beta-app", ready=(31,))
-        self.pressure("2")
+        self.pressure("4")
         preview = json.loads(self.dispatch(None, "--max", "9", "--dry-run", "--json").stdout)
         self.assertEqual([p for p in preview["projects"] if (p.get("result") or {}).get("plan")], [], preview)
         self.assertNothingStarted({})
@@ -310,12 +311,12 @@ class DispatchPressure(ProjectsTest):
             self.assertNothingStarted({})
             self.assertRegex(p.stdout + p.stderr, PRESSURE)
             self.assertNotIn("would start", p.stdout)
-        # Normal when planned, warning at each project's reservation under the dispatch lock: nothing starts.
-        self.pressure("2@held")
+        # Normal when planned, critical at each project's reservation under the dispatch lock: nothing starts.
+        self.pressure("4@held")
         data = json.loads(self.dispatch(None, "--max", "9", "--json").stdout)
         self.assertNothingStarted({})
         skipped = [s for p in data["projects"] for s in (p.get("result") or {}).get("skipped", [])]
-        self.assertPressureHold({"skipped": skipped}, [21, 31], "2")
+        self.assertPressureHold({"skipped": skipped}, [21, 31], "4")
 
         self.pressure("1")
         data = json.loads(self.dispatch(None, "--max", "9", "--json").stdout)

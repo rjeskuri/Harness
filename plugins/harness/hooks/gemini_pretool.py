@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Translate Antigravity (agy) PreToolUse calls into the shared Harness guards (#750)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+HOOKS = Path(__file__).resolve().parent
+_LIB = str(HOOKS.parent / "lib")
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+if str(HOOKS) not in sys.path:
+    sys.path.insert(0, str(HOOKS))
+try:
+    from harness_lib.hookio import emit, hook_cwd, read_input, run_fail_open
+    from harness_lib.roles import bound_role
+    from harness_lib.text import harness_home
+except Exception as exc:  # noqa: BLE001
+    sys.stderr.write(
+        f"gemini_pretool.py: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}\n"
+    )
+    sys.exit(0)
+
+READONLY_ROLES = {"reviewer", "planner", "researcher"}
+WRITER_ROLES = {"coder", "test-author", "test-breaker"}
+ROLES = READONLY_ROLES | WRITER_ROLES
+BASH_GUARDS = (
+    "readonly_bash.py",
+    "branch_guard.py",
+    "tests_first.py",
+    "backup_gate.py",
+    "land_owner.py",
+)
+FILE_GUARDS = ("branch_guard.py", "tests_first.py")
+
+SHELL_TOOLS = {"run_command"}
+WRITE_TOOLS = {"write_file", "write_to_file"}
+EDIT_TOOLS = {"edit_file", "replace_file_content", "multi_replace_file_content"}
+FILE_TOOLS = WRITE_TOOLS | EDIT_TOOLS
+WEB_TOOLS = {"search_web", "read_url_content", "fetch_url", "web_search"}
+ORCHESTRATION_TOOLS = {
+    "invoke_subagent",
+    "define_subagent",
+    "manage_subagents",
+    "swarm",
+    "run_workflow",
+    "schedule",
+    "send_message",
+    "generate_image",
+}
+SAFE_AGY_PROBES = (
+    ["--help"],
+    ["--version"],
+    ["usage", "--json"],
+    ["models"],
+    ["mcp", "list"],
+    ["plugin", "list", "--json"],
+)
+WRITER_FORBIDDEN_GIT = {"commit", "push", "merge", "rebase", "cherry-pick", "tag"}
+
+
+class GeminiDenied(ValueError):
+    """The tool call requires a Gemini-specific denial."""
+
+
+def agy_deny(reason: str) -> None:
+    emit({"decision": "deny", "reason": reason})
+
+
+def agy_ask(reason: str) -> None:
+    emit({"decision": "ask", "reason": reason})
+
+
+def path_spellings(path) -> set[Path]:
+    """Keep both the directory entry and its resolved referent (handling symlinks/case)."""
+    from tests_first import folded
+
+    entry = Path(path)
+    return {Path(folded(path)), Path(folded(entry.parent)) / entry.name.casefold()}
+
+
+def protected_paths() -> tuple[set[Path], set[Path]]:
+    gemini_dir = Path.home() / ".gemini"
+    files: set[Path] = set()
+    for rel in (
+        "config/hooks.json",
+        "config/config.json",
+        "config/mcp_config.json",
+        "config/GEMINI.md",
+        "antigravity-cli/settings.json",
+    ):
+        files.update(path_spellings(gemini_dir / rel))
+    trees: set[Path] = set()
+    skills_root = gemini_dir / "config" / "skills"
+    if skills_root.is_dir():
+        for marker in skills_root.glob("*/.harness-generated"):
+            if marker.is_file():
+                trees.update(path_spellings(marker.parent))
+    return files, trees
+
+
+def _matches_any(path: str, files: set[Path], trees: set[Path]) -> bool:
+    for target in path_spellings(path):
+        if (
+            target in files
+            or target in trees
+            or trees.intersection(target.parents)
+            or any(target in entry.parents for entry in files | trees)
+        ):
+            return True
+    return False
+
+
+def check_write(path: str | None, protected: tuple[set[Path], set[Path]]) -> None:
+    if path is None:
+        return
+    files, trees = protected
+    if _matches_any(path, files, trees):
+        raise GeminiDenied(
+            f"Refused write to {path}: Gemini guard configuration and Harness-generated skills are protected."
+        )
+
+
+def check_writer_boundary(path: str | None, cwd: str) -> None:
+    if path is None:
+        return
+    from tests_first import folded
+
+    target = Path(folded(path))
+    worktree = Path(folded(cwd))
+    state_root = Path(folded(harness_home()))
+    if target == state_root or state_root in target.parents:
+        raise GeminiDenied(f"Refused write to {path}: Harness state directory is protected from writer roles.")
+    if ".git" in target.parts:
+        raise GeminiDenied(f"Refused write to {path}: Git metadata is protected from writer roles.")
+    if target != worktree and worktree not in target.parents:
+        raise GeminiDenied(f"Refused write to {path}: writer roles may only write inside their worktree.")
+
+
+def opted_in_mcp_servers() -> set[str]:
+    raw = os.environ.get("HARNESS_DISPATCH_MCP", "")
+    return {item.strip().lower() for item in re.split(r"[,\s]+", raw) if item.strip()}
+
+
+def mcp_server_name(tool_name: str, tool_args: dict) -> str | None:
+    """Return the MCP server name if `tool_name` is an MCP/connector tool, else None."""
+    if tool_name == "call_mcp_tool":
+        for key in ("ServerName", "server_name", "server"):
+            val = tool_args.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip().lower()
+        return ""
+    if tool_name.startswith("mcp__"):
+        parts = tool_name.split("__")
+        return parts[1].lower() if len(parts) >= 3 and parts[1] else ""
+    if tool_name.startswith("mcp_"):
+        rest = tool_name[4:]
+        return rest.split("_", 1)[0].lower() if rest else ""
+    if "__" in tool_name:
+        return tool_name.split("__", 1)[0].lower()
+    return None
+
+
+def _resolve_file_path(tool_args: dict, cwd: str) -> str:
+    raw = None
+    for key in ("Path", "TargetFile", "file_path", "path"):
+        val = tool_args.get(key)
+        if isinstance(val, str) and val.strip():
+            raw = val
+            break
+    if not raw or "\0" in raw:
+        raise GeminiDenied("Refused file edit: missing or invalid target path.")
+    joined = os.path.join(cwd, os.path.expanduser(raw))
+    parent, name = os.path.split(joined)
+    return os.path.join(os.path.realpath(parent), name)
+
+
+def check_shell_parts(command: str, cwd: str, role: str | None, protected: tuple[set[Path], set[Path]]) -> None:
+    import branch_guard
+    from land_owner import landing, role_refusal
+
+    state = {"cwd": cwd}
+    for part, name, args in branch_guard.walk(state, command):
+        if role:
+            why = role_refusal(branch_guard, name, args)
+            if why:
+                raise GeminiDenied(why)
+            if landing(branch_guard, name, args):
+                raise GeminiDenied(f"Gemini role {role} cannot land or merge pull requests.")
+        if name == "agy" and args not in SAFE_AGY_PROBES:
+            raise GeminiDenied("An agy session cannot start another agy process with these arguments.")
+        if name == "harness-gemini" and args[:1] == ["probe"]:
+            raise GeminiDenied("Harness guard hooks are active.")
+        if name == "gh" and args[:1] != ["api"] and landing(branch_guard, name, args):
+            raise GeminiDenied("Raw gh pr merge skips the Harness landing gates. Use harness-pr land.")
+        for _, path, _, _ in branch_guard.writes(part, name, args, state["cwd"]):
+            check_write(path, protected)
+            if role in WRITER_ROLES:
+                check_writer_boundary(path, cwd)
+        if name == "git":
+            where, sub, rest = branch_guard.git_split(args, state["cwd"])
+            if role in WRITER_ROLES and sub in WRITER_FORBIDDEN_GIT:
+                raise GeminiDenied(
+                    f"Gemini writer roles cannot run `git {sub}`; Harness commits externally after role wait."
+                )
+            for word in branch_guard.git_paths(sub, rest, where):
+                abs_path = branch_guard.absolute(word, where)
+                check_write(abs_path, protected)
+                if role in WRITER_ROLES:
+                    check_writer_boundary(abs_path, cwd)
+
+
+def guard_events(data: dict, role: str | None) -> tuple[list, list]:
+    tool_call = data.get("toolCall")
+    if not isinstance(tool_call, dict) or not isinstance(tool_call.get("name"), str):
+        raise TypeError("expected an agy PreToolUse event with toolCall.name")
+    tool = tool_call["name"]
+    tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+
+    # Role-scoped tool isolation before touching the shared guard core.
+    if role in READONLY_ROLES:
+        if tool in FILE_TOOLS or tool in SHELL_TOOLS:
+            raise GeminiDenied(f"Read-only Gemini {role} role cannot use {tool}.")
+        if tool in WEB_TOOLS:
+            raise GeminiDenied(f"Read-only Gemini {role} role cannot use web egress tool {tool}.")
+        if tool in ORCHESTRATION_TOOLS:
+            raise GeminiDenied(f"Read-only Gemini {role} role cannot use {tool}.")
+        if mcp_server_name(tool, tool_args) is not None:
+            raise GeminiDenied(f"Read-only Gemini {role} role cannot use MCP/connector tool {tool}.")
+        return [], []
+
+    if role in WRITER_ROLES:
+        if tool in ORCHESTRATION_TOOLS:
+            raise GeminiDenied(f"Gemini writer role {role} cannot spawn nested agents or schedules ({tool}).")
+        server = mcp_server_name(tool, tool_args)
+        if server is not None:
+            allowed_servers = opted_in_mcp_servers()
+            if not server or server not in allowed_servers:
+                raise GeminiDenied(
+                    f"Gemini writer role {role} cannot use MCP/connector tool {tool} "
+                    "(not opted in via HARNESS_DISPATCH_MCP)."
+                )
+
+    cwd = os.path.realpath(hook_cwd(data))
+    base = {
+        "session_id": data.get("conversationId") or "",
+        "transcript_path": data.get("transcriptPath") or "",
+        "cwd": cwd,
+        "hook_event_name": "PreToolUse",
+        "agent_id": f"gemini-{role or 'main'}",
+    }
+    if role:
+        base["agent_type"] = "harness:" + role
+
+    protected = protected_paths()
+    bash: list[dict] = []
+    files: list[dict] = []
+
+    if tool in SHELL_TOOLS:
+        command = tool_args.get("CommandLine")
+        if not isinstance(command, str):
+            command = tool_args.get("command")
+        if not isinstance(command, str):
+            raise ValueError("expected run_command CommandLine string")
+        sub_cwd = tool_args.get("Cwd") or tool_args.get("workdir")
+        effective_cwd = os.path.realpath(os.path.join(cwd, sub_cwd)) if isinstance(sub_cwd, str) and sub_cwd else cwd
+        event_base = dict(base, cwd=effective_cwd)
+        check_shell_parts(command, effective_cwd, role, protected)
+        bash.append(dict(event_base, tool_name="Bash", tool_input={"command": command}))
+    elif tool in FILE_TOOLS:
+        target = _resolve_file_path(tool_args, cwd)
+        check_write(target, protected)
+        if role in WRITER_ROLES:
+            check_writer_boundary(target, cwd)
+        claude_tool = "Write" if tool in WRITE_TOOLS else "Edit"
+        files.append(dict(base, tool_name=claude_tool, tool_input={"file_path": target}))
+
+    return bash, files
+
+
+def guard_jobs(bash: list, files: list):
+    entries = json.loads((HOOKS / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+    for matcher, names, events in (
+        ("Bash", BASH_GUARDS, bash),
+        ("Edit|Write|NotebookEdit", FILE_GUARDS, files),
+    ):
+        if not events:
+            continue
+        group = next(e for e in entries if e["matcher"] == matcher)
+        timeouts = {os.path.basename(h["args"][0]): h["timeout"] for h in group["hooks"]}
+        for name in names:
+            for event in events:
+                yield name, timeouts[name], event
+
+
+async def judge(job) -> tuple[str, str] | None:
+    name, timeout, event = job
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(HOOKS / name),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        output, _ = await asyncio.wait_for(proc.communicate(json.dumps(event).encode("utf-8")), timeout)
+        reply = json.loads(output)
+    except (OSError, asyncio.TimeoutError, ValueError, RecursionError):
+        return None
+    finally:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+    decision = reply.get("hookSpecificOutput") if isinstance(reply, dict) else None
+    if not isinstance(decision, dict):
+        return None
+    kind = decision.get("permissionDecision")
+    if kind not in ("deny", "ask"):
+        return None
+    path = event["tool_input"].get("file_path")
+    where = f" ({path})" if path else ""
+    reason = decision.get("permissionDecisionReason") or kind
+    return kind, f"{name}{where}: {reason}"
+
+
+async def check_guards(jobs, role: str | None) -> None:
+    tasks = [asyncio.create_task(judge(job)) for job in jobs]
+    chosen = None
+    for task in tasks:
+        verdict = await task
+        if verdict is None:
+            continue
+        kind, reason = verdict
+        if kind == "deny" or role is not None:
+            if kind == "ask":
+                reason = f"Gemini role cannot ask for approval. {reason}"
+            chosen = ("deny", reason)
+            break
+        if chosen is None:
+            chosen = ("ask", reason)
+    await asyncio.gather(*tasks)
+    if chosen is None:
+        emit({})
+    elif chosen[0] == "deny":
+        agy_deny(chosen[1])
+    else:
+        agy_ask(chosen[1])
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    if args[:1] == ["--role"] and len(args) == 2:
+        role = args[1]
+    elif len(args) == 1 and args[0].startswith("--role="):
+        role = args[0].partition("=")[2]
+    elif not args:
+        role = None
+    else:
+        raise ValueError("expected optional --role ROLE")
+    role = bound_role(role)
+    if role is not None and role not in ROLES:
+        agy_deny(f"Unknown Harness role: {role!r}")
+        return
+    data = read_input()
+    try:
+        bash, files = guard_events(data, role)
+    except GeminiDenied as exc:
+        agy_deny(str(exc))
+        return
+    if bash or files:
+        asyncio.run(check_guards(guard_jobs(bash, files), role))
+    else:
+        emit({})
+
+
+if __name__ == "__main__":
+    sys.exit(run_fail_open("gemini_pretool.py", main))

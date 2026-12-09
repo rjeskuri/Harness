@@ -48,12 +48,36 @@ def fallback_session():
     return os.environ.get(FALLBACK_MARK) == "fallback"
 
 
+def active_cli(environ=None):
+    """Detect the active host CLI from session environment markers (#754): explicit HARNESS_ACTIVE_CLI,
+    else Codex (`CODEX_THREAD_ID`), Antigravity (`ANTIGRAVITY_AGENT` / `ANTIGRAVITY_CONVERSATION_ID`),
+    or Claude Code (`CLAUDECODE` / `CLAUDE_CODE_SESSION_ID` / `CLAUDE_JOB_DIR`), else None."""
+    env = os.environ if environ is None else environ
+    explicit = env.get("HARNESS_ACTIVE_CLI")
+    if isinstance(explicit, str):
+        value = explicit.strip().lower()
+        if value in FAMILIES:
+            return value
+    if env.get("CODEX_THREAD_ID"):
+        return "codex"
+    if env.get("ANTIGRAVITY_AGENT") or env.get("ANTIGRAVITY_CONVERSATION_ID"):
+        return "gemini"
+    if env.get("CLAUDECODE") or env.get("CLAUDE_CODE_SESSION_ID") or env.get("CLAUDE_JOB_DIR"):
+        return "claude"
+    return None
+
+
 def resolve_driver(main, owner=False):
     """The first nonblank selection, retaining the original value for diagnostics. With `owner` (a dispatch deciding
     what it launches) a fallback session's environment does not select (fallback_session): the project's and the
-    machine's settings do, so that session's own dispatches fall back again only while the usage-limit hold lasts."""
-    found = _selection(main, "HARNESS_DRIVER", environment=not (owner and fallback_session()))
+    machine's settings do, so that session's own dispatches fall back again only while the usage-limit hold lasts.
+    When HARNESS_DRIVER is unset everywhere, falls back to the active CLI session marker (#754) if supported."""
+    ignore_env = owner and fallback_session()
+    found = _selection(main, "HARNESS_DRIVER", environment=not ignore_env)
     if found is None:
+        detected = None if ignore_env else active_cli()
+        if detected in DRIVERS:
+            return {"driver": detected, "from": "session", "value": detected, "problem": None}
         return {"driver": DEFAULT_DRIVER, "from": "default", "value": None, "problem": None}
     source, raw, driver = found
     if driver in DRIVERS:

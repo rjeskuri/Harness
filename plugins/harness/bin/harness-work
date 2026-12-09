@@ -20,6 +20,7 @@ Usage:
     harness-work waves [--all] [--refresh]
     harness-work wave drop ID N
     harness-work provider-status claude|codex|gemini --purpose planning|review|writer [--json]
+    harness-work role verify-claude [--json]
     harness-work budget [status | exhaust api|cloud|subscription|codex|gemini --reason TEXT [--hours 24]
                          | reset api|cloud|subscription|codex|gemini]
     harness-work budget calls [--hours 24] [--json]
@@ -286,8 +287,8 @@ if _LIB not in sys.path:
 try:
     from harness_lib.paths import adopt_old_state, canonical_path, path_key, repo_key, same_entry
     from harness_lib.repo import NotARepository, RepoError, git_index_transaction, repo_facts, worktree_entries
-    from harness_lib.routing import (CODEX_CODER, CODEX_REVIEWER, codex_code_route, codex_planner_route,
-                                     codex_review_route)
+    from harness_lib.routing import (CODEX_CODER, CODEX_REVIEWER, GEMINI_LADDER, codex_code_route,
+                                     codex_planner_route, codex_review_route, gemini_code_route, gemini_review_route)
     from harness_lib.routing import EFFORTS, REVIEW_FABLE_EFFORT, cached_code_route, code_route, load_routing
     from harness_lib.routing import next_attempt_route, review_route
     from harness_lib.settings import DEFAULT_SOURCE_EXEMPT, DEFAULT_TEST_PATTERNS, patterns, setting, settings_env
@@ -2409,6 +2410,14 @@ def codex_ticket_route(cache, stage):
     return codex_code_route(fields["type"] or cache.get("type"), fields["size"] or cache.get("size"), risk)
 
 
+def gemini_ticket_route(cache, stage):
+    fields = cost.label_fields(ticket_marks(cache))
+    risk = fields["risk"] or cache.get("risk")
+    if stage == "review":
+        return gemini_review_route(risk)
+    return gemini_code_route(fields["type"] or cache.get("type"), fields["size"] or cache.get("size"), risk)
+
+
 def stage_route(repo, cache, stage):
     """(route tier, route effort, default tier) for `stage`: the route harness_lib.routing gives it from the cache's
     labels and the current settings (review_route for review, code_route for every other stage), and the tier an
@@ -2454,7 +2463,8 @@ STAGE_ROLES = {"tests": "test-author", "breaker": "test-breaker", "code": "coder
 def selected_provider(repo, stage):
     """The provider selected for `stage` (providers.stage_provider: the reviewer for review, the builder for every
     other stage), Problem when the stage has no route."""
-    provider, problem = providers.stage_provider(repo.main, stage, provider_hold)
+    provider, problem = providers.stage_provider(repo.main, stage, provider_hold,
+                                                 gemini_checker=Path(HERE) / "harness-gemini", clock=now())
     if problem:
         raise Problem(problem)
     return provider
@@ -2511,11 +2521,16 @@ def routed_identity(repo, cache, args):
                       f"this {host} host; run it as a {provider} {role} (`harness-work role start {role}`, then "
                       f"`role wait`) and record it with --run <that run's id>")
     codex = provider == "codex"
-    allowed = (CODEX_CODER, CODEX_REVIEWER) if codex else TIERS
+    gemini = provider == "gemini"
+    allowed = (CODEX_CODER, CODEX_REVIEWER) if codex else (GEMINI_LADDER if gemini else TIERS)
     if args.tier and args.tier not in allowed:
         raise Problem(f"invalid tier {args.tier!r} for {provider}: choose from {', '.join(allowed)}")
     if codex:
         route = codex_ticket_route(cache, args.stage)
+        route_tier = default_tier = route["tier"]
+        route_effort = route["effort"]
+    elif gemini:
+        route = gemini_ticket_route(cache, args.stage)
         route_tier = default_tier = route["tier"]
         route_effort = route["effort"]
     else:
@@ -3873,8 +3888,12 @@ def cmd_driver(repo, args):
 
 
 def stage_preview(repo, args):
-    """`driver --stage code|review` (#652): the requested host, builder and reviewer, never execution evidence."""
-    preview = {"stage": args.stage, "ticket": args.ticket, **providers.stage_preview(repo.main, provider_hold)}
+    """`driver --stage code|review` (#652, #752): the requested host, builder and reviewer, never execution evidence."""
+    preview = {
+        "stage": args.stage,
+        "ticket": args.ticket,
+        **providers.stage_preview(repo.main, provider_hold, gemini_checker=Path(HERE) / "harness-gemini", clock=now()),
+    }
     if preview["problem"] and not args.json:
         raise Problem(preview["problem"])
     source = preview["source"]
@@ -4190,9 +4209,10 @@ def memory_pressure(seconds=PRESSURE_SECONDS):
 
 
 def pressure_hold(level):
-    if level not in ("warning", "critical"):
+    """Only critical holds (owner, 2026-12-08: warning, routine on this Mac at ~17% free, held most dispatches)."""
+    if level != "critical":
         return ""
-    return f"macOS memory pressure {level}: no new local worker until it is normal"
+    return f"macOS memory pressure {level}: no new local worker until it drops below critical"
 
 
 def capacity_hold(capacity, added=0, dry_run=False):
@@ -4216,7 +4236,7 @@ def reserve_run(repo, n, venue, args, env_limit, observed, inactive, driver_from
     an unended record of either driver keeps the ticket, and so does a live role run of it (role_block, #568), which
     takes no slot. A Codex record of the fallback (#574) keeps `driver_from`; its recheck is the codex budget's.
     Just before saving, the memory pressure level is read again under the lock (#704), into `reading["pressure"]`;
-    warning or critical holds the ticket as a full capacity does."""
+    critical holds the ticket as a full capacity does; warning admits."""
     with dispatch_lock():
         request = read_handoff(handoff_path(repo, args.after)) if args.after is not None else None
         if request is not None and n != request["ticket"]:
@@ -5362,8 +5382,10 @@ def parser():
     start.add_argument("--venue", default="interactive", choices=("interactive",) + VENUES + ("cloud",),
                        help="named in the start comment (dispatch passes its own)")
 
-    role = sub.add_parser("role", help="launch, wait for or stop a supervised role")
+    role = sub.add_parser("role", help="launch, wait for or stop a supervised role, or verify Claude Code")
     actions = role.add_subparsers(dest="action", required=True)
+    actions.add_parser("verify-claude", parents=[with_json],
+                       help="verify the native Claude Code bundle checks without inference")
     rstart = actions.add_parser("start", parents=[with_repo, with_json])
     rstart.add_argument("role")
     rstart.add_argument("--ticket", type=issue_number)
@@ -5379,10 +5401,11 @@ def parser():
     select_provider = rstart.add_mutually_exclusive_group()
     select_provider.add_argument("--driver", dest="provider", choices=("codex", "claude", "gemini"),
                                  default=argparse.SUPPRESS,
-                                 help=f"bundle driver for reviewer or researcher. Claude Code {claude_role.VERSION} "
-                                      "requires a verified first-party subscription login and a zero-inference tool and "
-                                      "connector check in the receiving process. HARNESS_CLAUDE overrides native "
-                                      "executable selection. gemini runs agy (HARNESS_AGY, else PATH) in plan mode on "
+                                 help=f"bundle driver for reviewer or researcher. Use Claude Code {claude_role.VERSION} "
+                                      "or a build verified by role verify-claude. Claude requires a first-party "
+                                      "subscription login and a zero-inference tool and connector check in the receiving "
+                                      "process. HARNESS_CLAUDE overrides native executable selection. "
+                                      "gemini runs agy (HARNESS_AGY, else PATH) in plan mode on "
                                       "the model of the execution tuple the installed harness-gemini check verifies "
                                       "for review or planning, with Gemini consent, hold and sign-in; the run's model "
                                       "is agy's log label. Without --bundle, gemini starts a test-author, coder or "
@@ -5614,6 +5637,10 @@ def main():
             retry_handoffs(args)
         elif args.cmd == "finish":
             cmd_finish(args)
+        elif args.cmd == "role" and args.action == "verify-claude":
+            verified = claude_role.verify(DEFAULT_TIER)
+            emit(args.json, verified, f"Verified Claude Code {verified['version']} at {verified['executable']} "
+                                      f"(saved {verified['record']})")
         else:
             command = {"start": cmd_start, "attempt": cmd_attempt, "stage": cmd_stage, "cost": cmd_cost, "dispatch": cmd_dispatch,
                        "role": cmd_role, "driver": cmd_driver, "provider-status": cmd_provider_status, "cloud": cmd_cloud, "waves": cmd_waves, "wave": cmd_wave_drop, "worktrees": cmd_worktrees,
