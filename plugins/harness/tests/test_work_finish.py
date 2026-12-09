@@ -60,6 +60,7 @@ import unittest
 import fakegh
 import inproc_runner
 import pr_support
+from git_template_support import TemplateGitRepo
 from gitrepo_support import run_in_process
 from pr_support import (BINS, BRANCH, EPIC_SAID, FAKEGH, FIXTURE_A, FIXTURE_B, GIT, GREEN, LAND_FIELDS, PENDING,
                         REPO_VIEW, SH, TICKET_12_BODY, PrTest, at, board_ticket, check_run, codex_review, executable,
@@ -343,6 +344,26 @@ class FinishFixture(PrTest):
     ran_a_process = False
     ran_a_hook = False
 
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._finish_tmpl = TemplateGitRepo.create(
+            files=PROJECT,
+            executable_files=("scripts/smoke.sh",),
+            exclude_lines=(".claude/worktrees/",),
+            branch=BRANCH,
+            worktree_rel=os.path.join(".claude", "worktrees", "t-12-add-the-widget"),
+            worktree_files=BRANCH_FILES,
+            push_branch=True,
+            track_branch=False,
+            extra_clone="elsewhere",
+            origin_name="origin.git",
+            repo_name="proj",
+            commit_message="First",
+            worktree_commit_message="Add the widget",
+        )
+        cls.addClassCleanup(cls._finish_tmpl.cleanup)
+
     # ----------------------------------------------------------- the project
     def make_repos(self):
         self.new_repos()
@@ -354,29 +375,14 @@ class FinishFixture(PrTest):
         the local rounds."""
         self.built = getattr(self, "built", 0) + 1
         root = self.mk(f"r{self.built}")
-        self.origin, self.main = self.mk(f"r{self.built}", "origin.git"), self.mk(f"r{self.built}", "proj")
-        self.git(self.origin, "init", "-q", "--bare", "-b", "main")
-        self.git(self.main, "init", "-q", "-b", "main")
-        for path, text in PROJECT.items():
-            write(os.path.join(self.main, path), text)
-        os.chmod(os.path.join(self.main, "scripts", "smoke.sh"), 0o755)
-        write(os.path.join(self.main, ".git", "info", "exclude"), ".claude/worktrees/\n")
-        self.git(self.main, "add", "-A")
-        self.git(self.main, "commit", "-q", "-m", "First")
-        self.base = self.git(self.main, "rev-parse", "HEAD")
-        self.git(self.main, "remote", "add", "origin", self.origin)
-        self.git(self.main, "push", "-q", "-u", "origin", "main")
-        self.wt = os.path.join(self.main, ".claude", "worktrees", "t-12-add-the-widget")
-        self.git(self.main, "worktree", "add", "-q", "--no-track", "-b", BRANCH, self.wt, "main")
-        for path, text in BRANCH_FILES.items():
-            write(os.path.join(self.wt, path), text)
-        self.git(self.wt, "add", "-A")
-        self.git(self.wt, "commit", "-q", "-m", "Add the widget")
-        self.git(self.wt, "push", "-q", "-u", "origin", BRANCH)
-        self.head0 = self.git(self.wt, "rev-parse", "HEAD")
-        self.elsewhere = os.path.join(root, "elsewhere")
-        subprocess.run([GIT, "clone", "-q", self.origin, self.elsewhere], env=self.env(), check=True,
-                       capture_output=True)
+        tmpl = type(self)._finish_tmpl
+        cloned = tmpl.clone_to(root)
+        self.origin = str(cloned.origin)
+        self.main = str(cloned.repo)
+        self.wt = str(cloned.worktree)
+        self.elsewhere = str(cloned.extra_clone)
+        self.base = tmpl.base_sha
+        self.head0 = tmpl.worktree_sha
         self.moved = 0
         self.issue_labels = ["task", f"status:{status}", *labels]
         self.labels_unreadable = False

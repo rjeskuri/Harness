@@ -542,7 +542,7 @@ def wait_for(predicate, timeout=15.0):
     while time.monotonic() < end:
         if predicate():
             return True
-        time.sleep(0.05)
+        time.sleep(0.015)
     return predicate()
 
 

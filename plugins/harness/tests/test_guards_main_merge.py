@@ -12,6 +12,7 @@ from __future__ import annotations
 import unittest
 
 import guards_support
+from git_template_support import TemplateGitRepo
 from gitrepo_support import copy_repo
 from guards_support import *  # noqa: F401,F403
 
@@ -33,12 +34,23 @@ class TestsFirstMainMergeTests(GuardTestCase):
     by harness-red check itself, the coder's source commit, then commits on main and
     `git merge main` in the worktree."""
 
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls._base_tmpl = TemplateGitRepo.create(
+            files={"README.md": "hello\n"},
+            exclude_lines=(),
+            with_origin=False,
+            repo_name="repo",
+            commit_message="Initial commit",
+        )
+        cls.addClassCleanup(cls._base_tmpl.cleanup)
+
     def setUp(self) -> None:
         super().setUp()
         self.env["HARNESS_TEST_CMD"] = (
             shlex.quote(sys.executable) + " -c " + shlex.quote(FAILING_RUN) + " {files}"
         )
-        self.red_ran_a_process = False  # the test's first harness-red run is a real process
 
     # ---- the scenario
 
@@ -47,11 +59,12 @@ class TestsFirstMainMergeTests(GuardTestCase):
         self.git(root, "commit", "-q", "-m", message)
 
     def harness_red(self, wt: Path, *args: str):
-        """harness-red `args` in `wt`: the test's first run as its own process, every later
+        """harness-red `args` in `wt`: the class's first run as its own process, every later
         one in this process (run_in_process), with the same environment, cwd and argv."""
-        if self.red_ran_a_process:
+        cls = type(self)
+        if "_red_ran_a_process" in cls.__dict__:
             return self.run_in_process(RED_TOOL, args=args, cwd=wt)
-        self.red_ran_a_process = True
+        cls._red_ran_a_process = True
         return subprocess.run(
             [sys.executable, str(RED_TOOL), *args],
             cwd=str(wt),
@@ -91,7 +104,12 @@ class TestsFirstMainMergeTests(GuardTestCase):
         self.env.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0="maintenance.auto",
                         GIT_CONFIG_VALUE_0="false", GIT_CONFIG_KEY_1="gc.auto", GIT_CONFIG_VALUE_1="0")
         try:
-            repo = self.make_repo(name, object_format=object_format)
+            if object_format is None:
+                cloned = type(self)._base_tmpl.clone_to(self.tmp / f"_tmpl_{name}")
+                repo = self.tmp / name
+                shutil.move(str(cloned.repo), str(repo))
+            else:
+                repo = self.make_repo(name, object_format=object_format)
             for rel in MERGE_TEST_FILES:
                 self.write(repo / rel, base)
             self.commit_all(repo, "the tests so far")

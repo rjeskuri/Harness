@@ -30,9 +30,12 @@ from unittest import mock
 
 sys.dont_write_bytecode = True      # importing the bin script must not leave a __pycache__ in bin/
 
+import gitrepo_support
+from git_template_support import TemplateGitRepo
+
 BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin")
 TOOL = os.path.join(BIN, "harness-red")
-GIT = shutil.which("git")
+GIT = gitrepo_support.GIT
 BRANCH, SLUG = "t/12-slug", "t-12-slug"
 RECORD_KEYS = {"reuse_eligible", "branch", "base_sha", "test_files", "run_files", "test_hash", "cmd", "exit", "kind", "tail", "at"}
 GREEN = "Tests pass before the implementation; they do not test this change."
@@ -215,40 +218,65 @@ def expected_hash(root, files):
     return h.hexdigest()
 
 
+_RED_SHARED: dict = {}
+
+
+def _red_shared():
+    if not _RED_SHARED:
+        tmpl = TemplateGitRepo.create(
+            files={
+                "calc.py": CALC,
+                "README.md": "# calc\n",
+                ".claude/settings.json": json.dumps({"env": {"HARNESS_TEST_CMD": "python3 -m unittest {files}"}}),
+            },
+            exclude_lines=(".claude/worktrees/",),
+            branch=BRANCH,
+            worktree_rel=os.path.join(".claude", "worktrees", SLUG),
+            origin_name="origin.git",
+            repo_name="repo",
+            commit_message="calc",
+        )
+        shared_bin = os.path.realpath(tempfile.mkdtemp(prefix="harness-red-bin-"))
+        python3 = write(
+            os.path.join(shared_bin, "python3"),
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n',
+        )
+        os.chmod(python3, 0o755)
+        _RED_SHARED.update(tmpl=tmpl, shared_bin=shared_bin)
+    return _RED_SHARED
+
+
+def tearDownModule():
+    tmpl = _RED_SHARED.pop("tmpl", None)
+    if tmpl is not None:
+        tmpl.cleanup()
+    shared_bin = _RED_SHARED.pop("shared_bin", None)
+    if shared_bin:
+        shutil.rmtree(shared_bin, ignore_errors=True)
+
+
 @unittest.skipUnless(GIT, "git is not installed")
 class RedTest(unittest.TestCase):
 
     def setUp(self):
+        shared = _red_shared()
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="harness-red-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.home = os.path.join(self.tmp, "home")
         fakebin = os.path.join(self.tmp, "fakebin")
         os.makedirs(self.home)
-        python3 = write(os.path.join(fakebin, "python3"), f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
-        os.chmod(python3, 0o755)
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("HARNESS_", "GIT_")) and k not in ("CLAUDE_PROJECT_DIR", "PYTHONPATH")}
-        env.update(HOME=self.home, PATH=os.pathsep.join([fakebin, os.path.dirname(GIT), "/usr/bin", "/bin"]),
+        env.update(HOME=self.home,
+                   PATH=os.pathsep.join([fakebin, shared["shared_bin"], os.path.dirname(GIT), "/usr/bin", "/bin"]),
                    GIT_CEILING_DIRECTORIES=self.tmp, GIT_CONFIG_NOSYSTEM="1",
                    GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@localhost",
                    GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@localhost")
         self.env = env
 
-        origin, self.repo = os.path.join(self.tmp, "origin.git"), os.path.join(self.tmp, "repo")
-        self.git(self.tmp, "init", "--bare", "-q", origin)
-        self.git(self.tmp, "clone", "-q", origin, self.repo)
-        self.git(self.repo, "symbolic-ref", "HEAD", "refs/heads/main")
-        write(os.path.join(self.repo, "calc.py"), CALC)
-        write(os.path.join(self.repo, "README.md"), "# calc\n")
-        write(os.path.join(self.repo, ".claude", "settings.json"),
-              json.dumps({"env": {"HARNESS_TEST_CMD": "python3 -m unittest {files}"}}))
-        self.git(self.repo, "add", "-A")
-        self.git(self.repo, "commit", "-q", "-m", "calc")
-        self.git(self.repo, "push", "-q", "-u", "origin", "main")
-        with open(os.path.join(self.repo, ".git", "info", "exclude"), "a", encoding="utf-8") as fh:
-            fh.write(".claude/worktrees/\n")
-        self.wt = os.path.join(self.repo, ".claude", "worktrees", SLUG)
-        self.git(self.repo, "worktree", "add", "-q", self.wt, "-b", BRANCH, "origin/main")
+        cloned = shared["tmpl"].clone_to(self.tmp)
+        self.repo = str(cloned.repo)
+        self.wt = str(cloned.worktree)
 
         key = hashlib.sha1(os.path.realpath(self.repo).encode("utf-8")).hexdigest()[:12]
         self.state = os.path.join(self.home, ".claude", "harness", "repos", key)
@@ -261,8 +289,13 @@ class RedTest(unittest.TestCase):
                                *args], env=self.env, capture_output=True, text=True, check=True).stdout.strip()
 
     def red(self, *args, cwd=None, **extra):
-        return subprocess.run([sys.executable, TOOL, *args], cwd=cwd or self.wt, env=dict(self.env, **extra),
-                              capture_output=True, text=True, timeout=120)
+        cls = type(self)
+        run_env = dict(self.env, **extra)
+        if "_class_ran_process" not in cls.__dict__ or run_env.get("HARNESS_TEST_SUBPROCESS") or run_env.get("PYTHONPATH"):
+            cls._class_ran_process = True
+            return subprocess.run([sys.executable, TOOL, *args], cwd=cwd or self.wt, env=run_env,
+                                  capture_output=True, text=True, timeout=120)
+        return gitrepo_support.run_in_process(TOOL, args=args, cwd=cwd or self.wt, env=run_env)
 
     def put(self, rel, text, root=None):
         return write(os.path.join(root or self.wt, rel), text)

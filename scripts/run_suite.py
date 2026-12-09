@@ -18,6 +18,7 @@ import ast
 import functools
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -91,6 +92,14 @@ def _analyze_module_ast(mod_name: str) -> tuple[bool, list[tuple[str, list[str]]
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "load_tests":
             return False, []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "setUpModule":
+            # Modules that run all scenarios once inside setUpModule (e.g. test_canary's ThreadPoolExecutor)
+            # multiply total CPU time if chunked across workers; keep them as a single target.
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Attribute) and sub.attr in ("ThreadPoolExecutor", "ProcessPoolExecutor"):
+                    return False, []
+                if isinstance(sub, ast.Name) and sub.id in ("ThreadPoolExecutor", "ProcessPoolExecutor"):
+                    return False, []
 
     # Reject dynamic test_* injection via setattr.
     for node in ast.walk(tree):
@@ -179,8 +188,8 @@ def discover_targets(
         for cls_name, meths in leaves:
             cls_key = f"{mod}.{cls_name}"
             cls_w = float(wmap.get(cls_key, mod_w * (len(meths) / max(1, total_meths))))
-            if cls_w >= 45.0 and len(meths) >= 4:
-                chunks = min(4, len(meths), max(2, int(cls_w // 28)))
+            if cls_w >= 28.0 and len(meths) >= 3:
+                chunks = min(6, len(meths), max(2, math.ceil(cls_w / 20.0)))
                 for idx in range(1, chunks + 1):
                     targets.append(f"{cls_key}[{idx}/{chunks}]")
             elif len(leaves) >= 2:
