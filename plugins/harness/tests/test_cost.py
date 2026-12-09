@@ -1745,5 +1745,89 @@ class CostExtras(CostBase):
         self.assertIn("docs/**", settings.patterns(settings.DEFAULT_SOURCE_EXEMPT))
 
 
+class GeminiAgyTranscriptCost(CostBase):
+    """Ticket #788: attribute Antigravity (`agy`) transcripts and timed Gemini role runs without double-counting."""
+
+    NEON = "gemini-4-neon-high"
+    CARBON = "gemini-4-carbon-high"
+
+    def _write_agy_transcript(self, conv_id: str, entries: list[dict]) -> str:
+        path = os.path.join(
+            self.home, ".gemini", "antigravity-cli", "brain", conv_id,
+            ".system_generated", "logs", "transcript.jsonl",
+        )
+        write(path, "\n".join(json.dumps(e) for e in entries) + "\n")
+        return path
+
+    def _gemini_role_run(self, n: int, role: str, stage: str, model: str, usage: dict, *,
+                         conv_id: str | None = None, started="2026-12-08T12:00:00Z", ended="2026-12-08T12:00:15Z"):
+        rid = f"20261208T120000Z-{n}-{role}-{uuid.uuid4().hex[:16]}"
+        record = {
+            "id": rid, "ticket": n, "role": role, "stage": stage, "driver": "gemini",
+            "model": model, "observed_model": model, "usage": usage,
+            "cwd": os.path.join(self.main, ".claude", "worktrees", f"t-{n}-gem"),
+            "started_at": started, "ended_at": ended, "exit": 0, "outcome": "ok",
+        }
+        if conv_id:
+            record["conversation_id"] = conv_id
+        write(os.path.join(self.home, ".claude", "harness", "repos", self.key, "roles", rid + ".json"),
+              json.dumps(record))
+        return record
+
+    def test_attributes_agy_transcript_and_role_timing_without_double_counting(self):
+        n = 77
+        # 1. Interactive agy orchestrator transcript referencing ticket worktree t-77-gem (2 turns with timestamps)
+        self._write_agy_transcript("conv-orch-77", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+             "created_at": "2026-12-08T11:40:00Z", "content": f"Work ticket #{n} in {self.main}/.claude/worktrees/t-{n}-gem"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "created_at": "2026-12-08T11:40:00Z", "model": self.CARBON,
+             "input_tokens": 1000, "cache_read_tokens": 400, "output_tokens": 150,
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": f"git -C {self.main}/.claude/worktrees/t-{n}-gem status"}}]},
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "created_at": "2026-12-08T11:40:05Z", "content": "ok"},
+            {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "created_at": "2026-12-08T11:40:06Z", "model": self.CARBON,
+             "input_tokens": 1500, "cache_read_tokens": 500, "output_tokens": 200},
+            {"step_index": 4, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "created_at": "2026-12-08T11:40:10Z", "content": "done"},
+        ])
+        # 2. Gemini reviewer role run whose conversation_id ALSO has an agy transcript -> must NOT double count!
+        self._gemini_role_run(
+            n, "reviewer", "review", self.NEON,
+            {"prompt_token_count": 600, "cached_content_token_count": 200, "candidates_token_count": 80},
+            conv_id="conv-role-77",
+            started="2026-12-08T12:00:00Z", ended="2026-12-08T12:00:15Z",
+        )
+        self._write_agy_transcript("conv-role-77", [
+            {"step_index": 0, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "created_at": "2026-12-08T12:00:00Z", "model": self.NEON,
+             "input_tokens": 600, "cache_read_tokens": 200, "output_tokens": 80,
+             "tool_calls": [{"name": "read_file", "args": {"Path": f"{self.main}/.claude/worktrees/t-{n}-gem/a.py"}}]},
+        ])
+        # 3. Unrelated ticket #78 transcript -> must NOT be counted for #77
+        self._write_agy_transcript("conv-other-78", [
+            {"step_index": 0, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "created_at": "2026-12-08T13:00:00Z", "model": self.CARBON,
+             "input_tokens": 9999, "cache_read_tokens": 0, "output_tokens": 999,
+             "tool_calls": [{"name": "read_file", "args": {"Path": f"{self.main}/.claude/worktrees/t-78-other/b.py"}}]},
+        ])
+
+        record = json.loads(self.cost(n, "--json"))
+        # Orchestrator (Carbon): input=(1000-400)+(1500-500)=1600, cache_read=900, output=350, total=2850, messages=2, model_ms=9000
+        # Reviewer (Neon): input=600-200=400, cache_read=200, output=80, total=680, messages=1, model_ms=15000
+        self.assertIn(self.CARBON, record["by_model"])
+        self.assertIn(self.NEON, record["by_model"])
+        carbon = record["by_model"][self.CARBON]
+        neon = record["by_model"][self.NEON]
+        self.assertEqual((carbon["input"], carbon["cache_read"], carbon["output"], carbon["total"], carbon["messages"]),
+                         (1600, 900, 350, 2850, 2))
+        self.assertEqual(carbon["model_ms"], 9000)
+        self.assertEqual((neon["input"], neon["cache_read"], neon["output"], neon["total"], neon["messages"]),
+                         (400, 200, 80, 680, 1))
+        self.assertEqual(neon["model_ms"], 15000)
+        self.assertEqual(record["totals"]["total"], 2850 + 680)
+
+
 if __name__ == "__main__":
     unittest.main()
