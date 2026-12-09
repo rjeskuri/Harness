@@ -378,6 +378,30 @@ class FileTicket(DailyCase):
             self.daily(self.new_home(), repo, HARNESS_DEADCODE_EPIC="77")
             self.assertFiledNothing()
 
+    def test_no_test_references_flags_no_tests_while_tested_candidates_do_not(self):
+        """#741: a dead-code ticket with no test file referencing any candidate is flagged no-tests so it
+        passes tests-first without inventing a dummy test; a batch that touches tests is NOT flagged no-tests."""
+        # 1. No test references -> flagged no-tests alongside manual-land.
+        repo_none = self.repo({CORE: core_py(fn("dead_unreferenced", 4))}, settings_epic=439)
+        self.gh()
+        self.daily(self.new_home(), repo_none)
+        _, labels_none, body_none, _ = self.one_ticket()
+        self.assertIn("no-tests", labels_none)
+        self.assertIn("manual-land", labels_none)
+        self.assertIn("refactor", labels_none)
+        self.assertIn("none: no test case reaches only a candidate", body_none)
+
+        # 2. Candidate referenced by tests -> NOT flagged no-tests.
+        repo_tested = self.repo(
+            {CORE: core_py(fn("dead_with_test", 4)), TEST_CORE: tests_py("dead_with_test")},
+            settings_epic=439,
+        )
+        self.gh()
+        self.daily(self.new_home(), repo_tested)
+        _, labels_tested, _, _ = self.one_ticket()
+        self.assertNotIn("no-tests", labels_tested)
+        self.assertIn("manual-land", labels_tested)
+
     def test_batch_caps_and_test_only_last(self):
         """At most 5 candidates and 150 removed non-test lines; test-only candidates go last (and so first out)."""
         none6 = ["dead_a1", "dead_a2", "dead_a3", "dead_a4", "dead_a5", "dead_a6"]

@@ -765,7 +765,7 @@ def ticket_body(root, chosen, total, lines_file):
     return "\n".join(out)
 
 
-def file_ticket(root, folder, body, epic, size):
+def file_ticket(root, folder, body, epic, size, *, no_tests=False):
     """`harness-board task create` the ticket under `epic`; (number, url, the error or None)."""
     board = os.path.join(os.path.dirname(os.path.realpath(__file__)), "harness-board")
     os.makedirs(folder, exist_ok=True)
@@ -773,10 +773,12 @@ def file_ticket(root, folder, body, epic, size):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(body)
-        done = subprocess.run([sys.executable, board, "task", "create", "--repo", root, "--json", "--title", TITLE,
-                               "--body-file", path, "--parent", epic, "--type", "refactor", "--size", size,
-                               "--risk", "low", "--label", GATE], capture_output=True, text=True,
-                              stdin=subprocess.DEVNULL, timeout=600)
+        argv = [sys.executable, board, "task", "create", "--repo", root, "--json", "--title", TITLE,
+                "--body-file", path, "--parent", epic, "--type", "refactor", "--size", size,
+                "--risk", "low", "--label", GATE]
+        if no_tests:
+            argv.append("--no-tests")
+        done = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=600)
     finally:
         os.remove(path)
     try:
@@ -830,16 +832,18 @@ def daily(args):
         return
     size = "S" if len(chosen) <= 2 else "M"
     epic = setting("HARNESS_DEADCODE_EPIC", settings_env(root))
+    no_tests = not any(c["tests"] for c in chosen)
     body = ticket_body(root, chosen, total, lines_file)
     if args.dry_run:
-        print(f"{head}would file `{TITLE}` (refactor, size:{size}, risk:low, {GATE}, status:ready) under "
+        extra_flags = f", {GATE}, no-tests" if no_tests else f", {GATE}"
+        print(f"{head}would file `{TITLE}` (refactor, size:{size}, risk:low{extra_flags}, status:ready) under "
               f"#{epic or '<HARNESS_DEADCODE_EPIC unset>'}: {len(chosen)} candidates, {total} lines\n")
         print(body)
         return
     if not epic or not epic.isdigit():
         raise Problem(f"HARNESS_DEADCODE_EPIC is {'not an issue number' if epic else 'not set'} (the environment, "
                       f"or env in {root}/.claude/settings.json): the standing epic the ticket goes under")
-    number, url, error = file_ticket(root, folder, body, epic, size)
+    number, url, error = file_ticket(root, folder, body, epic, size, no_tests=no_tests)
     if number:
         write_json(os.path.join(folder, "daily.json"),
                    {"date": today, "number": number, "url": url,
