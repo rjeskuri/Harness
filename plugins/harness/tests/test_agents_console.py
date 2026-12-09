@@ -1,0 +1,167 @@
+"""Tests for unified 3-CLI agent fleet console (harness-agents)."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+PLUGIN = TESTS.parent
+TOOL = PLUGIN / "bin" / "harness-agents"
+
+
+def make_exec(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+class HarnessAgentsConsoleTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="harness-agents-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.fake_claude = make_exec(
+            self.root / "bin" / "claude",
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "if sys.argv[1:3] == ['agents', '--json']:\n"
+            "    print(json.dumps([\n"
+            "        {'id': 'bg111111', 'name': 'Harness #12 Fix', 'kind': 'background', 'state': 'working', 'cwd': '/Users/test/Projects/Harness'},\n"
+            "        {'id': 'in222222', 'name': 'interactive', 'kind': 'interactive', 'state': 'waiting', 'cwd': '/Users/test/Projects/App'}\n"
+            "    ]))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n",
+        )
+
+    def run_tool(self, *args, **extra_env):
+        env = {
+            "HOME": str(self.home),
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HARNESS_CLAUDE": str(self.fake_claude),
+            "HARNESS_AGENTS_NO_PS": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        env.update(extra_env)
+        res = subprocess.run(
+            [sys.executable, str(TOOL), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertNotIn("Traceback", res.stderr, res.stderr)
+        return res
+
+    def test_combines_claude_codex_gemini_workers_and_roles_with_three_mascots(self):
+        now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        runs_dir = self.home / ".claude" / "harness" / "runs"
+        runs_dir.mkdir(parents=True)
+
+        # 1. Claude bg dispatch matching bg111111 (deduplicated & enriched with ticket #12).
+        (runs_dir / "repo-12-claude.json").write_text(json.dumps({
+            "id": "repo-12-claude",
+            "ticket": 12,
+            "repo": "/Users/test/Projects/Harness",
+            "venue": "bg",
+            "bg_id": "bg111111",
+            "model": "opus",
+            "started_at": now,
+            "ended_at": None,
+        }), encoding="utf-8")
+
+        # 2. Live Codex dispatch (using our own pid so pid_alive is True).
+        (runs_dir / "repo-14-codex.json").write_text(json.dumps({
+            "id": "repo-14-codex",
+            "ticket": 14,
+            "repo": "/Users/test/Projects/Harness",
+            "driver": "codex",
+            "venue": "codex",
+            "model": "gpt-6.2-sol",
+            "pid": os.getpid(),
+            "started_at": now,
+            "ended_at": None,
+        }), encoding="utf-8")
+
+        # 3. Live Gemini dispatch (using our own pid so pid_alive is True).
+        (runs_dir / "repo-15-gemini.json").write_text(json.dumps({
+            "id": "repo-15-gemini",
+            "ticket": 15,
+            "repo": "/Users/test/Projects/Harness",
+            "driver": "gemini",
+            "venue": "gemini",
+            "model": "gemini-4-neon-high",
+            "pid": os.getpid(),
+            "started_at": now,
+            "ended_at": None,
+        }), encoding="utf-8")
+
+        # 4. Live supervised Gemini reviewer role run.
+        roles_dir = self.home / ".claude" / "harness" / "repos" / "abc123" / "roles"
+        roles_dir.mkdir(parents=True)
+        (roles_dir / "20261209-15-reviewer-aaaa.json").write_text(json.dumps({
+            "id": "20261209-15-reviewer-aaaa",
+            "ticket": 15,
+            "role": "reviewer",
+            "stage": "review",
+            "driver": "gemini",
+            "model": "gemini-4-neon-xhigh",
+            "pid": os.getpid(),
+            "cwd": "/Users/test/Projects/Harness",
+            "started_at": now,
+            "ended_at": None,
+        }), encoding="utf-8")
+
+        # JSON output combines all 3 CLIs and deduplicates bg111111.
+        jres = self.run_tool("--json")
+        self.assertEqual(jres.returncode, 0, jres.stdout + jres.stderr)
+        data = json.loads(jres.stdout)
+        clis = {row["cli"] for row in data["agents"]}
+        self.assertEqual(clis, {"claude", "codex", "gemini"})
+        # 2 Claude (bg111111 enriched with #12, in222222 waiting) + 1 Codex + 1 Gemini dispatch + 1 Gemini role = 5
+        self.assertEqual(len(data["agents"]), 5, data["agents"])
+        # Waiting session sorts first!
+        self.assertEqual(data["agents"][0]["state"], "waiting")
+        bg_rows = [r for r in data["agents"] if r["id"] == "bg111111"]
+        self.assertEqual(len(bg_rows), 1)
+        self.assertEqual(bg_rows[0]["ticket"], 12)
+
+        # CLI filter works.
+        gem_only = json.loads(self.run_tool("--cli", "gemini", "--json").stdout)
+        self.assertTrue(all(r["cli"] == "gemini" for r in gem_only["agents"]))
+        self.assertEqual(len(gem_only["agents"]), 2)
+
+        # Text view displays all 3 mascots across the top and all 3 families in the table.
+        tres = self.run_tool("--no-color")
+        self.assertEqual(tres.returncode, 0, tres.stdout + tres.stderr)
+        out = tres.stdout
+        self.assertIn("Claude", out)
+        self.assertIn("Codex", out)
+        self.assertIn("Gemini", out)
+        self.assertIn("▐▛███▜▌", out)
+        self.assertIn("╭─◈─╮", out)
+        self.assertIn("✦ ◈ ✦", out)
+        self.assertIn("#12", out)
+        self.assertIn("#14", out)
+        self.assertIn("#15", out)
+        self.assertIn("role:reviewer", out)
+
+    def test_help_and_empty_state(self):
+        self.assertEqual(self.run_tool("--help").returncode, 0)
+        res = self.run_tool("--no-color", HARNESS_CLAUDE="/nonexistent/claude")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("No active agents", res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

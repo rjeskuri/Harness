@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Bidirectional 3-CLI permissions sync across Claude, Codex, and Gemini (agy)."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+PLUGIN = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PLUGIN / "lib"))
+from harness_lib import perms_sync
+from harness_lib.cli import Parser, emit, run_main
+
+
+def cmd_init(args):
+    data = perms_sync.init_manifest()
+    c = data["counts"]
+    text = f"manifest: {data['status']} {data['path']} (allow={c['allow']}, ask={c['ask']}, deny={c['deny']})"
+    emit(args.json, data, text)
+    return 0
+
+
+def cmd_status(args):
+    data = perms_sync.status()
+    c = data["counts"]
+    lines = [
+        f"in_sync: {'yes' if data['in_sync'] else 'no'} (allow={c['allow']}, ask={c['ask']}, deny={c['deny']})",
+        f"manifest: {data['manifest']}",
+    ]
+    for name in ("claude", "codex", "gemini"):
+        row = data["targets"][name]
+        lines.append(f"{name}: {row['status']} {row['path']}")
+    emit(args.json, data, "\n".join(lines))
+    return 0
+
+
+def cmd_sync(args):
+    data = perms_sync.sync()
+    c = data["counts"]
+    lines = [
+        f"manifest: {data['manifest']['status']} {data['manifest']['path']} (allow={c['allow']}, ask={c['ask']}, deny={c['deny']})",
+    ]
+    for name in ("claude", "codex", "gemini"):
+        row = data["targets"][name]
+        lines.append(f"{name}: {row['status']} {row['path']}")
+    emit(args.json, data, "\n".join(lines))
+    return 0
+
+
+def main(argv=None):
+    parser = Parser(
+        prog="harness-perms",
+        description="Bidirectional command permission sync across Claude Code, Codex, and Antigravity (agy).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, fn, help_text in (
+        ("init", cmd_init, "Seed ~/.claude/harness/permissions.json from defaults and current CLI configs."),
+        ("status", cmd_status, "Show whether Claude, Codex, and Gemini permission rules are in sync."),
+        ("sync", cmd_sync, "Bidirectionally merge and sync permission rules across Claude, Codex, and Gemini."),
+    ):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("--json", action="store_true", help="Emit JSON output.")
+        p.set_defaults(func=fn)
+    args = parser.parse_args(argv)
+    code = args.func(args)
+    if code:
+        sys.exit(code)
+
+
+if __name__ == "__main__":
+    run_main("harness-perms", main)

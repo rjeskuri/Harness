@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Unified 3-CLI agent fleet console (`harness-agents [--watch [SECONDS]] [--all] [--cli ...] [--json]`)."""
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+
+PLUGIN = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PLUGIN / "lib"))
+from harness_lib import fleet
+from harness_lib.cli import Parser, emit, run_main
+
+
+def main(argv=None):
+    parser = Parser(
+        prog="harness-agents",
+        description="Unified Claude, Codex, and Gemini agent fleet console styled after `claude agents`.",
+    )
+    parser.add_argument(
+        "--watch",
+        nargs="?",
+        const=3.0,
+        type=float,
+        metavar="SECONDS",
+        help="Refresh continuously every SECONDS (default 3) until Ctrl+C.",
+    )
+    parser.add_argument("--all", action="store_true", help="Include recently completed runs (last 24 hours).")
+    parser.add_argument("--cli", choices=("claude", "codex", "gemini"), help="Show only one CLI family.")
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI color output.")
+    parser.add_argument("--json", action="store_true", help="Emit fleet snapshot as JSON and exit.")
+    args = parser.parse_args(argv)
+
+    use_color = (not args.no_color) and sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+    if args.json or args.watch is None:
+        snap = fleet.collect(include_all=args.all, cli_filter=args.cli)
+        emit(args.json, snap, fleet.render(snap, color=use_color))
+        return 0
+
+    interval = max(0.5, args.watch)
+    try:
+        while True:
+            snap = fleet.collect(include_all=args.all, cli_filter=args.cli)
+            frame = fleet.render(snap, color=use_color, watch_interval=interval)
+            sys.stdout.write("\033[H\033[J" + frame + "\n")
+            sys.stdout.flush()
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    run_main("harness-agents", main)
