@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import stat
 from pathlib import Path
@@ -19,6 +20,8 @@ from harness_lib.text import first_line, harness_home, home
 
 DEFAULT_READER_MODEL = "gemini-4-neon-high"
 READER_MODE = "plan"
+DEFAULT_WRITER_MODEL = "gemini-4-neon-high"
+DEFAULT_WRITER_MODE = "accept-edits"
 PURPOSES = providers.PURPOSES
 HOST_CONFIG_FILES = (
     "antigravity-cli/settings.json",
@@ -89,14 +92,15 @@ def checkout_trust(checkout_canon: str, gemini_root: Path):
 
 
 def host_selection(purpose: str, harness_root: Path):
-    """(model, mode, problem) from ~/.claude/harness/gemini/config.json; writers stay unsupported."""
-    if purpose == "writer":
-        return None, None, "writer_unsupported"
+    """(model, mode, problem) from ~/.claude/harness/gemini/config.json.
+    Writers default to accept-edits and refuse plan mode (#755)."""
+    default_model = DEFAULT_WRITER_MODEL if purpose == "writer" else DEFAULT_READER_MODEL
+    default_mode = DEFAULT_WRITER_MODE if purpose == "writer" else READER_MODE
     config_path = harness_root / "gemini" / "config.json"
     try:
         raw = config_path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return DEFAULT_READER_MODEL, READER_MODE, None
+        return default_model, default_mode, None
     except OSError:
         return None, None, "host_config"
     try:
@@ -107,14 +111,80 @@ def host_selection(purpose: str, harness_root: Path):
         return None, None, "host_config"
     entry = data.get(purpose)
     if entry is None:
-        return DEFAULT_READER_MODEL, READER_MODE, None
+        return default_model, default_mode, None
     if not isinstance(entry, dict):
         return None, None, "host_config"
-    model = entry.get("model", DEFAULT_READER_MODEL)
-    mode = entry.get("mode", READER_MODE)
+    model = entry.get("model", default_model)
+    mode = entry.get("mode", default_mode)
     if not _valid_token(model) or not _valid_token(mode):
         return None, None, "host_config"
+    if purpose == "writer" and mode.casefold() == READER_MODE:
+        return None, None, "writer_plan_mode"
     return model, mode, None
+
+
+def hooks_installed(plugin_root: Path, gemini_dir: Path) -> bool:
+    """Whether <gemini_dir>/config/hooks.json registers this checkout's gemini_pretool.py under 'harness'."""
+    hooks_path = gemini_dir / "config" / "hooks.json"
+    adapter = (plugin_root / "hooks" / "gemini_pretool.py").resolve()
+    try:
+        data = json.loads(hooks_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    harness = data.get("harness")
+    if not isinstance(harness, dict) or harness.get("enabled") is False:
+        return False
+    groups = harness.get("PreToolUse")
+    if not isinstance(groups, list):
+        return False
+    for group in groups:
+        if not isinstance(group, dict) or group.get("matcher", "") not in ("", "*"):
+            continue
+        hooks = group.get("hooks")
+        if not isinstance(hooks, list):
+            continue
+        for hook in hooks:
+            if not isinstance(hook, dict) or hook.get("type", "command") != "command":
+                continue
+            cmd = hook.get("command")
+            if not isinstance(cmd, str):
+                continue
+            try:
+                argv = shlex.split(cmd)
+            except ValueError:
+                continue
+            candidates = [argv[0]] if argv else []
+            if len(argv) >= 2 and Path(argv[0]).name.startswith("python"):
+                candidates.append(argv[1])
+            for cand in candidates:
+                try:
+                    if Path(cand).resolve() == adapter:
+                        return True
+                except OSError:
+                    continue
+    return False
+
+
+def canary_verified(plugin_root: Path, version: str | None, harness_root: Path) -> bool:
+    """Whether ~/.claude/harness/gemini/canary.json passed for `version` and this checkout's gemini_pretool.py."""
+    if not version:
+        return False
+    adapter = plugin_root / "hooks" / "gemini_pretool.py"
+    if not _regular_file(adapter):
+        return False
+    try:
+        digest = sha256_file(adapter)
+        stamp = json.loads((harness_root / "gemini" / "canary.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return (
+        isinstance(stamp, dict)
+        and stamp.get("ok") is True
+        and stamp.get("agy_version") == version
+        and stamp.get("adapter_sha256") == digest
+    )
 
 
 def _hash_tree(root: Path, *, prefix: str = "", allow_symlinks: bool = True) -> dict[str, str] | None:
@@ -229,11 +299,15 @@ def _sanitize_checks(checks):
     return cleaned
 
 
-def load_evidence(checkout_canon: str, purpose: str, harness_root: Path):
+def load_evidence(checkout_canon: str, purpose: str, harness_root: Path, *,
+                  plugin_root: Path | None = None, gemini_dir: Path | None = None, version: str | None = None):
     """(evidence_or_None, missing_items) from ~/.claude/harness/repos/<key>/gemini/<purpose>.json.
-    Writers always return None because no shipped checker verifies a writer boundary."""
+    Writers additionally require installed gemini_pretool.py hooks and a passing current canary (#755)."""
     if purpose == "writer":
-        return None, ["writer_unverified"]
+        if plugin_root is None or gemini_dir is None or not hooks_installed(plugin_root, gemini_dir):
+            return None, ["writer_hooks_not_installed"]
+        if not canary_verified(plugin_root, version, harness_root):
+            return None, ["writer_canary_unverified"]
     path = harness_root / "repos" / repo_key(checkout_canon) / "gemini" / f"{purpose}.json"
     try:
         raw = path.read_text(encoding="utf-8")
@@ -253,11 +327,12 @@ def load_evidence(checkout_canon: str, purpose: str, harness_root: Path):
     if not isinstance(saved_repo, str) or not saved_repo or canonical_path(saved_repo) != checkout_canon:
         return {}, ["saved_observations_repo_mismatch"]
     checks = _sanitize_checks(data.get("checks"))
+    required_checks = providers.GEMINI_WRITER_CHECKS if purpose == "writer" else providers.GEMINI_READER_CHECKS
     missing = []
     if not isinstance(checks, dict):
         missing.append("checks")
     else:
-        for name in providers.GEMINI_READER_CHECKS:
+        for name in required_checks:
             entry = checks.get(name)
             if not (isinstance(entry, dict) and entry.get("ok") is True):
                 missing.append(f"check:{name}")
@@ -311,7 +386,14 @@ def check(checkout: str, purpose: str, *, plugin_root: Path, gemini_root: Path |
             "boundary_sha256": bnd_sha,
         }
 
-    evidence, ev_missing = load_evidence(checkout_canon, purpose, harness_dir)
+    evidence, ev_missing = load_evidence(
+        checkout_canon,
+        purpose,
+        harness_dir,
+        plugin_root=plugin_root,
+        gemini_dir=gemini_dir,
+        version=version,
+    )
     missing.extend(ev_missing)
 
     return {

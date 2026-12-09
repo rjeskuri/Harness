@@ -1191,11 +1191,16 @@ def is_codex(record):
     return record.get("driver") == "codex"
 
 
+def is_gemini(record):
+    return record.get("driver") == "gemini"
+
+
 def pid_unknown(record):
     """A local launch with a saved worktree and no PID may have lost its dispatcher before it could save the PID."""
     pid = record.get("pid")
     has_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
-    local_launch = is_codex(record) or (record.get("venue") == "headless" and record.get("dispatch_pid"))
+    local_launch = (is_codex(record) or is_gemini(record)
+                    or (record.get("venue") == "headless" and record.get("dispatch_pid")))
     return bool(local_launch and not has_pid and record.get("worktree"))
 
 
@@ -1421,6 +1426,34 @@ def classify_codex(record):
     return ("ok" if events["completed"] and record["exit"] == 0 else "error"), None
 
 
+def classify_gemini(record):
+    """(outcome, reason) of a finished Gemini dispatch run (#755) from its log."""
+    lines = tail_lines(record.get("log"))
+    record["exit"] = None
+    for line in reversed(lines):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == CODEX_EXIT:
+            code = event.get("exit")
+            record["exit"] = code if isinstance(code, int) and not isinstance(code, bool) else None
+            break
+    text = "\n".join(lines)
+    if providers._agy_error_status(text) == "RESOURCE_EXHAUSTED":
+        return "usage-limit", "Gemini usage limit (RESOURCE_EXHAUSTED)"
+    succeeded = False
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("status") == "SUCCESS":
+            succeeded = True
+            break
+    return ("ok" if succeeded and record["exit"] == 0 else "error"), None
+
+
 def mtime_iso(path):
     try:
         return iso(dt.datetime.fromtimestamp(os.path.getmtime(path), dt.timezone.utc))
@@ -1507,6 +1540,11 @@ def sweep(records, agents, as_json=False, dry_run=False, protect=()):
                 outcome, reason = classify_codex(record)
                 if outcome == "usage-limit":
                     mark_codex_limit(record, reason)
+            elif is_gemini(record):
+                outcome, reason = classify_gemini(record)
+                if outcome == "usage-limit":
+                    with budget_lock():
+                        hold_open("gemini", reason or "Gemini usage limit (RESOURCE_EXHAUSTED)")
             else:
                 outcome, reason = classify(log_tail(record.get("log")))
         # a bg `done` (or `blocked` stopped before the land) is judged like a headless `ok`; failed, stopped and the
@@ -1712,7 +1750,7 @@ def stop_session(record, as_json):
     """Stop the bg session of a finished ticket (its conversation is kept): `stopped session <id>` on stdout (stderr
     under --json, which keeps stdout whole), or one warning when it fails. A Codex run (#567) has no session to stop:
     its process group gets SIGTERM (stop_launched)."""
-    if is_codex(record):
+    if is_codex(record) or is_gemini(record):
         what = stop_launched(record)
         if what.startswith("could not"):
             warn(f"#{record.get('ticket')}: {what}")
@@ -1825,7 +1863,7 @@ def mcp_argv(mcp, bg, rid):
     return argv + ["--mcp-config=" + path]
 
 
-def launch(repo, ticket, record, effort=None, model=None, mcp=None):
+def launch(repo, ticket, record, effort=None, model=None, mcp=None, *, gemini_tuple=None):
     """Launch a reserved ticket. Use the launch time for pid identity after potentially slow worktree setup. A Claude
     launch (bg, headless) gets `model` and `mcp` (dispatch_mcp); an ops ticket keeps the account's MCP servers."""
     n = ticket["number"]
@@ -1845,6 +1883,8 @@ def launch(repo, ticket, record, effort=None, model=None, mcp=None):
     prompt = f"/harness:work {n}" + note
     if venue == "codex":
         launch_codex(repo, ticket, record, note)
+    elif venue == "gemini":
+        launch_gemini(repo, ticket, record, note, gemini_tuple)
     elif venue == "headless":
         settings = json.dumps({"apiKeyHelper": api_key_cmd()})
         argv = [claude_exe(), "-p", prompt, "--permission-mode", "auto", "--output-format", "json",
@@ -1917,6 +1957,67 @@ def launch_codex(repo, ticket, record, note):
             stdin.seek(0)
             proc = subprocess.Popen(["/bin/sh", "-c", CODEX_WRAPPER, "sh", *argv], cwd=cwd, start_new_session=True,
                                     stdin=stdin, stdout=out, stderr=subprocess.STDOUT, env=env)
+    except OSError as err:
+        return failed(record, f"cannot launch {argv[0]}: {err.strerror or err}")
+    record["pid"] = proc.pid
+
+
+def gemini_preflight(repo):
+    """Verify consent, availability, hold and host writer capability before starting a Gemini dispatch (#755).
+    Returns the verified execution tuple, or raises Problem."""
+    allowed, consent_detail = providers.consent(repo.main, "gemini", "writer")
+    if not allowed:
+        raise Problem(f"Gemini not ready: {consent_detail}; nothing started")
+    gemini_hold()
+    available, avail_detail, _ = providers.availability("gemini")
+    if not available:
+        raise Problem(f"Gemini not ready: {avail_detail}; nothing started")
+    _, cap_detail, verified_tuple = providers.gemini_observation(Path(HERE) / "harness-gemini", repo.main, "writer", now())
+    if verified_tuple is None:
+        raise Problem(f"Gemini not ready: {cap_detail}; nothing started")
+    return verified_tuple
+
+
+def launch_gemini(repo, ticket, record, note, verified_tuple):
+    """Launch a detached agy session on the verified writer tuple for a started ticket (#755)."""
+    plugin = Path(HERE).parent
+    cwd = ticket["worktree"]
+    if not isinstance(verified_tuple, dict):
+        raise Problem("cannot prepare the Gemini launch: missing verified writer tuple")
+    model = verified_tuple["model"]
+    mode = verified_tuple["mode"]
+    exe = verified_tuple["executable"]
+    env = codex.role_settings_env(child_env(repo), Path.home(), cwd)
+    for secret_file in providers.CREDENTIAL_FILES:
+        env.pop(secret_file, None)
+    env.update(
+        HARNESS_DRIVER="gemini",
+        HARNESS_SESSION_PROJECT=repo.main,
+        PATH=os.pathsep.join([HERE, str(plugin / "shim"), env.get("PATH", "")]),
+    )
+    env.pop("HARNESS_ROLE", None)
+    env.pop("HARNESS_TICKET", None)
+    env.pop(drivers.FALLBACK_MARK, None)
+    if record.get("driver_from") == "fallback":
+        env[drivers.FALLBACK_MARK] = "fallback"
+    try:
+        prompt = render_skill(plugin, "work", provider="gemini") + f"\n\nArguments: {ticket['number']}" + note + "\n"
+    except (OSError, ValueError) as err:
+        raise Problem(f"cannot prepare the Gemini launch: {err}") from None
+    record.update(model=model, mode=mode)
+    agy_log = os.path.join(runs_dir(), f"{record['id']}.agy.log")
+    argv = [exe, "--print", prompt, "--output-format", "json", "--mode", mode, "--model", model, "--log-file", agy_log]
+    try:
+        with open(record["log"], "ab") as out:
+            proc = subprocess.Popen(
+                ["/bin/sh", "-c", CODEX_WRAPPER, "sh", *argv],
+                cwd=cwd,
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                env=env,
+            )
     except OSError as err:
         return failed(record, f"cannot launch {argv[0]}: {err.strerror or err}")
     record["pid"] = proc.pid
@@ -2550,8 +2651,8 @@ def record_attempt(repo, cache, args):
         provider, tier, effort, observed = routed_identity(repo, cache, args)
     attempts = cache.get("attempts") if isinstance(cache.get("attempts"), list) else []
     entry = {"stage": args.stage, "tier": tier, "effort": effort, "result": args.result, "at": iso(now())}
-    if provider == "codex":
-        entry["driver"] = "codex"
+    if provider in ("codex", "gemini"):
+        entry["driver"] = provider
     entry.update(provider=provider, observed_model=observed)
     if getattr(args, "observed", None):       # finish (#635): the completed CI result this attempt records
         entry["observed"] = args.observed
@@ -4088,6 +4189,11 @@ def cmd_dispatch(repo, args, *, recheck=False):
             raise Problem(f"dispatch: {'--api' if args.api else '--venue'} is for Claude sessions and cannot go with "
                           f"the Codex driver (HARNESS_DRIVER=codex); nothing started")
         args.venue = "codex"
+    elif choice["driver"] == "gemini":  # one Gemini session per ticket, in its own venue (#755)
+        if args.api or args.venue:
+            raise Problem(f"dispatch: {'--api' if args.api else '--venue'} is for Claude sessions and cannot go with "
+                          f"the Gemini driver (HARNESS_DRIVER=gemini); nothing started")
+        args.venue = "gemini"
     routing = routing_of(repo)       # once per dispatch, whatever the run does next
     agents = Agents()
     records = load_runs(strict=True)
@@ -4138,6 +4244,9 @@ def cmd_dispatch(repo, args, *, recheck=False):
 def dispatch_budget(venue):
     if venue == "codex":            # the Codex driver's own budget; Claude's api and subscription holds never apply
         codex_hold()
+        return
+    if venue == "gemini":           # the Gemini driver's own budget (#755)
+        gemini_hold()
         return
     api_until = exhausted_until(load_budgets()["api"])    # after the sweep, which can be what exhausts it
     if venue == "headless" and api_until:
@@ -4276,8 +4385,8 @@ def reserve_run(repo, n, venue, args, env_limit, observed, inactive, driver_from
         record = {"id": rid, "ticket": n, "repo": repo.main, "worktree": None, "branch": None,
                   "venue": venue, "log": os.path.join(runs_dir(), f"{rid}.log"), "started_at": iso(started),
                   "ended_at": None, "exit": None, "outcome": None, "dispatch_pid": os.getpid()}
-        if venue == "codex":
-            record["driver"] = "codex"
+        if venue in ("codex", "gemini"):
+            record["driver"] = venue
             if driver_from:
                 record["driver_from"] = driver_from
         save_run(record)
@@ -4287,7 +4396,7 @@ def reserve_run(repo, n, venue, args, env_limit, observed, inactive, driver_from
 def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, preview=0):
     """Plan, start and launch in one repository. `preview` counts earlier projects' dry-run admissions."""
     venue = args.venue or "bg"
-    effort = CODEX_EFFORT if venue == "codex" else routing["code_effort"]
+    effort = CODEX_EFFORT if venue == "codex" else (None if venue == "gemini" else routing["code_effort"])
     mine = [r for r in records if of_repo(r, repo)]
     active = active_runs(records, inactive)
     capacity = dispatch_capacity(repo, args, active, env_limit, preview)
@@ -4376,7 +4485,7 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
                                                                f"credentials, never headless; dispatch it bg or run "
                                                                f"/harness:work {row['number']} here"})
             skipped.append(kept_local[-1])
-        elif venue == "codex" and is_ops(repo, row):
+        elif venue in ("codex", "gemini") and is_ops(repo, row):
             kept_local.append({"number": row["number"], "why": f"an ops ticket; ops tickets need Claude's connectors, "
                                                                f"so run /harness:work {row['number']} in Claude"})
             skipped.append(kept_local[-1])
@@ -4407,13 +4516,13 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
     extra.update(capacity=capacity, capacity_held=capacity_held, pressure=pressure)
     if after is not None:
         extra["after"] = after
-    driver_from = args.driver_from if venue == "codex" else None
-    if venue == "codex":
-        extra["driver"] = "codex"
+    driver_from = args.driver_from if venue in ("codex", "gemini") else None
+    if venue in ("codex", "gemini"):
+        extra["driver"] = venue
     if driver_from:
         extra["driver_from"] = driver_from
     if args.dry_run:
-        shown = (f"driver codex{' (fallback)' if driver_from else ''}, " if venue == "codex" else "")
+        shown = (f"driver {venue}{' (fallback)' if driver_from else ''}, " if venue in ("codex", "gemini") else "")
         shown += f"venue {venue}, "
         shown += f"effort {effort}, " if effort else ""
         lines = [f"Dry run: {shown}{binding['live']} live, {max(0, slots)} of {binding['max']} slots free."]
@@ -4458,13 +4567,16 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
                                                        if s not in capped and s["why"].startswith("live run")]
                                                       + [f"#{s['number']} is {s['why']}" for s in kept_local]
                                                       + [f"#{s['number']} waits for {s['why']}" for s in held]) + ".")
+    gemini_tuple = None
     if venue == "codex":            # before any reservation or start: this Mac ready for a full-access Codex session
         unready = codex_unready(repo, codex.codex_env(child_env(repo)))
         if unready:
             raise Problem(f"Codex not ready: {', '.join(unready)}; nothing started")
+    elif venue == "gemini":         # before any reservation or start: host verified for a Gemini writer session (#755)
+        gemini_tuple = gemini_preflight(repo)
     elif shutil.which(claude_exe()) is None:
         raise Problem(f"claude not found ({claude_exe()}); nothing started")
-    mcp = None if venue == "codex" else dispatch_mcp(repo)     # once per command: one warning for a missing server
+    mcp = None if venue in ("codex", "gemini") else dispatch_mcp(repo)     # once per command: one warning for a missing server
     # launch every planned session first, then wait for all of them together (#367): the wait stays near
     # HARNESS_START_WAIT instead of that long for each launch in turn
     outcomes, pending = [], []
@@ -4511,6 +4623,8 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
                 before = None
             if venue == "codex":
                 launch(repo, ticket, record, effort)
+            elif venue == "gemini":
+                launch(repo, ticket, record, gemini_tuple=gemini_tuple)
             else:
                 launch(repo, ticket, record, route["effort"], route["tier"], mcp)
         except Problem as err:
@@ -4534,7 +4648,7 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
             continue
         launched.append(record)
         if not args.json:
-            where = (f"pid {record['pid']}, log {record['log']}" if venue in ("headless", "codex")
+            where = (f"pid {record['pid']}, log {record['log']}" if venue in ("headless", "codex", "gemini")
                      else f"id {record['bg_id']}")
             print(f"#{n} {venue} on {record['branch'] or 'the main checkout (ops)'} ({where})", flush=True)
     if wave_tier and launched:
@@ -4556,8 +4670,8 @@ def autodispatch_repo(project):
     choice = drivers.resolve_driver(repo.main, owner=True)
     if choice["problem"]:
         raise Problem(choice["problem"])
-    if choice["driver"] == "codex":
-        return None, "driver codex"
+    if choice["driver"] in ("codex", "gemini"):
+        return None, f"driver {choice['driver']}"
     incidents = [f"#{i.get('number')}" for i in issues(repo).list(["incident"], "open")]
     if incidents:
         return None, f"incident {', '.join(incidents)} open"

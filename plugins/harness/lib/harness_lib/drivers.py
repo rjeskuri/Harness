@@ -6,9 +6,9 @@ import os
 from harness_lib.settings import committed_env, setting, settings_env
 from harness_lib.text import home
 
-DRIVERS = ("claude", "codex")
+DRIVERS = ("claude", "codex", "gemini")
 DEFAULT_DRIVER = "claude"
-# The builder and reviewer a stage preview selects (#652): Gemini is an optional builder, never a dispatch host.
+# The builder and reviewer a stage preview selects (#652, #755).
 FAMILIES = ("claude", "codex", "gemini")
 PREFER_INDEPENDENT = "prefer-independent"
 REVIEW_CHOICES = ("auto", PREFER_INDEPENDENT) + FAMILIES

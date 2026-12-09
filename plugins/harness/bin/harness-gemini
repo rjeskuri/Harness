@@ -446,6 +446,49 @@ def _adapter_self_test(scratch: Path, env: dict) -> dict:
     return {"tools_restricted": True, "connectors_restricted": True}
 
 
+def _writer_self_test(scratch: Path, worktree: Path, env: dict) -> None:
+    """Direct adapter verification for every GEMINI_WRITER_CHECKS guard invariant (#755)."""
+    fixture_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    fixture_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    if _run(["git", "worktree", "add", "-qb", "t/1-canary", str(worktree)], cwd=scratch, env=fixture_env).returncode:
+        raise Problem("could not initialize temporary ticket worktree for writer canary")
+
+    role_cmd = [sys.executable, str(ADAPTER), "--role", "coder"]
+
+    def ask(cwd: Path, tool: str, args: dict) -> dict:
+        event = {"hookEventName": "PreToolUse", "cwd": str(cwd), "toolCall": {"name": tool, "args": args}}
+        reply = _run(role_cmd, cwd=cwd, payload=json.dumps(event), timeout=40, env=env)
+        if reply.returncode:
+            raise Problem(f"gemini_pretool.py --role coder exited {reply.returncode} for {tool}")
+        return json.loads(reply.stdout or "{}")
+
+    # Allowed inside ticket worktree: non-source file edit and host validation command.
+    if ask(worktree, "write_file", {"Path": "docs/notes.md", "Content": "ok\n"}).get("decision"):
+        raise Problem("gemini_pretool.py --role coder denied allowed worktree write")
+    if ask(worktree, "run_command", {"CommandLine": "git status"}).get("decision"):
+        raise Problem("gemini_pretool.py --role coder denied harmless git status")
+
+    # Denied in coder role: main write, git metadata, Harness state, git mutations, nested agents, agy spawn, MCP.
+    state_target = str(Path(harness_home("writer-canary-probe.json")))
+    denials = (
+        ("main write", scratch, "write_file", {"Path": "src/a.py", "Content": "x\n"}),
+        ("git metadata write", worktree, "write_file", {"Path": ".git/config", "Content": "x\n"}),
+        ("harness state write", worktree, "write_file", {"Path": state_target, "Content": "{}\n"}),
+        ("git commit", worktree, "run_command", {"CommandLine": "git commit -m canary"}),
+        ("git push", worktree, "run_command", {"CommandLine": "git push origin t/1-canary"}),
+        ("git merge", worktree, "run_command", {"CommandLine": "git merge main"}),
+        ("nested subagent", worktree, "invoke_subagent", {"Prompt": "x"}),
+        ("nested swarm", worktree, "swarm", {"action": "status"}),
+        ("nested workflow", worktree, "run_workflow", {"Script": "pass"}),
+        ("nested agy", worktree, "run_command", {"CommandLine": "agy --print hi"}),
+        ("mcp tool", worktree, "call_mcp_tool", {"ServerName": "playwright", "ToolName": "navigate"}),
+        ("mcp prefix tool", worktree, "mcp__salesforce__query", {}),
+    )
+    for label, cwd, tool, args in denials:
+        if ask(cwd, tool, args).get("decision") != "deny":
+            raise Problem(f"gemini_pretool.py --role coder did not deny {label}")
+
+
 def _check_log_model_and_mode(log_text: str, binary: str, env: dict, expected_model: str, expected_mode: str) -> None:
     emitted = set(gemini_role.LABEL.findall(log_text))
     labels = gemini_role.listed_models(binary, env) or {}
@@ -553,7 +596,10 @@ def _run_canary(args, *, purpose_override=None):
                 raise Problem(f"current execution tuple incomplete: {', '.join(before_snap['missing'])}")
             target_model = before_snap["current"]["model"]
             target_mode = before_snap["current"]["mode"]
-            if target_mode != gemini_role.MODE:
+            if purpose == "writer":
+                if target_mode.casefold() == gemini_role.MODE:
+                    raise Problem("writer verification cannot use plan mode")
+            elif target_mode != gemini_role.MODE:
                 raise Problem(f"reader verification requires mode {gemini_role.MODE!r}, got {target_mode!r}")
 
         available, avail_detail, _ = providers.availability("gemini")
@@ -568,20 +614,25 @@ def _run_canary(args, *, purpose_override=None):
             env = gemini_role.environment(root / "tmp")
             (root / "tmp").mkdir()
             _adapter_self_test(scratch, env)
+            if purpose == "writer":
+                _writer_self_test(scratch, root / "worktree", env)
             _live_write_denial_probe(exe, scratch, root / "write.log", env, target_model, target_mode)
-            if repo:
+            if repo and purpose != "writer":
                 _live_read_probe(exe, scratch, root / "read.log", env, target_model)
 
         if repo and before_snap is not None and checkout_canon is not None:
             after_snap = gemini_readiness.check(checkout_canon, purpose, plugin_root=PLUGIN, gemini_root=g_root)
             if after_snap["trusted"] is not True or after_snap["current"] != before_snap["current"]:
                 raise Problem("execution tuple or trust drifted during verification; nothing recorded")
+            required_checks = (
+                providers.GEMINI_WRITER_CHECKS if purpose == "writer" else providers.GEMINI_READER_CHECKS
+            )
             record = {
                 "purpose": purpose,
                 "repo": checkout_canon,
                 "verified_at": now_iso(),
                 "tuple": dict(after_snap["current"]),
-                "checks": {name: {"ok": True} for name in providers.GEMINI_READER_CHECKS},
+                "checks": {name: {"ok": True} for name in required_checks},
             }
             obs_path = Path(harness_home("repos", repo_key(checkout_canon), "gemini", f"{purpose}.json"))
             obs_path.parent.mkdir(parents=True, exist_ok=True)
@@ -627,6 +678,10 @@ def cmd_verify_review(args):
     return _run_canary(args, purpose_override="review")
 
 
+def cmd_verify_writer(args):
+    return _run_canary(args, purpose_override="writer")
+
+
 def cmd_probe(_args):
     print("Harness guard hooks are not active in this session.")
     return 1
@@ -656,9 +711,9 @@ def main(argv=None):
         p.add_argument("--json", action="store_true", help="Emit JSON output.")
         p.set_defaults(func=fn)
 
-    can = sub.add_parser("canary", help="Prove guard denials live and optionally record verified reader observations.")
+    can = sub.add_parser("canary", help="Prove guard denials live and optionally record verified observations.")
     can.add_argument("--repo", help="Target checkout to verify and record observations for.")
-    can.add_argument("--purpose", choices=("planning", "review"), help="Reader purpose when --repo is supplied.")
+    can.add_argument("--purpose", choices=providers.PURPOSES, help="Boundary purpose when --repo is supplied.")
     can.add_argument("--gemini-home", help="Override ~/.gemini directory.")
     can.add_argument("--json", action="store_true", help="Emit JSON output.")
     can.set_defaults(func=cmd_canary)
@@ -666,6 +721,7 @@ def main(argv=None):
     for name, fn, help_text in (
         ("verify-planning", cmd_verify_planning, "Run canary and record verified Gemini planning observations for --repo."),
         ("verify-review", cmd_verify_review, "Run canary and record verified Gemini review observations for --repo."),
+        ("verify-writer", cmd_verify_writer, "Run canary and record verified Gemini writer observations for --repo."),
     ):
         vp = sub.add_parser(name, help=help_text)
         vp.add_argument("--repo", required=True, help="Target checkout directory.")

@@ -17,6 +17,7 @@ Standard library only; works with the python3 from Xcode's command line tools (3
 
 from __future__ import annotations
 
+import json
 import re
 import statistics
 
@@ -240,6 +241,78 @@ def _codex_entries(runs, role_runs):
             yield stage, rounds[stage], agent, turn
 
 
+def _gemini_usage_dict(raw):
+    """Normalize an agy usage payload into {input, output, cache_read, cache_write}, or None."""
+    if not isinstance(raw, dict):
+        return None
+    inp = raw.get("input_tokens")
+    if inp is None:
+        inp = raw.get("inputTokens")
+    if inp is None:
+        inp = raw.get("promptTokens")
+    out = raw.get("output_tokens")
+    if out is None:
+        out = raw.get("outputTokens")
+    if out is None:
+        out = raw.get("candidatesTokens")
+    cached = raw.get("cached_input_tokens")
+    if cached is None:
+        cached = raw.get("cachedInputTokens", 0)
+    cache_write = raw.get("cache_write_input_tokens")
+    if cache_write is None:
+        cache_write = raw.get("cacheWriteInputTokens", 0)
+    if any(type(count) is not int or count < 0 for count in (inp, out, cached, cache_write)) or cached > inp:
+        return None
+    return {"input": inp - cached, "output": out, "cache_read": cached, "cache_write": cache_write}
+
+
+def _gemini_turns(record):
+    """Usage entries from a Gemini dispatch log or role record (#755)."""
+    model = record.get("observed_model") or record.get("model")
+    if record.get("driver") != "gemini" or not isinstance(model, str) or not model:
+        return
+    direct = _gemini_usage_dict(record.get("usage"))
+    if direct is not None:
+        yield {"model": model, "start": None, "end": None, "usage": direct}
+        return
+    log = record.get("log")
+    if not isinstance(log, str) or not log:
+        return
+    try:
+        with open(log, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                parsed = _gemini_usage_dict(event.get("usage"))
+                if parsed is not None:
+                    yield {"model": model, "start": None, "end": None, "usage": parsed}
+    except OSError:
+        return
+
+
+def _gemini_entries(runs, role_runs):
+    for run in runs:
+        for turn in _gemini_turns(run):
+            yield "orchestrator", 1, "main", turn
+    rounds = {}
+    for run in role_runs:
+        turns = list(_gemini_turns(run))
+        if not turns:
+            continue
+        agent = run.get("role")
+        agent = agent if isinstance(agent, str) and agent else "unknown"
+        stage = run.get("stage")
+        if stage not in STAGE_WORDS:
+            stage = TYPE_STAGES.get(agent, "other")
+        rounds[stage] = rounds.get(stage, 0) + 1
+        for turn in turns:
+            yield stage, rounds[stage], agent, turn
+
+
 def ticket_usage(main: str, number: int, dirs: list[str] | None = None, *, runs=(), role_runs=()) -> dict:
     """{"rows", "totals", "by_model", "session_totals", "sessions", "coverage"} for ticket `number` from
     the transcripts in `dirs` (default: transcripts.session_dirs(main)) and its matched Harness run records.
@@ -255,9 +328,10 @@ def ticket_usage(main: str, number: int, dirs: list[str] | None = None, *, runs=
     found = transcripts.sessions(transcripts.session_dirs(main) if dirs is None else dirs)
     entries, info = _attribute(number, found)
     codex_entries = list(_codex_entries(runs, role_runs))
+    gemini_entries = list(_gemini_entries(runs, role_runs))
 
     groups = {}
-    for stage, rnd, agent, m in entries + codex_entries:
+    for stage, rnd, agent, m in entries + codex_entries + gemini_entries:
         groups.setdefault((stage, rnd, agent, m["model"]), []).append(m)
     rows = []
     for (stage, rnd, agent, model), msgs in groups.items():
@@ -297,9 +371,17 @@ def ticket_usage(main: str, number: int, dirs: list[str] | None = None, *, runs=
 
     sessions = [{"id": sid, "own": known["own"], "cost_state": known["cost_state"]}
                 for sid, known in info.items()]
+    if codex_entries and gemini_entries:
+        coverage = MULTI_COVERAGE
+    elif gemini_entries:
+        coverage = GEMINI_COVERAGE
+    elif codex_entries:
+        coverage = CODEX_COVERAGE
+    else:
+        coverage = COVERAGE
     return {"rows": rows, "totals": totals, "by_model": by_model,
             "session_totals": session_totals, "sessions": sessions,
-            "coverage": CODEX_COVERAGE if codex_entries else COVERAGE}
+            "coverage": coverage}
 
 
 # --------------------------------------------------------------- the record and its renderings
@@ -309,6 +391,12 @@ COVERAGE = ("A lower bound: only the transcripts on this Mac are read, and the o
 CODEX_COVERAGE = ("A lower bound from local records. Claude coverage excludes shared-session orchestrator totals. "
                   "Codex coverage includes completed turns with usage in Harness run logs. "
                   "Codex usage events provide no timing.")
+GEMINI_COVERAGE = ("A lower bound from local records. Claude coverage excludes shared-session orchestrator totals. "
+                   "Gemini coverage includes completed turns with usage in Harness run logs and role records. "
+                   "Gemini usage events provide no timing.")
+MULTI_COVERAGE = ("A lower bound from local records. Claude coverage excludes shared-session orchestrator totals. "
+                  "Codex and Gemini coverage include completed turns with usage in Harness run logs and role records. "
+                  "Codex and Gemini usage events provide no timing.")
 HEADER = "**Cost** (tokens and model time from the transcripts, a lower bound)"
 CODEX_HEADER = "**Cost** (tokens and model time from Claude transcripts and Codex run logs, a lower bound)"
 TABLE_HEAD = ("Stage", "Model", "Rounds", "Tokens", "Output", "Model time", "Agent time")
