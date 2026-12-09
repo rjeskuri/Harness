@@ -31,6 +31,7 @@ Usage:
 """
 from __future__ import annotations
 
+import json
 import os
 import plistlib
 import shlex
@@ -567,6 +568,105 @@ def cmd_unhold(args):
     emit(args.json, data, "compute hold cleared." if data["cleared"] else "No active compute hold.")
 
 
+REMOTE_LIVE_RUNS_PROBE = (
+    "import glob, json, os, shutil, subprocess; "
+    "out = []; seen = set(); "
+    "runs_dir = os.path.expanduser('~/.claude/harness/runs'); "
+    "for p in sorted(glob.glob(os.path.join(runs_dir, '*.json'))):\n"
+    "    try:\n"
+    "        r = json.load(open(p, encoding='utf-8'))\n"
+    "    except Exception:\n"
+    "        continue\n"
+    "    if not isinstance(r, dict) or r.get('ended_at'):\n"
+    "        continue\n"
+    "    pid = r.get('pid')\n"
+    "    alive = False\n"
+    "    if isinstance(pid, int) and pid > 0:\n"
+    "        try:\n"
+    "            os.kill(pid, 0); alive = True\n"
+    "        except PermissionError:\n"
+    "            alive = True\n"
+    "        except OSError:\n"
+    "            alive = False\n"
+    "    else:\n"
+    "        alive = True\n"
+    "    if alive:\n"
+    "        repo = os.path.basename(str(r.get('repo') or '').rstrip('/')) or 'remote'\n"
+    "        t = r.get('ticket')\n"
+    "        tag = f'{repo}#{t}' if t else repo\n"
+    "        if tag not in seen:\n"
+    "            seen.add(tag); out.append(tag)\n"
+    "claude = shutil.which('claude')\n"
+    "if claude:\n"
+    "    try:\n"
+    "        res = subprocess.run([claude, 'agents', '--json'], capture_output=True, text=True, timeout=5, check=False)\n"
+    "        if res.returncode == 0 and res.stdout.strip():\n"
+    "            rows = json.loads(res.stdout)\n"
+    "            if isinstance(rows, dict): rows = rows.get('agents') or rows.get('sessions') or []\n"
+    "            for row in (rows if isinstance(rows, list) else []):\n"
+    "                if not isinstance(row, dict): continue\n"
+    "                st = str(row.get('state') or row.get('status') or '').lower()\n"
+    "                if st in ('working', 'starting', 'running'):\n"
+    "                    tag = f\"claude-agent:{row.get('id') or row.get('name') or 'active'}\"\n"
+    "                    if tag not in seen: seen.add(tag); out.append(tag)\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "print(json.dumps(out))\n"
+)
+
+
+def _remote_live_runs(cfg, az):
+    """Query the running VM over SSH for live dispatched Harness runs or active CLI agents (#729).
+    Returns (runs_list, error_string_or_None). Fails warm on SSH/parse errors when SSH is configured."""
+    ssh = _ssh_binary()
+    ssh_key = cfg.get("ssh_key") or ""
+    if not ssh or not ssh_key or not os.path.isfile(ssh_key):
+        return [], None
+    try:
+        ip = az.address(cfg["vm_name"])
+    except Problem as err:
+        return [], f"remote address lookup failed: {err}"
+    remote_path = f"{cfg['data_mount'].rstrip('/')}/harness/plugins/harness/bin:$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:$PATH"
+    inner = f"PATH=\"{remote_path}\" python3 -c {shlex.quote(REMOTE_LIVE_RUNS_PROBE)}"
+    ssh_argv = [
+        ssh,
+        "-i", ssh_key,
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ConnectTimeout=8",
+        f"{cfg['remote_user']}@{ip}",
+        inner,
+    ]
+    try:
+        done = subprocess.run(
+            ssh_argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return [], "remote live-runs probe timed out"
+    except OSError as err:
+        return [], f"remote live-runs probe failed: {err.strerror or err}"
+    if done.returncode != 0:
+        detail = redact(first_line(done.stderr) or first_line(done.stdout) or f"exit {done.returncode}")
+        return [], f"remote live-runs probe exit {done.returncode}: {detail}"
+    raw = done.stdout.strip()
+    if not raw:
+        return [], None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return [], "remote live-runs probe returned invalid JSON"
+    if not isinstance(parsed, list):
+        return [], "remote live-runs probe returned non-list JSON"
+    return [str(item) for item in parsed if isinstance(item, str) and item.strip()], None
+
+
 def cmd_idle_check(args):
     cfg = load_config(_overrides(args))
     az = AzureCompute(cfg["resource_group"])
@@ -614,6 +714,20 @@ def cmd_idle_check(args):
                 touch_active(now_str)
             res = {"decision": "keep-warm", "reason": "live-compute-run", "runs": runs, "budget": budget}
             emit(args.json, res, f"idle-check: keep-warm (live compute runs: {', '.join(runs)})")
+            return
+
+        remote_runs, remote_err = _remote_live_runs(cfg, az)
+        if remote_runs:
+            if not args.dry_run:
+                touch_active(now_str)
+            res = {"decision": "keep-warm", "reason": "live-remote-run", "runs": remote_runs, "budget": budget}
+            emit(args.json, res, f"idle-check: keep-warm (live remote runs: {', '.join(remote_runs)})")
+            return
+        if remote_err:
+            warn(PROG, f"remote live-runs check failed ({remote_err}); keeping VM warm")
+            res = {"decision": "keep-warm", "reason": "remote-check-error-fail-warm", "error": remote_err,
+                   "budget": budget}
+            emit(args.json, res, f"idle-check: keep-warm (remote check error: {remote_err})")
             return
 
         if not args.no_board:
