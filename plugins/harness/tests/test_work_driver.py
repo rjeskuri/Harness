@@ -122,12 +122,16 @@ class Driver(RowsInProcess, CopiedProject, WorkTest):
         proj = self.ok_json("driver", "--json", env=self.env(CODEX_THREAD_ID="thread-754"))
         self.assertEqual(proj, {"driver": "claude", "from": "project", "value": "claude", "problem": None})
 
-        # active_cli recognizes Antigravity markers as "gemini", while resolve_driver stays safe until gemini is in DRIVERS.
+        # active_cli recognizes Antigravity markers as "gemini", and resolve_driver selects gemini from session when unset.
         with patch.object(sys, "path", [os.path.join(os.path.dirname(HERE), "lib"), *sys.path]):
             from harness_lib.drivers import active_cli, resolve_driver
         with patch.dict(os.environ, self.env(ANTIGRAVITY_AGENT="1"), clear=True):
             self.assertEqual(active_cli(), "gemini")
-            self.assertEqual(resolve_driver(self.repo)["driver"], "claude")
+            self.assertEqual(resolve_driver(self.repo)["driver"], "claude")  # project HARNESS_DRIVER=claude still wins
+        self.project_settings({})
+        with patch.dict(os.environ, self.env(ANTIGRAVITY_AGENT="1"), clear=True):
+            self.assertEqual(resolve_driver(self.repo),
+                             {"driver": "gemini", "from": "session", "value": "gemini", "problem": None})
         with patch.dict(os.environ, self.env(CODEX_THREAD_ID="t-1", HARNESS_DRIVER_FROM="fallback"), clear=True):
             self.assertEqual(resolve_driver(self.repo, owner=True)["driver"], "claude")
 
@@ -169,7 +173,7 @@ class Driver(RowsInProcess, CopiedProject, WorkTest):
         p = self.work("driver", "--json", env=env)
         self.assertEqual(p.returncode, 1)
         self.assertEqual(json.loads(p.stdout), {"driver": None, "from": "environment", "value": "gpt",
-                                               "problem": "HARNESS_DRIVER='gpt' is not one of claude, codex"})
+                                               "problem": "HARNESS_DRIVER='gpt' is not one of claude, codex, gemini"})
         self.assertOneLineError(self.work("dispatch", env=env), "HARNESS_DRIVER='gpt'")
         self.project_settings({"HARNESS_DRIVER": False})
         self.assertOneLineError(self.work("dispatch"), "HARNESS_DRIVER")
