@@ -166,7 +166,7 @@ try:
     from harness_lib.owner_comments import answer_rounds, fetch as fetch_owner_comments
     from harness_lib.reviews import (add_rulings, add_ticket, dismissed as round_dismissed, finding_key, latest_round,
                                      load_rounds, load_rulings, load_tickets, reviews_dir, save_round, text_sha256)
-    from harness_lib.drivers import FAMILIES, REVIEW_CHOICES, resolve_choice, resolve_driver
+    from harness_lib.drivers import FAMILIES, PREFER_INDEPENDENT, REVIEW_CHOICES, resolve_choice, resolve_driver
     from harness_lib.independence import UNAVAILABLE as NO_INDEPENDENT, builder_families, gap as independence_gap
     from harness_lib.roles import OUTPUT_LIMIT, load_role
     from harness_lib.snapshot import CATALOG_LIMIT, digest, json_bytes, read_regular
@@ -594,7 +594,8 @@ def role_findings(repo, args):
     findings = load_findings(output, require_array=True, text=text)
     builders = builder_families(repo.key, args.number)
     independent = bool(bundle and builders and driver not in builders)
-    if resolve_choice(repo.main, "HARNESS_REVIEW_DRIVER", REVIEW_CHOICES)[1] != "default" and not independent:
+    review_choice, review_source, _ = resolve_choice(repo.main, "HARNESS_REVIEW_DRIVER", REVIEW_CHOICES)
+    if review_source != "default" and review_choice != PREFER_INDEPENDENT and not independent:
         why = ("a checkout run without an output digest is never independent evidence" if not bundle
                else "no attempt names the provider that built this branch" if not builders
                else f"{driver} also built this branch")
