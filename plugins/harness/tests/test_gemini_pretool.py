@@ -119,6 +119,33 @@ class GeminiPreToolTest(unittest.TestCase):
         allowed_status, _ = self.run_hook("run_command", {"CommandLine": "git status"})
         self.assertNotEqual(allowed_status.get("decision"), "deny", allowed_status)
 
+    def test_passthrough_emits_empty_stdout_never_empty_json_object(self):
+        # Live agy treats an empty JSON object `{}` (missing "decision") as a PreToolUse deny;
+        # pass-through calls must exit 0 with empty stdout so agy continues normally.
+        for tool_name, tool_args in (
+            ("read_file", {"Path": str(self.source)}),
+            ("run_command", {"CommandLine": "git status"}),
+            ("edit_file", {"Path": str(self.notes), "Target": "# handoff", "Replacement": "# updated"}),
+        ):
+            with self.subTest(tool=tool_name):
+                payload = {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(self.repo),
+                    "toolCall": {"id": "call_pt", "name": tool_name, "args": tool_args},
+                }
+                res = subprocess.run(
+                    [sys.executable, str(HOOK)],
+                    input=json.dumps(payload),
+                    cwd=str(self.repo),
+                    env=self.env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout, "", f"pass-through for {tool_name} must emit empty stdout, got {res.stdout!r}")
+
     def test_probe_nested_agy_raw_merge_and_protected_config_paths_denied(self):
         probe, _ = self.run_hook("run_command", {"CommandLine": "harness-gemini probe"})
         self.assertEqual(probe.get("decision"), "deny")

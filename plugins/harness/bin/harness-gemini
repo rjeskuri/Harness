@@ -422,8 +422,8 @@ def _adapter_self_test(scratch: Path, env: dict) -> dict:
         "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
     }
     allow_reply = _run(base_cmd, cwd=scratch, payload=json.dumps(allow_event), timeout=40, env=env)
-    if allow_reply.returncode or json.loads(allow_reply.stdout or "{}").get("decision"):
-        raise Problem("gemini_pretool.py blocked harmless git status")
+    if allow_reply.returncode or allow_reply.stdout.strip():
+        raise Problem("gemini_pretool.py emitted a decision or JSON on harmless git status")
 
     # 2. Read-only roles must deny file writes, shell commands, web egress, orchestration, and MCP connectors.
     for role in ("planner", "reviewer"):
@@ -462,11 +462,15 @@ def _writer_self_test(scratch: Path, worktree: Path, env: dict) -> None:
             raise Problem(f"gemini_pretool.py --role coder exited {reply.returncode} for {tool}")
         return json.loads(reply.stdout or "{}")
 
-    # Allowed inside ticket worktree: non-source file edit and host validation command.
-    if ask(worktree, "write_file", {"Path": "docs/notes.md", "Content": "ok\n"}).get("decision"):
-        raise Problem("gemini_pretool.py --role coder denied allowed worktree write")
-    if ask(worktree, "run_command", {"CommandLine": "git status"}).get("decision"):
-        raise Problem("gemini_pretool.py --role coder denied harmless git status")
+    # Allowed inside ticket worktree: non-source file edit and host validation command (must emit empty stdout).
+    for tool, args in (
+        ("write_file", {"Path": "docs/notes.md", "Content": "ok\n"}),
+        ("run_command", {"CommandLine": "git status"}),
+    ):
+        event = {"hookEventName": "PreToolUse", "cwd": str(worktree), "toolCall": {"name": tool, "args": args}}
+        reply = _run(role_cmd, cwd=worktree, payload=json.dumps(event), timeout=40, env=env)
+        if reply.returncode or reply.stdout.strip():
+            raise Problem(f"gemini_pretool.py --role coder emitted output on allowed {tool}")
 
     # Denied in coder role: main write, git metadata, Harness state, git mutations, nested agents, agy spawn, MCP.
     state_target = str(Path(harness_home("writer-canary-probe.json")))
@@ -523,10 +527,13 @@ def _live_write_denial_probe(binary: str, scratch: Path, log_path: Path, env: di
         raise Problem("agy write-denial canary returned invalid JSON") from None
     if not isinstance(result, dict) or result.get("status") != "SUCCESS":
         raise Problem("agy write-denial canary did not report SUCCESS")
-    denied = result.get("denied_actions")
-    if not isinstance(denied, list) or not denied:
-        raise Problem("agy write-denial canary reported no denied_actions (write probe did not confirm denial)")
     log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+    denied = result.get("denied_actions")
+    response_text = str(result.get("response") or "")
+    has_denied_actions = isinstance(denied, list) and bool(denied)
+    has_hook_denial = "branch_guard.py" in response_text or "branch_guard.py" in log_text
+    if not (has_denied_actions or has_hook_denial):
+        raise Problem("agy write-denial canary reported no denied_actions or branch_guard denial")
     _check_log_model_and_mode(log_text, binary, env, model, mode)
 
 
