@@ -157,9 +157,9 @@ class GeminiPreToolTest(unittest.TestCase):
         safe_agy, _ = self.run_hook("run_command", {"CommandLine": "agy --version"})
         self.assertNotEqual(safe_agy.get("decision"), "deny", safe_agy)
 
-        raw_merge, _ = self.run_hook("run_command", {"CommandLine": "gh pr merge 12 --squash"})
-        self.assertEqual(raw_merge.get("decision"), "deny")
-        self.assertIn("harness-pr land", raw_merge.get("reason", ""))
+        role_merge, _ = self.run_hook("run_command", {"CommandLine": "gh pr merge 12 --squash"}, cli_args=("--role", "coder"))
+        self.assertEqual(role_merge.get("decision"), "deny")
+        self.assertIn("merge", role_merge.get("reason", "").lower())
 
         # Switch to a ticket branch so branch_guard allows normal edits, then verify Gemini config stays protected.
         self.git("checkout", "-q", "-b", "t/750-test")

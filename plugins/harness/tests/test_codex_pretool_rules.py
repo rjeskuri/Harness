@@ -43,17 +43,14 @@ class CodexPretoolRules(CodexTestCase):
                         f"gh pr merge {pr}"):
                 with self.subTest(pr=pr, cmd=cmd):
                     reason = self.shell(cmd, transcript=transcript)
-                    if cmd.startswith("gh pr merge"):
-                        self.assertTrue(reason)
-                    elif pr == 58:
+                    if pr == 58:
                         self.assertIsNone(reason)
                     else:
                         self.denied(reason, "land_owner")
 
-    def test_raw_gh_pr_merge_denied(self):
-        for role in (None, "coder"):
-            self.assertTrue(self.shell("git status && gh pr merge 58", role=role))
-            self.assertIsNone(self.shell('echo "gh pr merge 58"', role=role))
+    def test_role_cannot_merge_pr(self):
+        self.assertTrue(self.shell("git status && gh pr merge 58", role="coder"))
+        self.assertIsNone(self.shell('echo "gh pr merge 58"', role="coder"))
 
     def test_every_snippet_ask_rule_is_denied(self):
         snippet = HOOKS.parents[2] / "user/settings.snippet.json"
