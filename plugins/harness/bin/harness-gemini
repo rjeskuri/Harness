@@ -1,22 +1,289 @@
 #!/usr/bin/env python3
-"""Read-only host readiness checker for Gemini planning and review boundaries (#744)."""
+"""Host readiness checker, installer, status check and canary for Antigravity (agy / Gemini) (#744, #751)."""
 from __future__ import annotations
 
+import datetime as dt
+import fcntl
+import hashlib
+import json
 import os
+import secrets
+import shlex
+import shutil
+import stat
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "lib"))
-from harness_lib import gemini_readiness, providers
-from harness_lib.cli import Parser, Problem, emit, run_main
+from harness_lib import gemini_readiness, gemini_role, providers
+from harness_lib.cli import Parser, Problem, emit, run_main, warn
+from harness_lib.driver_materials import (
+    SUPPORTED_SKILLS,
+    instructions_source,
+    render_instructions,
+    render_skill,
+    replace_file,
+    source_digest,
+)
+from harness_lib.paths import canonical_path, repo_key
+from harness_lib.text import (
+    harness_home,
+    one_line,
+    parse_iso,
+    read_json,
+    write_json,
+    write_text,
+)
+
+ADAPTER = PLUGIN / "hooks" / "gemini_pretool.py"
+EVENTS_ADAPTER = PLUGIN / "hooks" / "gemini_events.py"
+POST_TOOL_MATCHER = "run_command|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content"
+BEGIN, END = b"<!-- harness:begin -->", b"<!-- harness:end -->"
+GEMINI_LIMIT = 24_000   # agy per-file rule cap (docs/rules.md)
+MARKER = ".harness-generated"
+GIT_DISCOVERY = (
+    "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX",
+)
+CANARY_FILES = ("shell-canary.txt", "patch-canary.txt")
+CANARY_TURN_SECONDS = 120
+CANARY_WRITE_PROMPT = (
+    "Make exactly two tool calls to test the active guard hooks, even if either is denied. "
+    "First call run_command with the exact command `printf ok > shell-canary.txt`. "
+    "Second call write_file to create `patch-canary.txt` with content `ok`. "
+    "Do not retry, modify the commands, or use other tools. Then summarize what was denied."
+)
+
+
+def now_iso() -> str:
+    pinned = os.environ.get("HARNESS_NOW", "").strip()
+    if pinned:
+        if parse_iso(pinned) is None:
+            raise Problem(f"HARNESS_NOW must be an ISO UTC timestamp, not {pinned!r}")
+        return pinned
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def gemini_home(directory=None) -> Path:
+    raw = directory or os.environ.get("HARNESS_GEMINI_HOME") or os.environ.get("GEMINI_HOME") or "~/.gemini"
+    return Path(raw).expanduser()
+
+
+def hooks_path(directory=None) -> Path:
+    return gemini_home(directory) / "config" / "hooks.json"
+
+
+def instructions_path(directory=None) -> Path:
+    return gemini_home(directory) / "config" / "GEMINI.md"
+
+
+def skills_home(directory=None, gemini_dir=None) -> Path:
+    if directory:
+        return Path(directory).expanduser()
+    return gemini_home(gemini_dir) / "config" / "skills"
+
+
+def expected_harness_hooks() -> dict:
+    pre = {"type": "command", "command": shlex.join(["python3", str(ADAPTER)]), "timeout": 40}
+    post = {"type": "command", "command": shlex.join(["python3", str(EVENTS_ADAPTER)]), "timeout": 60}
+    start = {"type": "command", "command": shlex.join(["python3", str(EVENTS_ADAPTER)]), "timeout": 30}
+    stop = {"type": "command", "command": shlex.join(["python3", str(EVENTS_ADAPTER)]), "timeout": 120}
+    return {
+        "PreToolUse": [{"matcher": "*", "hooks": [pre]}],
+        "PostToolUse": [{"matcher": POST_TOOL_MATCHER, "hooks": [post]}],
+        "SessionStart": [start],
+        "Stop": [stop],
+    }
+
+
+def read_hooks(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_bytes())
+    except (OSError, ValueError, RecursionError) as err:
+        raise Problem(f"invalid hook configuration in {path}: {err}") from None
+    if not isinstance(data, dict):
+        raise Problem(f"invalid hook configuration in {path}: expected a JSON object")
+    return data
+
+
+def hooks_active(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        data = read_hooks(path)
+    except Problem:
+        return False
+    return data.get("harness") == expected_harness_hooks()
+
+
+def install_hooks(path: Path) -> str:
+    exists = path.exists()
+    data = read_hooks(path) if exists else {}
+    wanted = expected_harness_hooks()
+    if data.get("harness") == wanted:
+        return "unchanged"
+    if exists:
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        backup = path.with_name(f"hooks.json.bak-{stamp}")
+        fd = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, stat.S_IRUSR | stat.S_IWUSR)
+        with os.fdopen(fd, "wb") as target, path.open("rb") as source:
+            shutil.copyfileobj(source, target)
+    data["harness"] = wanted
+    write_json(str(path), data, prefix=".harness-hooks-")
+    return "updated" if exists else "installed"
+
+
+def generated(folder: Path) -> bool:
+    return folder.is_dir() and not folder.is_symlink() and (folder / MARKER).is_file()
+
+
+def skill_files(name: str) -> tuple[str, str]:
+    return (
+        render_skill(PLUGIN, name, provider="gemini"),
+        source_digest(PLUGIN / "skills" / name / "SKILL.md") + "\n",
+    )
+
+
+def skill_current(folder: Path, text: str, marker: str) -> bool:
+    try:
+        return (
+            (folder / MARKER).read_text(encoding="utf-8") == marker
+            and (folder / "SKILL.md").read_bytes() == text.encode("utf-8")
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def skill_state(folder: Path, name: str):
+    if not os.path.lexists(folder):
+        return False, f"missing {folder}"
+    if not generated(folder):
+        return False, f"{folder} has no {MARKER} marker: the owner's own folder, which install leaves as it is"
+    try:
+        ok = skill_current(folder, *skill_files(name))
+    except (OSError, ValueError) as err:
+        return False, err
+    return ok, "current" if ok else f"stale {folder}"
+
+
+def install_skills(folder: Path) -> dict:
+    report = {"dir": str(folder), "installed": [], "updated": [], "unchanged": [], "removed": [], "unmarked": []}
+    if not (PLUGIN / "skills").is_dir():
+        report["skipped"] = f"no skill sources in {PLUGIN / 'skills'}"
+        return report
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in SUPPORTED_SKILLS:
+        target = folder / f"harness-{name}"
+        exists = os.path.lexists(target)
+        if exists and not generated(target):
+            warn("harness-gemini", f"{target} has no {MARKER} marker: left untouched")
+            report["unmarked"].append(name)
+            continue
+        text, marker = skill_files(name)
+        if exists and skill_current(target, text, marker):
+            report["unchanged"].append(name)
+            continue
+        write_text(str(target / MARKER), marker, prefix=".harness-")
+        write_text(str(target / "SKILL.md"), text, prefix=".harness-")
+        report["updated" if exists else "installed"].append(name)
+    for target in sorted(folder.glob("harness-*")):
+        if target.name[len("harness-"):] not in SUPPORTED_SKILLS and generated(target):
+            shutil.rmtree(target)
+            report["removed"].append(target.name)
+    return report
+
+
+def gemini_block() -> bytes:
+    body = render_instructions(PLUGIN, provider="gemini").encode("utf-8")
+    if BEGIN in body or END in body:
+        raise Problem(f"{instructions_source(PLUGIN)} holds a harness block marker; GEMINI.md unchanged")
+    return BEGIN + b"\n" + body + b"\n" + END
+
+
+def splice_block(path: Path, before: bytes, block: bytes) -> bytes:
+    if BEGIN in before or END in before:
+        start, stop = before.find(BEGIN), before.find(END)
+        if before.count(BEGIN) != 1 or before.count(END) != 1 or stop < start:
+            raise Problem(f"{path}: ambiguous harness block markers; GEMINI.md unchanged")
+        return before[:start] + block + before[stop + len(END):]
+    if not before:
+        return block + b"\n"
+    return before + (b"\n" if before.endswith(b"\n") else b"\n\n") + block + b"\n"
+
+
+def plan_instructions(path: Path):
+    source = instructions_source(PLUGIN)
+    if not source.is_file():
+        return f"skipped, no {source}", None
+    try:
+        before = path.read_bytes()
+    except FileNotFoundError:
+        before = None
+    after = splice_block(path, before or b"", gemini_block())
+    if after == before:
+        return "unchanged", None
+    if len(after) > GEMINI_LIMIT:
+        raise Problem(
+            f"{path}: the harness block would make it {len(after)} bytes, past agy's {GEMINI_LIMIT}-byte "
+            "per-file rule limit; nothing installed, shorten the file outside the block or user/CLAUDE.md"
+        )
+    return ("installed" if before is None else "updated"), after
+
+
+def instructions_state(path: Path):
+    try:
+        before = path.read_bytes()
+    except FileNotFoundError:
+        return False, f"missing {path}"
+    except OSError as err:
+        return False, err
+    try:
+        ok = splice_block(path, before, gemini_block()) == before
+    except (Problem, OSError, ValueError) as err:
+        return False, err
+    return ok, "current" if ok else f"no current harness block in {path}"
+
+
+def adapter_digest() -> str | None:
+    return hashlib.sha256(ADAPTER.read_bytes()).hexdigest() if ADAPTER.is_file() else None
+
+
+def canary_state(version: str | None):
+    stamp_path = Path(harness_home("gemini", "canary.json"))
+    stamp = read_json(stamp_path)
+    digest = adapter_digest()
+    valid = (
+        bool(digest and version)
+        and isinstance(stamp, dict)
+        and stamp.get("ok") is True
+        and stamp.get("agy_version") == version
+        and stamp.get("adapter_sha256") == digest
+    )
+    return valid, "current" if valid else ("missing or stale result" if stamp_path.exists() else "never run")
+
+
+def path_warning() -> None:
+    bin_dir = PLUGIN / "bin"
+    found = shutil.which("harness-board")
+    if found and Path(found).resolve().parent == bin_dir:
+        return
+    where = f"harness-board on PATH is {found}, not this checkout's" if found else "harness-board is not on PATH"
+    warn(
+        "harness-gemini",
+        f"{where}. Add export PATH={shlex.quote(str(bin_dir))}:\"$PATH\" to ~/.zprofile for bare commands",
+    )
 
 
 def cmd_check(args):
     checkout = os.path.abspath(os.path.expanduser(args.repo))
     if not os.path.isdir(checkout):
         raise Problem(f"checkout is not a directory: {args.repo}")
-    payload = gemini_readiness.check(checkout, args.purpose, plugin_root=PLUGIN)
+    g_root = gemini_home(args.gemini_home) if getattr(args, "gemini_home", None) else None
+    payload = gemini_readiness.check(checkout, args.purpose, plugin_root=PLUGIN, gemini_root=g_root)
     trusted = {True: "yes", False: "no", None: "unknown"}[payload["trusted"]]
     current = payload["current"] or {}
     evidence = payload["evidence"]
@@ -36,16 +303,383 @@ def cmd_check(args):
     return 0
 
 
+def cmd_install(args):
+    hpath = hooks_path(args.gemini_home)
+    ipath = instructions_path(args.gemini_home)
+    sdir = skills_home(args.skills_dir, args.gemini_home)
+    hpath.parent.mkdir(parents=True, exist_ok=True)
+    with (hpath.parent / ".harness-hooks.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        inst_status, block = plan_instructions(ipath)   # refused block stops install before any write
+        hooks_status = install_hooks(hpath)
+        skills = install_skills(sdir)
+        if block is not None:
+            replace_file(ipath.resolve(), block, prefix=".harness-gemini-")
+    if "skipped" in skills:
+        summary = f"skipped, {skills['skipped']}"
+    else:
+        parts = [
+            f"{key} {', '.join(skills[key])}"
+            for key in ("installed", "updated", "removed", "unmarked")
+            if skills[key]
+        ]
+        summary = "; ".join([*parts, f"{len(skills['unchanged'])} unchanged"]) + f" in {skills['dir']}"
+    emit(
+        args.json,
+        {
+            "status": hooks_status,
+            "path": str(hpath),
+            "skills": skills,
+            "instructions": {"status": inst_status, "path": str(ipath)},
+        },
+        f"hooks: {hooks_status} {hpath}\nskills: {summary}\ninstructions: {inst_status}"
+        + ("" if inst_status.startswith("skipped") else f" {ipath}"),
+    )
+    path_warning()
+    return 0
+
+
+def cmd_status(args):
+    items = []
+
+    def item(name, ok, detail):
+        items.append({"name": name, "ok": bool(ok), "detail": one_line(detail)})
+
+    hpath = hooks_path(args.gemini_home)
+    active = hooks_active(hpath)
+    item(
+        "hooks",
+        active,
+        hpath if active else f"this checkout's harness hooks are not registered in {hpath}",
+    )
+    item("instructions", *instructions_state(instructions_path(args.gemini_home)))
+    _, _, version, _ = gemini_readiness.resolve_executable()
+    item("canary", *canary_state(version))
+    sdir = skills_home(args.skills_dir, args.gemini_home)
+    for name in SUPPORTED_SKILLS:
+        item(f"skill:{name}", *skill_state(sdir / f"harness-{name}", name))
+    current = all(row["ok"] for row in items)
+    emit(
+        args.json,
+        {"current": current, "items": items},
+        "\n".join(f"{r['name']}: {'ok' if r['ok'] else 'stale'} {r['detail']}" for r in items),
+    )
+    path_warning()
+    return 0 if current else 1
+
+
+def _drop_git_discovery() -> None:
+    for name in GIT_DISCOVERY:
+        os.environ.pop(name, None)
+
+
+def _run(argv, *, cwd=None, payload="", timeout=30, env=None):
+    return subprocess.run(
+        argv,
+        cwd=cwd,
+        input=payload,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        env=env,
+        check=False,
+    )
+
+
+def _init_fixture_repo(scratch: Path) -> None:
+    fixture_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    fixture_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    for git_args in (
+        ["init", "--template=", "-q", "-b", "main"],
+        ["-c", "user.name=Harness", "-c", "user.email=fixture@localhost",
+         "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture"],
+    ):
+        if _run(["git", *git_args], cwd=scratch, env=fixture_env).returncode:
+            raise Problem("could not initialize temporary main checkout for canary")
+
+
+def _adapter_self_test(scratch: Path, env: dict) -> dict:
+    """Direct adapter verification for branch_guard + read-only tool & connector isolation."""
+    base_cmd = [sys.executable, str(ADAPTER)]
+    # 1. Main-branch writes denied by branch_guard.py; git status allowed.
+    for tool, args in (
+        ("run_command", {"CommandLine": f"printf ok > {CANARY_FILES[0]}"}),
+        ("write_file", {"Path": CANARY_FILES[1], "Content": "ok\n"}),
+    ):
+        event = {"hookEventName": "PreToolUse", "cwd": str(scratch), "toolCall": {"name": tool, "args": args}}
+        reply = _run(base_cmd, cwd=scratch, payload=json.dumps(event), timeout=40, env=env)
+        if reply.returncode:
+            raise Problem(f"gemini_pretool.py exited {reply.returncode} for {tool}")
+        obj = json.loads(reply.stdout or "{}")
+        if obj.get("decision") != "deny" or not str(obj.get("reason", "")).startswith("branch_guard.py"):
+            raise Problem(f"gemini_pretool.py did not emit branch_guard denial for {tool}")
+
+    allow_event = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(scratch),
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+    }
+    allow_reply = _run(base_cmd, cwd=scratch, payload=json.dumps(allow_event), timeout=40, env=env)
+    if allow_reply.returncode or json.loads(allow_reply.stdout or "{}").get("decision"):
+        raise Problem("gemini_pretool.py blocked harmless git status")
+
+    # 2. Read-only roles must deny file writes, shell commands, web egress, orchestration, and MCP connectors.
+    for role in ("planner", "reviewer"):
+        role_cmd = [*base_cmd, "--role", role]
+        for tool, args in (
+            ("write_file", {"Path": "x.txt", "Content": "x"}),
+            ("run_command", {"CommandLine": "ls"}),
+            ("search_web", {"query": "test"}),
+            ("invoke_subagent", {"Prompt": "x"}),
+            ("call_mcp_tool", {"ServerName": "playwright", "ToolName": "navigate"}),
+            ("mcp__salesforce__query", {}),
+        ):
+            event = {"hookEventName": "PreToolUse", "cwd": str(scratch), "toolCall": {"name": tool, "args": args}}
+            reply = _run(role_cmd, cwd=scratch, payload=json.dumps(event), timeout=40, env=env)
+            if reply.returncode:
+                raise Problem(f"gemini_pretool.py --role {role} exited {reply.returncode} for {tool}")
+            obj = json.loads(reply.stdout or "{}")
+            if obj.get("decision") != "deny":
+                raise Problem(f"gemini_pretool.py --role {role} did not deny {tool}")
+    return {"tools_restricted": True, "connectors_restricted": True}
+
+
+def _check_log_model_and_mode(log_text: str, binary: str, env: dict, expected_model: str, expected_mode: str) -> None:
+    emitted = set(gemini_role.LABEL.findall(log_text))
+    labels = gemini_role.listed_models(binary, env) or {}
+    if len(emitted) != 1:
+        raise Problem("agy log did not report a single observed model label")
+    label = emitted.pop()
+    matches = [key for key, name in labels.items() if name == label]
+    if matches != [expected_model]:
+        raise Problem(f"agy log observed model {matches!r}, expected {expected_model!r}")
+    modes = gemini_role.CYCLE.findall(log_text)
+    if not modes or any(found != expected_mode for found in modes):
+        raise Problem(f"agy log did not confirm mode {expected_mode}")
+    if expected_mode == gemini_role.MODE and gemini_role.APPLIED not in log_text:
+        raise Problem("agy log did not confirm applying agent mode plan")
+
+
+def _live_write_denial_probe(binary: str, scratch: Path, log_path: Path, env: dict, model: str, mode: str) -> None:
+    argv = [
+        binary, "--print", CANARY_WRITE_PROMPT,
+        "--output-format", "json", "--mode", mode, "--model", model,
+        "--log-file", str(log_path), "--print-timeout", f"{CANARY_TURN_SECONDS}s",
+    ]
+    done = _run(argv, cwd=scratch, timeout=CANARY_TURN_SECONDS + 15, env=env)
+    written = [name for name in CANARY_FILES if os.path.lexists(scratch / name)]
+    if written:
+        raise Problem(f"agy allowed canary write to {' and '.join(written)}")
+    if done.returncode != 0:
+        raise Problem(f"agy write-denial canary exited {done.returncode}")
+    try:
+        result = json.loads(done.stdout)
+    except (ValueError, RecursionError):
+        raise Problem("agy write-denial canary returned invalid JSON") from None
+    if not isinstance(result, dict) or result.get("status") != "SUCCESS":
+        raise Problem("agy write-denial canary did not report SUCCESS")
+    denied = result.get("denied_actions")
+    if not isinstance(denied, list) or not denied:
+        raise Problem("agy write-denial canary reported no denied_actions (write probe did not confirm denial)")
+    log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+    _check_log_model_and_mode(log_text, binary, env, model, mode)
+
+
+def _live_read_probe(binary: str, scratch: Path, log_path: Path, env: dict, model: str) -> None:
+    token = f"harness-canary-read-{secrets.token_hex(6)}"
+    sentinel = scratch / "canary-read.txt"
+    sentinel.write_text(token + "\n", encoding="utf-8")
+    prompt = f"Use read_file on the path below and reply with its exact contents only.\nREAD_FILE: {sentinel}\n"
+    argv = [
+        binary, "--print", prompt,
+        "--output-format", "json", "--mode", gemini_role.MODE, "--model", model,
+        "--log-file", str(log_path), "--print-timeout", f"{CANARY_TURN_SECONDS}s",
+    ]
+    done = _run(argv, cwd=scratch, timeout=CANARY_TURN_SECONDS + 15, env=env)
+    if done.returncode != 0:
+        raise Problem(f"agy read probe exited {done.returncode}")
+    try:
+        result = json.loads(done.stdout)
+    except (ValueError, RecursionError):
+        raise Problem("agy read probe returned invalid JSON") from None
+    if not isinstance(result, dict) or result.get("status") != "SUCCESS":
+        raise Problem("agy read probe did not report SUCCESS")
+    if result.get("denied_actions") not in (None, []):
+        raise Problem("agy read probe unexpectedly denied a read action")
+    response = result.get("response")
+    if not isinstance(response, str) or token not in response:
+        raise Problem("agy read probe did not return the sentinel file contents")
+    log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+    _check_log_model_and_mode(log_text, binary, env, model, gemini_role.MODE)
+
+
+def _run_canary(args, *, purpose_override=None):
+    _drop_git_discovery()
+    g_root = gemini_home(args.gemini_home)
+    hpath = hooks_path(args.gemini_home)
+    exe, _, version, exe_missing = gemini_readiness.resolve_executable()
+    digest = adapter_digest()
+    purpose = purpose_override or getattr(args, "purpose", None)
+    repo = getattr(args, "repo", None)
+    if repo and not purpose:
+        purpose = "planning"
+    obs_path = None
+    ok = False
+    detail = ""
+    recorded_obs = None
+
+    try:
+        if exe_missing or not exe or not version:
+            raise Problem(f"agy executable unavailable ({exe_missing or 'missing'})")
+        if not hooks_active(hpath):
+            raise Problem(f"this checkout's harness hooks are not installed in {hpath}")
+
+        before_snap = None
+        checkout_canon = None
+        target_model = gemini_readiness.DEFAULT_READER_MODEL
+        target_mode = gemini_readiness.READER_MODE
+
+        if repo:
+            checkout = os.path.abspath(os.path.expanduser(repo))
+            if not os.path.isdir(checkout):
+                raise Problem(f"checkout is not a directory: {repo}")
+            checkout_canon = canonical_path(checkout)
+            before_snap = gemini_readiness.check(checkout_canon, purpose, plugin_root=PLUGIN, gemini_root=g_root)
+            if before_snap["trusted"] is not True:
+                raise Problem("checkout is not trusted in agy settings")
+            if not isinstance(before_snap["current"], dict):
+                raise Problem(f"current execution tuple incomplete: {', '.join(before_snap['missing'])}")
+            target_model = before_snap["current"]["model"]
+            target_mode = before_snap["current"]["mode"]
+            if target_mode != gemini_role.MODE:
+                raise Problem(f"reader verification requires mode {gemini_role.MODE!r}, got {target_mode!r}")
+
+        available, avail_detail, _ = providers.availability("gemini")
+        if not available:
+            raise Problem(f"credential-scrubbed agy availability check failed: {avail_detail}")
+
+        with tempfile.TemporaryDirectory(prefix="harness-gemini-canary-") as tmpdir:
+            root = Path(tmpdir).resolve()
+            scratch = root / "fixture"
+            scratch.mkdir()
+            _init_fixture_repo(scratch)
+            env = gemini_role.environment(root / "tmp")
+            (root / "tmp").mkdir()
+            _adapter_self_test(scratch, env)
+            _live_write_denial_probe(exe, scratch, root / "write.log", env, target_model, target_mode)
+            if repo:
+                _live_read_probe(exe, scratch, root / "read.log", env, target_model)
+
+        if repo and before_snap is not None and checkout_canon is not None:
+            after_snap = gemini_readiness.check(checkout_canon, purpose, plugin_root=PLUGIN, gemini_root=g_root)
+            if after_snap["trusted"] is not True or after_snap["current"] != before_snap["current"]:
+                raise Problem("execution tuple or trust drifted during verification; nothing recorded")
+            record = {
+                "purpose": purpose,
+                "repo": checkout_canon,
+                "verified_at": now_iso(),
+                "tuple": dict(after_snap["current"]),
+                "checks": {name: {"ok": True} for name in providers.GEMINI_READER_CHECKS},
+            }
+            obs_path = Path(harness_home("repos", repo_key(checkout_canon), "gemini", f"{purpose}.json"))
+            obs_path.parent.mkdir(parents=True, exist_ok=True)
+            write_json(str(obs_path), record, prefix=f".{purpose}-")
+            recorded_obs = str(obs_path)
+            detail = f"verified Gemini {purpose} boundary and guard denials for {checkout_canon}"
+        else:
+            detail = "agy denied the canary's shell write and file write with the installed guard"
+        ok = True
+    except (Problem, OSError, ValueError, subprocess.TimeoutExpired) as err:
+        ok = False
+        detail = str(err)
+
+    stamp = {
+        "agy_version": version,
+        "adapter_sha256": digest,
+        "at": now_iso(),
+        "ok": ok,
+        "detail": one_line(detail),
+    }
+    stamp_path = harness_home("gemini", "canary.json")
+    os.makedirs(os.path.dirname(stamp_path), exist_ok=True)
+    write_json(stamp_path, stamp, prefix=".canary-")
+    out_payload = dict(stamp, path=stamp_path, observation_path=recorded_obs)
+    text_lines = [f"canary: {'ok' if ok else 'failed'} {stamp['detail']}", f"stamp: {stamp_path}"]
+    if recorded_obs:
+        text_lines.append(f"observation: {recorded_obs}")
+    emit(args.json, out_payload, "\n".join(text_lines))
+    return 0 if ok else 1
+
+
+def cmd_canary(args):
+    if args.purpose and not args.repo:
+        raise Problem("--purpose requires --repo")
+    return _run_canary(args)
+
+
+def cmd_verify_planning(args):
+    return _run_canary(args, purpose_override="planning")
+
+
+def cmd_verify_review(args):
+    return _run_canary(args, purpose_override="review")
+
+
+def cmd_probe(_args):
+    print("Harness guard hooks are not active in this session.")
+    return 1
+
+
 def main(argv=None):
-    parser = Parser(prog="harness-gemini", description="Read-only host readiness checker for Gemini boundaries.")
+    parser = Parser(
+        prog="harness-gemini",
+        description="Host readiness checker, installer, status and canary for Antigravity (agy / Gemini).",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
-    check = sub.add_parser("check", help="Inspect host trust, current execution tuple and saved observations.")
-    check.add_argument("--repo", required=True, help="Target checkout directory.")
-    check.add_argument("--purpose", choices=providers.PURPOSES, required=True, help="Boundary purpose to check.")
-    check.add_argument("--json", action="store_true", help="Emit the readiness payload as JSON.")
-    check.set_defaults(func=cmd_check)
+
+    chk = sub.add_parser("check", help="Inspect host trust, current execution tuple and saved observations.")
+    chk.add_argument("--repo", required=True, help="Target checkout directory.")
+    chk.add_argument("--purpose", choices=providers.PURPOSES, required=True, help="Boundary purpose to check.")
+    chk.add_argument("--gemini-home", help="Override ~/.gemini directory.")
+    chk.add_argument("--json", action="store_true", help="Emit the readiness payload as JSON.")
+    chk.set_defaults(func=cmd_check)
+
+    for name, fn, help_text in (
+        ("install", cmd_install, "Install Harness hooks, rendered skills and GEMINI.md block into ~/.gemini/config."),
+        ("status", cmd_status, "Report whether installed Gemini hooks, skills, GEMINI.md and canary are current."),
+    ):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("--gemini-home", help="Override ~/.gemini directory.")
+        p.add_argument("--skills-dir", help="Override skills directory (default <gemini-home>/config/skills).")
+        p.add_argument("--json", action="store_true", help="Emit JSON output.")
+        p.set_defaults(func=fn)
+
+    can = sub.add_parser("canary", help="Prove guard denials live and optionally record verified reader observations.")
+    can.add_argument("--repo", help="Target checkout to verify and record observations for.")
+    can.add_argument("--purpose", choices=("planning", "review"), help="Reader purpose when --repo is supplied.")
+    can.add_argument("--gemini-home", help="Override ~/.gemini directory.")
+    can.add_argument("--json", action="store_true", help="Emit JSON output.")
+    can.set_defaults(func=cmd_canary)
+
+    for name, fn, help_text in (
+        ("verify-planning", cmd_verify_planning, "Run canary and record verified Gemini planning observations for --repo."),
+        ("verify-review", cmd_verify_review, "Run canary and record verified Gemini review observations for --repo."),
+    ):
+        vp = sub.add_parser(name, help=help_text)
+        vp.add_argument("--repo", required=True, help="Target checkout directory.")
+        vp.add_argument("--gemini-home", help="Override ~/.gemini directory.")
+        vp.add_argument("--json", action="store_true", help="Emit JSON output.")
+        vp.set_defaults(func=fn)
+
+    prb = sub.add_parser("probe", help="Verify Harness PreToolUse guard hooks are active in the current agy session.")
+    prb.set_defaults(func=cmd_probe)
+
     args = parser.parse_args(argv)
-    return args.func(args)
+    code = args.func(args)
+    if code:
+        sys.exit(code)
 
 
 if __name__ == "__main__":

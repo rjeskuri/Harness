@@ -186,6 +186,14 @@ What differs on Codex:
 
 The guardrail is narrower than Claude's. The guard judges shell commands and native patches before they run. Hosted tools, input typed into an already running command (`write_stdin`) and writes inside programs whose targets it cannot read sit outside it. See [Codex shell and patch guards](#codex-shell-and-patch-guards).
 
+## Running on Antigravity (Gemini)
+
+Harness installs its guards, skills, and personal instructions into `~/.gemini/config/` for `agy` alongside any existing hook groups such as `cmux`.
+
+1. **Install.** Run `sh scripts/install.sh --gemini` (or `sh scripts/install.sh --all` for Claude, Codex, and Gemini together, or `harness-gemini install` on its own). It registers `gemini_pretool.py` and `gemini_events.py` under the `"harness"` group in `~/.gemini/config/hooks.json` without disturbing `"cmux"`, renders the Harness skills into `~/.gemini/config/skills/harness-<name>/` with `.harness-generated` markers, and updates the marked Harness block in `~/.gemini/config/GEMINI.md` (capped at agy's 24,000-byte per-file rule limit). Run `harness-gemini status` after pulls to see what is stale.
+2. **Prove it.** Run `harness-gemini canary` to prove live guard denials in a disposable fixture, or `harness-gemini verify-planning --repo <checkout>` / `harness-gemini verify-review --repo <checkout>` to verify the read-only boundary and save fresh observations under `~/.claude/harness/repos/<repo-key>/gemini/<purpose>.json`. Failed checks record no observations.
+3. **Check active hooks.** Inside an `agy` session, `harness-gemini probe` is denied by `gemini_pretool.py` when the guard is active; if it runs, it prints a warning and exits 1.
+
 ## Hourly dispatch
 
 Off until you opt a project in and install the job. Once both are done, minute 0 of every hour runs `harness-work dispatch --all-projects --max 8`: each registered project that opted in and has no open issue labelled `incident` gets the same dispatch as `/harness:work`, in the background on the subscription, topped up to 8 live runs across all projects (runs you started count too). A project with an open incident, or not opted in, is skipped with one line in the log. An opted-in project's ready ops tickets are launched too, the way any background dispatch launches them (in its main checkout, no worktree): opting in is per project, and an ops run still waits for your OK before it deletes records or updates more than 25.

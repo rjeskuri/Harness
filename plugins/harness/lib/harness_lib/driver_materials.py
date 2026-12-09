@@ -163,12 +163,12 @@ def _path(root, relative):
 BINDING_PROVIDERS = ("codex", "gemini")   # each one's bindings live in <plugin>/<provider>/bindings/
 
 
-def _bindings(root, kind, name, provider="codex"):
+def _bindings(root, kind, name, provider="codex", common_name="common.md"):
     if provider not in BINDING_PROVIDERS:
         raise MaterialError(f"no bindings for provider: {provider}")
     folder = Path(provider) / "bindings"
     specific = _path(root, folder / f"{kind}-{name}.md")
-    common = _path(root, folder / "common.md")
+    common = _path(root, folder / common_name)
     paths = [specific, common] if specific.exists() else [common]
     return "\n\n".join(
         path.read_text(encoding="utf-8").rstrip("\r\n") for path in paths
@@ -193,24 +193,30 @@ def render_role(plugin_root, role, provider="codex"):
 
 
 def instructions_source(plugin_root):
-    """The owner's instructions the Codex AGENTS.md block renders: user/CLAUDE.md in the plugin's checkout."""
+    """The owner's instructions the AGENTS.md / GEMINI.md block renders: user/CLAUDE.md in the plugin's checkout."""
     return Path(plugin_root).resolve().parents[1] / "user" / "CLAUDE.md"
 
 
-def render_instructions(plugin_root):
-    """The body of the AGENTS.md block: the source digest, the common binding, then user/CLAUDE.md."""
+def render_instructions(plugin_root, provider="codex"):
+    """The body of the AGENTS.md / GEMINI.md block: the source digest, the provider binding, then user/CLAUDE.md."""
+    if provider not in BINDING_PROVIDERS:
+        raise MaterialError(f"no bindings for provider: {provider}")
     root = Path(plugin_root).resolve()
     path = instructions_source(root)
-    binding = _path(root, "codex/bindings/common.md").read_text(encoding="utf-8").rstrip("\r\n")
+    binding_rel = "codex/bindings/common.md" if provider == "codex" else "gemini/bindings/host.md"
+    installer = "harness-codex" if provider == "codex" else "harness-gemini"
+    binding = _path(root, binding_rel).read_text(encoding="utf-8").rstrip("\r\n")
     text = path.read_bytes().decode("utf-8").rstrip("\r\n")
-    source = (f"<!-- generated from user/CLAUDE.md {source_digest(path)} by harness-codex install; "
+    source = (f"<!-- generated from user/CLAUDE.md {source_digest(path)} by {installer} install; "
               "edits inside this block are replaced -->")
     return f"{source}\n\n{binding}\n\n{text}"
 
 
-def render_skill(plugin_root, name):
+def render_skill(plugin_root, name, provider="codex"):
+    if provider not in BINDING_PROVIDERS:
+        raise MaterialError(f"no bindings for provider: {provider}")
     if name not in SUPPORTED_SKILLS:
-        raise MaterialError(f"unsupported Codex skill: {name}")
+        raise MaterialError(f"unsupported {provider} skill: {name}")
     root = Path(plugin_root).resolve()
     relative = f"skills/{name}/SKILL.md"
     meta, body, source = _source(root, relative)
@@ -220,33 +226,48 @@ def render_skill(plugin_root, name):
     title = re.search(r"^# [^\r\n]+", body, re.MULTILINE)
     if not title:
         raise MaterialError(f"{relative}: expected a title")
-    binding = _bindings(root, "skill", name)
+    common_name = "common.md" if provider == "codex" else "host.md"
+    binding = _bindings(root, "skill", name, provider, common_name=common_name)
     body = body[: title.end()] + "\n\n" + binding + body[title.end() :]
     if name == "work":
+        probe_tool = "harness-codex" if provider == "codex" else "harness-gemini"
         examples = "\n".join(shlex.join([str(root / "bin" / tool), verb]) for tool, verb in (
-            ("harness-codex", "probe"), ("harness-board", "ready"),
+            (probe_tool, "probe"), ("harness-board", "ready"),
         ))
+        if provider == "codex":
+            driver_hint = (
+                "For interactive use, the owner selects the Codex driver before starting the session, for example "
+                "with `HARNESS_DRIVER=codex codex` in their terminal or through project or machine settings.\n\n"
+                "Use standalone shell commands throughout this skill, including the initial probe. Set the shell tool's "
+                "`workdir` to select the target checkout. Keep environment assignments, exports, pipes, redirects, "
+                "and shell wrappers out of these calls. Use bare names for `git` and `gh`, and for Harness tools when "
+                "PATH points to the selected main installation. For a candidate installation or when PATH is missing, "
+                "different, or uncertain, use the selected absolute executable paths. The probe and ready calls then look like this.\n\n"
+            )
+        else:
+            driver_hint = (
+                "In an interactive Antigravity (`agy`) session, Harness auto-detects the active CLI when `HARNESS_DRIVER` "
+                "is unset; override with `HARNESS_DRIVER=gemini` if needed.\n\n"
+                "Use standalone `run_command` calls throughout this skill, including the initial probe. Use bare names "
+                "for `git`, `gh`, and Harness tools when PATH points to the selected main installation, or absolute paths "
+                "from this checkout:\n\n"
+            )
         body = body.replace(
             "!`harness-board ready 2>/dev/null | head -20`",
             "!`harness-board ready`\n\n"
-            "For interactive use, the owner selects the Codex driver before starting the session, for example "
-            "with `HARNESS_DRIVER=codex codex` in their terminal or through project or machine settings.\n\n"
-            "Use standalone shell commands throughout this skill, including the initial probe. Set the shell tool's "
-            "`workdir` to select the target checkout. Keep environment assignments, exports, pipes, redirects, "
-            "and shell wrappers out of these calls. Use bare names for `git` and `gh`, and for Harness tools when "
-            "PATH points to the selected main installation. For a candidate installation or when PATH is missing, "
-            "different, or uncertain, use the selected absolute executable paths. The probe and ready calls then look like this.\n\n"
+            + driver_hint
             + textwrap.indent(examples, "    ", lambda _: True)
             + "\n\nUse that same absolute bin directory for the other Harness commands in this skill.",
             1,
         )
         body = body.replace(" (a `cd <main checkout> &&` in front is the one addition allowed)", "", 1)
+    invocation = f"${name}" if provider == "codex" else f"harness-{name}"
     body = re.sub(
         r"`(harness-[\w-]+(?: [\w-]+)*) \$ARGUMENTS`",
-        rf"`\1` with the arguments supplied after `${name}` in the user's message",
+        rf"`\1` with the arguments supplied after `{invocation}` in the user's message",
         body,
     )
-    body = body.replace("$ARGUMENTS", f"the text after ${name} in the user's message")
+    body = body.replace("$ARGUMENTS", f"the text after {invocation} in the user's message")
     body = re.sub(
         r"^!`([^\r\n]+)`(?=\r?$)",
         r"Run `\1` first and read its output.",
