@@ -71,11 +71,11 @@ WORLD_KEYS = ("issue", "issue_list", "pulls", "rest", "world", "api_fallback")
 WORLD = {"world": True}     # a "calls" entry that turns the REST layer on with nothing in it (as_rest adds it)
 
 
-def main() -> int:
-    argv = sys.argv[1:]
-    stdin = read_stdin()
-    answer = answer_for(argv, stdin)
-    log = os.environ.get("FAKEGH_LOG")
+def invoke(argv: list[str], stdin: str = "", env: dict | None = None, cwd=None) -> tuple[int, str, str]:
+    """Run fakegh in memory against `env` (None: os.environ) and `cwd`, returning (exit_code, stdout, stderr)."""
+    run_env = os.environ if env is None else env
+    answer = answer_for(argv, stdin, env=run_env, cwd=cwd)
+    log = run_env.get("FAKEGH_LOG")
     if log:
         line = {"argv": argv, "stdin": stdin}
         if answer.get("world"):            # answered by the REST layer: its exit, so gh_view skips refused writes
@@ -83,14 +83,29 @@ def main() -> int:
         with open(log, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(line) + "\n")
     if answer.get("none"):
-        sys.stderr.write("fakegh: no match for: gh " + " ".join(argv) + "\n")
-        return 1
-    return respond(answer)
+        return 1, "", "fakegh: no match for: gh " + " ".join(argv) + "\n"
+    if "stdout_json" in answer:
+        out = json.dumps(answer["stdout_json"])
+    else:
+        out = answer.get("stdout", "")
+    err = answer.get("stderr") or ""
+    return int(answer.get("exit", 0)), out, err
 
 
-def answer_for(argv, stdin):
+def main() -> int:
+    code, out, err = invoke(sys.argv[1:], read_stdin(), os.environ)
+    if out:
+        sys.stdout.write(out)
+    if err:
+        sys.stderr.write(err)
+    sys.stdout.flush()
+    return code
+
+
+def answer_for(argv, stdin, *, env=None, cwd=None):
     """The response to give: a "calls" entry's, the world's (marked "world"), "default", or {"none": True}."""
-    scenario_path = os.environ.get("FAKEGH_SCENARIO")
+    run_env = os.environ if env is None else env
+    scenario_path = run_env.get("FAKEGH_SCENARIO")
     scenario = {"calls": []}
     if scenario_path and os.path.exists(scenario_path):
         with open(scenario_path, encoding="utf-8") as fh:
@@ -112,7 +127,7 @@ def answer_for(argv, stdin):
         return pick(call, index, state, state_path)
     world = World(scenario)
     if world.active:
-        answer = world.serve(argv, stdin, state, state_path)
+        answer = world.serve(argv, stdin, state, state_path, cwd=cwd)
         if answer is not None:
             return dict(answer, world=True)
     if "default" in scenario:
@@ -316,7 +331,7 @@ def rest_form(call, pulls):
 VALUE_FLAGS = ("-H", "--header", "-t", "--template", "--hostname", "--cache", "-p", "--preview")
 
 
-def parse_api(argv, stdin=""):
+def parse_api(argv, stdin="", cwd=None):
     """A `gh api` call as {"method", "endpoint", "slug" (None for {owner}/{repo}), "route" (the path after
     repos/O/R/, or the whole path), "query" ({name: [values]}), "body" (the -f/-F fields and --input JSON),
     "paginate", "slurp", "jq"}; None when argv is not gh api."""
@@ -368,7 +383,7 @@ def parse_api(argv, stdin=""):
         i += 1
     body = {}
     if raw_input is not None:
-        text = stdin if raw_input == "-" else read_file(raw_input)
+        text = stdin if raw_input == "-" else read_file(raw_input, cwd=cwd)
         try:
             loaded = json.loads(text or "{}")
         except ValueError:
@@ -377,7 +392,7 @@ def parse_api(argv, stdin=""):
             body.update(loaded)
     for kind, item in fields:
         key, _, val = item.partition("=")
-        add_field(body, key, typed(val, stdin) if kind == "typed" else val)
+        add_field(body, key, typed(val, stdin, cwd=cwd) if kind == "typed" else val)
     if method is None:
         method = "POST" if (fields or raw_input is not None) else "GET"
     method = method.upper()
@@ -397,18 +412,19 @@ def parse_api(argv, stdin=""):
             "body": body, "paginate": paginate, "slurp": slurp, "jq": jq}
 
 
-def read_file(path):
+def read_file(path, cwd=None):
+    target = os.path.join(str(cwd), path) if cwd and not os.path.isabs(path) else path
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(target, encoding="utf-8") as fh:
             return fh.read()
     except OSError:
         return ""
 
 
-def typed(value, stdin):
+def typed(value, stdin, cwd=None):
     """-F's value: @- (stdin) or @file read, true/false/null and integers typed, else the text."""
     if value.startswith("@"):
-        return stdin if value == "@-" else read_file(value[1:])
+        return stdin if value == "@-" else read_file(value[1:], cwd=cwd)
     if value in ("true", "false"):
         return value == "true"
     if value == "null":
@@ -542,8 +558,8 @@ class World:
             record.setdefault(field, value)
 
     # ---------------------------------------------------- dispatch
-    def serve(self, argv, stdin, state, state_path):
-        req = parse_api(argv, stdin)
+    def serve(self, argv, stdin, state, state_path, cwd=None):
+        req = parse_api(argv, stdin, cwd=cwd)
         if req is None:
             return None
         for index, call in self.rest:

@@ -54,9 +54,13 @@ def committed_env(main, ref="origin/main"):
     (`git show`), so neither the working tree nor settings.local.json counts. A missing file
     or ref, a failing git, a file that is not JSON or not an object, or an `env` that is not
     an object gives {}."""
+    import harness_lib.cli as _cli
+    cmd = ["git", "-C", main, "show", f"{ref}:.claude/settings.json"]
     try:
-        out = subprocess.run(["git", "-C", main, "show", f"{ref}:.claude/settings.json"], stdin=subprocess.DEVNULL,
-                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT)
+        out = _cli._INPROC_SUBPROCESS(cmd, None, None, os.environ) if _cli._INPROC_SUBPROCESS is not None else None
+        if out is None:
+            out = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                                 errors="replace", timeout=GIT_TIMEOUT)
         data = json.loads(out.stdout) if out.returncode == 0 else None
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}

@@ -461,6 +461,11 @@ def wants_json(args):
 # --------------------------------------------------------------- processes
 def run(cmd, cwd=None, input=None, env=None, timeout=GIT_TIMEOUT):
     """Run a command and capture its output; a missing program or a timeout becomes a Problem."""
+    import harness_lib.cli as _cli
+    if _cli._INPROC_SUBPROCESS is not None:
+        fast = _cli._INPROC_SUBPROCESS([str(c) for c in cmd], cwd, input, env)
+        if fast is not None:
+            return fast
     io = {"input": input} if input is not None else {"stdin": subprocess.DEVNULL}
     try:
         return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8",
@@ -4388,8 +4393,12 @@ def memory_pressure(seconds=PRESSURE_SECONDS):
         return "off"
     exe = os.environ.get("HARNESS_SYSCTL") or "/usr/sbin/sysctl"
     try:
-        done = subprocess.run([exe, "-n", PRESSURE_OID], capture_output=True, text=True, errors="replace",
-                              stdin=subprocess.DEVNULL, timeout=seconds)
+        import harness_lib.cli as _cli
+        done = (_cli._INPROC_SUBPROCESS([exe, "-n", PRESSURE_OID], None, None, os.environ)
+                if _cli._INPROC_SUBPROCESS is not None else None)
+        if done is None:
+            done = subprocess.run([exe, "-n", PRESSURE_OID], capture_output=True, text=True, errors="replace",
+                                  stdin=subprocess.DEVNULL, timeout=seconds)
         level = PRESSURE_LEVELS.get(int(done.stdout.strip())) if done.returncode == 0 else None
         problem = (f"unexpected value {done.stdout.strip()!r}" if done.returncode == 0 else
                    one_line(done.stderr) or f"exit {done.returncode}")

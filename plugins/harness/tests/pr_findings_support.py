@@ -145,6 +145,53 @@ def setUpModule():
     executable(os.path.join(fakebin, "harness-board"), f'#!/bin/sh\nexec "{py}" "{board}" "$@"\n')
     os.symlink(py, os.path.join(fakebin, "python3"))
     BINS.update(root=root, fakebin=fakebin)
+    import gitrepo_support as _gs
+    _gs.register_inproc_fakegh(os.path.join(fakebin, "gh"), order_log=True)
+
+    def _fast_board(cmd, cwd, stdin, env):
+        argv = cmd[1:]
+        text = stdin or ""
+        conf_path = env["BOARD_CONF"]
+        with open(conf_path, encoding="utf-8") as fh:
+            conf = json.load(fh)
+        entry = {"argv": argv, "stdin": text}
+        code, out, err = 0, "", ""
+        if argv[:1] == ["show"]:
+            ticket = conf.get("show", {}).get(argv[1] if len(argv) > 1 else "")
+            if ticket is None:
+                code, err = 1, "harness-board: no such ticket\n"
+            else:
+                out = json.dumps(ticket)
+        elif argv[:2] == ["task", "create"]:
+            title = argv[argv.index("--title") + 1] if "--title" in argv else ""
+            if any(s in title for s in conf.get("fail_titles", [])):
+                code, err = 1, "harness-board: gh issue create failed: HTTP 502 Bad Gateway\n"
+                entry["failed"] = True
+            else:
+                counter = conf_path + ".next"
+                n = conf.get("first", 501)
+                if os.path.exists(counter):
+                    with open(counter, encoding="utf-8") as fh:
+                        n = int(fh.read())
+                with open(counter, "w", encoding="utf-8") as fh:
+                    fh.write(str(n + conf.get("step", 7)))
+                entry["number"] = n
+                parent = int(argv[argv.index("--parent") + 1]) if "--parent" in argv else None
+                linked = not any(s in title for s in conf.get("link_fail_titles", []))
+                out = json.dumps({"number": n, "url": "https://github.com/o/r/issues/%d" % n, "parent": parent,
+                                  "linked": (True if linked else False) if parent else None, "blocked_by": []})
+                if not linked:
+                    code = 1
+                    err = ("harness-board: created #%d (https://github.com/o/r/issues/%d) but linking it under #%s failed: "
+                           "HTTP 502 Bad Gateway\n" % (n, n, parent))
+                    entry["link_failed"] = True
+        with open(env["BOARD_LOG"], "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+        with open(env["ORDER_LOG"], "a", encoding="utf-8") as fh:
+            fh.write(" ".join(["harness-board"] + argv) + "\n")
+        return subprocess.CompletedProcess(cmd, code, out, err)
+
+    _gs.register_inproc_tool(os.path.join(fakebin, "harness-board"), _fast_board)
 
 
 def tearDownModule():
@@ -334,7 +381,8 @@ class PostTest(unittest.TestCase):
         return path
 
     def env(self):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("HARNESS_", "FAKEGH_", "GIT_", "CLAUDE_"))}
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("HARNESS_", "FAKEGH_", "GIT_", "CLAUDE_", "ANTIGRAVITY_", "CODEX_"))}
         env.update(HOME=self.home, HARNESS_GPT="on", PATH=os.pathsep.join([BINS["fakebin"], "/usr/bin", "/bin"]),
                    GIT_CEILING_DIRECTORIES=self.tmp, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="Test",
                    GIT_AUTHOR_EMAIL="test@localhost", GIT_COMMITTER_NAME="Test",
@@ -413,8 +461,13 @@ class PostTest(unittest.TestCase):
         return write(os.path.join(self.tmp, "reviews-in", f"review-{self.n}.txt"), text)
 
     def pr(self, *args, cwd=None):
-        return subprocess.run([sys.executable, TOOL] + list(args), cwd=cwd or self.main, env=self.env(),
-                              capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        cls = type(self)
+        if "_class_ran_process" not in cls.__dict__:
+            cls._class_ran_process = True
+            return subprocess.run([sys.executable, TOOL] + list(args), cwd=cwd or self.main, env=self.env(),
+                                  capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        import gitrepo_support as _gs
+        return _gs.run_in_process(TOOL, args=args, cwd=cwd or self.main, env=self.env())
 
     def run_findings(self, review, ticket="12", wt=None, model=None):
         args = ["findings", ticket, "--worktree", wt or self.wt, "--review", self.review_file(review), "--json"]

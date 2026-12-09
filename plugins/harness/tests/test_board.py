@@ -142,6 +142,33 @@ def setUpModule():
         executable(os.path.join(fakebin, name), f'#!/bin/sh\nexec "{py}" "{recorder}" "$0" "$@"\n')
         executable(os.path.join(failbin, name), f'#!/bin/sh\nNOTIFY_EXIT=1 exec "{py}" "{recorder}" "$0" "$@"\n')
     BINS.update(root=root, fakebin=fakebin, altbin=altbin, failbin=failbin)
+    import gitrepo_support as _gs
+    _gs.register_inproc_fakegh(os.path.join(fakebin, "gh"))
+    if GIT:
+        def _fast_git(cmd, cwd, stdin, env):
+            if len(cmd) < 4 or cmd[1] != "-C":
+                return None
+            target = os.path.realpath(cmd[2])
+            git_dir = os.path.join(target, ".git")
+            if not (os.path.isdir(git_dir) and not os.path.islink(git_dir) and os.path.isfile(os.path.join(git_dir, "HEAD"))):
+                return None
+            rest = cmd[3:]
+            if rest == ["rev-parse", "--show-toplevel"]:
+                return subprocess.CompletedProcess(cmd, 0, target + "\n", "")
+            if rest == ["rev-parse", "--git-common-dir"]:
+                return subprocess.CompletedProcess(cmd, 0, ".git\n", "")
+            if rest == ["remote"]:
+                cfg = os.path.join(git_dir, "config")
+                if os.path.isfile(cfg):
+                    with open(cfg, encoding="utf-8", errors="replace") as fh:
+                        names = [
+                            line.split('"')[1]
+                            for line in fh.read().splitlines()
+                            if line.strip().startswith('[remote "') and '"' in line
+                        ]
+                    return subprocess.CompletedProcess(cmd, 0, ("\n".join(names) + "\n") if names else "", "")
+            return None
+        _gs.register_inproc_tool(GIT, _fast_git)
 
 
 def tearDownModule():
@@ -183,10 +210,12 @@ class BoardTest(unittest.TestCase):
 
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items()
-               if k not in ("CLAUDE_PROJECT_DIR", "HARNESS_GH", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
-                            "HARNESS_NOTIFY_APP", "HARNESS_NOTIFY_SOUND",
-                            "HARNESS_DRIVER", "HARNESS_DRIVER_FROM", "HARNESS_CODEX", "CODEX_THREAD_ID",
-                            "HARNESS_SESSION_PROJECT") + ROUTING_KEYS}
+               if not k.startswith(("ANTIGRAVITY_", "CODEX_", "CLAUDE_CODE_"))
+               and k not in ("CLAUDE_PROJECT_DIR", "HARNESS_GH", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+                             "HARNESS_NOTIFY_APP", "HARNESS_NOTIFY_SOUND",
+                             "HARNESS_DRIVER", "HARNESS_BUILD_DRIVER", "HARNESS_REVIEW_DRIVER",
+                             "HARNESS_DRIVER_FROM", "HARNESS_CODEX", "HARNESS_AGY", "CODEX_THREAD_ID",
+                             "HARNESS_SESSION_PROJECT") + ROUTING_KEYS}
         paths = [self.fakebin] + ([os.path.dirname(GIT)] if GIT else []) + ["/usr/bin", "/bin"]
         env.update(HOME=self.home, PATH=os.pathsep.join(paths), GIT_CEILING_DIRECTORIES=self.tmp,
                    GIT_CONFIG_NOSYSTEM="1", FAKEGH_SCENARIO=self.scenario_path, FAKEGH_LOG=self.log,
@@ -210,11 +239,12 @@ class BoardTest(unittest.TestCase):
                 os.unlink(leftover)
 
     def board(self, *args, cwd=None, **env):
-        """harness-board with these arguments: a real process the first time in a test, then in this process
-        (ticket #378); either way an object with returncode, stdout and stderr."""
-        if self.ran_a_process:
+        """harness-board with these arguments: a real process the first time in a class, then in this process
+        (ticket #378, #781); either way an object with returncode, stdout and stderr."""
+        cls = type(self)
+        if "_class_ran_process" in cls.__dict__:
             return run_in_process(TOOL, args, cwd=cwd or self.repo, env=self.env(**env))
-        self.ran_a_process = True
+        cls._class_ran_process = True
         return subprocess.run([sys.executable, TOOL] + list(args), cwd=cwd or self.repo, env=self.env(**env),
                               capture_output=True, text=True, timeout=60)
 

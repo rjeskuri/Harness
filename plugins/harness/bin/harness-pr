@@ -431,14 +431,18 @@ def sibling(name):
 
 def tool(name, args, cwd, check=True, stdin=None, timeout=TOOL_TIMEOUT):
     """A sibling tool's CompletedProcess; `stdin` is the text it reads, else it gets none."""
-    feed = {"stdin": subprocess.DEVNULL} if stdin is None else {"input": stdin}
-    try:
-        done = subprocess.run([sibling(name)] + list(args), cwd=cwd, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=timeout, **feed)
-    except OSError as err:
-        raise Problem(f"cannot run {name}: {err.strerror or err}") from None
-    except subprocess.TimeoutExpired:
-        raise Problem(f"{name} {args[0]} timed out after {timeout} s") from None
+    import harness_lib.cli as _cli
+    cmd = [sibling(name)] + [str(a) for a in args]
+    done = _cli._INPROC_SUBPROCESS(cmd, cwd, stdin, os.environ) if _cli._INPROC_SUBPROCESS is not None else None
+    if done is None:
+        feed = {"stdin": subprocess.DEVNULL} if stdin is None else {"input": stdin}
+        try:
+            done = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=timeout, **feed)
+        except OSError as err:
+            raise Problem(f"cannot run {name}: {err.strerror or err}") from None
+        except subprocess.TimeoutExpired:
+            raise Problem(f"{name} {args[0]} timed out after {timeout} s") from None
     if check and done.returncode != 0:
         why = one_line(done.stderr) or one_line(done.stdout) or f"exit {done.returncode}"
         raise Problem(f"{name} {' '.join(args[:2])} failed: {why}")

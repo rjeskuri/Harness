@@ -65,7 +65,12 @@ def consent(main, provider, purpose):
 def _probe(argv):
     """(exit code, stdout, stderr) of one read-only status command, run with stdin closed and without credentials;
     (None, "", why) when it cannot run."""
+    import harness_lib.cli as _cli
     env = {k: v for k, v in os.environ.items() if not credential_name(k) and k.upper() not in CREDENTIAL_FILES}
+    if _cli._INPROC_SUBPROCESS is not None:
+        fast = _cli._INPROC_SUBPROCESS([str(a) for a in argv], None, None, env)
+        if fast is not None:
+            return fast.returncode, fast.stdout, fast.stderr
     try:
         done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
                               env=env, timeout=PROBE_TIMEOUT)

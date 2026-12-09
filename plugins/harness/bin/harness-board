@@ -131,8 +131,14 @@ FENCE = re.compile(r"^\s{0,3}(```|~~~)")
 
 # --------------------------------------------------------------- the repository
 def git(path, *args):
+    import harness_lib.cli as _cli
+    cmd = ["git", "-C", str(path)] + [str(a) for a in args]
+    if _cli._INPROC_SUBPROCESS is not None:
+        fast = _cli._INPROC_SUBPROCESS(cmd, None, None, os.environ)
+        if fast is not None:
+            return fast
     try:
-        return subprocess.run(["git", "-C", path] + list(args), capture_output=True, text=True,
+        return subprocess.run(cmd, capture_output=True, text=True,
                               stdin=subprocess.DEVNULL, timeout=30)
     except FileNotFoundError:
         raise Problem("git not found on PATH") from None
