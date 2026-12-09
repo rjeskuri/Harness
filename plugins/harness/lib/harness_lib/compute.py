@@ -48,7 +48,6 @@ DEFAULT_IDLE_MINUTES = 15
 DEFAULT_LEASE_TTL_MIN = 120
 SAFE_LEASE_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 
-VALID_PRIORITIES = ("Regular", "Spot")
 VALID_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
 HHMM_RE = re.compile(r"^([01]\d|2[0-3])([0-5]\d)$")
 

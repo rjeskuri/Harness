@@ -14,10 +14,12 @@ from compute_support import (  # noqa: E402
     OSAKA_USAGE_DEFAULT,
     SUB_ID,
     TENANT_ID,
+    TOOL,
     make_env,
     read_jsonl,
     run_compute,
 )
+from gitrepo_support import run_in_process  # noqa: E402
 
 
 class TestComputeCore(unittest.TestCase):
@@ -52,6 +54,21 @@ class TestComputeCore(unittest.TestCase):
         self.assertFalse(ds["available"])
         self.assertEqual(ds["priority"], "Spot")
         self.assertEqual(ds["regional_free"], 3)
+
+    def test_priority_is_normalized_case_insensitively_and_other_values_are_refused(self):
+        spot = run_compute(["quota", "--priority", "sPOT", "--json"], self.env)
+        self.assertEqual(spot.returncode, 0, spot.stderr)
+        self.assertEqual(json.loads(spot.stdout)["priority"], "Spot")
+
+        args = ["quota", "--priority", "REGULAR", "--json"]
+        regular = run_in_process(TOOL, args, cwd=tempfile.gettempdir(), env=self.env)
+        self.assertEqual(regular.returncode, 0, regular.stderr)
+        self.assertEqual(json.loads(regular.stdout)["priority"], "Regular")
+
+        args = ["quota", "--priority", "Low", "--json"]
+        other = run_in_process(TOOL, args, cwd=tempfile.gettempdir(), env=self.env)
+        self.assertNotEqual(other.returncode, 0)
+        self.assertIn("must be Regular or Spot", other.stderr)
 
     def test_full_lifecycle_up_status_down_restart_destroy(self):
         # 1. Dry run touches nothing.
