@@ -1025,6 +1025,20 @@ class Status(BoardTest):
                                           "PR #4: https://github.com/o/r/pull/4" + MARK],
                                          ["issue", "close", "12", "--comment", "Done." + MARK]])
 
+    def test_close_removes_status_labels(self):
+        for status_label in ("status:proposed", "status:in-review"):
+            with self.subTest(status_label=status_label):
+                self.scenario([
+                    {"match": ["issue", "view", "12", "--json", "labels"],
+                     "stdout_json": {"labels": [{"name": "task"}, {"name": status_label}, {"name": "size:S"}]}},
+                ], default={"stdout": ""})
+                p = self.ok("close", "12", "--json")
+                data = json.loads(p.stdout)
+                self.assertTrue(data["closed"])
+                self.assertEqual(data["removed"], [status_label])
+                self.assertIn(["issue", "close", "12"], self.writes())
+                self.assertIn(["issue", "edit", "12", "--remove-label", status_label], self.writes())
+
     def test_comment_bodies_from_a_file_or_stdin_are_marked_once(self):
         self.scenario([], default={"stdout": "https://github.com/o/r/issues/12#issuecomment-1\n"})
         body = write(os.path.join(self.tmp, "comment.md"), "Line one.\n\nLine two.\n")
