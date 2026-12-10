@@ -328,8 +328,15 @@ if Path(sys.argv[0]).name == "harness-work":
 
     @staticmethod
     def worker_records(folder):
-        return [json.loads(path.read_text(encoding="utf-8")) for path in folder.glob("*.json")
-                if not path.name.endswith(".mcp.json")]
+        records = []
+        for path in folder.glob("*.json"):
+            if path.name.startswith(".") or path.name.endswith(".mcp.json"):
+                continue
+            try:
+                records.append(json.loads(path.read_text(encoding="utf-8")))
+            except (FileNotFoundError, ValueError):
+                continue
+        return records
 
     def live_tickets(self, folder):
         return [r["ticket"] for r in self.worker_records(folder) if r.get("venue") == "bg" and not r.get("ended_at")]
