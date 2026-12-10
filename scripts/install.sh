@@ -237,11 +237,15 @@ fi
 # --gemini: the Gemini (agy) side, after Claude (and optional Codex) steps; a failure here fails the install at the end.
 gemini_status=0
 if [ "$GEMINI" -eq 1 ]; then
-  "$HERE/plugins/harness/bin/harness-gemini" install || gemini_status=$?
+  gemini_bin="$HOME/.claude/harness/active-plugin/bin/harness-gemini"
+  if [ ! -x "$gemini_bin" ]; then
+    gemini_bin="$HERE/plugins/harness/bin/harness-gemini"
+  fi
+  "$gemini_bin" install || gemini_status=$?
   if [ "$gemini_status" -eq 0 ]; then
-    echo "Gemini: run harness-gemini canary and harness-gemini verify-planning --repo <checkout>"
+    echo "Gemini: run harness-gemini canary and harness-gemini verify-writer --repo <checkout>"
   else
-    echo "Gemini: harness-gemini install failed (see above); fix it and run $HERE/plugins/harness/bin/harness-gemini install"
+    echo "Gemini: harness-gemini install failed (see above); fix it and run $gemini_bin install"
   fi
 fi
 

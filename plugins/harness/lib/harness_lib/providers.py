@@ -146,7 +146,18 @@ def _gemini_tuple_valid(value):
             and all(re.fullmatch(r"[0-9a-f]{64}", value[key]) for key in GEMINI_DIGESTS))
 
 
-def _gemini_evidence_problem(reply, purpose, clock):
+def _gemini_remediation(reply, purpose, checkout=None):
+    target = f" --repo {checkout}" if checkout else ""
+    missing = reply.get("missing") if isinstance(reply, dict) else None
+    missing_set = set(missing) if isinstance(missing, list) else set()
+    if purpose == "writer":
+        if "writer_hooks_not_installed" in missing_set:
+            return f"Run `harness-gemini install` then `harness-gemini verify-writer{target}`"
+        return f"Run `harness-gemini verify-writer{target}`"
+    return f"Run `harness-gemini verify-{purpose}{target}`"
+
+
+def _gemini_evidence_problem(reply, purpose, clock, checkout=None):
     if not isinstance(reply, dict):
         return "The installed readiness check returned malformed evidence"
     trusted = reply.get("trusted")
@@ -154,23 +165,24 @@ def _gemini_evidence_problem(reply, purpose, clock):
         return "The owner must review trust for this checkout and decide whether to grant it in agy"
     if trusted is not True:
         return "The installed readiness check did not establish checkout trust"
+    fix = _gemini_remediation(reply, purpose, checkout)
     current, evidence = reply.get("current"), reply.get("evidence")
     if evidence is None:
-        return "Fresh host verification is required for this purpose because its saved observations are missing"
+        return f"Fresh host verification is required for this purpose because its saved observations are missing. {fix}"
     observed = evidence.get("tuple") if isinstance(evidence, dict) else None
     if not _gemini_tuple_valid(current) or not _gemini_tuple_valid(observed):
-        return "The current or observed execution tuple is incomplete or malformed"
+        return f"The current or observed execution tuple is incomplete or malformed. {fix}"
     changed = [key.replace("_", " ") for key in sorted(current) if current[key] != observed[key]]
     if changed:
-        return f"The execution tuple changed ({', '.join(changed)}). Fresh host verification is required"
+        return f"The execution tuple changed ({', '.join(changed)}). Fresh host verification is required. {fix}"
     verified_at = parse_iso(evidence.get("verified_at"))
     if verified_at is None or not dt.timedelta(0) <= clock - verified_at <= GEMINI_EVIDENCE_MAX_AGE:
-        return "The observation timestamp is invalid or stale. Fresh host verification is required"
+        return f"The observation timestamp is invalid or stale. Fresh host verification is required. {fix}"
     if purpose == "writer" and current["mode"].casefold() == "plan":
-        return "Plan mode cannot verify worktree write access"
+        return f"Plan mode cannot verify worktree write access. {fix}"
     checks = evidence.get("checks")
     if not isinstance(checks, dict):
-        return "Boundary checks are unavailable or malformed"
+        return f"Boundary checks are unavailable or malformed. {fix}"
     required = GEMINI_WRITER_CHECKS if purpose == "writer" else GEMINI_READER_CHECKS
     failures = []
     for name in required:
@@ -186,7 +198,7 @@ def _gemini_evidence_problem(reply, purpose, clock):
             problem = "malformed"
         failures.append(f"{name.replace('_', ' ')} {problem}")
     if failures:
-        return f"Fresh host verification is required ({', '.join(failures)})"
+        return f"Fresh host verification is required ({', '.join(failures)}). {fix}"
     return None
 
 
@@ -209,7 +221,7 @@ def gemini_observation(checker, checkout, purpose, clock):
         reply = json.loads(out)
     except (ValueError, RecursionError):
         return "unverified", f"{prefix}. The installed readiness check returned malformed JSON", None
-    problem = _gemini_evidence_problem(reply, purpose, clock)
+    problem = _gemini_evidence_problem(reply, purpose, clock, checkout=checkout)
     if problem:
         return "unverified", f"{prefix}. {problem}", None
     return "verified", f"Installed host observations verify the current Gemini {purpose} boundary", reply["current"]

@@ -85,22 +85,21 @@ def parser():
     select_provider = rstart.add_mutually_exclusive_group()
     select_provider.add_argument("--driver", dest="provider", choices=("codex", "claude", "gemini"),
                                  default=argparse.SUPPRESS,
-                                 help=f"bundle driver for reviewer or researcher. Use Claude Code {claude_role.VERSION} "
-                                      "or a build verified by role verify-claude. Claude requires a first-party "
-                                      "subscription login and a zero-inference tool and connector check in the receiving "
-                                      "process. HARNESS_CLAUDE overrides native executable selection. "
-                                      "gemini runs agy (HARNESS_AGY, else PATH) in plan mode on "
-                                      "the model of the execution tuple the installed harness-gemini check verifies "
-                                      "for review or planning, with Gemini consent, hold and sign-in; the run's model "
-                                      "is agy's log label. Without --bundle, gemini starts a test-author, coder or "
-                                      "test-breaker only on a writer tuple that check verifies, in that tuple's mode, "
-                                      "and role wait commits its changes from outside; no installed check verifies a "
-                                      "writer tuple yet, so Gemini writers stay unavailable. Gemini stage routing "
-                                      "stays unavailable")
-    select_provider.add_argument("--provider", choices=("codex", "gemini"), default="codex",
-                                 help="default codex; gemini is --driver gemini, and for a planner or a reviewer "
-                                      "without --bundle checks consent, budget and sign-in, then refuses the "
-                                      "unavailable Gemini launch path")
+                                 help=f"driver for supervised roles. Use Claude Code {claude_role.VERSION} "
+                                      "or a build verified by role verify-claude for bundle reviewer or researcher. "
+                                      "Claude requires a first-party subscription login and a zero-inference tool and "
+                                      "connector check in the receiving process. HARNESS_CLAUDE overrides native "
+                                      "executable selection. "
+                                      "gemini runs agy (HARNESS_AGY, else PATH) in plan mode on the model of the "
+                                      "execution tuple verified by harness-gemini verify-review or verify-planning, "
+                                      "with Gemini consent, hold and sign-in; the run's model is agy's log label. "
+                                      "Without --bundle, gemini runs planner in plan mode (after verify-planning) or "
+                                      "starts a test-author, coder or test-breaker on a writer tuple verified by "
+                                      "harness-gemini verify-writer --repo <checkout>, in that tuple's mode, and role "
+                                      "wait commits its changes from outside")
+    select_provider.add_argument("--provider", choices=("codex", "gemini"), default=None,
+                                 help="default: gemini when the active driver is gemini, else codex; gemini is "
+                                      "--driver gemini and verifies consent, budget, sign-in and host observations")
     for name in ("wait", "stop"):
         action = actions.add_parser(name, parents=[with_repo, with_json])
         action.add_argument("id")

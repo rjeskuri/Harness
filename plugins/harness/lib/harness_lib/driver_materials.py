@@ -193,8 +193,27 @@ def render_role(plugin_root, role, provider="codex"):
 
 
 def instructions_source(plugin_root):
-    """The owner's instructions the AGENTS.md / GEMINI.md block renders: user/CLAUDE.md in the plugin's checkout."""
-    return Path(plugin_root).resolve().parents[1] / "user" / "CLAUDE.md"
+    """The owner's instructions the AGENTS.md / GEMINI.md block renders: user/CLAUDE.md in the plugin's checkout
+    or bundled inside an active-plugin snapshot (#812)."""
+    root = Path(plugin_root).resolve()
+    bundled = root / "user" / "CLAUDE.md"
+    if bundled.is_file():
+        return bundled
+    checkout_path = root.parents[1] / "user" / "CLAUDE.md"
+    if checkout_path.is_file():
+        return checkout_path
+    manifest = root / "manifest.json"
+    if manifest.is_file():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            src = data.get("source") if isinstance(data, dict) else None
+            if isinstance(src, str) and src:
+                candidate = Path(src) / "user" / "CLAUDE.md"
+                if candidate.is_file():
+                    return candidate
+        except (OSError, ValueError):
+            pass
+    return checkout_path
 
 
 def render_instructions(plugin_root, provider="codex"):

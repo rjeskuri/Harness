@@ -124,6 +124,24 @@ def host_selection(purpose: str, harness_root: Path):
     return model, mode, None
 
 
+def adapters_equivalent(registered_path: Path, expected_path: Path) -> bool:
+    """True when `registered_path` resolves to `expected_path`, or both are regular files with the
+    same hook filename and byte-for-byte identical SHA-256 (e.g. active-plugin snapshot vs source checkout, #812)."""
+    try:
+        reg = registered_path.resolve()
+        exp = expected_path.resolve()
+    except OSError:
+        return False
+    if reg == exp:
+        return True
+    if reg.name != exp.name or not (_regular_file(reg) and _regular_file(exp)):
+        return False
+    try:
+        return sha256_file(reg) == sha256_file(exp)
+    except OSError:
+        return False
+
+
 def hooks_installed(plugin_root: Path, gemini_dir: Path) -> bool:
     """Whether <gemini_dir>/config/hooks.json registers this checkout's gemini_pretool.py under 'harness'."""
     hooks_path = gemini_dir / "config" / "hooks.json"
@@ -160,11 +178,8 @@ def hooks_installed(plugin_root: Path, gemini_dir: Path) -> bool:
             if len(argv) >= 2 and Path(argv[0]).name.startswith("python"):
                 candidates.append(argv[1])
             for cand in candidates:
-                try:
-                    if Path(cand).resolve() == adapter:
-                        return True
-                except OSError:
-                    continue
+                if adapters_equivalent(Path(cand), adapter):
+                    return True
     return False
 
 
