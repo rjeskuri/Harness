@@ -22,7 +22,7 @@ import re
 import subprocess
 import sys
 
-from harness_lib import context_pack, epic_contracts, provider_failover, redproof, roles, routing
+from harness_lib import context_pack, drivers, epic_contracts, provider_failover, redproof, roles, routing, snapshot
 from harness_lib.cli import Problem
 from harness_lib.text import last_line, read_json, write_json
 
@@ -368,12 +368,12 @@ def advance_ticket(
             "dry_run": dry_run,
         }
 
-    # Check persisted checkpoint handoffs for replay idempotency.
+    # Check persisted checkpoint handoffs for replay idempotency (never let a dry-run suppress a real launch).
     cp = load_checkpoint(state_dir, ticket)
     handoffs = cp.get("handoffs") if isinstance(cp.get("handoffs"), dict) else {}
     handoff_key = f"{from_stage}:{to_stage}:{head}"
     prior = handoffs.get(handoff_key)
-    if isinstance(prior, dict) and prior.get("run_id"):
+    if isinstance(prior, dict) and prior.get("run_id") and (dry_run or not prior.get("dry_run")):
         brief_file = prior.get("brief_file")
         if not brief_file or not os.path.isfile(brief_file):
             brief_text = assemble_role_brief(
@@ -977,6 +977,65 @@ def run_ticket_loop(
     return _terminal(state_dir, ticket, cp, "park", pr=pr, reason=reason)
 
 
+def prepare_review_bundle(
+    repo_main: str,
+    worktree: str,
+    state_dir: str | Path,
+    *,
+    ticket: int,
+    stage: str,
+    head: str,
+    brief_file: str,
+) -> tuple[str, str]:
+    """Build the JSON review brief and offline discovery bundle required by bundle reviewers (`gemini`, `claude`).
+    Returns `(bundle_path, json_brief_path)`."""
+    base = None
+    for ref in ("origin/main", "main", f"{head}~1"):
+        proc = subprocess.run(
+            ["git", "-C", worktree, "merge-base", ref, head],
+            capture_output=True, text=True, timeout=30,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            base = proc.stdout.strip()
+            break
+    if not base:
+        base = head
+    diff_proc = subprocess.run(
+        ["git", "-C", worktree, "diff", "--name-only", f"{base}..{head}"],
+        capture_output=True, text=True, timeout=30,
+    )
+    changed_paths = [ln.strip() for ln in (diff_proc.stdout or "").splitlines() if ln.strip()]
+
+    raw_brief = ""
+    if brief_file and os.path.isfile(brief_file):
+        raw_brief = Path(brief_file).read_text(encoding="utf-8", errors="replace")
+    max_body = max(1024, snapshot.BRIEF_LIMIT - 2048)
+    if len(raw_brief) > max_body:
+        raw_brief = raw_brief[:max_body]
+
+    mode = "fix" if stage == "fix" else "full"
+    payload = {
+        "ticket": ticket,
+        "review": {"head": head, "base": base, "mode": mode},
+        "brief": raw_brief,
+    }
+    json_brief = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    briefs_dir = Path(state_dir).resolve() / "briefs"
+    briefs_dir.mkdir(parents=True, exist_ok=True)
+    json_brief_path = (briefs_dir / f"t-{ticket}-{stage}-{head[:12]}.json").resolve()
+    json_brief_path.write_text(json_brief, encoding="utf-8")
+    catalog_path = (briefs_dir / f"t-{ticket}-{stage}-{head[:12]}.catalog.json").resolve()
+    catalog_path.write_text(
+        json.dumps({"paths": changed_paths, "evidence": [], "required": [], "relationships": []}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    try:
+        receipt = snapshot.discover(repo_main, head, json_brief, str(catalog_path))
+    except (ValueError, OSError) as err:
+        raise Problem(f"cannot prepare review discovery bundle for #{ticket}: {err}") from None
+    return receipt["bundle"], str(json_brief_path)
+
+
 class CliLoopDeps:
     """Production LoopDeps adapter driving sibling harness-* CLIs and git."""
 
@@ -1026,18 +1085,34 @@ class CliLoopDeps:
 
     def run_role(self, role: str, *, ticket: int, stage: str, brief_file: str,
                  head: str | None = None, tier: str | None = None, effort: str | None = None) -> dict:
+        effective_driver = self.driver or drivers.resolve_driver(self.repo_main)["driver"]
+        bundle_path = None
+        launch_brief = brief_file
+        if role == "reviewer" and effective_driver in ("gemini", "claude") and head:
+            state_dir = Path(brief_file).resolve().parent.parent
+            bundle_path, launch_brief = prepare_review_bundle(
+                self.repo_main,
+                self.repo_main,
+                state_dir,
+                ticket=ticket,
+                stage=stage,
+                head=head,
+                brief_file=brief_file,
+            )
         cmd = [
             self._tool_path("harness-work"), "role", "start", role,
             "--ticket", str(ticket),
             "--stage", stage,
-            "--brief-file", brief_file,
+            "--brief-file", launch_brief,
             "--json",
         ]
+        if bundle_path:
+            cmd += ["--bundle", bundle_path]
         if head:
             cmd += ["--head", head]
         if tier:
             cmd += ["--model", tier]
-        if effort:
+        if effort and effective_driver != "gemini":
             cmd += ["--effort", effort]
         if self.driver:
             cmd += ["--driver", self.driver]

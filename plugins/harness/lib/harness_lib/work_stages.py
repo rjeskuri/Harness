@@ -417,17 +417,31 @@ def cmd_advance(repo, args):
     provider, tier, effort = _advance_route(repo, cache, to_stage, dry_run=args.dry_run)
 
     def _launch_role(*, role, ticket, stage, brief_file, head, provider, tier, effort):
+        launch_brief = brief_file
+        bundle_path = None
+        if role == "reviewer" and provider in ("gemini", "claude"):
+            bundle_path, launch_brief = loop_runner.prepare_review_bundle(
+                repo.main,
+                worktree,
+                harness_home("repos", repo.key),
+                ticket=ticket,
+                stage=stage,
+                head=head,
+                brief_file=brief_file,
+            )
         cmd = [
             sibling("harness-work"), "role", "start", role,
             "--ticket", str(ticket),
             "--stage", stage,
-            "--brief-file", brief_file,
+            "--brief-file", launch_brief,
             "--head", head,
             "--json",
         ]
+        if bundle_path:
+            cmd += ["--bundle", bundle_path]
         if tier:
             cmd += ["--model", tier]
-        if effort:
+        if effort and provider != "gemini":
             cmd += ["--effort", effort]
         if provider:
             cmd += ["--driver", provider]

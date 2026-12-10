@@ -73,7 +73,10 @@ def parser():
     rstart = actions.add_parser("start", parents=[with_repo, with_json])
     rstart.add_argument("role")
     rstart.add_argument("--ticket", type=issue_number)
-    rstart.add_argument("--brief-file", required=True, help="approved brief, byte-for-byte as supplied to discover with --bundle")
+    rstart.add_argument("--brief-file", required=True,
+                        help='approved brief, byte-for-byte as supplied to discover with --bundle; with --bundle and '
+                             '--ticket, must be JSON: {"ticket": N, "review": {"head": "<sha>", "base": "<sha>", '
+                             '"mode": "full"|"fix"}}')
     rstart.add_argument("--head")
     rstart.add_argument("--stage", help="record the stage (review or fix for bundle reviews)")
     rstart.add_argument("--scratch", metavar="PATH")
