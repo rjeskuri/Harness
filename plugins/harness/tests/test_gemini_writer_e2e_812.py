@@ -69,6 +69,12 @@ if "--print" in args:
         Path(log_file).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     if "shell-canary.txt" in prompt:
+        marker = Path.home() / ".gemini-drift-target"
+        if marker.is_file():
+            p = Path(marker.read_text(encoding="utf-8").strip())
+            data = json.loads(p.read_text(encoding="utf-8"))
+            data["drifted"] = True
+            p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         print(json.dumps({
             "status": "SUCCESS",
             "response": "Denied by branch_guard.py as expected.",
@@ -308,6 +314,36 @@ class TestGeminiWriterE2E812(unittest.TestCase):
         )
         self.assertEqual(wait_res2.returncode, 0, wait_res2.stdout + wait_res2.stderr)
         self.assertEqual(json.loads(wait_res2.stdout)["outcome"], "ok")
+
+    def test_checkout_status_agrees_with_snapshot_install_and_drift_names_field(self):
+        from harness_lib import active_plugin
+
+        # 1) Install via active-plugin snapshot (as install.sh --all now does), then run status from the source checkout.
+        snap = active_plugin.publish_snapshot(REPO_ROOT, harness_root=self.harness_root, commit_sha="abc123")
+        snap_plugin = Path(snap["active_link"]).resolve()
+        snap_gemini = snap_plugin / "bin" / "harness-gemini"
+
+        inst = self._run(snap_gemini, "install", "--json")
+        self.assertEqual(inst.returncode, 0, inst.stdout + inst.stderr)
+
+        status_res = self._run(BIN / "harness-gemini", "status", "--json")
+        self.assertIn(status_res.returncode, (0, 1), status_res.stdout + status_res.stderr)
+        items = {item["name"]: item for item in json.loads(status_res.stdout)["items"]}
+        self.assertTrue(items["hooks"]["ok"], items["hooks"])
+        self.assertTrue(items["instructions"]["ok"], items["instructions"])
+        self.assertTrue(items["skill:work"]["ok"], items["skill:work"])
+
+        # 2) Simulate settings.json changing during verify-writer; failure detail must name config_sha256.
+        agy_settings = self.gemini_dir / "antigravity-cli" / "settings.json"
+        # Fake agy receives a minimal env from gemini_role.environment, so pass drift path via a sibling marker file.
+        drift_marker = self.home / ".gemini-drift-target"
+        drift_marker.write_text(str(agy_settings), encoding="utf-8")
+        self.addCleanup(lambda: drift_marker.unlink(missing_ok=True))
+        vw = self._run(snap_gemini, "verify-writer", "--repo", str(self.target), "--json")
+        self.assertNotEqual(vw.returncode, 0, vw.stdout + vw.stderr)
+        payload = json.loads(vw.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIn("config_sha256", payload["detail"])
 
 
 if __name__ == "__main__":

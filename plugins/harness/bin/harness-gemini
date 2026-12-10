@@ -200,18 +200,30 @@ def skill_current(folder: Path, text: str, marker: str) -> bool:
         return False
 
 
-def _snapshot_source_plugin() -> Path | None:
+def _alternate_plugin() -> Path | None:
+    """The matching sibling plugin root: source checkout when PLUGIN is an active-plugin snapshot,
+    or the active-plugin snapshot when PLUGIN is its source checkout."""
     manifest = PLUGIN / "manifest.json"
-    if not manifest.is_file():
+    if manifest.is_file():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            src = data.get("source") if isinstance(data, dict) else None
+            if isinstance(src, str) and src:
+                cand = Path(src) / "plugins" / "harness"
+                if cand.is_dir():
+                    return cand
+        except (OSError, ValueError):
+            pass
         return None
     try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-        src = data.get("source") if isinstance(data, dict) else None
-        if isinstance(src, str) and src:
-            cand = Path(src) / "plugins" / "harness"
-            if cand.is_dir():
-                return cand
-    except (OSError, ValueError):
+        active = Path(harness_home("active-plugin")).resolve()
+        active_manifest = active / "manifest.json"
+        if active_manifest.is_file():
+            data = json.loads(active_manifest.read_text(encoding="utf-8"))
+            src = data.get("source") if isinstance(data, dict) else None
+            if isinstance(src, str) and src and Path(src).resolve() == PLUGIN.parents[1].resolve():
+                return active
+    except (OSError, ValueError, IndexError):
         pass
     return None
 
@@ -224,10 +236,10 @@ def skill_state(folder: Path, name: str):
     try:
         ok = skill_current(folder, *skill_files(name))
         if not ok:
-            src_plugin = _snapshot_source_plugin()
-            if src_plugin is not None and (src_plugin / "skills" / name / "SKILL.md").is_file():
-                alt_text = render_skill(src_plugin, name, provider="gemini")
-                alt_marker = source_digest(src_plugin / "skills" / name / "SKILL.md") + "\n"
+            alt_plugin = _alternate_plugin()
+            if alt_plugin is not None and (alt_plugin / "skills" / name / "SKILL.md").is_file():
+                alt_text = render_skill(alt_plugin, name, provider="gemini")
+                alt_marker = source_digest(alt_plugin / "skills" / name / "SKILL.md") + "\n"
                 if alt_marker == source_digest(PLUGIN / "skills" / name / "SKILL.md") + "\n":
                     ok = skill_current(folder, alt_text, alt_marker)
     except (OSError, ValueError) as err:
@@ -708,7 +720,20 @@ def _run_canary(args, *, purpose_override=None):
         if repo and before_snap is not None and checkout_canon is not None:
             after_snap = gemini_readiness.check(checkout_canon, purpose, plugin_root=PLUGIN, gemini_root=g_root)
             if after_snap["trusted"] is not True or after_snap["current"] != before_snap["current"]:
-                raise Problem("execution tuple or trust drifted during verification; nothing recorded")
+                reasons = []
+                if after_snap["trusted"] is not True:
+                    reasons.append(f"trusted={after_snap['trusted']!r}")
+                before_cur, after_cur = before_snap["current"], after_snap["current"]
+                if isinstance(before_cur, dict) and isinstance(after_cur, dict):
+                    changed = sorted(
+                        key for key in set(before_cur) | set(after_cur) if before_cur.get(key) != after_cur.get(key)
+                    )
+                    if changed:
+                        reasons.append(", ".join(changed))
+                elif before_cur != after_cur:
+                    reasons.append("current=" + ("missing" if after_cur is None else "changed"))
+                suffix = f" ({'; '.join(reasons)})" if reasons else ""
+                raise Problem(f"execution tuple or trust drifted during verification{suffix}; nothing recorded")
             required_checks = (
                 providers.GEMINI_WRITER_CHECKS if purpose == "writer" else providers.GEMINI_READER_CHECKS
             )
