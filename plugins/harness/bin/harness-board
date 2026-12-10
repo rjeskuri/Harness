@@ -1246,10 +1246,25 @@ def cmd_answers(repo, args):
     emit(True, out, "")
 
 
+def _strip_status_labels(repo, number):
+    """Remove any `status:*` labels remaining on a closed issue; return `(removed, remaining_or_None)`."""
+    try:
+        data = issues(repo).view(number, "labels")
+    except Problem:
+        return [], None
+    names = label_names(data.get("labels") if isinstance(data, dict) else None)
+    removed = [name for name in names if name.startswith("status:")]
+    if removed:
+        issues(repo).edit_labels(number, remove=removed)
+    remaining = [name for name in names if name not in removed]
+    return removed, remaining if names else None
+
+
 def cmd_close(repo, args):
     issues(repo).close(args.number, marked(args.comment) if args.comment else None)
-    refresh_cache(repo, args.number, status="closed")
-    emit(args.json, {"number": args.number, "closed": True}, f"closed #{args.number}")
+    removed, remaining = _strip_status_labels(repo, args.number)
+    refresh_cache(repo, args.number, labels=remaining, status="closed")
+    emit(args.json, {"number": args.number, "closed": True, "removed": removed}, f"closed #{args.number}")
 
 
 def cmd_epic_check(repo, args):
@@ -1263,7 +1278,8 @@ def cmd_epic_check(repo, args):
         emit(args.json, result, f"#{args.number} is already closed")
     elif total > 0 and completed == total:
         issues(repo).close(args.number, marked(EPIC_DONE))
-        refresh_cache(repo, args.number, status="closed")
+        _removed, remaining = _strip_status_labels(repo, args.number)
+        refresh_cache(repo, args.number, labels=remaining, status="closed")
         result["closed"] = True
         emit(args.json, result, f"closed epic #{args.number}: all {total} tasks landed")
     else:
