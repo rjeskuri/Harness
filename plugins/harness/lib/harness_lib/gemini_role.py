@@ -73,7 +73,7 @@ def authorize(checker, checkout, role, purpose, clock, model, scratch):
         raise Problem(f"{refused}: the verified {purpose} mode is not plan, the only read-only mode agy has shown")
     target_model = current["model"] if model is None else model
     if (target_model != current["model"]
-            and (purpose != "review" or not (isinstance(target_model, str) and target_model.startswith("gemini-")))):
+            and not (isinstance(target_model, str) and target_model.startswith("gemini-"))):
         raise Problem(f"{refused}: the requested model is not the verified {purpose} model {current['model']}")
     found = shutil.which(providers.agy_exe())
     if not found or str(Path(found).resolve()) != current["executable"]:

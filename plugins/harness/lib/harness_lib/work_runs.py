@@ -1003,6 +1003,7 @@ def launch_gemini(repo, ticket, record, note, verified_tuple):
         raise Problem(f"cannot prepare the Gemini launch: {err}") from None
     record.update(model=model, mode=mode)
     agy_log = os.path.join(runs_dir(), f"{record['id']}.agy.log")
+    record["agy_log"] = agy_log
     argv = [exe, "--print", prompt, "--output-format", "json", "--mode", mode, "--model", model, "--log-file", agy_log]
     try:
         with open(record["log"], "ab") as out:
@@ -1402,12 +1403,50 @@ def role_block(repo, n, *, worktree=None):
     return None
 
 
+GEMINI_CONV_CREATED_RE = re.compile(r"\bCreated conversation ([0-9a-fA-F-]+)\b")
+GEMINI_CONV_START_RE = re.compile(r'\bconversationID="([0-9a-fA-F-]+)"')
+
+
+def gemini_conversation_id(record):
+    """The Antigravity conversation UUID recorded by a dispatched Gemini session's agy log, else None."""
+    log_path = record.get("agy_log")
+    if not log_path:
+        raw_log = record.get("log")
+        if isinstance(raw_log, str) and raw_log.endswith(".log"):
+            log_path = raw_log[:-4] + ".agy.log"
+        elif record.get("id"):
+            log_path = os.path.join(runs_dir(), f"{record['id']}.agy.log")
+    if isinstance(log_path, str) and os.path.isfile(log_path):
+        try:
+            with open(log_path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    match = GEMINI_CONV_CREATED_RE.search(line) or GEMINI_CONV_START_RE.search(line)
+                    if match:
+                        return match.group(1)
+        except OSError:
+            pass
+    raw_log = record.get("log")
+    if isinstance(raw_log, str) and os.path.isfile(raw_log):
+        try:
+            for line in tail_lines(raw_log):
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and isinstance(obj.get("conversation_id"), str) and obj["conversation_id"].strip():
+                    return obj["conversation_id"].strip()
+        except OSError:
+            pass
+    return None
+
+
 def admit_writer(repo, n, worktree):
     why = role_block(repo, n, worktree=worktree)
     if why:
         raise Problem(why)
     agents = Agents()
     thread = os.environ.get("CODEX_THREAD_ID")
+    conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
     for record in load_runs(n, strict=True):
         if not of_repo(record, repo):
             continue
@@ -1422,6 +1461,11 @@ def admit_writer(repo, n, worktree):
                    and record.get("bg_id") in own_session_ids())
         elif is_codex(record) and thread and not pid_unknown(record):
             own = codex.read_events(record["log"])["thread_id"] == thread
+        elif is_gemini(record) and not pid_unknown(record):
+            if conv:
+                own = not thread and gemini_conversation_id(record) == conv
+            else:
+                own = not thread and record.get("pid") == os.getsid(0)
         else:
             own = not thread and not is_cloud(record) and record.get("pid") == os.getsid(0)
         if not own or os.path.realpath(record.get("worktree") or "") != worktree:
