@@ -322,6 +322,13 @@ def markdown(data):
     if data["runs"]:
         said = True
         out += ["## Runs"] + [run_text(r) for r in data["runs"]] + [""]
+    prompts = data.get("prompts")
+    if prompts and prompts.get("top"):
+        said = True
+        out += ["## Prompts"] + [
+            f"- {row['count']}x [{row['cli']}] {row['repo']} · `{row['prefix']}` ({row['cause']})"
+            for row in prompts["top"]
+        ] + ["- run `harness-perms report` for suggested fixes", ""]
     if not said:
         out += ["Nothing waiting on you.", ""]
     return "\n".join(out).rstrip("\n") + "\n"
@@ -352,6 +359,13 @@ def digest(now):
     compute = compute_summary()
     if compute is not None:
         data["compute"] = compute
+    try:
+        from harness_lib.prompt_log import digest_summary as prompt_summary
+        prompts = prompt_summary()
+    except Exception:
+        prompts = None
+    if prompts is not None:
+        data["prompts"] = prompts
     readable = [p for p in data["projects"] if not p["error"]]
     data["counts"] = {"prs": sum(len(p["prs"]) for p in readable),
                       "needs_input": sum(len(p["needs_input"]) for p in readable),

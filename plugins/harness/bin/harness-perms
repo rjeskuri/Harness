@@ -7,7 +7,7 @@ from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "lib"))
-from harness_lib import perms_sync
+from harness_lib import perms_sync, prompt_log
 from harness_lib.cli import Parser, emit, run_main
 
 
@@ -46,6 +46,17 @@ def cmd_sync(args):
     return 0
 
 
+def cmd_report(args):
+    data = prompt_log.build_report(
+        days=args.days,
+        repo=args.repo,
+        cli=args.cli,
+        include_transcripts=args.scan_transcripts,
+    )
+    emit(args.json, data, prompt_log.format_report_text(data))
+    return 0
+
+
 def main(argv=None):
     parser = Parser(
         prog="harness-perms",
@@ -60,6 +71,20 @@ def main(argv=None):
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--json", action="store_true", help="Emit JSON output.")
         p.set_defaults(func=fn)
+    rep = sub.add_parser(
+        "report",
+        help="Aggregate logged approval prompts across Claude, Codex, and Gemini with suggested fixes.",
+    )
+    rep.add_argument("--days", type=int, default=7, help="Lookback window in days (default: 7).")
+    rep.add_argument("--repo", help="Filter by repository name.")
+    rep.add_argument("--cli", choices=("claude", "codex", "gemini"), help="Filter by CLI.")
+    rep.add_argument(
+        "--scan-transcripts",
+        action="store_true",
+        help="Also scan recent CLI transcripts for native sandbox/approval prompts.",
+    )
+    rep.add_argument("--json", action="store_true", help="Emit JSON output.")
+    rep.set_defaults(func=cmd_report)
     args = parser.parse_args(argv)
     code = args.func(args)
     if code:

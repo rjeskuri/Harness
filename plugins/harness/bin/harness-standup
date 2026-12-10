@@ -555,7 +555,7 @@ def git_text(g):
     return ", ".join(parts)
 
 
-def markdown(reports, fleet, fleet_error, registered, budgets=(), runs=(), now=None, runners_error=None, compute=None):
+def markdown(reports, fleet, fleet_error, registered, budgets=(), runs=(), now=None, runners_error=None, compute=None, prompts=None):
     now = time.time() if now is None else now
     out = []
     if not registered:
@@ -608,6 +608,11 @@ def markdown(reports, fleet, fleet_error, registered, budgets=(), runs=(), now=N
                 f"${compute['remaining_usd']:.2f} remaining (spent ${compute['spent_usd']:.2f} of ${compute['credit_usd']:.2f}){tag}"]
     if runs:
         out += ["", "## Runs"] + [run_text(r) for r in runs]
+    if prompts and prompts.get("top"):
+        out += ["", "## Prompts"] + [
+            f"- {row['count']}x [{row['cli']}] {row['repo']} · `{row['prefix']}` ({row['cause']})"
+            for row in prompts["top"]
+        ] + ["- run `harness-perms report` for suggested fixes"]
     return "\n".join(out)
 
 
@@ -643,6 +648,11 @@ def main():
             r["runner"] = runners[r["path"]]
     budgets, runs = exhausted_budgets(now), recent_runs(registered, now)
     compute = compute_summary()
+    try:
+        from harness_lib.prompt_log import digest_summary as prompt_summary
+        prompts = prompt_summary()
+    except Exception:
+        prompts = None
     reader.join(FLEET_TIMEOUT + 1)
     fleet, fleet_error = box.get("fleet", (None, f"`claude agents --json` timed out after {FLEET_TIMEOUT} s"))
     if fleet is not None:
@@ -655,9 +665,11 @@ def main():
                    "runs": runs, "runners_error": runners_error}
         if compute is not None:
             payload["compute"] = compute
+        if prompts is not None:
+            payload["prompts"] = prompts
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
-        print(markdown(reports, fleet, fleet_error, bool(registered), budgets, runs, now, runners_error, compute))
+        print(markdown(reports, fleet, fleet_error, bool(registered), budgets, runs, now, runners_error, compute, prompts))
 
 
 if __name__ == "__main__":

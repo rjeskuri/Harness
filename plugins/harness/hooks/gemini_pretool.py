@@ -18,6 +18,7 @@ if str(HOOKS) not in sys.path:
     sys.path.insert(0, str(HOOKS))
 try:
     from harness_lib.hookio import emit, hook_cwd, read_input, run_fail_open
+    from harness_lib.prompt_log import record_prompt_safe
     from harness_lib.roles import bound_role
     from harness_lib.text import harness_home
 except Exception as exc:  # noqa: BLE001
@@ -356,7 +357,26 @@ async def judge(job) -> tuple[str, str] | None:
     return kind, f"{name}{where}: {reason}"
 
 
-async def check_guards(jobs, role: str | None) -> None:
+def _log_gemini_decision(data: dict, decision: str, reason: str, *, source: str | None = None) -> None:
+    tool_call = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
+    tool_name = str(tool_call.get("name") or data.get("tool_name") or "run_command")
+    tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    if not tool_args and isinstance(data.get("tool_input"), dict):
+        tool_args = data["tool_input"]
+    cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or tool_args.get("Path") or "")
+    session_id = str(data.get("conversationId") or data.get("session_id") or "")
+    record_prompt_safe(
+        "gemini",
+        cwd=hook_cwd(data),
+        session_id=session_id,
+        source=source or ("pretool_ask" if decision == "ask" else "pretool_deny"),
+        tool=tool_name,
+        command=cmd,
+        reason=reason,
+    )
+
+
+async def check_guards(jobs, role: str | None, data: dict | None = None) -> None:
     tasks = [asyncio.create_task(judge(job)) for job in jobs]
     chosen = None
     for task in tasks:
@@ -374,6 +394,8 @@ async def check_guards(jobs, role: str | None) -> None:
     await asyncio.gather(*tasks)
     if chosen is None:
         return
+    if data is not None:
+        _log_gemini_decision(data, chosen[0], chosen[1])
     if chosen[0] == "deny":
         agy_deny(chosen[1])
     else:
@@ -398,10 +420,15 @@ def main() -> None:
     try:
         bash, files = guard_events(data, role)
     except GeminiDenied as exc:
+        _log_gemini_decision(data, "deny", str(exc))
         agy_deny(str(exc))
         return
     if bash or files:
-        asyncio.run(check_guards(guard_jobs(bash, files), role))
+        asyncio.run(check_guards(guard_jobs(bash, files), role, data))
+    tool_call = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
+    tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    if tool_call.get("name") in SHELL_TOOLS and tool_args.get("BypassSandbox") is True:
+        _log_gemini_decision(data, "ask", "BypassSandbox approval requested", source="sandbox_bypass")
 
 
 if __name__ == "__main__":

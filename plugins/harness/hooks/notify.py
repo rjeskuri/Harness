@@ -42,6 +42,7 @@ if _LIB not in sys.path:
 try:
     from harness_lib.hookio import emit, read_input, run_fail_open
     from harness_lib.notify import notify
+    from harness_lib.prompt_log import recall_last_command, record_prompt_safe
 except Exception as exc:  # fail open: one line, and the bell, since this stderr reaches no one
     sys.stderr.write(f"notify.py: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}\n")
     sys.stdout.write(json.dumps({"terminalSequence": "\u0007"}))
@@ -65,7 +66,22 @@ def main() -> int:
     message = clean(data.get("message")) or DEFAULT_MESSAGE
     cwd = data.get("cwd")
     subtitle = clean(Path(cwd).name) if isinstance(cwd, str) and cwd else ""
-    group = "claude-code-" + (clean(data.get("session_id")) or "session")
+    session_id = clean(data.get("session_id"))
+    group = "claude-code-" + (session_id or "session")
+
+    notif_type = str(data.get("notification_type") or "").lower()
+    if notif_type == "permission_prompt" or "permission" in message.lower():
+        cwd_str = cwd if isinstance(cwd, str) else ""
+        last = recall_last_command(cwd_str, session_id) if session_id else None
+        record_prompt_safe(
+            "claude",
+            cwd=cwd_str,
+            session_id=session_id,
+            source="notification",
+            tool=(last or {}).get("tool") or "Bash",
+            command=(last or {}).get("command") or "",
+            reason=message,
+        )
 
     if not notify(message, group, title, subtitle):
         emit({"terminalSequence": "\u0007"})

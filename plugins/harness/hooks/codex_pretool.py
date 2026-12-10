@@ -17,6 +17,7 @@ if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
     from harness_lib.hookio import deny, hook_cwd, read_input, run_fail_open
+    from harness_lib.prompt_log import record_prompt_safe
     from harness_lib.roles import bound_role
 except Exception as exc:
     sys.stderr.write(
@@ -287,13 +288,31 @@ async def judge(job) -> str | None:
     return f"{name}{where}: {reason}"
 
 
-async def check_guards(jobs) -> None:
+def _log_codex_decision(data: dict, reason: str) -> None:
+    tool_name = str(data.get("tool_name") or "exec_command")
+    tool_input = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+    cmd = str(tool_input.get("cmd") or tool_input.get("command") or "")
+    source = "pretool_ask" if "cannot ask for approval" in reason else "pretool_deny"
+    record_prompt_safe(
+        "codex",
+        cwd=hook_cwd(data),
+        session_id=str(data.get("session_id") or ""),
+        source=source,
+        tool=tool_name,
+        command=cmd,
+        reason=reason,
+    )
+
+
+async def check_guards(jobs, data: dict | None = None) -> None:
     # Start every decision together. Queuing later files behind the first guard
     # could consume their entire time budget before they had even been judged.
     tasks = [asyncio.create_task(judge(job)) for job in jobs]
     for task in tasks:
         reason = await task
         if reason:
+            if data is not None:
+                _log_codex_decision(data, reason)
             deny(reason)
             # Let every started guard finish its normal lifecycle. In particular,
             # backup_gate can be publishing its backup when another guard denies.
@@ -320,11 +339,13 @@ def main() -> None:
     try:
         bash, files = guard_events(data, role)
     except CodexDenied as exc:
+        _log_codex_decision(data, str(exc))
         return deny(str(exc))
     except InvalidPatch as exc:
+        _log_codex_decision(data, f"Cannot judge apply_patch paths: {exc}")
         return deny(f"Cannot judge apply_patch paths: {exc}")
     if bash or files:
-        asyncio.run(check_guards(guard_jobs(bash, files)))
+        asyncio.run(check_guards(guard_jobs(bash, files), data))
 
 
 if __name__ == "__main__":

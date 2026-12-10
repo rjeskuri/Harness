@@ -64,6 +64,7 @@ try:
     from harness_lib.backups import PROJECT_STORE, secret, sensitive_patterns
     from harness_lib.hookio import emit, hook_cwd, read_input, run_fail_open
     from harness_lib.paths import canonical_path
+    from harness_lib.prompt_log import remember_last_command
     from harness_lib.repo import main_checkout, worktree_entries
     from harness_lib.settings import claude_project_dir, glob_match, setting, settings_env
 
@@ -535,6 +536,8 @@ def main() -> int:
         return 0
     if decide(data, command):
         emit(ALLOW)
+    elif isinstance(data.get("session_id"), str) and data["session_id"]:
+        remember_last_command(hook_cwd(data), data["session_id"], command, tool="Bash")
     return 0
 
 
