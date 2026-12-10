@@ -81,11 +81,20 @@ def trusts_clone(config, main, cwd, hooks_file):
     return False
 
 
+_GUARD_IGNORED_DIRS = frozenset({"__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache"})
+
+
 def _guard_files(plugin):
-    """Every file under GUARD_DIRS by its path inside `plugin`, bytecode caches aside."""
+    """Every file under GUARD_DIRS by its path inside `plugin`, tool and bytecode caches aside."""
     files = ((path.relative_to(plugin), path) for folder in GUARD_DIRS for path in (plugin / folder).rglob("*"))
-    return {name.as_posix(): path for name, path in files
-            if "__pycache__" not in name.parts and (path.is_symlink() or not path.is_dir())}
+    return {
+        name.as_posix(): path
+        for name, path in files
+        if not any(part in _GUARD_IGNORED_DIRS for part in name.parts)
+        and name.name != ".DS_Store"
+        and not name.name.endswith((".pyc", ".pyo"))
+        and (path.is_symlink() or not path.is_dir())
+    }
 
 
 def _same_bytes(one, other):

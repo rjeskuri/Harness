@@ -199,6 +199,22 @@ class CodexTool(CodexToolTestCase):
         self.assertTrue(self.check(True, tool=tool)["hooks"]["ok"])
         self.assertFalse(self.check(False)["hooks"]["ok"])  # to main, the worktree's adapter is another path
 
+    def test_worktree_plugin_ignores_tool_caches_in_guard_comparison(self):
+        """#610: tool cache directories (.ruff_cache, .pytest_cache, .mypy_cache) in either checkout
+        do not make matching worktree guards differ from main."""
+        plugin = self.linked_plugin()
+        tool = plugin / "bin/harness-codex"
+        self.install()
+        for folder in ("hooks", "lib/harness_lib"):
+            for cache_dir in (".ruff_cache", ".pytest_cache", ".mypy_cache"):
+                cache = self.plugin / folder / cache_dir
+                cache.mkdir(parents=True, exist_ok=True)
+                (cache / ".gitignore").write_text("*\n")
+                (cache / "x").write_text("cached\n")
+        items = self.check(False, tool=tool)
+        self.assertTrue(items["hooks"]["ok"], items["hooks"])
+        self.assertTrue(items["adapter"]["ok"], items["adapter"])
+
     def test_worktree_guard_change_fails_hooks_naming_the_file(self):
         """#600: one differing byte, an added or a missing file under the guard folders is not ready."""
         plugin = self.linked_plugin()
