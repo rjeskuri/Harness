@@ -444,7 +444,10 @@ def _plan_gemini(path: Path, canonical: dict[str, list[str]]) -> tuple[str, byte
             if pat not in seen_norms:
                 kept.append(_format_gemini(pat))
                 seen_norms.add(pat)
-        perms[bucket] = kept
+        if kept:
+            perms[bucket] = kept
+        else:
+            perms.pop(bucket, None)
 
     updated["permissions"] = perms
     rendered = (json.dumps(updated, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
