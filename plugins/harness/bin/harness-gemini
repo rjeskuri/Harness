@@ -110,6 +110,25 @@ def read_hooks(path: Path) -> dict:
     return data
 
 
+def _hook_cmd_matches(actual: dict, expected: dict, expected_script: Path) -> bool:
+    if not isinstance(actual, dict):
+        return False
+    if actual.get("type") != expected.get("type") or actual.get("timeout") != expected.get("timeout"):
+        return False
+    cmd = actual.get("command")
+    if not isinstance(cmd, str):
+        return False
+    if cmd == expected.get("command"):
+        return True
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        return False
+    if len(argv) != 2 or not Path(argv[0]).name.startswith("python"):
+        return False
+    return gemini_readiness.adapters_equivalent(Path(argv[1]), expected_script)
+
+
 def hooks_active(path: Path) -> bool:
     if not path.is_file():
         return False
@@ -117,7 +136,30 @@ def hooks_active(path: Path) -> bool:
         data = read_hooks(path)
     except Problem:
         return False
-    return data.get("harness") == expected_harness_hooks()
+    actual = data.get("harness")
+    expected = expected_harness_hooks()
+    if actual == expected:
+        return True
+    if not isinstance(actual, dict) or actual.get("enabled") is False:
+        return False
+    for event, script in (("PreToolUse", ADAPTER), ("PostToolUse", EVENTS_ADAPTER)):
+        ag, eg = actual.get(event), expected[event]
+        if not (isinstance(ag, list) and len(ag) == len(eg) == 1 and isinstance(ag[0], dict)):
+            return False
+        if ag[0].get("matcher") != eg[0].get("matcher"):
+            return False
+        ah, eh = ag[0].get("hooks"), eg[0].get("hooks")
+        if not (isinstance(ah, list) and len(ah) == len(eh) == 1):
+            return False
+        if not _hook_cmd_matches(ah[0], eh[0], script):
+            return False
+    for event in ("SessionStart", "Stop"):
+        ah, eh = actual.get(event), expected[event]
+        if not (isinstance(ah, list) and len(ah) == len(eh) == 1):
+            return False
+        if not _hook_cmd_matches(ah[0], eh[0], EVENTS_ADAPTER):
+            return False
+    return True
 
 
 def install_hooks(path: Path) -> str:
@@ -158,6 +200,22 @@ def skill_current(folder: Path, text: str, marker: str) -> bool:
         return False
 
 
+def _snapshot_source_plugin() -> Path | None:
+    manifest = PLUGIN / "manifest.json"
+    if not manifest.is_file():
+        return None
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        src = data.get("source") if isinstance(data, dict) else None
+        if isinstance(src, str) and src:
+            cand = Path(src) / "plugins" / "harness"
+            if cand.is_dir():
+                return cand
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def skill_state(folder: Path, name: str):
     if not os.path.lexists(folder):
         return False, f"missing {folder}"
@@ -165,6 +223,13 @@ def skill_state(folder: Path, name: str):
         return False, f"{folder} has no {MARKER} marker: the owner's own folder, which install leaves as it is"
     try:
         ok = skill_current(folder, *skill_files(name))
+        if not ok:
+            src_plugin = _snapshot_source_plugin()
+            if src_plugin is not None and (src_plugin / "skills" / name / "SKILL.md").is_file():
+                alt_text = render_skill(src_plugin, name, provider="gemini")
+                alt_marker = source_digest(src_plugin / "skills" / name / "SKILL.md") + "\n"
+                if alt_marker == source_digest(PLUGIN / "skills" / name / "SKILL.md") + "\n":
+                    ok = skill_current(folder, alt_text, alt_marker)
     except (OSError, ValueError) as err:
         return False, err
     return ok, "current" if ok else f"stale {folder}"

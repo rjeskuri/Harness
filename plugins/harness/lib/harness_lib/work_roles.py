@@ -549,17 +549,65 @@ def start_gemini_writer(repo, args):
     return record
 
 
+def start_gemini_planner(repo, args):
+    """A Gemini read-only planner (#812): agy in plan mode on the planning tuple the installed harness-gemini check
+    verifies afresh for this start, with the canonical planner role rendered with Gemini's bindings."""
+    refused = f"Gemini {args.role} not started"
+    if args.scratch:
+        raise Problem("--scratch is only for test-breaker")
+    if args.effort is not None:
+        raise Problem(f"{refused}: --effort is unverified; the verified model fixes the effort")
+    allowed, detail = providers.consent(repo.main, "gemini", "planning")
+    if not allowed:
+        raise Problem(f"{refused}: {detail}")
+    gemini_hold()
+    head = writer_head(repo.main, args.head)
+    brief = Path(args.brief_file).read_bytes().decode("utf-8")
+    prompt = render_role(Path(here_dir()).parent, args.role, "gemini") + "\n\n" + brief
+    rid = roles.new_role_id(args.ticket, args.role)
+    folder = Path(runs_dir()) / rid
+    with ExitStack() as owned:
+        root = Path(tempfile.mkdtemp(prefix="harness-gemini-planner-")).resolve()
+        owned.callback(shutil.rmtree, root)
+        if any(root.is_relative_to(Path(tree).resolve()) for tree in (repo.main, repo.root)):
+            raise Problem(f"{refused}: its private temporary folder must be outside the project checkouts")
+        execution = gemini_role.authorize(Path(here_dir()) / "harness-gemini", repo.root, args.role, "planning", now(),
+                                          args.model, root)
+        record = dict(id=rid, ticket=args.ticket, role=args.role, stage=args.stage, driver="gemini",
+                      model=execution["model"], effort=None, observed_model=None, sandbox="read-only",
+                      head=head, cwd=repo.main, log=str(folder / "events.jsonl"),
+                      output=str(folder / "output.txt"), brief_sha256=reviews.text_sha256(brief),
+                      started_at=iso(now()), ended_at=None, exit=None, outcome=None, error=None,
+                      execution_tuple=execution, private_root=str(root),
+                      private_identity=snapshot.bundle_identity(root.lstat()))
+        env = {name: os.environ[name] for name in ("HOME", "TZ", "HARNESS_NOW", *gemini_role.PASSED)
+               if name in os.environ}
+        with budget_lock():
+            gemini_hold()
+            allowed, detail = providers.consent(repo.main, "gemini", "planning")
+            if not allowed:
+                raise Problem(f"{refused}: {detail}")
+            roles.launch(repo.key, record, [execution["executable"]], env, prompt)
+        owned.pop_all()
+    return record
+
+
 def print_role_start(record):
     print(json.dumps({key: record[key] for key in ("id", "role", "model", "effort", "pid", "log", "output")}))
 
 
 def cmd_role(repo, args):
     if args.action == "start":
-        if args.provider == "gemini":
-            if args.bundle is None and args.role not in WRITER_ROLES:
+        provider = args.provider
+        if provider is None:
+            provider = "gemini" if drivers.resolve_driver(repo.main)["driver"] == "gemini" else "codex"
+            args.provider = provider
+        if provider == "gemini":
+            if args.bundle is None and args.role not in WRITER_ROLES and args.role != "planner":
                 raise Problem(gemini_role_refusal(repo, args.role))
-            gemini_hold()
-        elif args.provider == "claude":
+            if args.bundle is not None or args.role in WRITER_ROLES:
+                gemini_hold()
+        elif provider == "claude":
             if args.bundle is None:
                 raise Problem("--driver claude requires a reviewer or researcher discovery bundle")
             subscription_hold()
@@ -570,8 +618,11 @@ def cmd_role(repo, args):
             return
         if args.run_timeout is not None:
             raise Problem("--run-timeout requires --bundle")
-        if args.provider == "gemini":
-            print_role_start(start_gemini_writer(repo, args))
+        if provider == "gemini":
+            if args.role == "planner":
+                print_role_start(start_gemini_planner(repo, args))
+            else:
+                print_role_start(start_gemini_writer(repo, args))
             return
         writer = args.role in WRITER_ROLES
         if not writer and args.role not in ("reviewer", "planner"):

@@ -57,6 +57,11 @@ def publish_snapshot(
         symlinks=False,
         ignore=shutil.ignore_patterns(*IGNORE_PATTERNS),
     )
+    user_claude = checkout / "user" / "CLAUDE.md"
+    if user_claude.is_file():
+        dst_user = release_dir / "user"
+        dst_user.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(user_claude, dst_user / "CLAUDE.md")
     write_json(
         release_dir / "manifest.json",
         {
