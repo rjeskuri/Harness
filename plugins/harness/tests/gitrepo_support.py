@@ -52,8 +52,9 @@ def make_template(path: Path, env: dict) -> None:
 
 
 def copy_repo(src: Path, dst: Path) -> None:
-    """Copy a repository with symlinks kept, leaving out every `*.lock` under `.git`."""
-    git_dir = os.path.join(os.path.abspath(src), ".git")
+    """Copy a repository with symlinks kept, leaving out every `*.lock` inside its git dir (bare or worktree)."""
+    abs_src = os.path.abspath(src)
+    git_dir = abs_src if os.path.isfile(os.path.join(abs_src, "HEAD")) else os.path.join(abs_src, ".git")
 
     def git_locks(directory: str, names: list) -> set:
         here = os.path.abspath(directory)
