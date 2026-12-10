@@ -184,6 +184,18 @@ class PermsSyncTest(unittest.TestCase):
         self.assertEqual(bad.returncode, 1)
         self.assertEqual(self.gemini_settings.read_text(encoding="utf-8"), "{broken")
 
+    def test_gemini_omits_empty_ask_bucket_to_match_agy_omitempty(self):
+        # Default canonical rules have empty `ask`; syncing Gemini must omit `"ask"` rather than writing `"ask": []`,
+        # which agy's Go omitempty strips on next launch (causing config_sha256 drift during verify-writer).
+        res = self.run_tool("sync", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        gemini = json.loads(self.gemini_settings.read_text(encoding="utf-8"))
+        self.assertNotIn("ask", gemini["permissions"])
+        # Re-syncing is a true no-op (`unchanged`).
+        res2 = self.run_tool("sync", "--json")
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        self.assertEqual(json.loads(res2.stdout)["targets"]["gemini"]["status"], "unchanged")
+
 
 if __name__ == "__main__":
     unittest.main()
