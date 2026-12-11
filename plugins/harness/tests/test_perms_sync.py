@@ -196,6 +196,22 @@ class PermsSyncTest(unittest.TestCase):
         self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
         self.assertEqual(json.loads(res2.stdout)["targets"]["gemini"]["status"], "unchanged")
 
+    def test_default_allow_covers_recurring_prompt_log_tools_and_syncs_all_clis(self):
+        expected = (
+            "python", "find", "mv", "cp", "pgrep", "ln", "tsc", "agy",
+            "harness-gpt discover", "harness-gpt council", "harness-gpt release",
+        )
+        res = self.run_tool("sync", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        claude_allow = set(json.loads(self.claude_settings.read_text(encoding="utf-8"))["permissions"]["allow"])
+        gemini_allow = set(json.loads(self.gemini_settings.read_text(encoding="utf-8"))["permissions"]["allow"])
+        codex_text = self.codex_rules.read_text(encoding="utf-8")
+        for cmd in expected:
+            claude_pat = f"Bash({cmd} *)" if " " in cmd else f"Bash({cmd}:*)"
+            self.assertIn(claude_pat, claude_allow)
+            self.assertIn(f"command({cmd})", gemini_allow)
+            self.assertIn(cmd.split()[0], codex_text)
+
 
 if __name__ == "__main__":
     unittest.main()
