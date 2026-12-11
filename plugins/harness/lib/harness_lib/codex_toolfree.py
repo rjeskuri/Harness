@@ -15,11 +15,12 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 from harness_lib import codex
 from harness_lib.cli import Problem
 from harness_lib.snapshot import FILE_LIMIT
-from harness_lib.text import harness_home, parse_iso, write_text
+from harness_lib.text import harness_home, parse_iso, write_json, write_text
 
 # The probe's FEATURES_OFF and TOOLFREE_FEATURES_OFF, one `--disable` each.
 DISABLED_FEATURES = ("apps", "plugins", "remote_plugin", "hooks", "code_mode", "memories",
@@ -30,6 +31,24 @@ DISABLED_FEATURES = ("apps", "plugins", "remote_plugin", "hooks", "code_mode", "
                      "code_mode_only", "context_management", "current_time_reminder", "deferred_executor",
                      "enable_fanout", "goals", "request_permissions_tool", "standalone_web_search",
                      "token_budget", "tool_suggest")
+# Built-in Codex 0.174.0 non-tool default flags reported by config/read alongside DISABLED_FEATURES=False (#739).
+DEFAULT_NON_TOOL_FEATURES = frozenset({
+    "network_proxy",
+    "api_key_cyber_access_programs",
+    "api_key_model_discovery",
+    "auth_elicitation",
+    "mcp_connection_sharing",
+    "mcp_lazy_stdio_startup",
+    "mcp_shared_repl_cwd",
+    "mentions_v2",
+})
+DEFAULT_VERIFY_MODELS = ("gpt-6-astra", "gpt-6.2-sol", "gpt-6.2-astra")
+NATIVE_VENDOR_PATHS = (
+    ("codex-darwin-arm64", "aarch64-apple-darwin"),
+    ("codex-darwin-x64", "x86_64-apple-darwin"),
+    ("codex-linux-x64", "x86_64-unknown-linux-musl"),
+    ("codex-linux-arm64", "aarch64-unknown-linux-musl"),
+)
 # The probe's TOOLFREE_TOP and TOOLFREE_TABLES.
 TOOLFREE_CONFIG = {"include_permissions_instructions": False, "include_environment_context": False,
                    "include_apps_instructions": False, "include_collaboration_mode_instructions": False,
@@ -108,14 +127,45 @@ def request(base, evidence):
     return json.dumps({"baseInstructions": base, "input": evidence})
 
 
+def _unwrap_npm_codex(path):
+    """If `path` is npm's `@openai/codex/bin/codex.js`, return its sibling native vendor binary when present."""
+    if path.name != "codex.js":
+        return path
+    pkg_root = path.parent.parent
+    for pkg, triple in NATIVE_VENDOR_PATHS:
+        cand = pkg_root / "node_modules" / "@openai" / pkg / "vendor" / triple / "bin" / "codex"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand.resolve()
+    return path
+
+
+def resolve_native(binary):
+    """Resolve `binary` to the native Codex executable, unwrapping cmux CLI shims and npm's `codex.js` wrapper so
+    tool-free launches verify and execute the native binary under a minimal PATH."""
+    executable = Path(binary).resolve(strict=True)
+    if ".cmuxterm/cmux-cli-shims/" in executable.as_posix():
+        for folder in os.environ.get("PATH", "").split(os.pathsep):
+            if not folder or ".cmuxterm/cmux-cli-shims" in folder:
+                continue
+            cand = Path(folder) / "codex"
+            if cand.is_file() and os.access(cand, os.X_OK):
+                try:
+                    resolved = cand.resolve(strict=True)
+                except OSError:
+                    continue
+                if ".cmuxterm/cmux-cli-shims/" not in resolved.as_posix():
+                    executable = resolved
+                    break
+    return _unwrap_npm_codex(executable)
+
+
 def verified_rows():
     path = record_path()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        raise Problem(f"{REFUSED}, and {path} records none. Nothing in Harness writes it: a live signed-in "
-                      "`toolfree` capture that classify passes (docs/research/codex-driver.md 2r) must verify this "
-                      "executable first") from None
+        raise Problem(f"{REFUSED}, and {path} records none. Run `harness-codex verify-toolfree` to verify the "
+                      "signed-in tool-free launch for this executable") from None
     except (OSError, ValueError) as err:
         raise Problem(f"{REFUSED}: cannot read the verified-launch record {path}: {err}") from None
     rows = data.get("verified") if isinstance(data, dict) else None
@@ -140,7 +190,7 @@ def prepare(root, cwd, binary, model):
     executable, version, catalog and profile; then config.toml and the login. Returns the launch facts the run
     rechecks, or Problem with nothing launched."""
     try:
-        executable = Path(binary).resolve(strict=True)
+        executable = resolve_native(binary)
     except OSError:
         raise Problem(f"{REFUSED}: Codex executable {binary} not found") from None
     launch = {"executable_sha256": sha256_file(executable), "profile": PROFILE}
@@ -196,18 +246,38 @@ def layer_allowed(layer, user_file):
     return kind == "sessionFlags"
 
 
+def _tools_match(config, layers, home, wanted_tools):
+    """True when `config['tools']` matches `wanted_tools`, or when Codex 0.174.0's config/read summarizes top-level
+    `tools` as `{'web_search': None}` while the private user config.toml layer carries `wanted_tools`."""
+    if matches(config.get("tools"), wanted_tools):
+        return True
+    if config.get("tools") not in (None, {}, {"web_search": None}):
+        return False
+    user_file = home / "config.toml"
+    for layer in layers:
+        name = layer.get("name") if isinstance(layer, dict) else None
+        if (isinstance(name, dict) and name.get("type") == "user"
+                and same_file(name.get("file"), user_file)):
+            layer_cfg = layer.get("config")
+            if isinstance(layer_cfg, dict) and matches(layer_cfg.get("tools"), wanted_tools):
+                return True
+    return False
+
+
 def check_config(reply, home, model):
     """Problem unless config/read's effective configuration and layers are the tuple's."""
     config = reply.get("config") if isinstance(reply, dict) else None
     layers = reply.get("layers") if isinstance(reply, dict) else None
     wanted = settings(model, home / "catalog.json")
     catalog = wanted.pop("model_catalog_json")
+    wanted_tools = wanted.pop("tools")
     features = config.get("features") if isinstance(config, dict) else None
     if (not isinstance(config, dict) or not isinstance(layers, list) or not matches(config, wanted)
+            or not _tools_match(config, layers, home, wanted_tools)
             or not same_file(config.get("model_catalog_json"), catalog)
             or any(config.get(key) not in (None, {}, [], "") for key in FORBIDDEN)
             or not isinstance(features, dict) or any(features.get(name) is not False for name in DISABLED_FEATURES)
-            or any(value is not False for value in features.values())
+            or any(value is not False and key not in DEFAULT_NON_TOOL_FEATURES for key, value in features.items())
             or not all(layer_allowed(layer, home / "config.toml") for layer in layers)):
         raise Problem(f"{ISOLATION}: the effective configuration is outside the verified tuple")
 
@@ -385,3 +455,83 @@ def role_result(record, exit_code):
     except (OSError, UnicodeError, KeyError, TypeError):
         return dict(outcome="invalid", error="cannot publish the completed Codex answer")
     return dict(outcome="ok", error=None, observed_model=result.get("observed_model"), usage=result.get("usage"))
+
+
+def verify_models(binary, models, *, codex_home_dir=None):
+    """Run a live signed-in tool-free app-server verification turn for each model in `models` using `exchange()`
+    and merge passing entries into `~/.claude/harness/codex/toolfree.json` (#739). Fails closed without writing
+    if any requested model fails `check_config`, advertises a tool, or returns a non-ok outcome."""
+    try:
+        executable = resolve_native(binary)
+    except OSError:
+        raise Problem(f"{REFUSED}: Codex executable {binary} not found") from None
+    native_codex = Path(codex_home_dir or os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
+    auth_src = native_codex / "auth.json"
+    if not auth_src.is_file():
+        raise Problem(f"{REFUSED}: ChatGPT login file {auth_src} not found; sign in with `codex login` first")
+    exe_sha = sha256_file(executable)
+    verified_entries = []
+    version = None
+    for model in models:
+        with tempfile.TemporaryDirectory(prefix="harness-codex-tf-") as td:
+            root = Path(td).resolve()
+            env = environment(root)
+            for name in ("home", "codex-home", "tmp", "session"):
+                (root / name).mkdir(mode=0o700)
+            cwd = root / "session"
+            ver = cli([str(executable), "--version"], env, cwd).strip()
+            version = version or ver
+            try:
+                bundled = json.loads(cli([str(executable), "debug", "models", "--bundled"], env, cwd))["models"]
+                entries = [entry for entry in bundled if isinstance(entry, dict) and entry.get("slug") == model]
+            except (ValueError, TypeError, KeyError):
+                raise Problem(f"{REFUSED}: cannot read the executable's bundled model catalog") from None
+            if len(entries) != 1:
+                raise Problem(f"{REFUSED}: the executable's bundled catalog has no single {model} entry")
+            catalog = (json.dumps({"models": [dict(entries[0], **CATALOG_OVERRIDES)]}, indent=2) + "\n").encode("utf-8")
+            cat_sha = hashlib.sha256(catalog).hexdigest()
+            chome = root / "codex-home"
+            (chome / "catalog.json").write_bytes(catalog)
+            (chome / "config.toml").write_text("\n".join(toml(settings(model, chome / "catalog.json"))) + "\n",
+                                               encoding="utf-8")
+            (chome / "auth.json").symlink_to(auth_src)
+            result = exchange(
+                executable,
+                root,
+                {"cwd": str(cwd), "model": model, "effort": None},
+                {"baseInstructions": "Harness tool-free verification probe. Answer with one word.",
+                 "input": "Reply with the single word OK."},
+            )
+            if result.get("outcome") != "ok":
+                raise Problem(f"{REFUSED}: live verification failed for {model}: {result.get('error') or result.get('outcome')}")
+            verified_entries.append({
+                "executable_sha256": exe_sha,
+                "version": ver,
+                "catalog_sha256": cat_sha,
+                "profile": PROFILE,
+            })
+
+    path = record_path()
+    existing = []
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("verified"), list):
+                existing = [row for row in data["verified"] if isinstance(row, dict)]
+        except (OSError, ValueError):
+            existing = []
+    merged = list(existing)
+    for row in verified_entries:
+        if row not in merged:
+            merged.append(row)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(str(path), {"verified": merged}, prefix=".toolfree-")
+    return {
+        "ok": True,
+        "executable": str(executable),
+        "executable_sha256": exe_sha,
+        "version": version,
+        "models": list(models),
+        "verified": verified_entries,
+        "path": str(path),
+    }
