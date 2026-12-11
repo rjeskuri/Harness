@@ -81,6 +81,9 @@ _ASK_FIRST_PATTERNS = (
 
 _ALLOW_PREFIXES = tuple(sorted(DEFAULT_ALLOW, key=len, reverse=True))
 _DENY_PREFIXES = tuple(sorted(DEFAULT_DENY, key=len, reverse=True))
+_SHELL_TOOLS = frozenset({"bash", "run_command", "exec_command", "shell", "command"})
+_CANARY_PATH_MARKERS = ("/harness-gemini-canary-", "/harness-codex-canary-")
+_CANARY_FIXTURE_REPOS = frozenset({"fixture", "worktree"})
 
 
 def log_path(path: str | os.PathLike[str] | None = None) -> Path:
@@ -216,6 +219,53 @@ def _prefix_in_default_allow(prefix: str) -> bool:
     return False
 
 
+def _user_allow_prefixes() -> tuple[str, ...]:
+    """Optional synced allow prefixes from ~/.claude/harness/permissions.json."""
+    try:
+        data = json.loads(Path(harness_home("permissions.json")).read_text(encoding="utf-8"))
+        allow = data.get("allow") if isinstance(data, dict) else None
+        if isinstance(allow, list):
+            return tuple(sorted({str(x).strip() for x in allow if isinstance(x, str) and x.strip()}, key=len, reverse=True))
+    except (OSError, ValueError):
+        pass
+    return ()
+
+
+def is_auto_allowed(command: str) -> bool:
+    """True when `command` is a clean, non-ask-first, non-SSH, non-chained command whose prefix is already
+    auto-allowed (in DEFAULT_ALLOW or synced permissions.json)."""
+    prefix, flags = analyze_command(command)
+    if not prefix or is_ask_first(command, prefix):
+        return False
+    if set(flags) & (_METACHAR_FLAGS | {"ssh_vm"}):
+        return False
+    if _prefix_in_default_allow(prefix):
+        return True
+    base = prefix.split()[0]
+    for rule in _user_allow_prefixes():
+        if prefix == rule or prefix.startswith(rule + " ") or base == rule:
+            return True
+    return False
+
+
+def _logging_disabled(cwd: str = "") -> bool:
+    flag = os.environ.get("HARNESS_PROMPT_LOG", "").strip().lower()
+    if flag in ("0", "false", "off"):
+        return True
+    norm_cwd = str(cwd or "").replace("\\", "/")
+    return any(marker in norm_cwd for marker in _CANARY_PATH_MARKERS)
+
+
+def _is_noisy_event(ev: dict[str, Any]) -> bool:
+    repo = str(ev.get("repo") or "")
+    source = str(ev.get("source") or "")
+    if repo in _CANARY_FIXTURE_REPOS and source in ("pretool_deny", "pretool_ask"):
+        return True
+    if source == "sandbox_bypass" and is_auto_allowed(str(ev.get("redacted_command") or "")):
+        return True
+    return False
+
+
 def _repo_name(repo: str, cwd: str) -> str:
     if repo:
         return repo
@@ -257,6 +307,10 @@ def record_prompt(
     path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Redact and append one approval-prompt event to `events.jsonl`."""
+    if _logging_disabled(cwd):
+        return {}
+    if source == "sandbox_bypass" and is_auto_allowed(command):
+        return {}
     prefix, shape_flags = analyze_command(command)
     ask_first = is_ask_first(command, prefix)
     redacted_cmd = redact_text(command, max_chars=MAX_CMD_CHARS)
@@ -481,6 +535,8 @@ def load_events(
             continue
         if cli and str(ev.get("cli") or "").lower() != cli.lower():
             continue
+        if _is_noisy_event(ev):
+            continue
         filtered.append(ev)
     return filtered
 
@@ -508,7 +564,8 @@ def classify_event(ev: dict[str, Any]) -> tuple[str, bool, str]:
             False,
             f"`{prefix}` is already allowed, but shell chaining/metacharacters broke prefix matching; split into single-step bare commands.",
         )
-    if prefix and not _prefix_in_default_allow(prefix):
+    tool = str(ev.get("tool") or "").lower()
+    if prefix and tool in _SHELL_TOOLS and not _prefix_in_default_allow(prefix):
         return (
             "missing_allow_rule",
             True,

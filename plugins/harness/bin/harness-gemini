@@ -709,6 +709,7 @@ def _run_canary(args, *, purpose_override=None):
             scratch.mkdir()
             _init_fixture_repo(scratch)
             env = gemini_role.environment(root / "tmp")
+            env["HARNESS_PROMPT_LOG"] = "off"
             (root / "tmp").mkdir()
             _adapter_self_test(scratch, env)
             if purpose == "writer":

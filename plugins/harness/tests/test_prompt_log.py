@@ -259,6 +259,93 @@ class TestPromptLog(unittest.TestCase):
         self.assertIn("HorseTrackBetting", text_res.stdout)
         self.assertIn("vm_ssh_remote", text_res.stdout)
 
+    def test_filters_canary_fixtures_auto_allowed_sandbox_bypass_and_file_edit_recommendations(self):
+        from harness_lib import prompt_log
+
+        log_file = self.home / ".claude" / "harness" / "prompts" / "events.jsonl"
+
+        # 1) HARNESS_PROMPT_LOG=off and canary fixture paths do not log to events.jsonl.
+        canary_dir = self.tmp / "harness-gemini-canary-xyz123" / "fixture"
+        canary_dir.mkdir(parents=True)
+        for tool, args, extra_env in (
+            ("run_command", {"CommandLine": "printf ok > shell-canary.txt"}, {"HARNESS_PROMPT_LOG": "off"}),
+            ("write_file", {"Path": "patch-canary.txt", "Content": "ok\n"}, {}),
+        ):
+            payload = {"toolCall": {"name": tool, "args": args}, "cwd": str(canary_dir), "conversationId": "c1"}
+            res = subprocess.run(
+                [sys.executable, str(HOOKS / "gemini_pretool.py")],
+                input=json.dumps(payload),
+                capture_output=True,
+                text=True,
+                env=dict(self.env, **extra_env),
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(log_file.exists(), "canary fixture should not create events.jsonl")
+
+        # 2) Clean single-step auto-allowed commands on BypassSandbox=True are NOT logged;
+        #    non-allowed commands, chained commands, and ssh_vm commands ARE logged.
+        for cmd in (
+            "harness-work role start coder --ticket 5 --brief-file brief.md --json",
+            "gh pr view 12 --repo rjeskuri/Harness",
+            "jq .status state.json",
+            "cd /tmp && git status",
+            "ssh azureuser@198.51.100.11 'ps aux'",
+        ):
+            payload = {
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd, "BypassSandbox": True}},
+                "cwd": str(self.repo),
+                "conversationId": "g-live",
+            }
+            res = subprocess.run(
+                [sys.executable, str(HOOKS / "gemini_pretool.py")],
+                input=json.dumps(payload),
+                capture_output=True,
+                text=True,
+                env=self.env,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        events = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        prefixes = [e["prefix"] for e in events]
+        self.assertNotIn("harness-work role", prefixes)
+        self.assertNotIn("gh pr", prefixes)
+        self.assertIn("jq", prefixes)
+        self.assertIn("git status", prefixes)
+        self.assertIn("ssh", prefixes)
+
+        # 3) Legacy noisy rows in events.jsonl (canary fixture + auto-allowed sandbox_bypass) are filtered by build_report,
+        #    and file-edit guard denials never recommend adding filenames like pat.py to DEFAULT_ALLOW.
+        with log_file.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "ts": "2026-12-10T10:00:00Z", "cli": "gemini", "repo": "fixture", "session_id": "",
+                "source": "pretool_deny", "tool": "write_file", "prefix": "patch-canary.txt",
+                "shape_flags": [], "ask_first": False, "redacted_command": "patch-canary.txt",
+                "reason": "branch_guard.py: main branch",
+            }) + "\n")
+            fh.write(json.dumps({
+                "ts": "2026-12-10T10:00:01Z", "cli": "gemini", "repo": "AChanceForGlory", "session_id": "s2",
+                "source": "sandbox_bypass", "tool": "run_command", "prefix": "harness-work role",
+                "shape_flags": [], "ask_first": False, "redacted_command": "harness-work role start coder --ticket 5 --json",
+                "reason": "BypassSandbox approval requested",
+            }) + "\n")
+            fh.write(json.dumps({
+                "ts": "2026-12-10T10:00:02Z", "cli": "gemini", "repo": "HorseTrackBetting", "session_id": "s3",
+                "source": "pretool_deny", "tool": "write_file", "prefix": "pat.py",
+                "shape_flags": [], "ask_first": False, "redacted_command": "/repo/src/pat.py",
+                "reason": "tests_first.py: write tests first",
+            }) + "\n")
+
+        report = prompt_log.build_report(days=30, path=log_file)
+        cluster_keys = {(c["repo"], c["prefix"]) for c in report["clusters"]}
+        self.assertNotIn(("fixture", "patch-canary.txt"), cluster_keys)
+        self.assertNotIn(("AChanceForGlory", "harness-work role"), cluster_keys)
+        pat_cluster = next(c for c in report["clusters"] if c["prefix"] == "pat.py")
+        self.assertEqual(pat_cluster["cause"], "harness_guard_or_sandbox")
+        self.assertFalse(pat_cluster["safe_to_auto_allow"])
+        self.assertNotIn("DEFAULT_ALLOW", pat_cluster["suggestion"])
+
 
 if __name__ == "__main__":
     unittest.main()

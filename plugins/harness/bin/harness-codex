@@ -621,6 +621,7 @@ def run_canary(binary, version):
         raise Problem(f"this checkout's adapter is not installed in {path}")
     env = codex_env(os.environ)
     env["HARNESS_ROLE"] = "coder"
+    env["HARNESS_PROMPT_LOG"] = "off"
     with tempfile.TemporaryDirectory(prefix="harness-codex-canary-") as directory:
         repo = Path(directory).resolve()
         # A fresh main checkout with one commit, where the guard's own answers name the reasons
