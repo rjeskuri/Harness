@@ -212,6 +212,30 @@ class PermsSyncTest(unittest.TestCase):
             self.assertIn(f"command({cmd})", gemini_allow)
             self.assertIn(cmd.split()[0], codex_text)
 
+    def test_default_allow_covers_horsetrack_os_utilities_and_readonly_gcloud(self):
+        expected = (
+            "caffeinate", "sed", "awk", "cut", "tr", "uniq",
+            "echo", "printf", "touch", "tee", "du", "df", "lsof",
+            "gcloud --version", "gcloud config", "gcloud auth list",
+            "gcloud projects list", "gcloud organizations list",
+            "gcloud billing accounts list", "gcloud billing accounts describe",
+            "gcloud compute instances list", "gcloud resource-manager folders list",
+        )
+        res = self.run_tool("sync", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        claude_allow = set(json.loads(self.claude_settings.read_text(encoding="utf-8"))["permissions"]["allow"])
+        gemini_allow = set(json.loads(self.gemini_settings.read_text(encoding="utf-8"))["permissions"]["allow"])
+        codex_text = self.codex_rules.read_text(encoding="utf-8")
+        for cmd in expected:
+            claude_pat = f"Bash({cmd} *)" if " " in cmd else f"Bash({cmd}:*)"
+            self.assertIn(claude_pat, claude_allow)
+            self.assertIn(f"command({cmd})", gemini_allow)
+            self.assertIn(cmd.split()[0], codex_text)
+        # Bare `gcloud` or mutating subcommands must NOT be auto-allowed.
+        self.assertNotIn("Bash(gcloud:*)", claude_allow)
+        self.assertNotIn("command(gcloud)", gemini_allow)
+        self.assertNotIn("command(gcloud projects create)", gemini_allow)
+
 
 if __name__ == "__main__":
     unittest.main()
