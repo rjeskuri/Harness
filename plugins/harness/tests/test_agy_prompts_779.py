@@ -210,6 +210,8 @@ class TestAgyPrompts779(unittest.TestCase):
         text = (REPO / "user" / "CLAUDE.md").read_text(encoding="utf-8")
         self.assertIn("harness-compute probe", text)
         self.assertIn("--repo", text)
+        self.assertIn("uv --directory", text)
+        self.assertIn(".venv/bin/", text)
 
 
 if __name__ == "__main__":

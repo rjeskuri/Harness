@@ -346,6 +346,26 @@ class TestPromptLog(unittest.TestCase):
         self.assertFalse(pat_cluster["safe_to_auto_allow"])
         self.assertNotIn("DEFAULT_ALLOW", pat_cluster["suggestion"])
 
+    def test_abs_bin_path_is_not_auto_allowed_and_gcloud_mutations_are_ask_first(self):
+        from harness_lib import prompt_log
+
+        venv_cmd = "/Users/test/Projects/HorseTrackBetting/.venv/bin/python -c 'print(1)'"
+        self.assertFalse(prompt_log.is_auto_allowed(venv_cmd))
+        ev = {
+            "tool": "run_command",
+            "prefix": "python",
+            "shape_flags": ["abs_bin_path"],
+            "ask_first": False,
+            "redacted_command": venv_cmd,
+        }
+        cause, safe, suggestion = prompt_log.classify_event(ev)
+        self.assertEqual(cause, "abs_bin_path")
+        self.assertFalse(safe)
+        self.assertIn("uv", suggestion)
+
+        self.assertTrue(prompt_log.is_ask_first("gcloud projects create htb-nar-1211"))
+        self.assertFalse(prompt_log.is_ask_first("gcloud projects list --configuration=horsetrack"))
+
 
 if __name__ == "__main__":
     unittest.main()

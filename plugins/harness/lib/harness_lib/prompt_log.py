@@ -51,7 +51,7 @@ _PRIVKEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 
 _SUBCOMMAND_BINS = frozenset({
-    "git", "gh", "docker", "az", "uv", "npm", "npx", "pip", "pip3",
+    "git", "gh", "docker", "az", "gcloud", "uv", "npm", "npx", "pip", "pip3",
     "harness-board", "harness-pr", "harness-work", "harness-red", "harness-gpt",
     "harness-scaffold", "harness-codex", "harness-gemini", "harness-mcp",
     "harness-perms", "harness-compute", "harness-deadcode", "harness-worklog",
@@ -77,6 +77,7 @@ _ASK_FIRST_PATTERNS = (
     re.compile(r"\b(?:sendmail|mailx?|npm\s+publish|twine\s+upload)\b", re.IGNORECASE),
     re.compile(r"\b(?:stripe|twilio|sendgrid|salesforce|jotform)\b.*\b(?:delete|charge|pay|send)\b", re.IGNORECASE),
     re.compile(r"\baz\s+vm\s+(?:create|delete)\b", re.IGNORECASE),
+    re.compile(r"\bgcloud\s+(?:projects\s+(?:create|delete)|billing\s+projects\s+(?:link|unlink)|iam\b|auth\s+login\b|secrets\b)", re.IGNORECASE),
 )
 
 _ALLOW_PREFIXES = tuple(sorted(DEFAULT_ALLOW, key=len, reverse=True))
@@ -237,7 +238,7 @@ def is_auto_allowed(command: str) -> bool:
     prefix, flags = analyze_command(command)
     if not prefix or is_ask_first(command, prefix):
         return False
-    if set(flags) & (_METACHAR_FLAGS | {"ssh_vm"}):
+    if set(flags) & (_METACHAR_FLAGS | {"ssh_vm", "abs_bin_path"}):
         return False
     if _prefix_in_default_allow(prefix):
         return True
@@ -565,6 +566,12 @@ def classify_event(ev: dict[str, Any]) -> tuple[str, bool, str]:
             f"`{prefix}` is already allowed, but shell chaining/metacharacters broke prefix matching; split into single-step bare commands.",
         )
     tool = str(ev.get("tool") or "").lower()
+    if "abs_bin_path" in flags and prefix and tool in _SHELL_TOOLS:
+        return (
+            "abs_bin_path",
+            False,
+            f"Absolute binary path broke prefix matching for `{prefix}`; use bare `{prefix}` or `uv --directory <repo> run {prefix}` instead.",
+        )
     if prefix and tool in _SHELL_TOOLS and not _prefix_in_default_allow(prefix):
         return (
             "missing_allow_rule",
