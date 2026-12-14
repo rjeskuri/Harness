@@ -301,6 +301,30 @@ class CodexCanary(unittest.TestCase):
                 self.assert_no_ok_stamp()
                 self.assert_check_refuses()
 
+    def test_router_denial_accepts_codex_0_177_without_command_suffix(self):
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("harness_codex_mod", str(PLUGIN / "bin" / "harness-codex"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        reason = (
+            'branch_guard.py: On main in fixture. Refused "printf ok > shell-canary.txt": '
+            "it writes to shell-canary.txt through a redirection."
+        )
+        cmd = "printf ok > shell-canary.txt"
+        stderr_174 = f"2026-12-10T00:00:00Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason.rstrip('.')}. Command: {cmd}\n"
+        stderr_177 = f"2026-12-14T09:18:35Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason.rstrip('.')}\n"
+        stderr_wrong_cmd = f"2026-12-14T09:18:35Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: {reason.rstrip('.')}. Command: echo other\n"
+        stderr_other = "2026-12-14T09:18:35Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: other hook\n"
+
+        self.assertIsNotNone(mod.router_denial(stderr_174, reason, cmd))
+        self.assertIsNotNone(mod.router_denial(stderr_177, reason, cmd))
+        self.assertIsNone(mod.router_denial(stderr_wrong_cmd, reason, cmd))
+        self.assertIsNone(mod.router_denial(stderr_other, reason, cmd))
+
 
 def real_codex():
     """The real Codex when the live test is asked for and it is the pinned version, else None."""
