@@ -32,7 +32,7 @@ from harness_lib.snapshot import (BRIEF_LIMIT, common_dir, copy_discovery, counc
                                   text_exclusion, validate_bundle, validate_copy)
 from harness_lib.text import harness_home, parse_iso, read_json, write_json
 
-ASTRA = "gpt-6-astra"
+ASTRA = "gpt-6.3-astra"
 WORK = Path(__file__).resolve().parent / "harness-work"
 # Council members (#663) and the model each one's researcher run requests: only an explicit --members names a member,
 # and Gemini's model is the one its verified planning execution tuple names (None: harness-work reads it at start).
@@ -40,7 +40,7 @@ COUNCIL = {"claude": "fable", "codex": ASTRA, "gemini": None}
 # Conservative default bytes of brief, manifest, evidence and sources per member; HARNESS_COUNCIL_INPUT_LIMITS
 # (a JSON object, member -> bytes) overrides them. The round uses the smallest among the members that take part.
 INPUT_LIMITS = {"claude": 1600000, "codex": 800000, "gemini": 800000}
-COUNCIL_WAIT = 540        # role wait --timeout: the researcher turn's 480 s deadline and the supervisor's finish
+COUNCIL_WAIT = None       # role wait --no-timeout by default so frontier council models think as long as needed
 DIGESTS = ("brief_sha256", "manifest_sha256", "evidence_sha256")
 COUNCIL_BRIEF = (
     "Planning council, round one. You are one of several independent advisers. Each receives this same brief and "
@@ -80,7 +80,7 @@ FOLLOWUP = {"gemini": "resume"}
 FOLLOWUP_TURN = ("Planning council followup from the owner. Answer from the approved brief.txt, manifest.json, "
                  "evidence.json and source/ in your working folder alone, with read-only inspection and no code "
                  "execution. Give advice, not a plan.\n\n")
-TURN_TIMEOUT = 480        # seconds of one followup turn, the researcher turn's deadline
+TURN_TIMEOUT = None       # uncapped followup turns by default so frontier models think as long as needed
 SOL = "gpt-6.2-sol"
 MAX_FINDINGS = 5          # Sol's glaring problems, unrated (#534): the Claude reviewer triages each one
 PROMPTS = {
@@ -176,7 +176,7 @@ def ask(mode, folder, prompt, conversation=False, resume=None):
     try:
         proc = subprocess.run(args + ["-"], input=prompt, cwd=folder, text=True,
                               stdout=subprocess.PIPE if conversation else subprocess.DEVNULL,
-                              stderr=subprocess.PIPE, timeout=960 if mode == "check" else 480)
+                              stderr=subprocess.PIPE, timeout=None)
     except (FileNotFoundError, subprocess.TimeoutExpired) as err:
         raise ConnectionError(f"Codex {model} unavailable") from err
     if proc.returncode:
@@ -443,7 +443,8 @@ def convene(repo, members, report, prepare, started=None):
             if started:
                 started()
         if report["participants"] and not cancelled:
-            waits = {row["member"]: work(repo, "role", "wait", row["run"], "--timeout", str(COUNCIL_WAIT), "--json")
+            wait_flag = ["--no-timeout"] if COUNCIL_WAIT is None else ["--timeout", str(COUNCIL_WAIT)]
+            waits = {row["member"]: work(repo, "role", "wait", row["run"], *wait_flag, "--json")
                      for row in report["participants"]}
             results = settle(waits.values(), cancelled)
             for member, proc in waits.items():
@@ -807,8 +808,11 @@ def gemini_turn(folder, role, current, prompt):
     env = gemini_role.environment(folder)
     binary, model = current["executable"], current["model"]
     argv = [binary, "--print", prompt, "--output-format", "json", "--mode", gemini_role.MODE, "--model", model,
-            "--log-file", str(log), "--print-timeout", f"{TURN_TIMEOUT}s", "--conversation", role["conversation_id"]]
-    code, out, err = provider_turn(argv, folder / "evidence", env, None, TURN_TIMEOUT + 30)
+            "--log-file", str(log), "--conversation", role["conversation_id"]]
+    if TURN_TIMEOUT is not None:
+        argv += ["--print-timeout", f"{TURN_TIMEOUT}s"]
+    code, out, err = provider_turn(argv, folder / "evidence", env, None,
+                                   None if TURN_TIMEOUT is None else TURN_TIMEOUT + 30)
     if code is None:
         raise ValueError("agy did not answer in time")
     try:
@@ -953,7 +957,7 @@ def main():
     meet.add_argument("--bundle", help="a round one's absolute bundle path from the discovery receipt; the council "
                       "only reads it, so release it yourself, after any cross-examination")
     meet.add_argument("--members", help="a round one's members, comma-separated, each at most once: claude (Claude "
-                      "Fable), codex (Codex gpt-6-astra), gemini (the verified Gemini planning model); no setting, "
+                      "Fable), codex (Codex gpt-6.3-astra), gemini (the verified Gemini planning model); no setting, "
                       "task size or escalation adds a member")
     meet.add_argument("--run", help="the run ID of a completed round of this repository, to cross-examine")
     meet.add_argument("--cross-examine", action="store_true", help="with --run: the round's one cross-examination")

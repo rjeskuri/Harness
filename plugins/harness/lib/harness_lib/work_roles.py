@@ -34,7 +34,7 @@ from harness_lib.work_stages import *
 
 WRITER_SANDBOX = "workspace-write"
 BUNDLE_ROLES = ("reviewer", "researcher")
-BUNDLE_TIMEOUT = 480
+BUNDLE_TIMEOUT = None
 COMMITTING_ROLES = ("test-author", "coder")   # the breaker's scratch is never committed
 GIT_LOCATION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE")
@@ -371,9 +371,12 @@ def start_bundle_role(repo, args):
         raise Problem("a bundle reviewer requires --ticket, --head and --stage")
     if args.stage not in (None, "review", "fix") or (args.stage and args.ticket is None):
         raise Problem("a bundle stage requires --ticket and must be review or fix")
-    timeout = 480 if args.run_timeout is None else args.run_timeout
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise Problem("--run-timeout must be a finite positive number of seconds")
+    timeout = BUNDLE_TIMEOUT if args.run_timeout is None else args.run_timeout
+    if timeout is not None:
+        if not math.isfinite(timeout) or timeout < 0:
+            raise Problem("--run-timeout must be a finite nonnegative number of seconds")
+        if timeout == 0:
+            timeout = None
     purpose = "review" if args.role == "reviewer" else "planning"
     driver = args.provider
     native = driver == "claude"
@@ -687,9 +690,13 @@ def cmd_role(repo, args):
         if record["outcome"] is None:
             raise Problem(f"role {args.id} still has live or uncertain descendants")
     else:
-        if not math.isfinite(args.timeout) or args.timeout < 0:
-            raise Problem("--timeout must be a finite nonnegative number of seconds")
-        record = roles.wait_role(repo.key, args.id, args.timeout)
+        if getattr(args, "no_timeout", False):
+            wait_timeout = None
+        else:
+            if not math.isfinite(args.timeout) or args.timeout < 0:
+                raise Problem("--timeout must be a finite nonnegative number of seconds")
+            wait_timeout = args.timeout
+        record = roles.wait_role(repo.key, args.id, wait_timeout)
 
     def settle(found):
         if found["outcome"] == "usage-limit":

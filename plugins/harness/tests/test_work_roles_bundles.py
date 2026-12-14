@@ -84,8 +84,8 @@ BUNDLED = [dict(slug=slug, display_name=name, context_window=400000, default_rea
                 experimental_supported_tools=["clock", "send_message_to_user_async", "request_user_input_async"],
                 supports_search_tool=True, use_responses_lite=True)
            for slug, name in (("gpt-6.2-sol", "GPT-6.2 Sol"), ("gpt-6-astra", "GPT-6 Astra"),
-                              ("gpt-5.4-mini", "GPT-5.4 Mini"))]
-MODELS = ("gpt-6-astra", "gpt-6.2-sol")
+                              ("gpt-6.3-astra", "GPT-6.3 Astra"), ("gpt-5.4-mini", "GPT-5.4 Mini"))]
+MODELS = ("gpt-6.3-astra", "gpt-6-astra", "gpt-6.2-sol")
 
 # The TOML the probe writes, shared by the fake (to answer config/read) and the assertions.
 TOML_SUBSET = r'''
@@ -869,6 +869,21 @@ class BundleRoles(RowsInProcess, RoleFixture):
         text = self.ok("role", "wait", run["id"], "--timeout", "0", env=self.environment)
         self.assertEqual(text.stdout.strip(), run["output"])
         self.assertEqual(self.sessions(), [], "a checkout role took the bundle launch")
+
+    def test_bundle_role_defaults_to_uncapped_and_supports_no_timeout_wait(self):
+        bundle = self.bundle(review=False)
+        self.provider("ok", REVIEW)
+        run = self.started(self.launch(bundle, role="researcher", stage=None))
+        res = self.work("role", "wait", run["id"], "--no-timeout", "--json", env=self.environment)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        record = json.loads(res.stdout)
+        self.assertEqual(record["outcome"], "ok")
+        self.assertIsNone(record.get("run_timeout"))
+        # Explicit --run-timeout 0 is also uncapped (None).
+        run0 = self.started(self.launch(bundle, role="researcher", stage=None, extra=("--run-timeout", "0")))
+        res0 = self.work("role", "wait", run0["id"], "--no-timeout", "--json", env=self.environment)
+        self.assertEqual(res0.returncode, 0, res0.stdout + res0.stderr)
+        self.assertIsNone(json.loads(res0.stdout).get("run_timeout"))
 
 
 class ToolFreeTuple(unittest.TestCase):

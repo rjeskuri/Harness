@@ -84,7 +84,7 @@ def parser():
     rstart.add_argument("--effort", choices=EFFORTS)
     rstart.add_argument("--bundle", metavar="PATH", help="use a validated discovery bundle for reviewer or researcher")
     rstart.add_argument("--run-timeout", type=float, metavar="SECONDS",
-                        help="bundle turn deadline (default 480), separate from role wait --timeout")
+                        help="optional bundle turn deadline in seconds (default: uncapped; 0 also uncapped)")
     select_provider = rstart.add_mutually_exclusive_group()
     select_provider.add_argument("--driver", dest="provider", choices=("codex", "claude", "gemini"),
                                  default=argparse.SUPPRESS,
@@ -108,6 +108,8 @@ def parser():
         action.add_argument("id")
         if name == "wait":
             action.add_argument("--timeout", type=float, default=540, help="how long to poll before returning exit 8")
+            action.add_argument("--no-timeout", action="store_true",
+                                help="poll without a deadline until the role finishes")
 
     attempt = sub.add_parser("attempt", parents=[with_repo, with_json],
                              help="record a stage's result; prints done, retry, escalate <tier> [<effort>] or "

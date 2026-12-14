@@ -42,7 +42,7 @@ DEFAULT_NON_TOOL_FEATURES = frozenset({
     "mcp_shared_repl_cwd",
     "mentions_v2",
 })
-DEFAULT_VERIFY_MODELS = ("gpt-6-astra", "gpt-6.2-sol", "gpt-6.2-astra")
+DEFAULT_VERIFY_MODELS = ("gpt-6.3-astra", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.2-astra")
 NATIVE_VENDOR_PATHS = (
     ("codex-darwin-arm64", "aarch64-apple-darwin"),
     ("codex-darwin-x64", "x86_64-apple-darwin"),

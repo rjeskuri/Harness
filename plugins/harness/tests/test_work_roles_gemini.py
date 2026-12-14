@@ -564,3 +564,11 @@ class GeminiRoles(RoleFixture):
             self.assertNotIn(record["outcome"], (None, "ok", "usage-limit", "timed-out"))
             self.assertIn(record.get("observed_model"), (None, "gemini-4-hydrogen-low"))
             self.assertFalse(Path(record["output"]).exists())
+
+    def test_default_bundle_role_omits_print_timeout_for_uncapped_agy(self):
+        plan_bundle = self.bundle("researcher")
+        record = self.wait(self.started(self.start(plan_bundle)))
+        self.assertEqual(record["outcome"], "ok", record)
+        self.assertIsNone(record.get("run_timeout"))
+        call = self.received()
+        self.assertNotIn("--print-timeout", call["args"], call["args"])

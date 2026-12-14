@@ -321,13 +321,18 @@ def _refresh(key, role_id, stop=False):
 
 
 def wait_role(key, role_id, timeout):
-    deadline = time.monotonic() + timeout
+    deadline = None if timeout is None else time.monotonic() + timeout
     while True:
         record = _refresh(key, role_id)
-        remaining = deadline - time.monotonic()
-        if record["outcome"] or remaining <= 0:
+        if record["outcome"]:
             return record
-        time.sleep(min(0.1, remaining))
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return record
+            time.sleep(min(0.1, remaining))
+        else:
+            time.sleep(0.1)
 
 
 def stop_role(key, role_id):

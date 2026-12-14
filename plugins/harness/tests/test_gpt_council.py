@@ -232,7 +232,22 @@ class Council(CouncilFixture):
         report = self.report(self.council("codex", env=env))
         self.assertEqual([row["member"] for row in report["participants"]], ["codex"])
         self.assertEqual(report["skipped"], [])
-        self.assertEqual([(row["member"], row["model"]) for row in report["advice"]], [("codex", "gpt-6-astra")])
+        self.assertEqual([(row["member"], row["model"]) for row in report["advice"]], [("codex", "gpt-6.3-astra")])
         self.assertEqual([call["member"] for call in self.model_calls()], ["codex"])
         self.assertEqual([record["driver"] for record in self.role_records().values()], ["codex"])
+        self.assert_released()
+
+    def test_council_defaults_to_uncapped_run_timeout_and_wait(self):
+        self.discover("a_small.py")
+        report = self.report(self.council("claude,codex,gemini"))
+        self.assertEqual(len(report["participants"]), 3, report)
+        records = self.role_records()
+        self.assertEqual(len(records), 3)
+        for rid, record in records.items():
+            self.assertIsNone(record.get("run_timeout"), f"council run {rid} must default to uncapped run_timeout")
+        # Also verify harness-gpt module constants are uncapped by default.
+        from pathlib import Path
+        gpt_src = (Path(__file__).resolve().parents[1] / "bin" / "harness-gpt").read_text(encoding="utf-8")
+        self.assertIn("COUNCIL_WAIT = None", gpt_src)
+        self.assertIn("TURN_TIMEOUT = None", gpt_src)
         self.assert_released()

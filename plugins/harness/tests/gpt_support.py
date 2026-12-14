@@ -33,7 +33,7 @@ from work_roles_support import PLUGIN
 from work_support import CopiedProject, WorkTest, executable, write
 
 MEMBERS = ("claude", "codex", "gemini")
-MODEL_OF = {"claude": "fable", "codex": "gpt-6-astra", "gemini": PLANNING_MODEL}
+MODEL_OF = {"claude": "fable", "codex": "gpt-6.3-astra", "gemini": PLANNING_MODEL}
 REPORT_KEYS = ("run", "head", "input_digests", "participants", "skipped", "advice", "timing", "usage")
 DIGESTS = ("brief_sha256", "manifest_sha256", "evidence_sha256")
 SESSION = "550e8400-e29b-41d4-a716-446655440663"
