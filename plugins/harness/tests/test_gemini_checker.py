@@ -63,7 +63,7 @@ if args == ["--version"]:
         sys.exit(1)
     print(Path(__file__).with_suffix(".version").read_text(encoding="utf-8").strip())
 elif args == ["models"]:
-    print("gemini-4-neon-high  Gemini 4 Neon (High)\ngemini-4-neon-low  Gemini 4 Neon (Low)")
+    print("gemini-4-carbon-high  Gemini 4 Carbon (High)\ngemini-4-neon-high  Gemini 4 Neon (High)\ngemini-4-neon-low  Gemini 4 Neon (Low)")
 elif args == ["usage", "--json"]:
     if os.environ.get("AGY_AUTH") == "missing":
         print("AGY_ERROR: " + json.dumps({"status": "UNAUTHENTICATED", "short_error": RAW_SECRET}), file=sys.stderr)
@@ -251,6 +251,12 @@ class ShippedGeminiChecker(WorkTest):
         write(self.host_config_path, json.dumps({"planning": {"model": "gemini-4-neon-low", "mode": "plan"}}))
         self.save_verified_planning(checker_tool=checker_copy)
         self.assertIs(self.provider_status("planning", work_tool=work_copy)["ready"], True)
+        # Default reader model for council (planning) and review is gemini-4-carbon-high.
+        lib = str(PLUGIN_DIR / "lib")
+        if lib not in sys.path:
+            sys.path.insert(0, lib)
+        from harness_lib import gemini_readiness
+        self.assertEqual(gemini_readiness.DEFAULT_READER_MODEL, "gemini-4-carbon-high")
 
         mutations = (
             ("agy settings", self.settings_path, json.dumps({"colorScheme": "light", "trustedWorkspaces": [self.repo]}), "config sha256"),
@@ -283,6 +289,12 @@ class ShippedGeminiChecker(WorkTest):
                         if target.parent.name == ".gemini" and not any(target.parent.iterdir()):
                             target.parent.rmdir()
         self.assertIs(self.provider_status("planning", work_tool=work_copy)["ready"], True)
+        # Default reader model for council (planning) and review is gemini-4-carbon-high.
+        lib = str(PLUGIN_DIR / "lib")
+        if lib not in sys.path:
+            sys.path.insert(0, lib)
+        from harness_lib import gemini_readiness
+        self.assertEqual(gemini_readiness.DEFAULT_READER_MODEL, "gemini-4-carbon-high")
 
     def test_expired_future_or_tampered_evidence_fails_closed(self):
         for label, stamp in (("expired", STALE), ("future", FUTURE), ("malformed", "not-a-timestamp")):

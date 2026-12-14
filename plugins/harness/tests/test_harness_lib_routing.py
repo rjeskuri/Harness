@@ -901,7 +901,7 @@ class Module(RoutingCase):
 
 class CodexRoutes(RoutingCase):
     def test_code_review_and_planner_routes_table(self):
-        sol, astra = "gpt-6.2-sol", "gpt-6-astra"
+        sol, astra = "gpt-6.2-sol", "gpt-6.3-astra"
         for size, risk, code, review in (("S", "low", "high", "high"), ("L", "low", "xhigh", "high"),
                                           ("M", "high", "xhigh", "xhigh"), (None, None, "high", "high")):
             for result, model, effort in (
@@ -912,7 +912,7 @@ class CodexRoutes(RoutingCase):
                 self.assertEqual(result, {"tier": model, "effort": effort, "from": "labels", "labels_tier": model})
 
     def test_codex_next_route(self):
-        for model in ("gpt-6.2-sol", "gpt-6-astra"):
+        for model in ("gpt-6.2-sol", "gpt-6.3-astra"):
             self.assertEqual(self.routing.codex_next_route(model, "high"), (model, "xhigh"))
             for effort in ("xhigh", "max"):
                 self.assertIsNone(self.routing.codex_next_route(model, effort))
@@ -970,40 +970,40 @@ class AsymmetricStageRoute(RoutingCase):
         )
 
     def test_codex_and_gemini_asymmetric_stage_routing(self):
-        # Codex: Mid-Tier gpt-6.2-sol on S/M low Attempt 1; Frontier gpt-6-astra on Attempt 2+, breaker, review, L/high.
+        # Codex: Mid-Tier gpt-6.2-sol on S/M low Attempt 1; Frontier gpt-6.3-astra on Attempt 2+, breaker, review, L/high.
         self.assertEqual(
             self.routing.stage_route("code", "bug", "M", "low", driver="codex", attempt=1)["tier"],
             "gpt-6.2-sol",
         )
         self.assertEqual(
             self.routing.stage_route("code", "bug", "M", "low", driver="codex", attempt=2)["tier"],
-            "gpt-6-astra",
+            "gpt-6.3-astra",
         )
         self.assertEqual(
             self.routing.stage_route("review", "task", "S", "low", driver="codex", attempt=1)["tier"],
-            "gpt-6-astra",
+            "gpt-6.3-astra",
         )
         self.assertEqual(
             self.routing.stage_route("breaker", "task", "S", "low", driver="codex", attempt=1)["tier"],
-            "gpt-6-astra",
+            "gpt-6.3-astra",
         )
 
-        # Gemini: Mid-Tier neon-high (or neon-medium on S non-bug) on Attempt 1; Frontier neon-xhigh on Attempt 2+/review/L/high.
+        # Gemini: Mid-Tier neon-high (or neon-medium on S non-bug) on Attempt 1; Frontier carbon-high on Attempt 2+/review/L/high.
         self.assertEqual(
             self.routing.stage_route("tests", "bug", "M", "low", driver="gemini", attempt=1)["tier"],
             "gemini-4-neon-high",
         )
         self.assertEqual(
             self.routing.stage_route("tests", "bug", "M", "low", driver="gemini", attempt=2)["tier"],
-            "gemini-4-neon-xhigh",
+            "gemini-4-carbon-high",
         )
         self.assertEqual(
             self.routing.stage_route("review", "task", "S", "low", driver="gemini", attempt=1)["tier"],
-            "gemini-4-neon-xhigh",
+            "gemini-4-carbon-high",
         )
         self.assertEqual(
             self.routing.stage_route("code", "task", "L", "low", driver="gemini", attempt=1)["tier"],
-            "gemini-4-neon-xhigh",
+            "gemini-4-carbon-high",
         )
 
 

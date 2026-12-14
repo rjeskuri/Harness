@@ -130,12 +130,12 @@ class PreferIndependentTest(WorkTest):
         self.assertEqual((td["provider"], td["tier"], td["effort"]), ("claude", "opus", "xhigh"))
         self.assertIs(td.get("fallback_self_review"), True)
 
-        # Codex fallback routes to gpt-6-astra.
+        # Codex fallback routes to gpt-6.3-astra.
         ctier = self.run_bin(self.board_bin, "tier", "12", "--stage", "review", "--json", out=("claude",),
                              HARNESS_DRIVER="codex", HARNESS_REVIEW_DRIVER="prefer-independent")
         self.assertEqual(ctier.returncode, 0, ctier.stdout + ctier.stderr)
         ctd = json.loads(ctier.stdout)
-        self.assertEqual((ctd["provider"], ctd["tier"], ctd["effort"]), ("codex", "gpt-6-astra", "high"))
+        self.assertEqual((ctd["provider"], ctd["tier"], ctd["effort"]), ("codex", "gpt-6.3-astra", "high"))
         self.assertIs(ctd.get("fallback_self_review"), True)
 
     def test_independence_allows_low_risk_fallback_and_requires_manual_land_for_high_risk(self):

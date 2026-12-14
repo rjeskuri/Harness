@@ -167,13 +167,13 @@ class GeminiRoutingTest(WorkTest):
         self.assertEqual(routing.gemini_code_route("task", "S", "low")["tier"], "gemini-4-neon-medium")
         self.assertEqual(routing.gemini_code_route("bug", "S", "low")["tier"], "gemini-4-neon-high")
         self.assertEqual(routing.gemini_code_route("task", "M", "low")["tier"], "gemini-4-neon-high")
-        self.assertEqual(routing.gemini_code_route("task", "L", "low")["tier"], "gemini-4-neon-xhigh")
-        self.assertEqual(routing.gemini_code_route("task", "S", "high")["tier"], "gemini-4-neon-xhigh")
-        self.assertEqual(routing.gemini_review_route("low")["tier"], "gemini-4-neon-xhigh")
-        self.assertEqual(routing.gemini_review_route("high")["tier"], "gemini-4-neon-xhigh")
+        self.assertEqual(routing.gemini_code_route("task", "L", "low")["tier"], "gemini-4-carbon-high")
+        self.assertEqual(routing.gemini_code_route("task", "S", "high")["tier"], "gemini-4-carbon-high")
+        self.assertEqual(routing.gemini_review_route("low")["tier"], "gemini-4-carbon-high")
+        self.assertEqual(routing.gemini_review_route("high")["tier"], "gemini-4-carbon-high")
         self.assertEqual(routing.next_attempt_route("gemini-4-neon-medium", None, "gemini"), ("gemini-4-neon-high", None))
-        self.assertEqual(routing.next_attempt_route("gemini-4-neon-high", None, "gemini"), ("gemini-4-neon-xhigh", None))
-        self.assertIsNone(routing.next_attempt_route("gemini-4-neon-xhigh", None, "gemini"))
+        self.assertEqual(routing.next_attempt_route("gemini-4-neon-high", None, "gemini"), ("gemini-4-carbon-high", None))
+        self.assertIsNone(routing.next_attempt_route("gemini-4-carbon-high", None, "gemini"))
 
     def test_stage_preview_and_board_tier_select_verified_gemini_and_refuse_unverified(self):
         self.put_ticket("task", "S", "low")
@@ -194,7 +194,7 @@ class GeminiRoutingTest(WorkTest):
         tier = self.run_bin(self.board_bin, "tier", "12", "--stage", "review", "--json", out=("codex",), HARNESS_REVIEW_DRIVER="auto")
         self.assertEqual(tier.returncode, 0, tier.stdout + tier.stderr)
         tier_data = json.loads(tier.stdout)
-        self.assertEqual((tier_data["provider"], tier_data["tier"], tier_data["effort"]), ("gemini", "gemini-4-neon-xhigh", None))
+        self.assertEqual((tier_data["provider"], tier_data["tier"], tier_data["effort"]), ("gemini", "gemini-4-carbon-high", None))
 
         # Review verification still refuses a Gemini builder's code stage.
         unverified_code = self.run_bin(self.board_bin, "tier", "12", "--json", HARNESS_BUILD_DRIVER="gemini")

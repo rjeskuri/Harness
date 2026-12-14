@@ -9,7 +9,7 @@ from work_support import CopiedProject, HERE, WorkTest, executable, setUpModule,
 
 BOARD = Path(HERE).parent / "bin/harness-board"
 SOL = "gpt-6.2-sol"
-ASTRA = "gpt-6-astra"
+ASTRA = "gpt-6.3-astra"
 
 
 class CodexStages(CopiedProject, WorkTest):
