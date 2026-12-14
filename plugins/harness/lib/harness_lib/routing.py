@@ -15,10 +15,10 @@ from harness_lib.settings import setting, settings_env
 
 TIERS = ("sonnet", "opus", "fable")
 CODEX_CODER = "gpt-6.2-sol"
-CODEX_REVIEWER = "gpt-6-astra"
+CODEX_REVIEWER = "gpt-6.3-astra"
 GEMINI_CODER_SMALL = "gemini-4-neon-medium"
 GEMINI_CODER = "gemini-4-neon-high"
-GEMINI_REVIEWER = "gemini-4-neon-xhigh"
+GEMINI_REVIEWER = "gemini-4-carbon-high"
 GEMINI_LADDER = (GEMINI_CODER_SMALL, GEMINI_CODER, GEMINI_REVIEWER)
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 WAVE_EFFORT = "xhigh"
@@ -166,7 +166,7 @@ def codex_planner_route():
 
 
 def codex_next_route(model, effort):
-    if model in (CODEX_CODER, CODEX_REVIEWER) and effort in (None, "low", "medium", "high"):
+    if model in (CODEX_CODER, CODEX_REVIEWER, "gpt-6-astra") and effort in (None, "low", "medium", "high"):
         return model, LABEL_EFFORT
     return None
 
@@ -197,7 +197,7 @@ def gemini_next_route(model, effort):
 
 def next_attempt_route(tier, effort, driver):
     """Select the escalation ladder for a live or recorded attempt."""
-    if driver == "codex" or tier in (CODEX_CODER, CODEX_REVIEWER):
+    if driver == "codex" or tier in (CODEX_CODER, CODEX_REVIEWER, "gpt-6-astra"):
         return codex_next_route(tier, effort)
     if driver == "gemini" or tier in GEMINI_LADDER:
         return gemini_next_route(tier, effort)
@@ -209,7 +209,7 @@ def stage_route(stage, kind, size, risk, routing=None, *, driver="claude", attem
 
     Attempt-1 `tests` and `code` on `size:S` and `size:M` `risk:low` tickets (including bugs, tasks,
     chores, refactors) route to Mid-Tier (`sonnet` / `gemini-4-neon-high` or `neon-medium` /
-    `gpt-6.2-sol`), escalating to Frontier (`opus` / `gemini-4-neon-xhigh` / `gpt-6-astra`) on
+    `gpt-6.2-sol`), escalating to Frontier (`opus` / `gemini-4-carbon-high` / `gpt-6.3-astra`) on
     Attempt 2+. `review`, `breaker`, `size:L`, and `risk:high` stay on Frontier from Attempt 1.
     Explicit project routing overrides (`HARNESS_CODE_TIER`, `HARNESS_REVIEW_TIER`) still win.
     """

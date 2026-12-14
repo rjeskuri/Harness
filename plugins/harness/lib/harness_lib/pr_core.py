@@ -24,6 +24,7 @@ from harness_lib.cli import Parser, Problem, run_main
 from harness_lib.timeline import remember as remember_milestone
 from harness_lib.secret_patterns import COMPILED
 from harness_lib.notify import notify
+from harness_lib.routing import CODEX_REVIEWER
 from harness_lib.gh import describe, gh_run, gh as lib_gh, gh_json as lib_gh_json
 
 
@@ -550,7 +551,7 @@ def role_findings(repo, args):
             raise Problem(f"{run_id} lacks its requested model or effort")
         text = bundle_review(repo, args.number, record)
     else:
-        if model != "gpt-6-astra" or not isinstance(effort, str) or not effort.strip():
+        if model not in (CODEX_REVIEWER, "gpt-6-astra") or not isinstance(effort, str) or not effort.strip():
             raise Problem(f"{run_id} lacks the Astra primary review model or effort")
         if record.get("output") != str(output) or output.is_symlink() or not output.is_file():
             raise Problem(f"{run_id} has no recorded review output")

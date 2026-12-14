@@ -59,7 +59,7 @@ __all__ = ["setUpModule", "tearDownModule"]
 
 BOARD = os.path.join(os.path.dirname(TOOL), "harness-board")
 SOL = "gpt-6.2-sol"
-ASTRA = "gpt-6-astra"
+ASTRA = "gpt-6.3-astra"
 # A Claude host whose code stages a Codex builder runs and whose review a Claude reviewer runs.
 MIXED = {"HARNESS_DRIVER": "claude", "HARNESS_BUILD_DRIVER": "codex", "HARNESS_REVIEW_DRIVER": "claude"}
 PROVIDER_BINS = {}

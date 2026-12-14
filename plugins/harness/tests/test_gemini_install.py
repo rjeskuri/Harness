@@ -48,6 +48,7 @@ if args == ["--version"]:
     print(Path(VERSION_FILE).read_text(encoding="utf-8").strip())
     sys.exit(0)
 if args == ["models"]:
+    print("gemini-4-carbon-high  Gemini 4 Carbon (High)")
     print("gemini-4-neon-high  Gemini 4 Neon (High)")
     print("gemini-4-neon-medium  Gemini 4 Neon (Medium)")
     print("gemini-4-neon-low  Gemini 4 Neon (Low)")
@@ -75,6 +76,7 @@ model = opts.get("model", "gemini-4-neon-high")
 log_file = opts.get("log-file")
 
 label_map = {
+    "gemini-4-carbon-high": "Gemini 4 Carbon (High)",
     "gemini-4-neon-high": "Gemini 4 Neon (High)",
     "gemini-4-neon-medium": "Gemini 4 Neon (Medium)",
     "gemini-4-neon-low": "Gemini 4 Neon (Low)",

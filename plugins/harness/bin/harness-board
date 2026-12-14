@@ -1533,7 +1533,7 @@ def parser():
     tier.add_argument("number", type=issue_number, metavar="N")
     tier.add_argument("--stage", choices=("review",),
                       help="the review stage, routed by the reviewer: for Claude HARNESS_REVIEW_TIER when set, else "
-                           "opus (at effort xhigh for a risk:high ticket); for Codex gpt-6-astra")
+                           "opus (at effort xhigh for a risk:high ticket); for Codex gpt-6.3-astra")
     tier.add_argument("--role", choices=("tests", "code", "breaker", "review"),
                       help="asymmetric stage route (#783): tests/code use Mid-Tier on size:S/M risk:low Attempt 1 "
                            "and escalate to Frontier on retry; breaker and review stay Frontier")

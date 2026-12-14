@@ -22,7 +22,7 @@ class WorkRoles(RoleFixture):
         self.assertEqual(record["brief_sha256"], hashlib.sha256(Path(self.brief).read_bytes()).hexdigest())
         argv, prompt, cwd, env, _ = json.loads(self.calls.read_text())
         self.assertEqual((cwd, argv[argv.index("-C")+1], argv[argv.index("-s")+1]), (self.linked, cwd, "read-only"))
-        self.assertEqual(argv[argv.index("-m")+1], "gpt-6-astra")
+        self.assertEqual(argv[argv.index("-m")+1], "gpt-6.3-astra")
         self.assertEqual(argv[-1], "-")
         self.assertNotIn("--trust", argv)
         self.assertNotIn("--dangerously-bypass-hook-trust", argv)

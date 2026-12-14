@@ -18,7 +18,7 @@ from harness_lib import providers
 from harness_lib.paths import canonical_path, repo_key
 from harness_lib.text import first_line, harness_home, home
 
-DEFAULT_READER_MODEL = "gemini-4-neon-high"
+DEFAULT_READER_MODEL = "gemini-4-carbon-high"
 READER_MODE = "plan"
 DEFAULT_WRITER_MODEL = "gemini-4-neon-high"
 DEFAULT_WRITER_MODE = "accept-edits"

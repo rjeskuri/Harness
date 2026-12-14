@@ -49,7 +49,7 @@ from work_support import BINS, TOOL, Keys, WorkTest, executable, tearDownModule,
 __all__ = ["setUpModule", "tearDownModule"]
 
 SOL = "gpt-6.2-sol"
-ASTRA = "gpt-6-astra"
+ASTRA = "gpt-6.3-astra"
 HOST = "12345678-1234-4000-8000-000000000660"          # the Claude host's session
 MIXED = {"HARNESS_BUILD_DRIVER": "codex", "HARNESS_REVIEW_DRIVER": "claude"}
 TEST_FILE = "tests/test_widget.py"
