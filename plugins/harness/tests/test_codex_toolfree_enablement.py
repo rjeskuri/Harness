@@ -288,6 +288,10 @@ class TestCodexToolfreeEnablement(unittest.TestCase):
             else:
                 os.environ["CODEX_HOME"] = old_chome
 
+    def test_default_verify_models_includes_gpt_6_3_astra(self):
+        from harness_lib import codex_toolfree
+        self.assertIn("gpt-6.3-astra", codex_toolfree.DEFAULT_VERIFY_MODELS)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -142,7 +142,7 @@ pathlib.Path(args[args.index("-o") + 1]).write_text(checked if "--output-schema"
         call = json.loads(self.log.read_text())
         self.assertIn("source/app.py", call["files"])
         self.assertFalse(any(".env" in x or "credentials" in x or "service-account" in x or "secrets.yaml" in x or "private.py" in x for x in call["files"]))
-        self.assertIn("gpt-6-astra", call["args"])
+        self.assertIn("gpt-6.3-astra", call["args"])
         self.assertEqual(call["args"][:4], ["--no-daemon", "-a", "never", "exec"])
         self.assertTrue(asks_never(call["args"]), call["args"])
         self.assertIn("--ignore-rules", call["args"])

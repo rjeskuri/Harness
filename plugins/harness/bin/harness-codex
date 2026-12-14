@@ -698,7 +698,7 @@ def main():
     vtf = subs.add_parser("verify-toolfree",
                           help="verify the signed-in tool-free Codex bundle launch and record it in toolfree.json")
     vtf.add_argument("--model", action="append", dest="models",
-                     help="model slug to verify (repeatable; default: gpt-6-astra, gpt-6.2-sol, gpt-6.2-astra)")
+                     help="model slug to verify (repeatable; default: gpt-6.3-astra, gpt-6-astra, gpt-6.2-sol, gpt-6.2-astra)")
     vtf.add_argument("--codex-home")
     vtf.add_argument("--json", action="store_true")
     subs.add_parser("probe")
