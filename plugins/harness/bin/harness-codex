@@ -41,7 +41,7 @@ EVENT_ENTRIES = (
     ("PostToolUse", "Bash|apply_patch",
      {"type": "command", "command": shlex.join(["python3", str(EVENTS_ADAPTER)]), "timeout": 60}),
 )
-PIN = "0.174.0"   # the CLI whose facts docs/research/codex-driver.md verified (#602)
+PIN = "0.177.4"   # the verified Codex CLI pin (updated from 0.174.0)
 # The owner's instructions go in a marked block of <codex home>/AGENTS.md, and the whole file must stay within
 # Codex's project-doc limit (project_doc_max_bytes). Each generated skill folder holds the marker (#571).
 BEGIN, END = b"<!-- harness:begin -->", b"<!-- harness:end -->"

@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import tempfile
 from pathlib import Path
 from typing import Any, Iterable
@@ -448,6 +449,124 @@ def _extract_transcript_event(obj: dict[str, Any], default_cli: str, file_path: 
     return None
 
 
+_CODEX_EXEC_ID_RE = re.compile(r'id:\s*"(exec-[^"]+)"')
+_CODEX_DECISION_RE = re.compile(r"decision:\s*([a-z_]+)")
+
+
+def _unwrap_shell_command(command: Any) -> str:
+    if isinstance(command, list):
+        if len(command) == 3 and Path(str(command[0])).name in ("sh", "bash", "zsh") and command[1] in ("-c", "-lc"):
+            return str(command[2])
+        return " ".join(str(tok) for tok in command)
+    return str(command or "")
+
+
+def scan_codex_approvals(
+    *,
+    since_days: int = 7,
+    codex_home: str | os.PathLike[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Scan Codex's `logs_2.sqlite` for interactive `exec_approval` submissions and correlate each
+    `exec-*` ID with its `CommandExecution` command and cwd in `<codex_home>/sessions/**/*.jsonl`."""
+    root = Path(codex_home) if codex_home is not None else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    db = root / "logs_2.sqlite"
+    if not db.is_file():
+        return []
+    cutoff = dt.datetime.now(dt.timezone.utc).timestamp() - max(1, int(since_days)) * 86400
+    approvals: dict[str, tuple[int, str, str]] = {}
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
+        try:
+            rows = con.execute(
+                "SELECT ts, thread_id, feedback_log_body FROM logs "
+                "WHERE target = 'codex_core::session::handlers' "
+                "AND feedback_log_body LIKE '%operation=\"exec_approval\"%' "
+                "AND ts >= ?",
+                (int(cutoff),),
+            ).fetchall()
+        finally:
+            con.close()
+    except (OSError, sqlite3.Error):
+        return []
+
+    thread_ids: set[str] = set()
+    for ts_val, thread_id, body in rows:
+        body_s = str(body or "")
+        m_id = _CODEX_EXEC_ID_RE.search(body_s)
+        if not m_id:
+            continue
+        exec_id = m_id.group(1)
+        m_dec = _CODEX_DECISION_RE.search(body_s)
+        decision = m_dec.group(1) if m_dec else "unknown"
+        tid = str(thread_id or "")
+        approvals[exec_id] = (int(ts_val or 0), tid, decision)
+        if tid:
+            thread_ids.add(tid)
+
+    if not approvals:
+        return []
+
+    exec_details: dict[str, tuple[str, str, str]] = {}
+    sessions_dir = root / "sessions"
+    if sessions_dir.is_dir():
+        for file_path in sessions_dir.rglob("*.jsonl"):
+            if thread_ids and not any(tid in file_path.name for tid in thread_ids):
+                try:
+                    if file_path.stat().st_mtime < cutoff:
+                        continue
+                except OSError:
+                    continue
+            try:
+                text = file_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if not any(eid in text for eid in approvals):
+                continue
+            for line in text.splitlines():
+                if not any(eid in line for eid in approvals):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                payload = obj.get("payload")
+                item = payload.get("item") if isinstance(payload, dict) else None
+                if not isinstance(item, dict) or item.get("type") != "CommandExecution":
+                    continue
+                eid = str(item.get("id") or "")
+                if eid not in approvals:
+                    continue
+                raw_cwd = str(item.get("cwd") or "")
+                if raw_cwd.startswith("file://"):
+                    raw_cwd = raw_cwd[len("file://"):]
+                cmd_str = _unwrap_shell_command(item.get("command"))
+                ts_iso = str(obj.get("timestamp") or "")
+                exec_details[eid] = (ts_iso, raw_cwd, cmd_str)
+
+    found: list[dict[str, Any]] = []
+    for eid, (ts_val, tid, decision) in approvals.items():
+        ts_iso, raw_cwd, cmd_str = exec_details.get(eid, ("", "", ""))
+        if not ts_iso:
+            ts_iso = dt.datetime.fromtimestamp(ts_val, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if ts_val else now_iso()
+        prefix, flags = analyze_command(cmd_str)
+        found.append({
+            "ts": ts_iso,
+            "cli": "codex",
+            "repo": _repo_name("", raw_cwd),
+            "session_id": tid,
+            "source": "codex_exec_approval",
+            "tool": "Bash",
+            "prefix": prefix,
+            "shape_flags": flags,
+            "ask_first": is_ask_first(cmd_str, prefix),
+            "redacted_command": redact_text(cmd_str, max_chars=MAX_CMD_CHARS),
+            "reason": f"Codex exec_approval ({decision})",
+        })
+    return found
+
+
 def scan_transcripts(
     *,
     since_days: int = 7,
@@ -524,6 +643,8 @@ def load_events(
             if isinstance(ev, dict):
                 events.append(ev)
 
+    if path is None:
+        events.extend(scan_codex_approvals(since_days=days))
     if include_transcripts:
         events.extend(scan_transcripts(since_days=days))
 
