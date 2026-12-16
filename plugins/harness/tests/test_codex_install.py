@@ -39,7 +39,7 @@ REPO = PLUGIN.parents[1]
 sys.path.insert(0, str(PLUGIN / "lib"))
 from harness_lib.driver_materials import SUPPORTED_SKILLS, render_skill  # noqa: E402
 
-PIN = "0.174.0"
+PIN = "0.177.4"
 BEGIN, END = "<!-- harness:begin -->", "<!-- harness:end -->"
 RULES_PATH = Path("rules/harness.rules")
 RULES_BEGIN, RULES_END = b"# BEGIN Harness terminal rules", b"# END Harness terminal rules"
@@ -64,7 +64,7 @@ BINDING_TOKEN = "foxtrot-571"   # appended to the copied codex/bindings/common.m
 FAKE_CODEX = """#!/usr/bin/env python3
 import sys
 if sys.argv[1:] == ["--version"]:
-    print("codex-cli 0.174.0")
+    print("codex-cli 0.177.4")
     sys.exit(0)
 sys.exit(1)
 """

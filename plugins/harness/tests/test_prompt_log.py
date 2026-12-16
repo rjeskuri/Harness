@@ -366,6 +366,63 @@ class TestPromptLog(unittest.TestCase):
         self.assertTrue(prompt_log.is_ask_first("gcloud projects create htb-nar-1211"))
         self.assertFalse(prompt_log.is_ask_first("gcloud projects list --configuration=horsetrack"))
 
+    def test_scan_codex_approvals_correlates_logs_sqlite_and_rollout(self):
+        import sqlite3
+        import time
+        from harness_lib import prompt_log
+
+        codex_home = self.home / ".codex"
+        sessions_dir = codex_home / "sessions" / "2026" / "12" / "16"
+        sessions_dir.mkdir(parents=True)
+
+        tid = "01a27c6f-6c14-7131-a7cf-f3036efd064e"
+        exec_id = "exec-c9d21bed-54d6-4798-a3bb-455ba39ef7b7"
+        now_ts = int(time.time())
+
+        db = codex_home / "logs_2.sqlite"
+        con = sqlite3.connect(str(db))
+        con.execute("CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER, thread_id TEXT, target TEXT, feedback_log_body TEXT)")
+        con.execute(
+            "INSERT INTO logs (ts, thread_id, target, feedback_log_body) VALUES (?, ?, ?, ?)",
+            (
+                now_ts,
+                tid,
+                "codex_core::session::handlers",
+                f'Submission thread_id={tid} operation="exec_approval" op=ExecApproval {{ id: "{exec_id}", decision: approved }}',
+            ),
+        )
+        con.commit()
+        con.close()
+
+        rollout = sessions_dir / f"rollout-2026-12-16T10-20-06-{tid}.jsonl"
+        rollout.write_text(
+            json.dumps({
+                "timestamp": "2026-12-16T04:30:35Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "thread_id": tid,
+                    "item": {
+                        "type": "CommandExecution",
+                        "id": exec_id,
+                        "cwd": "file:///Users/test/Projects/HorseTrackBetting",
+                        "command": ["/bin/zsh", "-lc", "uv run python -c 'import sys; print(1)'"],
+                    },
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        events = prompt_log.scan_codex_approvals(since_days=7, codex_home=codex_home)
+        self.assertEqual(len(events), 1, events)
+        ev = events[0]
+        self.assertEqual(ev["cli"], "codex")
+        self.assertEqual(ev["source"], "codex_exec_approval")
+        self.assertEqual(ev["repo"], "HorseTrackBetting")
+        self.assertEqual(ev["prefix"], "uv run")
+        self.assertIn("chain_semi", ev["shape_flags"])
+        self.assertIn("uv run python", ev["redacted_command"])
+
 
 if __name__ == "__main__":
     unittest.main()

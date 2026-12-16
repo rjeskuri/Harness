@@ -31,7 +31,7 @@ sys.dont_write_bytecode = True  # loading the lib and the tool must not leave __
 from gitrepo_support import run_in_process  # noqa: E402
 
 PLUGIN = Path(__file__).resolve().parents[1]
-PIN = "0.174.0"
+PIN = "0.177.4"
 OTHER = {"type": "command", "command": "example-hook", "timeout": 10}
 CANARY_FILES = ("shell-canary.txt", "patch-canary.txt")
 
@@ -413,7 +413,7 @@ def app_server():
         if method == "initialized":
             continue
         if method == "initialize":
-            result = {"userAgent": "codex-cli/" + setting("version", "0.174.0")}
+            result = {"userAgent": "codex-cli/" + setting("version", "0.177.4")}
         elif method == "config/read":
             layer = {"name": {"type": "user", "file": str(config_file)}, "config": {"projects": {}}}
             result = {"config": {"mcp_servers": {"fixture": {"command": "example"}}}, "layers": [layer]}
@@ -587,7 +587,7 @@ def turn():
 
 try:
     if ARGS == ["--version"]:
-        print("codex-cli " + setting("version", "0.174.0"))
+        print("codex-cli " + setting("version", "0.177.4"))
     elif ARGS == ["login", "status"]:
         print("Logged in using ChatGPT")
     elif "app-server" in ARGS:

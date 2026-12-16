@@ -12,7 +12,7 @@ from unittest.mock import patch
 from gitrepo_support import run_in_process
 
 PLUGIN = Path(__file__).resolve().parents[1]
-PIN = "0.174.0"
+PIN = "0.177.4"
 
 
 class CodexToolTestCase(unittest.TestCase):
@@ -92,7 +92,7 @@ fixture = Path(__file__).parent
 mode_file = fixture / "mode"
 mode = mode_file.read_text() if mode_file.exists() else "ready"
 version_file = fixture / "version"
-version = version_file.read_text().strip() if version_file.exists() else "0.174.0"
+version = version_file.read_text().strip() if version_file.exists() else "0.177.4"
 if args == ["--version"]:
     print("codex-cli " + version)
     sys.exit(0)
