@@ -23,7 +23,8 @@ VERSION = "2.1.339"
 SETTINGS = {"disableAllHooks": True, "disableClaudeAiConnectors": True, "fastMode": False,
             "enabledPlugins": dict.fromkeys(("cc-plugin-easel@builtin", "cc-plugin-agents-md@builtin",
                                              "cc-plugin-privacy@builtin", "cc-plugin-plugin-authoring@builtin",
-                                             "cc-plugin-verbs@builtin"), False)}
+                                             "cc-plugin-verbs@builtin", "cc-plugin-flag-gate@builtin",
+                                             "cc-plugin-flag@builtin"), False)}
 STOCK_AGENTS = ("claude", "Explore", "general-purpose", "Plan")
 ISOLATION = "cannot verify Claude bundle isolation"
 

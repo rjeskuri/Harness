@@ -24,7 +24,8 @@ SESSION = "550e8400-e29b-41d4-a716-446655440655"
 API_ENV = (*CREDS, "AWS_SESSION_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "FIXTURE_API_TOKEN")
 STOCK_AGENTS = ("claude", "Explore", "general-purpose", "Plan")
 STOCK_PLUGINS = ("cc-plugin-agents-md@builtin", "cc-plugin-privacy@builtin",
-                 "cc-plugin-plugin-authoring@builtin", "cc-plugin-verbs@builtin")
+                 "cc-plugin-plugin-authoring@builtin", "cc-plugin-verbs@builtin",
+                 "cc-plugin-flag-gate@builtin", "cc-plugin-flag@builtin")
 VERSION = "2.1.339"                 # the Claude Code release verified live for #733
 UPDATE = "2.1.340"                  # an auto-update past the shipped pin, admitted only by local verification (#737)
 CALLER_USER = "role-fixture-user"   # the caller's USER, which the macOS CLI needs to find its keychain login
