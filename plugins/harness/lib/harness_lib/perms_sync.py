@@ -114,6 +114,8 @@ DEFAULT_ALLOW = (
     "gcloud billing accounts list",
     "gcloud billing accounts describe",
     "gcloud compute instances list",
+    "gcloud compute ssh",
+    "gcloud compute scp",
     "gcloud resource-manager folders list",
     "ssh",
     "rsync",
