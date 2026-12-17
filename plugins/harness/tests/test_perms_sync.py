@@ -219,7 +219,8 @@ class PermsSyncTest(unittest.TestCase):
             "gcloud --version", "gcloud config", "gcloud auth list",
             "gcloud projects list", "gcloud organizations list",
             "gcloud billing accounts list", "gcloud billing accounts describe",
-            "gcloud compute instances list", "gcloud resource-manager folders list",
+            "gcloud compute instances list", "gcloud compute ssh", "gcloud compute scp",
+            "gcloud resource-manager folders list",
         )
         res = self.run_tool("sync", "--json")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -235,6 +236,8 @@ class PermsSyncTest(unittest.TestCase):
         self.assertNotIn("Bash(gcloud:*)", claude_allow)
         self.assertNotIn("command(gcloud)", gemini_allow)
         self.assertNotIn("command(gcloud projects create)", gemini_allow)
+        self.assertNotIn("command(gcloud compute instances create)", gemini_allow)
+        self.assertNotIn("command(gcloud compute instances delete)", gemini_allow)
 
 
 if __name__ == "__main__":
