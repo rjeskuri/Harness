@@ -304,3 +304,120 @@ class GeminiPreToolTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0)
         self.assertNotIn("Traceback", proc.stderr)
+
+    def test_backup_gate_allow_forwarded_for_safe_worktree_rm_and_never_overrides_denials(self):
+        # Set up a linked worktree under .claude/worktrees/t-81-test (the exact layout where agy's
+        # macOS sandbox rejects rm and headless print mode retries with BypassSandbox=true).
+        wt = self.repo / ".claude" / "worktrees" / "t-81-test"
+        wt.parent.mkdir(parents=True)
+        self.git("worktree", "add", "-q", "-b", "t/81-test", str(wt))
+        test_file = wt / "tests" / "app.test.ts"
+        test_file.parent.mkdir(parents=True)
+        test_file.write_text("expect(1).toBe(2);\n", encoding="utf-8")
+        subprocess.run(
+            [GIT, "-C", str(wt), "-c", "commit.gpgsign=false", "add", "tests/app.test.ts"],
+            env=self.env(),
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            [GIT, "-C", str(wt), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "add test"],
+            env=self.env(),
+            check=True,
+            capture_output=True,
+        )
+        diag = wt / "_diag_tmp.ts"
+        diag.write_text("console.log('diag');\n", encoding="utf-8")
+
+        # 1) WITHOUT red proof: tests_first deny MUST beat backup_gate allow for both orchestrator and coder.
+        for role_env in ({}, {"HARNESS_ROLE": "coder"}):
+            no_red, _ = self.run_hook(
+                "run_command",
+                {"CommandLine": "rm -f _diag_tmp.ts", "BypassSandbox": True},
+                cwd=wt,
+                **role_env,
+            )
+            self.assertEqual(no_red.get("decision"), "deny", no_red)
+            self.assertIn("tests_first.py", no_red.get("reason", ""))
+
+        # Record a valid red proof for tests/app.test.ts so source edits/removals are permitted.
+        lib_dir = str(PLUGIN / "lib")
+        if lib_dir not in sys.path:
+            sys.path.insert(0, lib_dir)
+        from harness_lib.paths import repo_key
+        from harness_lib.redproof import read_files, tests_hash
+
+        state_dir = self.home / ".claude" / "harness" / "repos" / repo_key(str(self.repo))
+        (state_dir / "red").mkdir(parents=True, exist_ok=True)
+        (state_dir / "red" / "t-81-test.json").write_text(
+            json.dumps({
+                "branch": "t/81-test",
+                "kind": "assertion",
+                "test_files": ["tests/app.test.ts"],
+                "test_hash": tests_hash(read_files(str(wt), ["tests/app.test.ts"])),
+            }),
+            encoding="utf-8",
+        )
+
+        # 2) Orchestrator (role=None) WITH valid red proof: safe in-worktree rm gets backed up and
+        #    forwarded as decision="allow", without logging a false sandbox_bypass prompt event.
+        res, _ = self.run_hook(
+            "run_command",
+            {"CommandLine": "rm -f _diag_tmp.ts", "BypassSandbox": True},
+            cwd=wt,
+        )
+        self.assertEqual(res.get("decision"), "allow", res)
+        self.assertIn("backup_gate.py", res.get("reason", ""))
+        self.assertIn("Backed up", res.get("reason", ""))
+        prompt_log = self.home / ".claude" / "harness" / "prompt-events.jsonl"
+        if prompt_log.is_file():
+            self.assertNotIn("sandbox_bypass", prompt_log.read_text(encoding="utf-8"))
+
+        # 3) Coder role WITH valid red proof: safe non-test rm gets decision="allow".
+        coder_ok, _ = self.run_hook(
+            "run_command",
+            {"CommandLine": "rm -f _diag_tmp.ts", "BypassSandbox": True},
+            cwd=wt,
+            HARNESS_ROLE="coder",
+        )
+        self.assertEqual(coder_ok.get("decision"), "allow", coder_ok)
+        self.assertIn("backup_gate.py", coder_ok.get("reason", ""))
+
+        # 4) Coder role WITH valid red proof deleting a test file: tests_first deny MUST beat allow.
+        coder_test_rm, _ = self.run_hook(
+            "run_command",
+            {"CommandLine": "rm -f tests/app.test.ts", "BypassSandbox": True},
+            cwd=wt,
+            HARNESS_ROLE="coder",
+        )
+        self.assertEqual(coder_test_rm.get("decision"), "deny", coder_test_rm)
+        self.assertIn("tests_first.py", coder_test_rm.get("reason", ""))
+
+        # 5) Coder role deleting outside its worktree: check_writer_boundary MUST deny.
+        coder_outside, _ = self.run_hook(
+            "run_command",
+            {"CommandLine": f"rm -f {self.source}", "BypassSandbox": True},
+            cwd=wt,
+            HARNESS_ROLE="coder",
+        )
+        self.assertEqual(coder_outside.get("decision"), "deny", coder_outside)
+
+        # 6) Main branch rm: branch_guard deny MUST beat backup_gate allow.
+        main_rm, _ = self.run_hook(
+            "run_command",
+            {"CommandLine": "rm -f src/app.py", "BypassSandbox": True},
+            cwd=self.repo,
+        )
+        self.assertEqual(main_rm.get("decision"), "deny", main_rm)
+        self.assertIn("branch_guard.py", main_rm.get("reason", ""))
+
+        # 7) Out-of-project rm by orchestrator: backup_gate returns no decision, NEVER decision="allow".
+        outside = self.tmp / "outside.txt"
+        outside.write_text("keep\n", encoding="utf-8")
+        out_rm, _ = self.run_hook(
+            "run_command",
+            {"CommandLine": f"rm -f {outside}", "BypassSandbox": True},
+            cwd=wt,
+        )
+        self.assertNotEqual(out_rm.get("decision"), "allow", out_rm)
+        self.assertEqual(out_rm, {}, out_rm)

@@ -189,3 +189,30 @@ class DriverMaterialsTests(unittest.TestCase):
                     timeout=60,
                 )
                 self.assertEqual(done.returncode, 0, done.stderr[-500:])
+
+    def test_gemini_work_skill_uses_bare_harness_commands_not_absolute_release_paths(self):
+        rendered = materials.render_skill(PLUGIN, "work", provider="gemini")
+        self.assertIn("harness-gemini probe", rendered)
+        self.assertIn("harness-board ready", rendered)
+        self.assertNotIn(str(PLUGIN.resolve() / "bin"), rendered)
+        self.assertNotIn("Use that same absolute bin directory", rendered)
+
+        # Simulate rendering from a versioned ~/.claude/harness/releases/<ts>/ snapshot.
+        release_root = self.root / "releases" / "20261218T000000Z-abc123"
+        (release_root / "skills" / "work").mkdir(parents=True)
+        (release_root / "gemini" / "bindings").mkdir(parents=True)
+        (release_root / "skills" / "work" / "SKILL.md").write_text(
+            (PLUGIN / "skills" / "work" / "SKILL.md").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        for name in ("skill-work.md", "host.md"):
+            (release_root / "gemini" / "bindings" / name).write_text(
+                (PLUGIN / "gemini" / "bindings" / name).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+        from_release = materials.render_skill(release_root, "work", provider="gemini")
+        self.assertIn("harness-gemini probe", from_release)
+        self.assertIn("harness-board ready", from_release)
+        self.assertNotIn("20261218T000000Z-abc123", from_release)
+        self.assertNotIn(str(release_root.resolve() / "bin"), from_release)
+        self.assertNotIn("Use that same absolute bin directory", from_release)

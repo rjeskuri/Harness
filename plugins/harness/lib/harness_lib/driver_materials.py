@@ -250,10 +250,10 @@ def render_skill(plugin_root, name, provider="codex"):
     body = body[: title.end()] + "\n\n" + binding + body[title.end() :]
     if name == "work":
         probe_tool = "harness-codex" if provider == "codex" else "harness-gemini"
-        examples = "\n".join(shlex.join([str(root / "bin" / tool), verb]) for tool, verb in (
-            (probe_tool, "probe"), ("harness-board", "ready"),
-        ))
         if provider == "codex":
+            examples = "\n".join(shlex.join([str(root / "bin" / tool), verb]) for tool, verb in (
+                (probe_tool, "probe"), ("harness-board", "ready"),
+            ))
             driver_hint = (
                 "For interactive use, the owner selects the Codex driver before starting the session, for example "
                 "with `HARNESS_DRIVER=codex codex` in their terminal or through project or machine settings.\n\n"
@@ -263,20 +263,26 @@ def render_skill(plugin_root, name, provider="codex"):
                 "PATH points to the selected main installation. For a candidate installation or when PATH is missing, "
                 "different, or uncertain, use the selected absolute executable paths. The probe and ready calls then look like this.\n\n"
             )
+            tail = "\n\nUse that same absolute bin directory for the other Harness commands in this skill."
         else:
+            examples = "\n".join(shlex.join([tool, verb]) for tool, verb in (
+                (probe_tool, "probe"), ("harness-board", "ready"),
+            ))
             driver_hint = (
                 "In an interactive Antigravity (`agy`) session, Harness auto-detects the active CLI when `HARNESS_DRIVER` "
                 "is unset; override with `HARNESS_DRIVER=gemini` if needed.\n\n"
-                "Use standalone `run_command` calls throughout this skill, including the initial probe. Use bare names "
-                "for `git`, `gh`, and Harness tools when PATH points to the selected main installation, or absolute paths "
-                "from this checkout:\n\n"
+                "Use standalone `run_command` calls throughout this skill, including the initial probe. Always use bare "
+                "names for `git`, `gh`, and `harness-*` tools (`PATH` already resolves the active Harness installation; "
+                "never use absolute `~/.claude/harness/releases/.../bin/harness-*` paths, which miss `permissions.allow` "
+                "and cancel headless print sessions on `BypassSandbox: true`):\n\n"
             )
+            tail = ""
         body = body.replace(
             "!`harness-board ready 2>/dev/null | head -20`",
             "!`harness-board ready`\n\n"
             + driver_hint
             + textwrap.indent(examples, "    ", lambda _: True)
-            + "\n\nUse that same absolute bin directory for the other Harness commands in this skill.",
+            + tail,
             1,
         )
         body = body.replace(" (a `cd <main checkout> &&` in front is the one addition allowed)", "", 1)

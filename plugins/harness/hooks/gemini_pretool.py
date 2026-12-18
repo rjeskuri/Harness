@@ -77,6 +77,10 @@ def agy_ask(reason: str) -> None:
     emit({"decision": "ask", "reason": reason})
 
 
+def agy_allow(reason: str) -> None:
+    emit({"decision": "allow", "reason": reason})
+
+
 def path_spellings(path) -> set[Path]:
     """Keep both the directory entry and its resolved referent (handling symlinks/case)."""
     from tests_first import folded
@@ -349,7 +353,9 @@ async def judge(job) -> tuple[str, str] | None:
     if not isinstance(decision, dict):
         return None
     kind = decision.get("permissionDecision")
-    if kind not in ("deny", "ask"):
+    if kind not in ("deny", "ask", "allow"):
+        return None
+    if kind == "allow" and name != "backup_gate.py":
         return None
     path = event["tool_input"].get("file_path")
     where = f" ({path})" if path else ""
@@ -376,30 +382,38 @@ def _log_gemini_decision(data: dict, decision: str, reason: str, *, source: str 
     )
 
 
-async def check_guards(jobs, role: str | None, data: dict | None = None) -> None:
+async def check_guards(jobs, role: str | None, data: dict | None = None) -> str | None:
     tasks = [asyncio.create_task(judge(job)) for job in jobs]
+    verdicts = await asyncio.gather(*tasks)
     chosen = None
-    for task in tasks:
-        verdict = await task
+    allowed = None
+    for verdict in verdicts:
         if verdict is None:
             continue
         kind, reason = verdict
-        if kind == "deny" or role is not None:
+        if kind == "deny" or (kind == "ask" and role is not None):
             if kind == "ask":
                 reason = f"Gemini role cannot ask for approval. {reason}"
             chosen = ("deny", reason)
             break
-        if chosen is None:
-            chosen = ("ask", reason)
-    await asyncio.gather(*tasks)
+        if kind == "ask":
+            if chosen is None:
+                chosen = ("ask", reason)
+        elif kind == "allow" and allowed is None:
+            allowed = ("allow", reason)
     if chosen is None:
-        return
-    if data is not None:
+        chosen = allowed
+    if chosen is None:
+        return None
+    if data is not None and chosen[0] in ("deny", "ask"):
         _log_gemini_decision(data, chosen[0], chosen[1])
     if chosen[0] == "deny":
         agy_deny(chosen[1])
-    else:
+    elif chosen[0] == "ask":
         agy_ask(chosen[1])
+    else:
+        agy_allow(chosen[1])
+    return chosen[0]
 
 
 def main() -> None:
@@ -423,11 +437,12 @@ def main() -> None:
         _log_gemini_decision(data, "deny", str(exc))
         agy_deny(str(exc))
         return
+    decision = None
     if bash or files:
-        asyncio.run(check_guards(guard_jobs(bash, files), role, data))
+        decision = asyncio.run(check_guards(guard_jobs(bash, files), role, data))
     tool_call = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
     tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
-    if tool_call.get("name") in SHELL_TOOLS and tool_args.get("BypassSandbox") is True:
+    if decision is None and tool_call.get("name") in SHELL_TOOLS and tool_args.get("BypassSandbox") is True:
         _log_gemini_decision(data, "ask", "BypassSandbox approval requested", source="sandbox_bypass")
 
 
