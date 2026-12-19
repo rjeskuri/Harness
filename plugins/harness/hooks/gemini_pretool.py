@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -63,6 +64,9 @@ SAFE_AGY_PROBES = (
     ["plugin", "list", "--json"],
 )
 WRITER_FORBIDDEN_GIT = {"commit", "push", "merge", "rebase", "cherry-pick", "tag"}
+REMOVER_CMDS = {"rm", "unlink", "rmdir"}
+SHELL_BUILTINS = {"cd", "pushd", "popd", "pwd", "true", "false", ":", "export", "unset", "local", "set", "builtin", "command"}
+GEMINI_CMD_RULE_RE = re.compile(r"^command\((.+)\)$")
 
 
 class GeminiDenied(ValueError):
@@ -75,6 +79,10 @@ def agy_deny(reason: str) -> None:
 
 def agy_ask(reason: str) -> None:
     emit({"decision": "ask", "reason": reason})
+
+
+def agy_force_ask(reason: str) -> None:
+    emit({"decision": "force_ask", "reason": reason})
 
 
 def agy_allow(reason: str) -> None:
@@ -211,12 +219,20 @@ def _is_safe_readonly_agy_print(args: list[str]) -> bool:
     return bool(modes) and all(m == "plan" for m in modes)
 
 
-def check_shell_parts(command: str, cwd: str, role: str | None, protected: tuple[set[Path], set[Path]]) -> None:
+def check_shell_parts(
+    command: str, cwd: str, role: str | None, protected: tuple[set[Path], set[Path]]
+) -> tuple[bool, list[tuple[str, list[str]]]]:
     import branch_guard
     from land_owner import landing, role_refusal
 
     state = {"cwd": cwd}
+    has_remover = False
+    walked_parts: list[tuple[str, list[str]]] = []
     for part, name, args in branch_guard.walk(state, command):
+        if name:
+            walked_parts.append((name, list(args)))
+        if name in REMOVER_CMDS:
+            has_remover = True
         if role:
             why = role_refusal(branch_guard, name, args)
             if why:
@@ -242,14 +258,66 @@ def check_shell_parts(command: str, cwd: str, role: str | None, protected: tuple
                 check_write(abs_path, protected)
                 if role in WRITER_ROLES:
                     check_writer_boundary(abs_path, cwd)
+    return has_remover, walked_parts
 
 
-def guard_events(data: dict, role: str | None) -> tuple[list, list]:
+def _gemini_allow_rules() -> list[tuple[str, list[str]]] | None:
+    """Return parsed (raw, tokens) `command(...)` rules from agy's settings.json, or None if unavailable."""
+    settings_path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+    if not settings_path.is_file():
+        return None
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    perms = data.get("permissions") if isinstance(data, dict) else None
+    allow = perms.get("allow") if isinstance(perms, dict) else None
+    if not isinstance(allow, list):
+        return None
+    rules: list[tuple[str, list[str]]] = []
+    for entry in allow:
+        if not isinstance(entry, str):
+            continue
+        match = GEMINI_CMD_RULE_RE.match(entry.strip())
+        if not match:
+            continue
+        raw = match.group(1).strip()
+        if not raw:
+            continue
+        trimmed = raw[:-2].strip() if raw.endswith((":*", " *", "/*")) else raw
+        try:
+            tokens = shlex.split(trimmed)
+        except ValueError:
+            tokens = trimmed.split()
+        if tokens:
+            rules.append((raw, tokens))
+    return rules
+
+
+def _command_in_allowlist(
+    command: str, parts: list[tuple[str, list[str]]], rules: list[tuple[str, list[str]]]
+) -> bool:
+    """True when `command` (or every non-builtin part of it) matches an agy `command(...)` allow rule."""
+    stripped = command.strip()
+    if any(raw == stripped for raw, _ in rules):
+        return True
+    non_builtins = [(name, args) for name, args in parts if name and name not in SHELL_BUILTINS]
+    if not non_builtins:
+        return True
+    for name, args in non_builtins:
+        tokens = [name, *args]
+        if not any(len(tokens) >= len(rule_tokens) and tokens[: len(rule_tokens)] == rule_tokens for _, rule_tokens in rules):
+            return False
+    return True
+
+
+def guard_events(data: dict, role: str | None) -> tuple[list, list, dict]:
     tool_call = data.get("toolCall")
     if not isinstance(tool_call, dict) or not isinstance(tool_call.get("name"), str):
         raise TypeError("expected an agy PreToolUse event with toolCall.name")
     tool = tool_call["name"]
     tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    shell_info: dict = {"has_remover": False, "parts": [], "command": ""}
 
     # Role-scoped tool isolation before touching the shared guard core.
     if role in READONLY_ROLES:
@@ -261,7 +329,7 @@ def guard_events(data: dict, role: str | None) -> tuple[list, list]:
             raise GeminiDenied(f"Read-only Gemini {role} role cannot use {tool}.")
         if mcp_server_name(tool, tool_args) is not None:
             raise GeminiDenied(f"Read-only Gemini {role} role cannot use MCP/connector tool {tool}.")
-        return [], []
+        return [], [], shell_info
 
     if role in WRITER_ROLES:
         if tool in ORCHESTRATION_TOOLS:
@@ -299,7 +367,8 @@ def guard_events(data: dict, role: str | None) -> tuple[list, list]:
         sub_cwd = tool_args.get("Cwd") or tool_args.get("workdir")
         effective_cwd = os.path.realpath(os.path.join(cwd, sub_cwd)) if isinstance(sub_cwd, str) and sub_cwd else cwd
         event_base = dict(base, cwd=effective_cwd)
-        check_shell_parts(command, effective_cwd, role, protected)
+        has_remover, walked_parts = check_shell_parts(command, effective_cwd, role, protected)
+        shell_info = {"has_remover": has_remover, "parts": walked_parts, "command": command}
         bash.append(dict(event_base, tool_name="Bash", tool_input={"command": command}))
     elif tool in FILE_TOOLS:
         target = _resolve_file_path(tool_args, cwd)
@@ -309,7 +378,7 @@ def guard_events(data: dict, role: str | None) -> tuple[list, list]:
         claude_tool = "Write" if tool in WRITE_TOOLS else "Edit"
         files.append(dict(base, tool_name=claude_tool, tool_input={"file_path": target}))
 
-    return bash, files
+    return bash, files, shell_info
 
 
 def guard_jobs(bash: list, files: list):
@@ -382,7 +451,7 @@ def _log_gemini_decision(data: dict, decision: str, reason: str, *, source: str 
     )
 
 
-async def check_guards(jobs, role: str | None, data: dict | None = None) -> str | None:
+async def check_guards(jobs, role: str | None) -> tuple[str, str] | None:
     tasks = [asyncio.create_task(judge(job)) for job in jobs]
     verdicts = await asyncio.gather(*tasks)
     chosen = None
@@ -403,17 +472,7 @@ async def check_guards(jobs, role: str | None, data: dict | None = None) -> str 
             allowed = ("allow", reason)
     if chosen is None:
         chosen = allowed
-    if chosen is None:
-        return None
-    if data is not None and chosen[0] in ("deny", "ask"):
-        _log_gemini_decision(data, chosen[0], chosen[1])
-    if chosen[0] == "deny":
-        agy_deny(chosen[1])
-    elif chosen[0] == "ask":
-        agy_ask(chosen[1])
-    else:
-        agy_allow(chosen[1])
-    return chosen[0]
+    return chosen
 
 
 def main() -> None:
@@ -432,17 +491,70 @@ def main() -> None:
         return
     data = read_input()
     try:
-        bash, files = guard_events(data, role)
+        bash, files, shell_info = guard_events(data, role)
     except GeminiDenied as exc:
         _log_gemini_decision(data, "deny", str(exc))
         agy_deny(str(exc))
         return
-    decision = None
-    if bash or files:
-        decision = asyncio.run(check_guards(guard_jobs(bash, files), role, data))
+    verdict = asyncio.run(check_guards(guard_jobs(bash, files), role)) if (bash or files) else None
+    is_headless = (role is not None) or (os.environ.get("HARNESS_HEADLESS") == "1")
     tool_call = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
     tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
-    if decision is None and tool_call.get("name") in SHELL_TOOLS and tool_args.get("BypassSandbox") is True:
+    is_shell = tool_call.get("name") in SHELL_TOOLS
+    bypass = tool_args.get("BypassSandbox") is True
+
+    if verdict is not None and verdict[0] == "deny":
+        _log_gemini_decision(data, "deny", verdict[1])
+        agy_deny(verdict[1])
+        return
+    if verdict is not None and verdict[0] == "ask":
+        if is_headless:
+            reason = f"Headless Gemini print mode cannot prompt for approval. {verdict[1]}"
+            _log_gemini_decision(data, "deny", reason)
+            agy_deny(reason)
+        else:
+            _log_gemini_decision(data, "ask", verdict[1])
+            agy_ask(verdict[1])
+        return
+
+    # Because permissions.allow includes command(rm|unlink|rmdir) for agy headless print mode, any
+    # remover command that backup_gate.py did NOT back up and approve must be explicitly gated here.
+    if verdict is None and shell_info["has_remover"]:
+        if is_headless:
+            reason = (
+                "backup_gate.py: Refused unbacked rm/unlink/rmdir in headless/role session "
+                "(target outside project, protected, over size cap, or dynamic)."
+            )
+            _log_gemini_decision(data, "deny", reason)
+            agy_deny(reason)
+        else:
+            reason = (
+                "backup_gate.py: Target was not backed up (outside project, protected, over size cap, "
+                "or dynamic); confirm before removing."
+            )
+            _log_gemini_decision(data, "ask", reason)
+            agy_force_ask(reason)
+        return
+
+    # In headless agy --print mode, an un-allowlisted BypassSandbox:true call triggers a soft-deny
+    # that immediately cancels the entire cascade. Return a recoverable PreToolUse denial instead.
+    if is_headless and is_shell and bypass:
+        rules = _gemini_allow_rules()
+        if rules is not None and not _command_in_allowlist(shell_info["command"], shell_info["parts"], rules):
+            reason = (
+                "Headless Gemini print mode cannot prompt for BypassSandbox on this command "
+                "(not in permissions.allow); returning a recoverable denial instead of canceling the session. "
+                "Run inside sandbox or use an allowlisted command."
+            )
+            _log_gemini_decision(data, "deny", reason)
+            agy_deny(reason)
+            return
+
+    if verdict is not None and verdict[0] == "allow":
+        agy_allow(verdict[1])
+        return
+
+    if is_shell and bypass:
         _log_gemini_decision(data, "ask", "BypassSandbox approval requested", source="sandbox_bypass")
 
 

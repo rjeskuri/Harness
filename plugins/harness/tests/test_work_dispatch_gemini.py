@@ -316,6 +316,7 @@ class GeminiDispatchTest(WorkTest):
         self.assertNotEqual(call["sid"], os.getsid(0))
         self.assertEqual(os.path.realpath(call["cwd"]), self.worktree_path())
         self.assertEqual(call["env"].get("HARNESS_DRIVER"), "gemini")
+        self.assertEqual(call["env"].get("HARNESS_HEADLESS"), "1")
         self.assertIn("harness-gemini probe", call["prompt"])
         self.assertIn("Arguments: 12", call["prompt"])
         for secret in SECRETS.values():

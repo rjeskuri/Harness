@@ -989,6 +989,7 @@ def launch_gemini(repo, ticket, record, note, verified_tuple):
         env.pop(secret_file, None)
     env.update(
         HARNESS_DRIVER="gemini",
+        HARNESS_HEADLESS="1",
         HARNESS_SESSION_PROJECT=repo.main,
         PATH=os.pathsep.join([here_dir(), str(plugin / "shim"), env.get("PATH", "")]),
     )

@@ -133,6 +133,11 @@ DEFAULT_DENY = (
     "security delete-generic-password",
 )
 RETIRED_ASK = frozenset({"harness-pr land", "harness-pr autoland", "gh pr merge"})
+# Gemini-only allow entries whose safety is enforced per-call by gemini_pretool.py + backup_gate.py
+# (agy print mode ignores PreToolUse decision="allow" for BypassSandbox:true unless permissions.allow
+# lists the command; unbacked/unsafe invocations are forced to force_ask or deny by gemini_pretool.py).
+GEMINI_HOOK_GUARDED_ALLOW = ("rm", "unlink", "rmdir")
+GEMINI_HOOK_GUARDED_ALLOW_SET = frozenset(GEMINI_HOOK_GUARDED_ALLOW)
 
 SYNC_BEGIN = "# BEGIN Harness synced permissions"
 SYNC_END = "# END Harness synced permissions"
@@ -288,6 +293,8 @@ def _import_gemini(path: Path) -> dict[str, list[str]]:
                 continue
             norm = normalize_pattern(match.group(1))
             if norm:
+                if bucket == "allow" and norm in GEMINI_HOOK_GUARDED_ALLOW_SET:
+                    continue
                 found[bucket].append(norm)
     return found
 
@@ -447,8 +454,13 @@ def _plan_gemini(path: Path, canonical: dict[str, list[str]]) -> tuple[str, byte
     deny_set = set(canonical["deny"])
     ask_set = set(canonical["ask"])
 
+    gemini_allow = list(canonical["allow"])
+    for pat in GEMINI_HOOK_GUARDED_ALLOW:
+        if pat not in deny_set and pat not in ask_set and pat not in gemini_allow:
+            gemini_allow.append(pat)
+
     for bucket, patterns in (
-        ("allow", canonical["allow"]),
+        ("allow", gemini_allow),
         ("ask", canonical["ask"]),
         ("deny", canonical["deny"]),
     ):

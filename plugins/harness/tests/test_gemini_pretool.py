@@ -411,7 +411,7 @@ class GeminiPreToolTest(unittest.TestCase):
         self.assertEqual(main_rm.get("decision"), "deny", main_rm)
         self.assertIn("branch_guard.py", main_rm.get("reason", ""))
 
-        # 7) Out-of-project rm by orchestrator: backup_gate returns no decision, NEVER decision="allow".
+        # 7) Out-of-project rm by interactive orchestrator: never allowed, and force_ask overrides permissions.allow.
         outside = self.tmp / "outside.txt"
         outside.write_text("keep\n", encoding="utf-8")
         out_rm, _ = self.run_hook(
@@ -419,5 +419,55 @@ class GeminiPreToolTest(unittest.TestCase):
             {"CommandLine": f"rm -f {outside}", "BypassSandbox": True},
             cwd=wt,
         )
-        self.assertNotEqual(out_rm.get("decision"), "allow", out_rm)
-        self.assertEqual(out_rm, {}, out_rm)
+        self.assertEqual(out_rm.get("decision"), "force_ask", out_rm)
+
+        # 8) Out-of-project rm in headless orchestrator: recoverable deny instead of print-mode cancel.
+        out_rm_headless, _ = self.run_hook(
+            "run_command",
+            {"CommandLine": f"rm -f {outside}", "BypassSandbox": True},
+            cwd=wt,
+            HARNESS_HEADLESS="1",
+        )
+        self.assertEqual(out_rm_headless.get("decision"), "deny", out_rm_headless)
+
+        # 9) Headless BypassSandbox pre-check against agy settings.json permissions.allow:
+        #    un-allowlisted commands get a recoverable PreToolUse deny instead of canceling the cascade,
+        #    while allowlisted commands (and backed-up rm when command(rm) is allowlisted) pass cleanly.
+        agy_settings = self.home / ".gemini" / "antigravity-cli" / "settings.json"
+        agy_settings.parent.mkdir(parents=True, exist_ok=True)
+        agy_settings.write_text(
+            json.dumps({"permissions": {"allow": ["command(harness-work)", "command(rm)"]}}),
+            encoding="utf-8",
+        )
+        unallowed_bypass, _ = self.run_hook(
+            "run_command",
+            {"CommandLine": "chmod +x script.sh", "BypassSandbox": True},
+            cwd=wt,
+            HARNESS_HEADLESS="1",
+        )
+        self.assertEqual(unallowed_bypass.get("decision"), "deny", unallowed_bypass)
+        self.assertIn("permissions.allow", unallowed_bypass.get("reason", ""))
+
+        unallowed_coder, _ = self.run_hook(
+            "run_command",
+            {"CommandLine": "chmod +x script.sh", "BypassSandbox": True},
+            cwd=wt,
+            HARNESS_ROLE="coder",
+        )
+        self.assertEqual(unallowed_coder.get("decision"), "deny", unallowed_coder)
+
+        allowed_bypass, _ = self.run_hook(
+            "run_command",
+            {"CommandLine": "harness-work start 81 --json", "BypassSandbox": True},
+            cwd=wt,
+            HARNESS_HEADLESS="1",
+        )
+        self.assertEqual(allowed_bypass, {}, allowed_bypass)
+
+        allowed_rm_headless, _ = self.run_hook(
+            "run_command",
+            {"CommandLine": "rm -f _diag_tmp.ts", "BypassSandbox": True},
+            cwd=wt,
+            HARNESS_HEADLESS="1",
+        )
+        self.assertEqual(allowed_rm_headless.get("decision"), "allow", allowed_rm_headless)
