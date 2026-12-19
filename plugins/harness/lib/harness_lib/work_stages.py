@@ -309,7 +309,28 @@ def ticket_marks(cache):
     return {m for m in marks if isinstance(m, str)}
 
 
-def stage_refusal(n, stage, result, marks, found):
+def _in_ci_fix(cache):
+    """True when the latest recorded `ci` attempt failed (a `finish` `ci-fix` loop is active)."""
+    attempts = cache.get("attempts") if isinstance(cache.get("attempts"), list) else []
+    for entry in reversed(attempts):
+        if isinstance(entry, dict) and entry.get("stage") == "ci":
+            return entry.get("result") == "fail"
+    return False
+
+
+def _run_failed(repo, args):
+    """True when `--run` names an ended role run whose outcome was not `ok`."""
+    rid = getattr(args, "run", None)
+    if not rid:
+        return False
+    try:
+        record = roles.load_role(repo.key, rid)
+    except Problem:
+        return False
+    return bool(record.get("ended_at")) and record.get("outcome") != "ok"
+
+
+def stage_refusal(n, stage, result, marks, found, *, ci_fix=False, run_failed=False):
     """Why `stage` must not record this attempt, or None. `found` is the latest review round's blocking count
     (None without a round), read for review and fix only."""
     if stage in ("tests", "breaker") and "no-tests" in marks:
@@ -320,6 +341,8 @@ def stage_refusal(n, stage, result, marks, found):
         return None
     if found is None:
         return f"no review round recorded for #{n}; run harness-pr findings first"
+    if stage == "fix" and result == "fail" and found == 0 and (ci_fix or run_failed):
+        return None
     if stage == "fix" and (result == "pass") == (found > 0):
         findings = f"{found} blocking finding" + ("" if found == 1 else "s")
         return (f"fix {result} on #{n}: its latest review round has {findings}; "
@@ -352,7 +375,15 @@ def cmd_stage(repo, args):
     if args.stage in ("review", "fix"):
         rnd = reviews.latest_round(repo.key, n)
         found = None if rnd is None else len(reviews.blocking(rnd))
-    why = stage_refusal(n, args.stage, args.result, marks, found)
+    why = stage_refusal(
+        n,
+        args.stage,
+        args.result,
+        marks,
+        found,
+        ci_fix=_in_ci_fix(cache),
+        run_failed=_run_failed(repo, args),
+    )
     if why:
         raise Problem(why)
     data = record_attempt(repo, cache, args)

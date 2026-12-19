@@ -428,6 +428,29 @@ class Stage(tw.WorkTest):
         self.assertEqual(self.stage(n, "fix", "fail"), ("retry", "fix"))
         self.assertEqual([(a["stage"], a["result"]) for a in self.attempts(n)], [("fix", "pass"), ("fix", "fail")])
 
+    def test_fix_fail_allowed_during_ci_fix_or_for_failed_fix_role_run_after_clean_review(self):
+        # 1) After a clean review (0 blocking findings) followed by a failed CI attempt (`ci-fix` loop),
+        #    recording `stage N fix fail` must succeed instead of refusing on 0 review blocking findings.
+        n = self.put_ticket("high")
+        self.save_round(n, 0)
+        self.assertEqual(self.stage(n, "review", "pass"), ("done", "ci"))
+        self.assertEqual(self.stage(n, "ci", "fail"), ("retry", "ci"))
+        self.assertEqual(self.stage(n, "fix", "fail"), ("retry", "fix"))
+        self.assertEqual(self.stage(n, "fix", "fail"), ("park", "park"))
+
+        # 2) Passing --run of an ended failed fix coder run after a clean review also records `fix fail`.
+        n2 = self.put_ticket("high")
+        self.save_round(n2, 0)
+        self.assertEqual(self.stage(n2, "review", "pass"), ("done", "ci"))
+        rid = f"20261219T043718Z-{n2}-coder-9d302b6a6b775bb8"
+        rec = {
+            "id": rid, "ticket": n2, "role": "coder", "stage": "fix", "driver": "claude",
+            "model": "opus", "effort": None, "outcome": "invalid", "error": "agy denied a tool action",
+            "started_at": "2026-12-19T04:37:18Z", "ended_at": "2026-12-19T04:41:18Z",
+        }
+        tw.write(os.path.join(self.home, ".claude", "harness", "repos", self.key, "roles", rid + ".json"), json.dumps(rec))
+        self.assertEqual(self.stage(n2, "fix", "fail", "--run", rid), ("retry", "fix"))
+
     def test_no_review_round_is_refused(self):
         for risk in ("low", "high"):
             n = self.put_ticket(risk)

@@ -239,6 +239,25 @@ class PermsSyncTest(unittest.TestCase):
         self.assertNotIn("command(gcloud compute instances create)", gemini_allow)
         self.assertNotIn("command(gcloud compute instances delete)", gemini_allow)
 
+    def test_gemini_gets_hook_guarded_removers_without_leaking_to_claude_or_codex(self):
+        res = self.run_tool("sync", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        claude_allow = set(json.loads(self.claude_settings.read_text(encoding="utf-8"))["permissions"]["allow"])
+        gemini_allow = set(json.loads(self.gemini_settings.read_text(encoding="utf-8"))["permissions"]["allow"])
+        manifest_allow = set(json.loads(self.manifest.read_text(encoding="utf-8"))["allow"])
+        codex_text = self.codex_rules.read_text(encoding="utf-8")
+        for cmd in ("rm", "unlink", "rmdir"):
+            self.assertIn(f"command({cmd})", gemini_allow)
+            self.assertNotIn(f"Bash({cmd}:*)", claude_allow)
+            self.assertNotIn(cmd, manifest_allow)
+            self.assertNotIn(f'pattern=["{cmd}"]', codex_text)
+        # Re-checking status stays cleanly in_sync without leaking Gemini's hook-guarded removers back.
+        st = self.run_tool("status", "--json")
+        self.assertEqual(st.returncode, 0, st.stdout + st.stderr)
+        payload = json.loads(st.stdout)
+        self.assertTrue(payload["in_sync"], payload)
+        self.assertEqual(payload["targets"]["gemini"]["status"], "in_sync")
+
 
 if __name__ == "__main__":
     unittest.main()
