@@ -46,8 +46,8 @@ When it runs
 
 What it does
   Runs the command through the shell from the repo root, with CLAUDE_VERIFY_TIMEOUT
-  seconds (default 300, capped at 400 less the time this stop already spent, to stay
-  inside the hook's own 420 s budget).
+  seconds (default 300, capped at 600 less the time this stop already spent, to stay
+  inside the hook's own 620 s budget).
   Pass: records the fingerprint, clears the dirty list, and says so in one line.
   Fail: blocks with the last 60 non-empty lines of output, at most 2 times in a row;
   after that it lets Claude stop and warns you instead.
@@ -87,7 +87,7 @@ except Exception as exc:  # fail open, like the __main__ wrapper below: one line
 MAX_CONSECUTIVE_BLOCKS = 2
 TAIL_LINES = 60
 DEFAULT_TIMEOUT = 300.0
-MAX_TIMEOUT = 400.0  # hooks.json gives this hook 420 s
+MAX_TIMEOUT = 600.0  # hooks.json gives this hook 620 s
 CANNOT_START = (126, 127)  # the shell's "not executable" and "command not found"
 STATUS_TIMEOUT = 8
 MAIN_TIMEOUT = 5  # main_checkout's two git calls, together
@@ -419,7 +419,7 @@ def main() -> int:
         save()
 
     # The cap counts the time this stop already spent (git, the pattern lookup), so the
-    # whole hook stays inside the 420 s hooks.json gives it.
+    # whole hook stays inside the 620 s hooks.json gives it.
     timeout = min(verify_timeout(file_env), max(1.0, float(int(MAX_TIMEOUT - (time.monotonic() - started)))))
     try:
         code, output = run_command(cmd, root, timeout)

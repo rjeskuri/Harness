@@ -77,7 +77,7 @@ EXPECTED_WIRING = {
         ("Edit|Write|NotebookEdit|Bash", [wired("after_edit.py", 30)]),
     ],
     "Stop": [
-        (None, [wired("verify_on_stop.py", 420)]),
+        (None, [wired("verify_on_stop.py", 620)]),
     ],
 }
 
