@@ -2279,7 +2279,8 @@ class VerifyHelpersTests(unittest.TestCase):
                 ("2.5", 2.5),
                 ("0", 300),
                 ("soon", 300),
-                ("9999", 400),
+                ("500", 500),
+                ("9999", 600),
             ):
                 with self.subTest(raw=raw):
                     os.environ["CLAUDE_VERIFY_TIMEOUT"] = raw
