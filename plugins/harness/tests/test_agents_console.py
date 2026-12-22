@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -208,7 +209,7 @@ for pid, _, _, cwd in table:
 
     def test_lists_open_codex_and_agy_sessions_and_leaves_out_one_shot_calls(self):
         codex = "/opt/homebrew/lib/node_modules/@openai/codex/vendor/aarch64-apple-darwin/bin/codex"
-        agy = "/opt/homebrew/bin/agy"
+        agy = "/opt/homebrew/Caskroom/antigravity-cli/1.5.25,4542227695927296/antigravity"   # what `agy` execs
         # What cmux adds to every Codex it starts: options that name an MCP server, one value with a space in it.
         cmux = ('--enable hooks -c mcp_servers.cua.command="/Users/test/Library/Application Support/cmux/cua" '
                 '-c mcp_servers.cua.args=["mcp","--socket","/Users/test/Library/Application Support/cmux/s"]')
@@ -217,7 +218,9 @@ for pid, _, _, cwd in table:
             (602, codex, f"{cmux} resume --last", "/Users/test/Projects/App"),
             (603, codex, "-m gpt-6.2-sol fix the login page and its --help text", "/Users/test/Projects/Site"),
             (604, agy, "--conversation 1f0c", "/Users/test/Projects/Harness"),
-            (605, agy, "", "/Users/test/Projects/App"),
+            (605, "/usr/local/bin/agy", "", "/Users/test/Projects/App"),
+            (606, agy, "-i update the changelog", "/Users/test/Projects/Site"),
+            (607, codex, "agents", "/Users/test/Projects/Site"),
             # One-shot calls, with and without what cmux adds, and a program with a similar name.
             (701, codex, f"{cmux} exec -C /Users/test/Projects/App -", "/Users/test/Projects/App"),
             (702, codex, "exec --json -", "/Users/test/Projects/App"),
@@ -226,7 +229,10 @@ for pid, _, _, cwd in table:
             (705, codex, "--version", "/Users/test/Projects/App"),
             (706, agy, "--model gemini-4-neon-high --print hello", "/Users/test/Projects/App"),
             (707, agy, "models", "/Users/test/Projects/App"),
-            (708, "/Applications/CodexBar.app/Contents/MacOS/CodexBar", "", "/"),
+            (708, agy, "--output-format json -p hello", "/Users/test/Projects/App"),
+            (709, agy, '--json-schema {"type": "object"} -p hello', "/Users/test/Projects/App"),
+            (710, agy, "--print=hello", "/Users/test/Projects/App"),
+            (711, "/Applications/CodexBar.app/Contents/MacOS/CodexBar", "", "/"),
         ])
         res = self.run_tool("--json", **env)
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -237,7 +243,49 @@ for pid, _, _, cwd in table:
             "pid:603": ("codex", "interactive", "Site"),
             "pid:604": ("gemini", "interactive", "Harness"),
             "pid:605": ("gemini", "interactive", "App"),
+            "pid:606": ("gemini", "interactive", "Site"),
+            "pid:607": ("codex", "interactive", "Site"),
         })
+
+    def write_record(self, *parts, **fields):
+        path = self.home.joinpath(".claude", "harness", *parts)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"id": path.stem, **fields}), encoding="utf-8")
+
+    def test_a_role_run_is_listed_once(self):
+        # A role run is a supervisor in an OS session of its own with the CLI as its child, and `claude agents --json`
+        # lists that child, a `claude -p`, like a session opened by hand.
+        supervisor = subprocess.Popen(
+            [sys.executable, "-c", "import subprocess\nchild = subprocess.Popen(['sleep', '60'])\n"
+                                   "print(child.pid, flush=True)\nchild.wait()"],
+            stdout=subprocess.PIPE, text=True, start_new_session=True)
+        self.addCleanup(supervisor.stdout.close)
+        self.addCleanup(supervisor.wait)
+        self.addCleanup(os.killpg, supervisor.pid, signal.SIGKILL)
+        child = int(supervisor.stdout.readline())
+        now = dt.datetime.now(dt.timezone.utc)
+        self.write_record("repos", "abc123", "roles", "20261222-21-coder-bbbb.json", ticket=21, role="coder",
+                          driver="claude", model="opus", pid=supervisor.pid, cwd="/Users/test/Projects/Harness",
+                          started_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"), ended_at=None)
+        rows = [{"pid": child, "cwd": "/Users/test/Projects/Harness", "kind": "interactive", "status": "busy", "name": "",
+                 "startedAt": int(now.timestamp() * 1000), "sessionId": "cccc3333-0000-4000-8000-000000000003"}]
+        claude = make_exec(self.root / "bin" / "claude-role",
+                           f"#!{sys.executable}\nprint({json.dumps(json.dumps(rows))})\n")
+        data = json.loads(self.run_tool("--json", HARNESS_CLAUDE=str(claude)).stdout)
+        self.assertEqual([(r["kind"], r["ticket"], r["state"]) for r in data["agents"]],
+                         [("role:coder", 21, "running")])
+
+    def test_an_ended_run_does_not_hide_a_session_that_got_its_process_number(self):
+        ended = {"started_at": "2026-12-01T00:00:00Z", "ended_at": "2026-12-01T00:10:00Z", "outcome": "ok"}
+        self.write_record("runs", "repo-7-codex.json", ticket=7, driver="codex", pid=601, **ended)
+        self.write_record("repos", "abc123", "roles", "20261201-8-reviewer-cccc.json", ticket=8, role="reviewer",
+                          driver="gemini", pid=602, **ended)
+        env = self.fake_processes([
+            (601, "/opt/homebrew/bin/codex", "", "/Users/test/Projects/Harness"),
+            (602, "/opt/homebrew/bin/antigravity", "", "/Users/test/Projects/App"),
+        ])
+        rows = json.loads(self.run_tool("--json", **env).stdout)["agents"]
+        self.assertEqual({r["id"] for r in rows}, {"pid:601", "pid:602"})
 
     def test_help_and_empty_state(self):
         self.assertEqual(self.run_tool("--help").returncode, 0)

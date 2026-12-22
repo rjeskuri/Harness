@@ -41,8 +41,12 @@ RED = "\033[38;5;203m"
 
 CLI_COLORS = {"claude": CLAUDE_COLOR, "codex": CODEX_COLOR, "gemini": GEMINI_COLOR}
 
+# The program names behind the two CLIs: `agy` is a script that execs `antigravity`.
+PROGRAMS = {"codex": "codex", "agy": "gemini", "antigravity": "gemini"}
+
 # How a codex or agy command line reads up to its first plain word: the options that take the next word as their value,
-# then the flags and subcommands of a call that answers and ends. Anything else is a session someone has open.
+# the option whose value is a session's first prompt, then the flags and subcommands of a call that answers and ends.
+# Anything else is a session someone has open.
 VALUE_OPTIONS = {
     "codex": frozenset("-c --config --enable --disable -m --model -p --profile -C --cd -s --sandbox -a "
                        "--ask-for-approval --add-dir -i --image --local-provider --remote "
@@ -50,14 +54,16 @@ VALUE_OPTIONS = {
     "gemini": frozenset("--add-dir --agent --conversation -r --resume --effort --log-file --mode --model --project "
                         "--settings".split()),
 }
+SESSION_FLAGS = {"codex": frozenset(), "gemini": frozenset("--prompt-interactive -i".split())}
 ENDING_FLAGS = {
     "codex": frozenset("--version -V --help -h".split()),
-    "gemini": frozenset("--version --help -h --print -p --prompt".split()),
+    # The last four only mean something in print mode.
+    "gemini": frozenset("--version --help -h --print -p --prompt --input-format --output-format --json-schema "
+                        "--print-timeout".split()),
 }
 ENDING_COMMANDS = {
-    "codex": frozenset("agents app app-server archive completion debug delete doctor e exec exec-server features help "
-                       "login logout mcp mcp-server plugin queue remote-control review sandbox unarchive "
-                       "update".split()),
+    "codex": frozenset("app app-server archive completion debug delete doctor e exec exec-server features help login "
+                       "logout mcp mcp-server plugin queue remote-control review sandbox unarchive update".split()),
     "gemini": frozenset("acp agent agents changelog conversations help install mcp mic-serve models plugin plugins "
                         "remote-control update usage".split()),
 }
@@ -139,8 +145,11 @@ def _open_session(cli: str, args: str) -> bool:
     double quotes close, and a prompt that starts with a subcommand's name reads as that subcommand."""
     words = iter(args.split()[1:])
     for word in words:
-        if word in ENDING_FLAGS[cli]:
+        flag = word.partition("=")[0]
+        if flag in ENDING_FLAGS[cli]:
             return False
+        if flag in SESSION_FLAGS[cli]:
+            return True
         if word in VALUE_OPTIONS[cli]:
             quotes = 0
             for part in words:
@@ -150,6 +159,14 @@ def _open_session(cli: str, args: str) -> bool:
         elif not word.startswith("-"):
             return word not in ENDING_COMMANDS[cli]
     return True
+
+
+def _os_session(pid) -> int | None:
+    """The process number of the leader of `pid`'s OS session: the supervisor's, for a CLI the harness started."""
+    try:
+        return os.getsid(pid)
+    except (OSError, TypeError, OverflowError):
+        return None
 
 
 def _interactive_cli_processes(tracked_pids: set[int]) -> list[dict]:
@@ -180,7 +197,7 @@ def _interactive_cli_processes(tracked_pids: set[int]) -> list[dict]:
         etime, name, args = match.group(2), match.group(3), match.group(4)
         if pid in tracked_pids or pid == os.getpid():
             continue
-        cli = "codex" if name == "codex" else ("gemini" if name == "agy" else None)
+        cli = PROGRAMS.get(name)
         if cli is None or not _open_session(cli, args):
             continue
         found.append((pid, cli, etime))
@@ -276,7 +293,7 @@ def collect(*, include_all: bool = False, cli_filter: str | None = None) -> dict
             "model": item.get("model") or "-",
             "age": _age_label(item.get("startedAt") or item.get("started_at"), now_ts),
             "cwd": item.get("cwd"),
-            "pid": None,
+            "pid": item.get("pid"),
             "active": is_active,
         }
         agents.append(row)
@@ -295,9 +312,9 @@ def collect(*, include_all: bool = False, cli_filter: str | None = None) -> dict
             driver = rec.get("driver")
             cli = driver if driver in ("codex", "gemini") else "claude"
             pid = rec.get("pid")
-            if isinstance(pid, int) and not isinstance(pid, bool):
-                tracked_pids.add(pid)
             ended = rec.get("ended_at")
+            if isinstance(pid, int) and not isinstance(pid, bool) and not ended:
+                tracked_pids.add(pid)   # an ended run's number may be another program's by now
             bg_id = str(rec.get("bg_id") or "")
             if bg_id and bg_id in by_bg_id:
                 existing = by_bg_id[bg_id]
@@ -354,9 +371,9 @@ def collect(*, include_all: bool = False, cli_filter: str | None = None) -> dict
                 continue
             cli = rec.get("driver") if rec.get("driver") in ("claude", "codex", "gemini") else "codex"
             pid = rec.get("pid")
-            if isinstance(pid, int) and not isinstance(pid, bool):
-                tracked_pids.add(pid)
             ended = rec.get("ended_at")
+            if isinstance(pid, int) and not isinstance(pid, bool) and not ended:
+                tracked_pids.add(pid)   # an ended run's number may be another program's by now
             if ended:
                 if not include_all:
                     continue
@@ -385,6 +402,10 @@ def collect(*, include_all: bool = False, cli_filter: str | None = None) -> dict
                 "pid": pid,
                 "active": is_active,
             })
+
+    # `claude agents --json` lists a `claude -p` the harness started like a session opened by hand: its run or role row
+    # above is the one to show.
+    agents = [row for row in agents if row["kind"] != "interactive" or _os_session(row["pid"]) not in tracked_pids]
 
     # 4. Interactive `codex` and `agy` CLI panes.
     agents.extend(_interactive_cli_processes(tracked_pids))
