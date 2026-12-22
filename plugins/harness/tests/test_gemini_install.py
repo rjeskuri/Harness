@@ -1,11 +1,12 @@
 """Tests for harness-gemini install, status, probe, canary, verify-planning/verify-review,
-and scripts/install.sh --gemini / --all (#751).
+scripts/install.sh --gemini / --all (#751), and the guard's registration through active-plugin (#833).
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -16,9 +17,12 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-PLUGIN = Path(__file__).resolve().parents[1]
+TESTS = Path(__file__).resolve().parent
+PLUGIN = TESTS.parent
 REPO = PLUGIN.parents[1]
-sys.path.insert(0, str(PLUGIN / "lib"))
+sys.path[:0] = [str(PLUGIN / "lib"), str(TESTS)]
+from gitrepo_support import run_in_process
+from harness_lib import active_plugin
 from harness_lib.driver_materials import SUPPORTED_SKILLS
 from harness_lib.paths import repo_key
 
@@ -26,6 +30,13 @@ BEGIN, END = "<!-- harness:begin -->", "<!-- harness:end -->"
 GEMINI_LIMIT = 24_000
 NOW = "2026-12-09T12:00:00Z"
 CREDENTIAL = "synthetic-gemini-secret-751"
+# The script behind each event that harness-gemini registers.
+HOOK_SCRIPTS = {
+    "PreToolUse": "gemini_pretool.py",
+    "PostToolUse": "gemini_events.py",
+    "SessionStart": "gemini_events.py",
+    "Stop": "gemini_events.py",
+}
 INSTRUCTIONS = (
     "# How I work\n\n"
     "- Fixture rule alpha-751: stay concise.\n"
@@ -37,7 +48,9 @@ import json, os, re, shlex, subprocess, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-if {"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"} & os.environ.keys():
+with open(CALLS_FILE, "a", encoding="utf-8") as calls:
+    calls.write(json.dumps(args) + "\n")
+if {"GEMINI_API_KEY","GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"} & os.environ.keys():
     print("credential leaked into agy", file=sys.stderr)
     sys.exit(9)
 
@@ -210,12 +223,20 @@ class GeminiInstallAndCanaryTest(unittest.TestCase):
         self.mode_file = self.root / "agy.mode"
         self.version_file = self.root / "agy.version"
         self.version_file.write_text("1.5.25\n", encoding="utf-8")
+        self.agy_calls_file = self.root / "agy.calls"
         self.fake_agy = executable(
             self.root / "fakebin" / "agy",
             f"#!{sys.executable}\nMODE_FILE = {str(self.mode_file)!r}\nVERSION_FILE = {str(self.version_file)!r}\n"
+            f"CALLS_FILE = {str(self.agy_calls_file)!r}\n"
             + FAKE_AGY.split("\n", 1)[1],
         )
         self.seed_host_files(trusted=[str(self.repo)])
+
+        # The published side: releases/<id>/ and the active-plugin link, whose harness-gemini is the one on PATH.
+        self.harness_root = self.home / ".claude" / "harness"
+        self.link = self.harness_root / "active-plugin"
+        self.released_tool = self.link / "bin" / "harness-gemini"
+        self.hooks_file = self.gemini_home / "config" / "hooks.json"
 
     def seed_host_files(self, *, trusted):
         (self.gemini_home / "antigravity-cli" / "settings.json").write_text(
@@ -252,6 +273,228 @@ class GeminiInstallAndCanaryTest(unittest.TestCase):
         self.assertNotIn("Traceback", res.stderr, res.stderr)
         self.assertNotIn(CREDENTIAL, res.stdout + res.stderr)
         return res
+
+    def run_row(self, *args, tool=None, **extra):
+        """run_tool for a further row of a test: the same call, in this process."""
+        res = run_in_process(tool or self.tool, args, cwd=self.repo, env=self.make_env(**extra))
+        self.assertNotIn(CREDENTIAL, res.stdout + res.stderr)
+        return res
+
+    def publish(self, number: int) -> Path:
+        """One more release of the checkout, sorting after every lower number; its dated folder."""
+        snap = active_plugin.publish_snapshot(
+            self.checkout, harness_root=self.harness_root, commit_sha=f"sha{number:08d}"
+        )
+        return Path(snap["release_dir"])
+
+    def hook_entries(self, config: dict) -> dict:
+        """event -> the one command entry of the harness group in a hooks.json."""
+        harness = config["harness"]
+        self.assertEqual(set(harness), set(HOOK_SCRIPTS))
+        entries = {}
+        for event, rows in harness.items():
+            self.assertEqual(len(rows), 1, event)
+            hooks = rows[0].get("hooks", rows)
+            self.assertEqual(len(hooks), 1, event)
+            entries[event] = hooks[0]
+        return entries
+
+    def registered(self) -> dict:
+        """event -> the script its registered command runs, spelled as in hooks.json."""
+        config = json.loads(self.hooks_file.read_text(encoding="utf-8"))
+        return {event: shlex.split(entry["command"])[1] for event, entry in self.hook_entries(config).items()}
+
+    def register(self, root: Path, **scripts) -> None:
+        """Point an installed hooks.json at the hooks of `root`, and each event in `scripts` at that path."""
+        config = json.loads(self.hooks_file.read_text(encoding="utf-8"))
+        for event, entry in self.hook_entries(config).items():
+            script = scripts.get(event, root / "hooks" / HOOK_SCRIPTS[event])
+            entry["command"] = shlex.join(["python3", str(script)])
+        self.hooks_file.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+
+    def install_from_release(self) -> Path:
+        """Release 1 published and installed from, all four hooks then set through the link; its dated folder."""
+        dated = self.publish(1)
+        res = self.run_tool("install", tool=self.released_tool)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.register(self.link)
+        return dated
+
+    def test_guard_survives_five_more_releases(self):
+        first = self.publish(1)
+        res = self.run_tool("install", tool=self.released_tool)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for number in range(2, 7):
+            self.publish(number)
+        self.assertFalse(first.exists(), "five more releases must prune the one install ran from")
+
+        command = self.hook_entries(json.loads(self.hooks_file.read_text(encoding="utf-8")))["PreToolUse"]["command"]
+        event = {
+            "hookEventName": "PreToolUse",
+            "cwd": str(self.repo),
+            "toolCall": {"name": "write_file", "args": {"Path": "src/app.py", "Content": "x = 1\n"}},
+        }
+        reply = subprocess.run(
+            shlex.split(command),
+            input=json.dumps(event),
+            cwd=self.repo,
+            env=self.make_env(),
+            capture_output=True,
+            text=True,
+            timeout=40,
+            check=False,
+        )
+        verdict = json.loads(reply.stdout or "{}")
+        self.assertEqual(verdict.get("decision"), "deny", f"{command}: exit {reply.returncode} {reply.stderr}")
+        self.assertIn("branch_guard.py", verdict.get("reason", ""))
+
+    def test_install_registers_all_four_hooks_through_the_link(self):
+        self.assertEqual(self.run_tool("install").returncode, 0)
+        dated = self.publish(1)
+        # A host installed before #833: every command in the dated release, whose files equal the current ones.
+        self.register(dated)
+        config = json.loads(self.hooks_file.read_text(encoding="utf-8"))
+        config["cmux"] = {"Stop": [{"type": "command", "command": "cmux-stop"}]}
+        self.hooks_file.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+        before = self.hooks_file.read_bytes()
+
+        res = self.run_row("install", "--json", tool=self.released_tool)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        scripts = self.registered()
+        for event, name in HOOK_SCRIPTS.items():
+            with self.subTest(event=event):
+                self.assertIn(f"/active-plugin/hooks/{name}", scripts[event])
+                self.assertNotIn("/releases/", scripts[event])
+                self.assertTrue(os.path.samefile(scripts[event], dated / "hooks" / name))
+        self.assertEqual(json.loads(res.stdout)["status"], "updated")
+        self.assertEqual(json.loads(self.hooks_file.read_text(encoding="utf-8"))["cmux"], config["cmux"])
+        backups = list(self.hooks_file.parent.glob("hooks.json.bak-*"))
+        self.assertEqual([path.read_bytes() for path in backups], [before])
+
+        # A second install changes nothing, whether the release or the checkout behind it runs it.
+        saved = self.hooks_file.read_bytes()
+        for label, tool in (("release", self.released_tool), ("checkout", self.tool)):
+            with self.subTest(second_install_from=label):
+                again = self.run_row("install", "--json", tool=tool)
+                self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+                self.assertEqual(json.loads(again.stdout)["status"], "unchanged")
+                self.assertEqual(self.hooks_file.read_bytes(), saved)
+                self.assertEqual(list(self.hooks_file.parent.glob("hooks.json.bak-*")), backups)
+
+    def test_install_without_the_link_registers_the_checkout(self):
+        def from_checkout(event):
+            return (self.plugin / "hooks" / HOOK_SCRIPTS[event]).resolve()
+
+        res = self.run_tool("install")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for event, script in self.registered().items():
+            self.assertEqual(Path(script).resolve(), from_checkout(event), event)
+
+        # A link that does not lead to a guard counts as none: a release without the Gemini guard, then a deleted one.
+        release = self.publish(1)
+        (release / "hooks" / "gemini_pretool.py").unlink()
+        self.hooks_file.unlink()
+        self.assertEqual(self.run_row("install").returncode, 0)
+        scripts = self.registered()
+        self.assertEqual(Path(scripts["PreToolUse"]).resolve(), from_checkout("PreToolUse"))
+        for event, script in scripts.items():
+            self.assertTrue(os.path.isfile(script), f"{event}: {script}")
+
+        shutil.rmtree(release)
+        self.hooks_file.unlink()
+        self.assertEqual(self.run_row("install").returncode, 0)
+        for event, script in self.registered().items():
+            self.assertEqual(Path(script).resolve(), from_checkout(event), event)
+
+    def test_status_names_a_missing_or_dated_hook(self):
+        dated = self.install_from_release()
+        # Everything but the hooks is current, so the exit code below is the hooks item's.
+        stamp = {
+            "ok": True,
+            "agy_version": "1.5.25",
+            "adapter_sha256": sha256(self.plugin / "hooks" / "gemini_pretool.py"),
+        }
+        (self.harness_root / "gemini").mkdir(parents=True)
+        (self.harness_root / "gemini" / "canary.json").write_text(json.dumps(stamp), encoding="utf-8")
+        # Another tool's hook is not Harness's to judge, even when its file is gone.
+        config = json.loads(self.hooks_file.read_text(encoding="utf-8"))
+        config["cmux"] = {"Stop": [{"type": "command", "command": f"python3 {self.root}/gone/releases/cmux.py"}]}
+        self.hooks_file.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+
+        def stale(run, **kwargs):
+            res = run("status", "--json", **kwargs)
+            items = {row["name"]: row for row in json.loads(res.stdout)["items"]}
+            return res.returncode, [name for name, row in items.items() if not row["ok"]], items["hooks"]["detail"]
+
+        for label, run, tool in (
+            ("release", self.run_tool, self.released_tool),
+            ("checkout", self.run_row, self.tool),
+        ):
+            with self.subTest(through_the_link_from=label):
+                code, names, detail = stale(run, tool=tool)
+                self.assertEqual((code, names), (0, []), detail)
+
+        # A home reached through a link of its own: the release is still a dated one, however the home is spelled.
+        alias = self.root / "home-alias"
+        alias.symlink_to(self.home)
+        pruned = self.harness_root / "releases" / "20261201T000000Z-sha00000000-0a1b2c3d"
+        elsewhere = self.root / "old checkout" / "plugins" / "harness"
+        for label, event, script, home in (
+            ("guard in a dated release", "PreToolUse", dated / "hooks" / "gemini_pretool.py", self.home),
+            ("only Stop in a dated release", "Stop", dated / "hooks" / "gemini_events.py", self.home),
+            ("dated release, home spelled another way", "PreToolUse", dated / "hooks" / "gemini_pretool.py", alias),
+            ("guard in a deleted release", "PreToolUse", pruned / "hooks" / "gemini_pretool.py", self.home),
+            ("guard missing elsewhere", "PreToolUse", elsewhere / "hooks" / "gemini_pretool.py", self.home),
+            ("only PostToolUse missing", "PostToolUse", elsewhere / "hooks" / "gemini_events.py", self.home),
+        ):
+            with self.subTest(label):
+                self.register(self.link, **{event: script})
+                code, names, detail = stale(self.run_row, tool=self.released_tool, HOME=str(home))
+                self.assertEqual((code, names), (1, ["hooks"]), detail)
+                self.assertIn(str(script), detail)
+                self.assertIn("harness-gemini install", detail)
+
+    def test_canary_refuses_a_missing_or_dated_hook(self):
+        dated = self.install_from_release()
+        stamp_path = self.harness_root / "gemini" / "canary.json"
+
+        def agy_calls():
+            """What agy was started for, past the version that status and the stamp read."""
+            calls = [json.loads(line) for line in self.agy_calls_file.read_text(encoding="utf-8").splitlines()]
+            return [call for call in calls if call != ["--version"]]
+
+        # Through the link the canary runs and prompts agy, so an empty log below means a refusal.
+        passed = self.run_row("canary", tool=self.released_tool)
+        self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
+        self.assertTrue([call for call in agy_calls() if "--print" in call])
+        passing_stamp = stamp_path.read_bytes()
+
+        elsewhere = self.root / "old checkout" / "plugins" / "harness"
+        repo = ("--repo", str(self.repo))
+        for label, command, event, script in (
+            ("dated guard", ("canary",), "PreToolUse", dated / "hooks" / "gemini_pretool.py"),
+            ("missing guard", ("canary",), "PreToolUse", elsewhere / "hooks" / "gemini_pretool.py"),
+            ("dated Stop", ("canary",), "Stop", dated / "hooks" / "gemini_events.py"),
+            ("dated guard", ("verify-planning", *repo), "PreToolUse", dated / "hooks" / "gemini_pretool.py"),
+            ("missing Stop", ("verify-writer", *repo), "Stop", elsewhere / "hooks" / "gemini_events.py"),
+        ):
+            with self.subTest(label, command=command[0]):
+                self.register(self.link, **{event: script})
+                status = json.loads(self.run_row("status", "--json", tool=self.released_tool).stdout)
+                line = next(row["detail"] for row in status["items"] if row["name"] == "hooks")
+                stamp_path.write_bytes(passing_stamp)
+                self.agy_calls_file.write_text("", encoding="utf-8")
+
+                res = self.run_row(*command, tool=self.released_tool)
+                said = res.stdout + res.stderr
+                self.assertEqual(res.returncode, 1, said)
+                self.assertIn(str(script), said)
+                self.assertIn("harness-gemini install", said)
+                self.assertIn(line, said)
+                self.assertEqual(agy_calls(), [])
+                # No pass stays on record for a guard that may not run.
+                self.assertIs(json.loads(stamp_path.read_text(encoding="utf-8"))["ok"], False)
+                self.assertEqual(list(self.harness_root.glob("repos/*/gemini/*.json")), [])
 
     def test_install_merges_hooks_preserves_cmux_and_is_idempotent(self):
         hooks_file = self.gemini_home / "config" / "hooks.json"
