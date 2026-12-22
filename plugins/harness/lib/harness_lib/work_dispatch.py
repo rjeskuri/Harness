@@ -784,6 +784,256 @@ def cmd_dispatch_all(args, *, save_run_fn=None):
         sys.exit(1)
 
 
+def _watchdog_alerts_path():
+    return harness_home("dispatch", "watchdog-alerts.json")
+
+
+def _alert_once(key, title, message, *, repo=None, ticket=None, comment_body=None, dry_run=False):
+    """Send a macOS notification (and optional GitHub issue comment) at most once per `key`."""
+    path = _watchdog_alerts_path()
+    alerts = read_json(path)
+    if not isinstance(alerts, dict):
+        alerts = {}
+    if key in alerts:
+        return False
+    if dry_run:
+        return True
+    send_notification(title, message)
+    if repo is not None and ticket is not None and comment_body:
+        try:
+            board(repo, "comment", ticket, "--body", comment_body)
+        except Problem as err:
+            warn(f"#{ticket}: watchdog could not post alert comment: {err}")
+    cutoff = now() - dt.timedelta(days=30)
+    pruned = {k: v for k, v in alerts.items() if (parse_iso(v) or now()) >= cutoff}
+    pruned[key] = iso(now())
+    try:
+        write_json(path, pruned)
+    except (OSError, Problem) as err:
+        warn(f"watchdog: could not save alert state: {err}")
+    return True
+
+
+def _resolve_watchdog_venue(repo, primary, records, dry_run):
+    """(venue, driver_from) for `primary`, applying HARNESS_DRIVER_ORDER spillover if primary is usage-limited."""
+    driver_from = None
+    venue = "bg" if primary == "claude" else primary
+    primary_limit = driver_usage_limit_hold(primary, records)
+    if primary_limit:
+        order_info = drivers.resolve_driver_order(repo.main)
+        if not order_info["problem"] and order_info["order"]:
+            for cand in [d for d in order_info["order"] if d != primary]:
+                if spillover_candidate_blocker(repo, cand, dry_run) is None:
+                    return ("bg" if cand == "claude" else cand), "fallback"
+    return venue, driver_from
+
+
+def _watchdog_ticket_issue(repo, n):
+    repo._issues.pop((repo.main, n), None)
+    issues(repo).drop(n)
+    return ticket_issue(repo, n)
+
+
+def cmd_watchdog(args, *, save_run_fn=None):
+    """Self-healing periodic watchdog across all drivers (Claude, Codex, Gemini):
+    1. Sweep dead/orphaned/early runs and recover pending handoffs.
+    2. Roll back clean stranded status:in-progress tickets to status:ready.
+    3. Restart recoverable failed/early/orphaned tickets on their driver (up to REDISPATCH_MAX).
+    4. Alert once (macOS notification + board comment) when retries are exhausted or recovery is blocked.
+    5. Dispatch ready tickets in HARNESS_AUTODISPATCH=1 repos on their resolved driver."""
+    if args.max < 1:
+        raise Problem("--max must be at least 1")
+    as_json = wants_json(args)
+    lock_dir = harness_home("dispatch")
+    os.makedirs(lock_dir, exist_ok=True)
+    lock_path = os.path.join(lock_dir, "watchdog.lock")
+    with open(lock_path, "a", encoding="utf-8") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            report = {"skipped": "locked", "dry_run": args.dry_run, "rolled_back": [], "restarted": [],
+                      "exhausted": [], "blocked": []}
+            emit(as_json, report, "Watchdog: already running (locked).")
+            return
+
+        agents = Agents()
+        records = load_runs(strict=True)
+        sweep(records, agents, as_json, dry_run=args.dry_run)
+        if not args.dry_run:
+            handoff_args = argparse.Namespace(max=args.max, all_projects=(args.repo is None))
+            recover_handoffs(handoff_args, open_repo(args.repo) if args.repo else None)
+            wake_handoffs()
+
+        if args.repo:
+            single = open_repo(args.repo)
+            targets = [argparse.Namespace(name=single.name, path=single.main)]
+        else:
+            targets = load_registry()
+
+        cutoff = now() - REDISPATCH_WINDOW
+        rolled_back, restarted, exhausted, blocked = [], [], [], []
+        for project in targets:
+            if not os.path.isdir(project.path):
+                continue
+            try:
+                repo = Repo(project.path)
+            except Problem as err:
+                warn(f"watchdog: {project.name}: {err}")
+                continue
+            try:
+                if issues(repo).list(["incident"], "open"):
+                    continue
+            except Problem as err:
+                warn(f"watchdog: {repo.name}: cannot check open incidents: {err}")
+                continue
+
+            snapshot = records if args.dry_run else load_runs(strict=True)
+            inactive = inactive_runs(snapshot, agents)
+            mine = [r for r in snapshot if of_repo(r, repo)]
+            live = live_runs(mine, agents)
+
+            latest_by_ticket, ended_counts = {}, {}
+            for rec in mine:
+                n = rec.get("ticket")
+                if not isinstance(n, int):
+                    continue
+                if n not in latest_by_ticket or str(rec.get("started_at")) > str(latest_by_ticket[n].get("started_at")):
+                    latest_by_ticket[n] = rec
+                ended = parse_iso(rec.get("ended_at"))
+                if ended is not None and ended >= cutoff and rec.get("outcome") not in UNCOUNTED:
+                    ended_counts[n] = ended_counts.get(n, 0) + 1
+
+            for n, latest in sorted(latest_by_ticket.items()):
+                ended = parse_iso(latest.get("ended_at"))
+                if n in live or ended is None or ended < cutoff:
+                    continue
+                if role_block(repo, n):
+                    continue
+                try:
+                    iss = _watchdog_ticket_issue(repo, n)
+                except Problem as err:
+                    warn(f"watchdog: {repo.name} #{n}: cannot read issue: {err}")
+                    continue
+                if not isinstance(iss, dict) or str(iss.get("state", "")).upper() != "OPEN":
+                    continue
+                labels = {lb.get("name") for lb in iss.get("labels") or [] if isinstance(lb, dict)}
+                if labels & {"status:blocked", "status:needs-input"}:
+                    continue
+                in_progress = "status:in-progress" in labels
+                is_ready = "status:ready" in labels
+                in_review_landing = False
+                if "status:in-review" in labels:
+                    try:
+                        in_review_landing = before_landing(repo, n, latest.get("branch")) is not None
+                    except Problem:
+                        in_review_landing = False
+                if not (in_progress or is_ready or in_review_landing):
+                    continue
+
+                outcome = latest.get("outcome") or "ended"
+                if outcome == "ok" and not in_review_landing:
+                    continue
+
+                if in_progress and outcome != "ok":
+                    if rollback_clean_start(repo, latest, dry_run=args.dry_run):
+                        rolled_back.append({"repo": repo.name, "ticket": n, "run": latest["id"]})
+
+                count = ended_counts.get(n, 0)
+                if count >= REDISPATCH_MAX:
+                    alert_key = f"{repo.key}:{n}:{latest['id']}:exhausted"
+                    msg = f"{repo.name} #{n} failed {count} times (last: {outcome} at {latest.get('ended_at')})"
+                    comment_body = (
+                        f"Watchdog stopped retrying #{n} after {count} failed/early runs within "
+                        f"{REDISPATCH_WINDOW.days} days (latest run `{latest['id']}`: `{outcome}`"
+                        + (f" — {latest.get('error')}" if latest.get("error") else "")
+                        + f"). Run `/harness:work {n}` interactively to inspect and resume."
+                    )
+                    alerted = _alert_once(
+                        alert_key, "Harness: retries exhausted", msg,
+                        repo=repo, ticket=n, comment_body=comment_body, dry_run=args.dry_run,
+                    )
+                    exhausted.append({"repo": repo.name, "ticket": n, "runs": count,
+                                      "last_run": latest["id"], "alerted": alerted})
+                    continue
+
+                driver = latest.get("driver")
+                if driver not in ("claude", "codex", "gemini"):
+                    choice = drivers.resolve_driver(repo.main, owner=True)
+                    driver = choice["driver"] if not choice["problem"] else "claude"
+
+                if args.dry_run:
+                    restarted.append({"repo": repo.name, "ticket": n, "driver": driver, "dry_run": True})
+                    continue
+
+                try:
+                    venue, driver_from = _resolve_watchdog_venue(repo, driver, snapshot, dry_run=False)
+                    dispatch_budget(venue)
+                    routing = routing_of(repo)
+                    retry_args = argparse.Namespace(
+                        only=[n], after=None, venue=venue, api=False, max=args.max, all_projects=False,
+                        dry_run=False, json=True, skip_local=False, defer_after=False, handoff=None,
+                        handoff_deadline=None, driver_from=driver_from, sweep_ticket=None,
+                    )
+                    fresh = load_runs(strict=True)
+                    data, failed_any = dispatch_repo(
+                        repo, retry_args, routing, fresh, inactive_runs(fresh, agents), save_run_fn=save_run_fn,
+                    )
+                    if data.get("launched"):
+                        restarted.append({"repo": repo.name, "ticket": n, "driver": venue if venue in ("codex", "gemini") else "claude",
+                                          "run": data["launched"][0]["id"]})
+                    elif failed_any and data.get("failed"):
+                        why = data["failed"][0]["error"]
+                        blocked.append({"repo": repo.name, "ticket": n, "why": why})
+                except Problem as err:
+                    why = one_line(err)
+                    alert_key = f"{repo.key}:{n}:{latest['id']}:blocked"
+                    _alert_once(alert_key, "Harness: watchdog blocked", f"{repo.name} #{n}: {why}")
+                    blocked.append({"repo": repo.name, "ticket": n, "why": why})
+
+            # Opted-in autodispatch repos (any driver: claude, codex, or gemini) continue ready tickets too.
+            if setting_from(AUTODISPATCH, committed_env(repo.main)) == "1" and not args.dry_run:
+                choice = drivers.resolve_driver(repo.main, owner=True)
+                if not choice["problem"]:
+                    try:
+                        fresh = load_runs(strict=True)
+                        venue, driver_from = _resolve_watchdog_venue(repo, choice["driver"], fresh, dry_run=False)
+                        dispatch_budget(venue)
+                        auto_args = argparse.Namespace(
+                            only=None, after=None, venue=venue, api=False, max=args.max, all_projects=False,
+                            dry_run=False, json=True, skip_local=False, defer_after=False, handoff=None,
+                            handoff_deadline=None, driver_from=driver_from, sweep_ticket=None,
+                        )
+                        data, _ = dispatch_repo(
+                            repo, auto_args, routing_of(repo), fresh, inactive_runs(fresh, agents),
+                            save_run_fn=save_run_fn,
+                        )
+                        for launched_rec in data.get("launched") or []:
+                            restarted.append({"repo": repo.name, "ticket": launched_rec["ticket"],
+                                              "driver": venue if venue in ("codex", "gemini") else "claude",
+                                              "run": launched_rec["id"]})
+                    except Problem as err:
+                        warn(f"watchdog: {repo.name}: {err}")
+
+        report = {
+            "dry_run": args.dry_run,
+            "rolled_back": rolled_back,
+            "restarted": restarted,
+            "exhausted": exhausted,
+            "blocked": blocked,
+        }
+        parts = []
+        if rolled_back:
+            parts.append(f"rolled back {len(rolled_back)}")
+        if restarted:
+            parts.append(f"{'would restart' if args.dry_run else 'restarted'} {len(restarted)}")
+        if exhausted:
+            parts.append(f"exhausted {len(exhausted)}")
+        if blocked:
+            parts.append(f"blocked {len(blocked)}")
+        summary = "Watchdog: " + (", ".join(parts) if parts else "all queues healthy.")
+        emit(as_json, report, summary)
+
+
 def tickets_text(numbers):
     return ", ".join(f"#{n}" for n in sorted(numbers))
 

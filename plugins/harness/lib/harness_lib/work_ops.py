@@ -396,3 +396,55 @@ def uninstall_launchd():
     except OSError as err:
         raise Problem(f"{unloaded}; cannot remove {path}: {err.strerror or err}") from None
     print(f"harness-work: {unloaded}; {removed}")
+
+
+def watchdog_plist_path():
+    return os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents", f"{WATCHDOG_LAUNCHD_LABEL}.plist")
+
+
+def install_watchdog_launchd():
+    """Write the LaunchAgent that runs `harness-work watchdog --max 8` every 5 minutes and load it."""
+    path = watchdog_plist_path()
+    script = script_path()
+    job_path = ":".join(["/opt/homebrew/bin", "/usr/local/bin", os.path.join(os.path.expanduser("~"), ".local", "bin"),
+                         "/usr/bin", "/bin"])
+    python = shutil.which("python3", path=job_path) or sys.executable
+    log = harness_home("dispatch", "watchdog.log")
+    job = {"Label": WATCHDOG_LAUNCHD_LABEL,
+           "ProgramArguments": [python, script, "watchdog", "--max", str(ALL_PROJECTS_MAX)],
+           "StartInterval": WATCHDOG_INTERVAL, "EnvironmentVariables": {"PATH": job_path},
+           "StandardOutPath": log, "StandardErrorPath": log, "RunAtLoad": True}
+    try:
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            plistlib.dump(job, fh)
+    except OSError as err:
+        raise Problem(f"cannot write {path}: {err.strerror or err}") from None
+    domain = f"gui/{os.getuid()}"
+    launchctl(["bootout", f"{domain}/{WATCHDOG_LAUNCHD_LABEL}"])
+    code, why = launchctl(["bootstrap", domain, path])
+    if code == 0:
+        print(f"harness-work: wrote {path} and loaded it (launchctl bootstrap {domain}); watchdog runs every "
+              f"{WATCHDOG_INTERVAL // 60} min, log {log}")
+        return
+    code2, why2 = launchctl(["load", "-w", path])
+    if code2 == 0:
+        print(f"harness-work: wrote {path}; launchctl bootstrap failed ({why}), loaded it with launchctl load -w "
+              f"instead; watchdog runs every {WATCHDOG_INTERVAL // 60} min, log {log}")
+        return
+    raise Problem(f"wrote {path} but could not load it: launchctl bootstrap: {why}; launchctl load -w: {why2}")
+
+
+def uninstall_watchdog_launchd():
+    path = watchdog_plist_path()
+    code, why = launchctl(["bootout", f"gui/{os.getuid()}/{WATCHDOG_LAUNCHD_LABEL}"])
+    unloaded = "unloaded it (launchctl bootout)" if code == 0 else f"it was not loaded ({why})"
+    try:
+        os.remove(path)
+        removed = f"removed {path}"
+    except FileNotFoundError:
+        removed = f"no {path} to remove"
+    except OSError as err:
+        raise Problem(f"{unloaded}; cannot remove {path}: {err.strerror or err}") from None
+    print(f"harness-work: {unloaded}; {removed}")
