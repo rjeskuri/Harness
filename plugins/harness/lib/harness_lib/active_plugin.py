@@ -118,6 +118,33 @@ def resolve_active_plugin(fallback_root: str | Path, *, harness_root: str | Path
     return Path(fallback_root).resolve()
 
 
+def stable_plugin(fallback_root: str | Path, relative: str | Path, *, harness_root: str | Path | None = None) -> Path:
+    """The plugin root to write into a lasting registration of the file `relative` (#833).
+
+    The `active-plugin` link itself, not resolved, when it leads to that file, else `fallback_root`. The link
+    names the current release after every publish; the dated folder behind it is pruned a few releases later.
+    """
+    root = Path(harness_root) if harness_root is not None else Path(harness_home())
+    link = root / "active-plugin"
+    return link if os.path.isfile(link / relative) else Path(fallback_root)
+
+
+def in_dated_release(path: str | Path, *, harness_root: str | Path | None = None) -> bool:
+    """Whether `path`, as spelled, goes through `<harness home>/releases/`, whose folders publishing prunes.
+
+    Compares each parent folder by identity, so another spelling of the home still counts, while a path through
+    `active-plugin` (which only resolves into `releases/`) and an unrelated folder named `releases` do not.
+    """
+    root = Path(harness_root) if harness_root is not None else Path(harness_home())
+    for folder in Path(path).parents:
+        try:
+            if os.path.samefile(folder, root / "releases"):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def link_local_bin(source_bin: str | Path, *, local_bin: str | Path | None = None) -> dict:
     """Atomically symlink executable `harness-*` tools from `source_bin` into `~/.local/bin` (#779).
 
