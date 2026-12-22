@@ -41,6 +41,27 @@ RED = "\033[38;5;203m"
 
 CLI_COLORS = {"claude": CLAUDE_COLOR, "codex": CODEX_COLOR, "gemini": GEMINI_COLOR}
 
+# How a codex or agy command line reads up to its first plain word: the options that take the next word as their value,
+# then the flags and subcommands of a call that answers and ends. Anything else is a session someone has open.
+VALUE_OPTIONS = {
+    "codex": frozenset("-c --config --enable --disable -m --model -p --profile -C --cd -s --sandbox -a "
+                       "--ask-for-approval --add-dir -i --image --local-provider --remote "
+                       "--remote-auth-token-env".split()),
+    "gemini": frozenset("--add-dir --agent --conversation -r --resume --effort --log-file --mode --model --project "
+                        "--settings".split()),
+}
+ENDING_FLAGS = {
+    "codex": frozenset("--version -V --help -h".split()),
+    "gemini": frozenset("--version --help -h --print -p --prompt".split()),
+}
+ENDING_COMMANDS = {
+    "codex": frozenset("agents app app-server archive completion debug delete doctor e exec exec-server features help "
+                       "login logout mcp mcp-server plugin queue remote-control review sandbox unarchive "
+                       "update".split()),
+    "gemini": frozenset("acp agent agents changelog conversations help install mcp mic-serve models plugin plugins "
+                        "remote-control update usage".split()),
+}
+
 # Three 3-line mascots aligned across the top banner (Claude · Codex · Gemini).
 MASCOTS = (
     ("claude", "Claude", (" ▐▛███▜▌ ", "▝▜█████▛▘", "  ▘▘ ▝▝  ")),
@@ -76,8 +97,11 @@ def _repo_label(path: str | None) -> str:
     return os.path.basename(clean) or clean
 
 
-def _age_label(iso_stamp: str | None, now_ts: float) -> str:
-    parsed = parse_iso(iso_stamp)
+def _age_label(stamp: str | int | float | None, now_ts: float) -> str:
+    """The age of an ISO stamp, or of the epoch milliseconds `claude agents --json` prints."""
+    if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+        return age_text(stamp / 1000, now_ts)
+    parsed = parse_iso(stamp)
     if parsed is None:
         return "-"
     return age_text(parsed.timestamp(), now_ts)
@@ -108,13 +132,33 @@ def _claude_sessions(timeout: float = 4.0) -> list[dict]:
     return data if isinstance(data, list) else []
 
 
+def _open_session(cli: str, args: str) -> bool:
+    """Whether a codex or agy command line is a session someone has open, not a call that answers and ends. Only the
+    options before the first plain word and that word itself count: an option's value (cmux starts every Codex with
+    `-c mcp_servers...`) and the words of a prompt say nothing. `ps` drops the quoting, so a value is read on until its
+    double quotes close, and a prompt that starts with a subcommand's name reads as that subcommand."""
+    words = iter(args.split()[1:])
+    for word in words:
+        if word in ENDING_FLAGS[cli]:
+            return False
+        if word in VALUE_OPTIONS[cli]:
+            quotes = 0
+            for part in words:
+                quotes += part.count('"')
+                if quotes % 2 == 0:
+                    break
+        elif not word.startswith("-"):
+            return word not in ENDING_COMMANDS[cli]
+    return True
+
+
 def _interactive_cli_processes(tracked_pids: set[int]) -> list[dict]:
     """Detect interactive `codex` and `agy` CLI sessions via `ps` (optional, skips on error or HARNESS_AGENTS_NO_PS)."""
     if os.environ.get("HARNESS_AGENTS_NO_PS"):
         return []
     try:
         done = subprocess.run(
-            ["ps", "-eo", "pid=,etime=,comm=,args="],
+            ["ps", "-eo", "pid=,etime=,ucomm=,args="],   # macOS cuts `comm`, the whole path, to 16 characters here
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -128,20 +172,16 @@ def _interactive_cli_processes(tracked_pids: set[int]) -> list[dict]:
         return []
 
     found: list[tuple[int, str, str]] = []
-    probe_tokens = ("--version", "--help", "usage", "models", "login", "mcp", "plugin", "conversations", "exec", "--print")
     for line in done.stdout.splitlines():
         match = re.match(r"^\s*(\d+)\s+(\S+)\s+(\S+)\s+(.*)$", line)
         if not match:
             continue
         pid = int(match.group(1))
-        etime, comm, args = match.group(2), match.group(3), match.group(4)
+        etime, name, args = match.group(2), match.group(3), match.group(4)
         if pid in tracked_pids or pid == os.getpid():
             continue
-        base = os.path.basename(comm)
-        cli = "codex" if base == "codex" else ("gemini" if base == "agy" else None)
-        if cli is None:
-            continue
-        if any(f" {tok}" in f" {args}" for tok in probe_tokens):
+        cli = "codex" if name == "codex" else ("gemini" if name == "agy" else None)
+        if cli is None or not _open_session(cli, args):
             continue
         found.append((pid, cli, etime))
 
@@ -220,12 +260,13 @@ def collect(*, include_all: bool = False, cli_filter: str | None = None) -> dict
         if not isinstance(item, dict):
             continue
         sid = str(item.get("id") or "")
-        state = str(item.get("state") or "unknown").lower()
+        # A session opened by hand has a `status` and a `sessionId`, no `state` and no `id`.
+        state = str(item.get("state") or item.get("status") or "unknown").lower()
         is_active = state not in ENDED_STATES
         if not include_all and not is_active:
             continue
         row = {
-            "id": sid or "-",
+            "id": sid or str(item.get("sessionId") or "")[:8] or "-",
             "cli": "claude",
             "kind": str(item.get("kind") or "session"),
             "state": state,

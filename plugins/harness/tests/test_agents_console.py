@@ -156,6 +156,89 @@ class HarnessAgentsConsoleTest(unittest.TestCase):
         self.assertIn("#15", out)
         self.assertIn("role:reviewer", out)
 
+    def test_lists_claude_sessions_opened_by_hand(self):
+        # `claude agents --json` gives a session opened by hand a `status` and a `sessionId`, never a `state` or an `id`,
+        # and its `startedAt` in milliseconds (2.1.354).
+        started = int((dt.datetime.now(dt.timezone.utc).timestamp() - 3 * 3600) * 1000)
+        rows = [
+            {"pid": 501, "cwd": "/Users/test/Projects/Harness", "kind": "interactive", "startedAt": started,
+             "sessionId": "aaaa1111-0000-4000-8000-000000000001", "name": "Review", "status": "busy"},
+            {"pid": 502, "cwd": "/Users/test/Projects/App", "kind": "interactive", "startedAt": started,
+             "sessionId": "bbbb2222-0000-4000-8000-000000000002", "name": "Notes", "status": "idle"},
+        ]
+        claude = make_exec(self.root / "bin" / "claude-by-hand",
+                           f"#!{sys.executable}\nprint({json.dumps(json.dumps(rows))})\n")
+        data = json.loads(self.run_tool("--json", HARNESS_CLAUDE=str(claude)).stdout)
+        found = {r["id"]: (r["cli"], r["kind"], r["state"], r["project"]) for r in data["agents"]}
+        self.assertEqual(found, {
+            "aaaa1111": ("claude", "interactive", "busy", "Harness"),
+            "bbbb2222": ("claude", "interactive", "idle", "App"),
+        })
+        self.assertEqual(data["counts"]["by_cli"]["claude"], 2)
+        self.assertEqual({r["age"] for r in data["agents"]}, {"3h ago"})
+
+        text = self.run_tool("--no-color", HARNESS_CLAUDE=str(claude)).stdout
+        self.assertNotIn("No active agents", text)
+        self.assertIn("aaaa1111", text)
+
+    def fake_processes(self, table):
+        """`ps` and `lsof` stand-ins over `table`, rows of (pid, program path, arguments, folder). `ps` prints the
+        columns it is asked for the way macOS does: `comm` is the whole path, cut to 16 characters unless it comes
+        last, `ucomm` is the program's name and `args` is every word joined by a space, the quoting gone."""
+        folder = self.root / "ps-bin"
+        make_exec(folder / "ps", f"#!{sys.executable}\nimport json, sys\ntable = json.loads({json.dumps(json.dumps(table))})\n" + """
+words = sys.argv[1:]
+columns = []
+for flag, value in zip(words, words[1:]):
+    if flag.startswith("-") and flag.endswith("o"):
+        columns += [c.rstrip("=") for c in value.split(",")]
+for pid, program, arguments, _ in table:
+    known = {"pid": str(pid), "tty": "ttys001", "etime": "05:00", "comm": program, "command": f"{program} {arguments}",
+             "args": f"{program} {arguments}", "ucomm": program.rsplit("/", 1)[-1][:16]}
+    print(" ".join(known[c][:16] if c == "comm" and c != columns[-1] else known[c] for c in columns))
+""")
+        make_exec(folder / "lsof", f"#!{sys.executable}\nimport json, sys\ntable = json.loads({json.dumps(json.dumps(table))})\n" + """
+wanted = sys.argv[sys.argv.index("-p") + 1].split(",")
+for pid, _, _, cwd in table:
+    if str(pid) in wanted:
+        print(f"p{pid}\\nfcwd\\nn{cwd}")
+""")
+        return {"PATH": f"{folder}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}", "HARNESS_AGENTS_NO_PS": "",
+                "HARNESS_CLAUDE": "/nonexistent/claude"}
+
+    def test_lists_open_codex_and_agy_sessions_and_leaves_out_one_shot_calls(self):
+        codex = "/opt/homebrew/lib/node_modules/@openai/codex/vendor/aarch64-apple-darwin/bin/codex"
+        agy = "/opt/homebrew/bin/agy"
+        # What cmux adds to every Codex it starts: options that name an MCP server, one value with a space in it.
+        cmux = ('--enable hooks -c mcp_servers.cua.command="/Users/test/Library/Application Support/cmux/cua" '
+                '-c mcp_servers.cua.args=["mcp","--socket","/Users/test/Library/Application Support/cmux/s"]')
+        env = self.fake_processes([
+            (601, codex, cmux, "/Users/test/Projects/Harness"),
+            (602, codex, f"{cmux} resume --last", "/Users/test/Projects/App"),
+            (603, codex, "-m gpt-6.2-sol fix the login page and its --help text", "/Users/test/Projects/Site"),
+            (604, agy, "--conversation 1f0c", "/Users/test/Projects/Harness"),
+            (605, agy, "", "/Users/test/Projects/App"),
+            # One-shot calls, with and without what cmux adds, and a program with a similar name.
+            (701, codex, f"{cmux} exec -C /Users/test/Projects/App -", "/Users/test/Projects/App"),
+            (702, codex, "exec --json -", "/Users/test/Projects/App"),
+            (703, codex, "login status", "/Users/test/Projects/App"),
+            (704, codex, "mcp list", "/Users/test/Projects/App"),
+            (705, codex, "--version", "/Users/test/Projects/App"),
+            (706, agy, "--model gemini-4-neon-high --print hello", "/Users/test/Projects/App"),
+            (707, agy, "models", "/Users/test/Projects/App"),
+            (708, "/Applications/CodexBar.app/Contents/MacOS/CodexBar", "", "/"),
+        ])
+        res = self.run_tool("--json", **env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rows = json.loads(res.stdout)["agents"]
+        self.assertEqual({r["id"]: (r["cli"], r["kind"], r["project"]) for r in rows}, {
+            "pid:601": ("codex", "interactive", "Harness"),
+            "pid:602": ("codex", "interactive", "App"),
+            "pid:603": ("codex", "interactive", "Site"),
+            "pid:604": ("gemini", "interactive", "Harness"),
+            "pid:605": ("gemini", "interactive", "App"),
+        })
+
     def test_help_and_empty_state(self):
         self.assertEqual(self.run_tool("--help").returncode, 0)
         res = self.run_tool("--no-color", HARNESS_CLAUDE="/nonexistent/claude")
