@@ -267,13 +267,17 @@ for pid, _, _, cwd in table:
         self.write_record("repos", "abc123", "roles", "20261222-21-coder-bbbb.json", ticket=21, role="coder",
                           driver="claude", model="opus", pid=supervisor.pid, cwd="/Users/test/Projects/Harness",
                           started_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"), ended_at=None)
-        rows = [{"pid": child, "cwd": "/Users/test/Projects/Harness", "kind": "interactive", "status": "busy", "name": "",
-                 "startedAt": int(now.timestamp() * 1000), "sessionId": "cccc3333-0000-4000-8000-000000000003"}]
+        session = {"cwd": "/Users/test/Projects/Harness", "kind": "interactive", "name": "",
+                   "startedAt": int(now.timestamp() * 1000)}
+        rows = [{**session, "pid": child, "status": "busy", "sessionId": "cccc3333-0000-4000-8000-000000000003"},
+                # Opened by hand in the same folder while the role runs: a session of its own, so it stays.
+                {**session, "pid": os.getpid(), "status": "idle", "sessionId": "dddd4444-0000-4000-8000-000000000004"}]
         claude = make_exec(self.root / "bin" / "claude-role",
                            f"#!{sys.executable}\nprint({json.dumps(json.dumps(rows))})\n")
         data = json.loads(self.run_tool("--json", HARNESS_CLAUDE=str(claude)).stdout)
-        self.assertEqual([(r["kind"], r["ticket"], r["state"]) for r in data["agents"]],
-                         [("role:coder", 21, "running")])
+        self.assertEqual({(r["kind"], r["ticket"], r["state"]) for r in data["agents"]},
+                         {("role:coder", 21, "running"), ("interactive", None, "idle")})
+        self.assertEqual(len(data["agents"]), 2, data["agents"])
 
     def test_an_ended_run_does_not_hide_a_session_that_got_its_process_number(self):
         ended = {"started_at": "2026-12-01T00:00:00Z", "ended_at": "2026-12-01T00:10:00Z", "outcome": "ok"}
