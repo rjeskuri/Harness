@@ -217,6 +217,16 @@ def parser():
                       help="consider the ready tickets ticket N blocked, else the first ready ticket without a "
                            "live run")
 
+    wd = sub.add_parser("watchdog", parents=[with_repo, with_json],
+                        help="sweep, roll back clean stranded runs, restart broken dispatches, and alert on exhaustion")
+    wd.add_argument("--max", type=int, default=ALL_PROJECTS_MAX,
+                    help=f"live runs at most (default {ALL_PROJECTS_MAX})")
+    wd.add_argument("--dry-run", action="store_true", help="inspect and report without rolling back, restarting, or alerting")
+    wd_job = wd.add_mutually_exclusive_group()
+    wd_job.add_argument("--install-launchd", action="store_true",
+                        help=f"run watchdog --max {ALL_PROJECTS_MAX} every {WATCHDOG_INTERVAL // 60} min (a LaunchAgent)")
+    wd_job.add_argument("--uninstall-launchd", action="store_true", help="remove the watchdog LaunchAgent")
+
     cloud = sub.add_parser("cloud", parents=[with_repo, with_json],
                            help="start a ticket, push its branch and launch a Claude cloud session on it")
     cloud.add_argument("number", type=issue_number, metavar="N")
@@ -321,7 +331,7 @@ def main(*, save_run_fn=None, **_bindings):
             args.max = ALL_PROJECTS_MAX if args.all_projects else DISPATCH_MAX
     try:
         now()  # an unreadable HARNESS_NOW stops here, before any command has written anything
-        if args.cmd in ("role", "dispatch", "finish", "advance", "run") and roles.bound_role():
+        if args.cmd in ("role", "dispatch", "finish", "advance", "run", "watchdog") and roles.bound_role():
             raise Problem(f"only the main session may run harness-work {args.cmd}")
         if args.cmd == "runs":
             cmd_runs(args)
@@ -329,6 +339,12 @@ def main(*, save_run_fn=None, **_bindings):
             cmd_budget(args)
         elif args.cmd == "backup":
             cmd_backup(args)
+        elif args.cmd == "watchdog" and args.install_launchd:
+            install_watchdog_launchd()
+        elif args.cmd == "watchdog" and args.uninstall_launchd:
+            uninstall_watchdog_launchd()
+        elif args.cmd == "watchdog":
+            cmd_watchdog(args, save_run_fn=save_run_fn)
         elif args.cmd == "dispatch" and args.install_launchd:
             install_launchd()
         elif args.cmd == "dispatch" and args.uninstall_launchd:

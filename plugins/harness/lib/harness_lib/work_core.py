@@ -48,6 +48,7 @@ from harness_lib.driver_materials import render_role, render_skill
 from harness_lib import gh as ghlib
 from harness_lib import ghlimit
 from harness_lib.issues import Issues, Rest
+from harness_lib.notify import notify as send_notification
 
 
 _WORK_HOST: contextvars.ContextVar = contextvars.ContextVar("_WORK_HOST", default=None)
@@ -162,6 +163,8 @@ LOCKED_PRESSURE_SECONDS = 1   # the bound of the probe at reservation, under the
 HANDOFF_SECONDS = 600         # how long the detached waiter polls for post-land capacity
 AUTODISPATCH = "HARNESS_AUTODISPATCH"   # "1" in a project's committed settings opts it into --all-projects
 LAUNCHD_LABEL = "com.ryaneskuri.harness-dispatch"
+WATCHDOG_LAUNCHD_LABEL = "com.ryaneskuri.harness-watchdog"
+WATCHDOG_INTERVAL = 300       # seconds between watchdog self-healing ticks (5 minutes)
 DEFAULT_KEY_CMD = "security find-generic-password -s harness-anthropic -w"
 EXCLUDE_LINE = ".claude/worktrees/"
 SLUG_MAX = 30
@@ -185,6 +188,8 @@ GIT_TIMEOUT = 120
 TOOL_TIMEOUT = 300            # a harness-board call
 SETUP_TIMEOUT = 1500          # uv sync, npm ci
 START_WAIT = 60.0             # seconds dispatch waits after a launch for the session's "Started on" comment (#367)
+GEMINI_START_WAIT = 180.0     # Gemini agy needs longer before its first board comment (auth + probe + start)
+GEMINI_STREAM_GRACE = 45.0    # recent .agy.log streaming activity that proves agy is alive at deadline
 LAUNCH_TIMEOUT = 120         # claude --bg returns once the session is handed to the supervisor
 EASEL_OFF = {"enabledPlugins": {"cc-plugin-easel@builtin": False}}     # a bg session's --settings (#603)
 DISPATCH_MCP_FLAGS = ("claude-in-chrome", "easel")     # kept by HARNESS_DISPATCH_MCP name through a flag, not a config

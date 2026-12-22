@@ -181,7 +181,7 @@ def is_codex(record):
 
 
 def is_gemini(record):
-    return record.get("driver") == "gemini"
+    return record.get("driver") == "gemini" or record.get("venue") == "gemini"
 
 
 def pid_unknown(record):
@@ -1028,11 +1028,107 @@ def started_comments(repo, n):
     return sum(1 for c in comments or [] if isinstance(c, dict) and str(c.get("body") or "").startswith("Started on"))
 
 
-def start_wait():
+def start_wait(records=None):
+    raw = os.environ.get("HARNESS_START_WAIT")
+    if raw is not None:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    if records:
+        items = [item[0] if isinstance(item, tuple) else item for item in records]
+        if any(isinstance(r, dict) and is_gemini(r) for r in items):
+            return GEMINI_START_WAIT
+    return START_WAIT
+
+
+def gemini_agy_log_path(record):
+    """Path to a dispatched Gemini session's .agy.log file, or None."""
+    log_path = record.get("agy_log")
+    if not log_path:
+        raw_log = record.get("log")
+        if isinstance(raw_log, str) and raw_log.endswith(".log"):
+            log_path = raw_log[:-4] + ".agy.log"
+        elif record.get("id"):
+            log_path = os.path.join(runs_dir(), f"{record['id']}.agy.log")
+    return log_path if isinstance(log_path, str) and log_path else None
+
+
+def gemini_streaming_alive(record, *, recent_seconds=GEMINI_STREAM_GRACE):
+    """True when a Gemini run's PID is alive and its .agy.log shows recent API streaming or conversation activity."""
+    if not is_gemini(record):
+        return False
+    if not pid_alive(record.get("pid"), parse_iso(record.get("started_at"))):
+        return False
+    log_path = gemini_agy_log_path(record)
+    if not log_path or not os.path.isfile(log_path):
+        return False
     try:
-        return max(0.0, float(os.environ.get("HARNESS_START_WAIT", START_WAIT)))
-    except ValueError:
-        return START_WAIT
+        st = os.stat(log_path)
+        if time.time() - st.st_mtime > recent_seconds:
+            return False
+        with open(log_path, "rb") as fh:
+            if st.st_size > 65536:
+                fh.seek(-65536, os.SEEK_END)
+            tail = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    return "streamGenerateContent" in tail or bool(GEMINI_CONV_CREATED_RE.search(tail))
+
+
+def clean_start_for_rollback(repo, record):
+    """True when ticket `record['ticket']` is still OPEN + status:in-progress with zero commits, zero edits, and no
+    open PR on its branch — safe to roll back from status:in-progress -> status:ready after a failed/stalled start."""
+    n = record.get("ticket")
+    if not isinstance(n, int):
+        return False
+    try:
+        repo._issues.pop((repo.main, n), None)
+        issues(repo).drop(n)
+        issue = ticket_issue(repo, n)
+    except Problem:
+        return False
+    if not isinstance(issue, dict) or str(issue.get("state", "")).upper() != "OPEN":
+        return False
+    labels = [lb.get("name") for lb in issue.get("labels") or [] if isinstance(lb, dict)]
+    if "status:in-progress" not in labels:
+        return False
+    branch = record.get("branch")
+    try:
+        if any(str(pr.get("state", "")).upper() == "OPEN" for pr in branch_prs(repo, branch)):
+            return False
+    except Problem:
+        return False
+    wt = record.get("worktree")
+    if wt and os.path.isdir(wt):
+        dirty = git(wt, "status", "--porcelain")
+        if dirty.returncode != 0 or dirty.stdout.strip():
+            return False
+        base = next((ref for ref in ("origin/main", "main") if ref_exists(repo, ref)), None)
+        if base:
+            ahead = git(wt, "rev-list", "--count", f"{base}..HEAD")
+            if ahead.returncode != 0 or ahead.stdout.strip() not in ("", "0"):
+                return False
+    return True
+
+
+def rollback_clean_start(repo, record, *, dry_run=False):
+    """Roll a clean stranded status:in-progress ticket back to status:ready. Returns True if rolled back (or would be)."""
+    if not clean_start_for_rollback(repo, record):
+        return False
+    if dry_run:
+        return True
+    n = record["ticket"]
+    try:
+        board(repo, "status", n, "ready")
+    except Problem as err:
+        warn(f"#{n}: could not roll back status:in-progress to status:ready: {err}")
+        return False
+    repo._issues.pop((repo.main, n), None)
+    issues(repo).drop(n)
+    record["rolled_back_to_ready"] = True
+    save_run(record)
+    return True
 
 
 def stop_launched(record):
@@ -1055,13 +1151,13 @@ def stop_launched(record):
 
 
 def confirm_started(repo, pending):
-    """Wait together, up to HARNESS_START_WAIT seconds (default 60) in all, for each launched session's own
-    `harness-work start` to comment "Started on" (more such comments than `before`, counted ahead of its launch).
+    """Wait together, up to HARNESS_START_WAIT seconds (default 60; 180 for Gemini) in all, for each launched session's
+    own `harness-work start` to comment "Started on" (more such comments than `before`, counted ahead of its launch).
     `pending` is a list of (record, before); `before` None: nothing to compare. Returns {ticket: why} for those that
-    did not start (#367). A session still running that never posts is stopped and its record ends in error, so the
-    next dispatch retries the ticket. A headless run that exited without one is left unended: the sweep classifies
-    its log (a billing or auth failure marks the api budget and does not count toward the redispatch cap)."""
-    wait = start_wait()
+    did not start (#367). An actively streaming Gemini process is left running instead of being SIGTERMed. A session
+    that never starts is stopped, ended in error, rolled back to status:ready if its worktree is clean, and announced
+    via macOS notification so failures never go quiet."""
+    wait = start_wait(pending)
     waiting = [(record, before) for record, before in pending if before is not None]
     bad, deadline = {}, clock().monotonic() + wait
     while waiting:
@@ -1077,8 +1173,12 @@ def confirm_started(repo, pending):
                 waiting.remove(item)
             elif gone:
                 waiting.remove(item)
-                bad[n] = (f"the session exited before it posted \"Started on\" on #{n}; its run record is left "
-                          f"for the sweep to classify")
+                why = (f"the session exited before it posted \"Started on\" on #{n}; its run record is left "
+                       f"for the sweep to classify")
+                bad[n] = why
+                rolled = rollback_clean_start(repo, record)
+                note = f"{repo.name} #{n} exited before starting" + (" (rolled back to ready)" if rolled else "")
+                send_notification("Harness: dispatch failed", note)
         left = deadline - clock().monotonic()
         if not waiting or left <= 0:
             break
@@ -1091,10 +1191,17 @@ def confirm_started(repo, pending):
             break
     for record, _ in waiting:
         n = record["ticket"]
+        if gemini_streaming_alive(record):
+            warn(f"#{n}: agy pid {record.get('pid')} is actively streaming (no \"Started on\" comment yet after "
+                 f"{wait:g} s); leaving running")
+            continue
         why = (f"the session did not start within {wait:g} s (no \"Started on\" comment on #{n}); "
                f"{stop_launched(record)}")
         end_failed(record, why)
+        rolled = rollback_clean_start(repo, record)
         bad[n] = one_line(why)
+        note = f"{repo.name} #{n}: {one_line(why)}" + (" (rolled back to ready)" if rolled else "")
+        send_notification("Harness: dispatch failed", note)
     for record, _ in pending:
         if record.pop("dispatch_pid", None) is not None:
             save_run(record)
