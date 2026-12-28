@@ -574,17 +574,26 @@ class ToolsUseTheLibTests(unittest.TestCase):
 
     def test_digest_passes_its_own_gh_budget_and_slug(self):
         tool = load(DIGEST, "harness_digest_gh_budget")
+        scenario = os.path.join(self.tmp, "scenario.json")
+        with open(scenario, "w", encoding="utf-8") as fh:
+            json.dump({"calls": [], "default": {"stdout": "[]"}}, fh)
+        real, made = tool.GhBatch, []
+
+        def spy(gh, calls, cwd, deadline, **kwargs):           # records each batch, then runs it
+            made.append((gh, kwargs.get("budget_seconds")))
+            return real(gh, calls, cwd, deadline, **kwargs)
+
+        tool.GhBatch = spy
         for budget, slug in ((9, "rec/one"), (3, "rec/two")):
             with self.subTest(budget=budget):
-                rec = Recorder([[], [], [], [], []])
+                made.clear()
                 urls, tool.repo_slug = self.slug_recorder(slug)
-                tool.GhBatch, tool.GH_BUDGET = rec, budget
-                out = tool.project_digest({"name": "repo", "path": self.repo}, "/recorded/gh", time.time())
+                tool.GH_BUDGET = budget
+                with mock.patch.dict(os.environ, {"FAKEGH_SCENARIO": scenario}):
+                    out = tool.project_digest({"name": "repo", "path": self.repo}, W["gh"], time.time())
                 self.assertIsNone(out["error"], out)
                 self.assertEqual(out["repo"], slug)
-                self.assertEqual(len(rec.made), 1)
-                self.assertEqual(rec.made[0]["gh"], "/recorded/gh")
-                self.assertEqual(rec.made[0]["kwargs"].get("budget_seconds"), budget, rec.made[0])
+                self.assertEqual(set(made), {(W["gh"], budget)})
                 self.assertEqual(urls, [remote_url(self.repo)])
 
     def test_the_libs_problem_is_the_tools_one_error_line(self):

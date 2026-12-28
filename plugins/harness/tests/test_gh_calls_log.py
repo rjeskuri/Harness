@@ -506,7 +506,7 @@ class ToolCallsAreLogged(Case):
         for line in lines:
             self.assertLine(line, tool="harness-digest", kind="graphql", repo=MAIN_NAME, ticket=40)
         self.assertEqual(sorted((x["cmd"], x["exit"] is None) for x in lines),
-                         [("issue list", False), ("issue list", False), ("issue list", True), ("pr list", False),
+                         [("api graphql", False), ("issue list", False), ("issue list", True), ("pr list", False),
                           ("pr list", True)])
         self.assertEqual(sorted(x["exit"] for x in lines if x["exit"] is not None), [0, 0, 0])
         for line in lines:
