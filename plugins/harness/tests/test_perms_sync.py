@@ -15,6 +15,9 @@ PLUGIN = TESTS.parent
 TOOL = PLUGIN / "bin" / "harness-perms"
 
 
+EVERYWHERE = {"manifest", "claude", "codex", "gemini"}
+
+
 class PermsSyncTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="harness-perms-")
@@ -43,6 +46,45 @@ class PermsSyncTest(unittest.TestCase):
         )
         self.assertNotIn("Traceback", res.stderr, res.stderr)
         return res
+
+    def ok(self, *args):
+        res = self.run_tool(*args)
+        self.assertEqual(res.returncode, 0, f"{args}: {res.stdout}{res.stderr}")
+        return res.stdout
+
+    def write_json(self, path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    def share(self, *allow):
+        """The shared list holds these allows, and one sync has written them into the three files."""
+        self.write_json(self.manifest, {"version": 1, "allow": list(allow), "ask": [], "deny": []})
+        self.ok("sync")
+        for rule in allow:
+            self.assertEqual(self.places(rule), EVERYWHERE, rule)
+
+    def places(self, rule, bucket="allow"):
+        """Which of the shared list and the three files hold `rule` in `bucket`, in any spelling of the prefix."""
+        found = set()
+        if self.manifest.exists() and rule in json.loads(self.manifest.read_text(encoding="utf-8"))[bucket]:
+            found.add("manifest")
+        if self.claude_settings.exists():
+            entries = json.loads(self.claude_settings.read_text(encoding="utf-8"))["permissions"].get(bucket, [])
+            if {f"Bash({rule})", f"Bash({rule} *)", f"Bash({rule}:*)"} & set(entries):
+                found.add("claude")
+        if self.gemini_settings.exists():
+            entries = json.loads(self.gemini_settings.read_text(encoding="utf-8"))["permissions"].get(bucket, [])
+            if {f"command({rule})", f"command({rule} *)"} & set(entries):
+                found.add("gemini")
+        decision = {"allow": "allow", "ask": "prompt", "deny": "forbidden"}[bucket]
+        line = f'prefix_rule(pattern={json.dumps(rule.split())}, decision="{decision}")'
+        if self.codex_rules.exists() and line in self.codex_rules.read_text(encoding="utf-8").splitlines():
+            found.add("codex")
+        return found
+
+    def files(self):
+        """Every file under the temporary home, with its bytes."""
+        return {str(p.relative_to(self.home)): p.read_bytes() for p in self.home.rglob("*") if p.is_file()}
 
     def test_bidirectional_sync_mirrors_claude_codex_and_gemini(self):
         self.claude_settings.parent.mkdir(parents=True)
@@ -82,24 +124,25 @@ class PermsSyncTest(unittest.TestCase):
         self.assertEqual(payload["targets"]["codex"]["status"], "updated")
         self.assertEqual(payload["targets"]["gemini"]["status"], "updated")
 
-        # Canonical manifest created with mode 0600 and merged rules from all 3 CLIs.
+        # Canonical manifest created with mode 0600: the defaults, and the asks and denies of all 3 CLIs.
         self.assertTrue(self.manifest.is_file())
         self.assertEqual(stat.S_IMODE(self.manifest.stat().st_mode), 0o600)
         manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
         for rule in (
-            "pytest", "uv", "uv run", "rg", "git", "gh", "harness-board",
+            "pytest", "uv", "rg", "git", "gh", "harness-board",
             "ls", "cat", "grep", "docker ps", "docker restart", "scripts/verify.sh", "cmux",
         ):
             self.assertIn(rule, manifest["allow"], manifest["allow"])
+        self.assertNotIn("uv run", manifest["allow"])
         self.assertNotIn("gh pr merge", manifest["ask"])
         self.assertIn("npm publish", manifest["ask"])
         self.assertIn("git push --force", manifest["deny"])
 
-        # Claude gained Codex's `uv run` and Gemini's `rg`, retired `gh pr merge` from ask, while preserving Read(~/notes/**) and model.
+        # Claude gained the default `rg` but not Codex's own `uv run`, retired `gh pr merge` from ask, while preserving Read(~/notes/**) and model.
         claude = json.loads(self.claude_settings.read_text(encoding="utf-8"))
         self.assertEqual(claude["model"], "opus")
         self.assertIn("Read(~/notes/**)", claude["permissions"]["allow"])
-        self.assertIn("Bash(uv run *)", claude["permissions"]["allow"])
+        self.assertNotIn("Bash(uv run *)", claude["permissions"]["allow"])
         self.assertIn("Bash(rg:*)", claude["permissions"]["allow"])
         self.assertNotIn("Bash(gh pr merge *)", claude["permissions"]["ask"])
         self.assertIn("Bash(npm publish *)", claude["permissions"]["ask"])
@@ -110,18 +153,21 @@ class PermsSyncTest(unittest.TestCase):
         self.assertIn("# BEGIN Harness synced permissions", codex_text)
         self.assertIn('prefix_rule(pattern=["pytest"], decision="allow")', codex_text)
         self.assertIn('prefix_rule(pattern=["rg"], decision="allow")', codex_text)
-        self.assertIn('prefix_rule(pattern=["uv", "run"], decision="allow")', codex_text)
+        self.assertNotIn('prefix_rule(pattern=["uv", "run"], decision="allow")', codex_text)
+        self.assertEqual(
+            self.codex_personal.read_text(encoding="utf-8"), 'prefix_rule(pattern=["uv", "run"], decision="allow")\n'
+        )
         self.assertNotIn('prefix_rule(pattern=["gh", "pr", "merge"], decision="prompt")', codex_text)
         self.assertIn('prefix_rule(pattern=["npm", "publish"], decision="prompt")', codex_text)
         self.assertIn('prefix_rule(pattern=["git", "push", "--force"], decision="forbidden")', codex_text)
 
-        # Gemini gained Claude's `pytest` and Codex's `uv run`, rewrote legacy `command(rg *)` to `command(rg)`,
+        # Gemini gained the default `pytest` but not Codex's own `uv run`, rewrote legacy `command(rg *)` to `command(rg)`,
         # kept trustedWorkspaces, and did not inject unknown keys like agentMode.
         gemini = json.loads(self.gemini_settings.read_text(encoding="utf-8"))
         self.assertEqual(gemini["trustedWorkspaces"], ["/Users/test/Projects"])
         self.assertNotIn("agentMode", gemini)
         self.assertIn("command(pytest)", gemini["permissions"]["allow"])
-        self.assertIn("command(uv run)", gemini["permissions"]["allow"])
+        self.assertNotIn("command(uv run)", gemini["permissions"]["allow"])
         self.assertIn("command(rg)", gemini["permissions"]["allow"])
         self.assertNotIn("command(rg *)", gemini["permissions"]["allow"])
         self.assertIn("command(git)", gemini["permissions"]["allow"])
@@ -257,6 +303,120 @@ class PermsSyncTest(unittest.TestCase):
         payload = json.loads(st.stdout)
         self.assertTrue(payload["in_sync"], payload)
         self.assertEqual(payload["targets"]["gemini"]["status"], "in_sync")
+
+    def test_a_forgotten_rule_stays_gone(self):
+        self.share("just", "make lint", "make linter")
+        for rule in ("just", "make lint"):  # one word and two: Claude spells them differently
+            before = {p: p.read_bytes() for p in (self.claude_settings, self.codex_rules, self.gemini_settings)}
+            self.ok("forget", rule)
+            self.assertEqual(self.places(rule), set(), rule)
+            for path, old in before.items():
+                backups = [b.read_bytes() for b in path.parent.glob(path.name + ".bak-*")]
+                self.assertIn(old, backups, f"no dated backup of {path.name} from before forget {rule}")
+        for run in (1, 2):
+            self.ok("sync")
+            for rule in ("just", "make lint"):
+                self.assertEqual(self.places(rule), set(), f"{rule} after sync {run}")
+        # Its neighbour, which only starts with the same letters, is another rule.
+        self.assertEqual(self.places("make linter"), EVERYWHERE)
+
+    def test_a_rule_taken_out_of_the_shared_list_does_not_come_back(self):
+        self.share("make lint", "make fmt")
+        data = json.loads(self.manifest.read_text(encoding="utf-8"))
+        data["allow"].remove("make lint")
+        self.write_json(self.manifest, data)
+        self.ok("sync")
+        self.ok("sync")
+        self.assertNotIn("manifest", self.places("make lint"))
+        self.assertEqual(self.places("make fmt"), EVERYWHERE)
+
+    def test_forget_refuses_a_default_rule(self):
+        self.share("make lint")
+        before = self.files()
+        for rule in ("git", "docker ps"):
+            res = self.run_tool("forget", rule)
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("default", res.stderr.lower())
+            self.assertEqual(self.files(), before, rule)
+
+    def test_allow_shares_a_rule_with_every_tool(self):
+        self.ok("sync")
+        self.ok("allow", "make lint")
+        self.ok("sync")
+        self.assertEqual(self.places("make lint"), EVERYWHERE)
+        before = self.files()
+        for rule in ("*", ""):  # would allow every command
+            res = self.run_tool("allow", rule)
+            self.assertEqual(res.returncode, 1, f"{rule!r}: {res.stdout}{res.stderr}")
+            self.assertEqual(self.files(), before, repr(rule))
+
+    def test_an_allow_in_one_tool_is_not_copied(self):
+        self.write_json(self.claude_settings, {"permissions": {"allow": ["Bash(make lint *)"]}})
+        self.codex_personal.parent.mkdir(parents=True)
+        self.codex_personal.write_text('prefix_rule(pattern=["make", "fmt"], decision="allow")\n', encoding="utf-8")
+        self.write_json(self.gemini_settings, {"permissions": {"allow": ["command(make docs)"]}})
+        personal = self.codex_personal.read_bytes()
+        self.ok("sync")
+        self.ok("sync")
+        self.assertEqual(self.places("make lint"), {"claude"})
+        self.assertEqual(self.places("make fmt"), set())  # it stays in the owner's own rules file
+        self.assertEqual(self.codex_personal.read_bytes(), personal)
+        self.assertEqual(self.places("make docs"), {"gemini"})
+
+        before = self.files()
+        text = self.ok("status")
+        as_json = self.ok("status", "--json")
+        self.assertEqual(self.files(), before, "status changed a file")
+        for rule, tool in (("make lint", "claude"), ("make fmt", "codex"), ("make docs", "gemini")):
+            named = [line for line in text.splitlines() if rule in line]
+            self.assertTrue(any(tool in line.lower() for line in named), f"{rule} of {tool} not named:\n{text}")
+            self.assertIn(rule, as_json)
+        # Not named: a shared rule, and the removers the harness itself gives to Gemini only.
+        self.assertNotIn("docker ps", text)
+        self.assertNotIn("rmdir", text)
+
+    def test_ask_and_deny_rules_survive(self):
+        self.write_json(self.claude_settings, {
+            "permissions": {"ask": ["Bash(npm publish *)"], "deny": ["Bash(terraform destroy *)"]},
+        })
+        self.codex_personal.parent.mkdir(parents=True)
+        self.codex_personal.write_text(
+            'prefix_rule(pattern=["kubectl", "delete"], decision="prompt")\n'
+            'prefix_rule(pattern=["kubectl", "drain"], decision="forbidden")\n',
+            encoding="utf-8",
+        )
+        self.write_json(self.gemini_settings, {
+            "permissions": {"ask": ["command(docker push)"], "deny": ["command(docker system prune)"]},
+        })
+        kept = (
+            ("npm publish", "ask"), ("kubectl delete", "ask"), ("docker push", "ask"),
+            ("terraform destroy", "deny"), ("kubectl drain", "deny"), ("docker system prune", "deny"),
+            ("git push --force", "deny"),
+        )
+
+        def assert_kept(step):
+            for rule, bucket in kept:
+                self.assertEqual(self.places(rule, bucket), EVERYWHERE, f"{bucket} {rule} after {step}")
+                self.assertEqual(self.places(rule), set(), f"{rule} is allowed after {step}")
+
+        for step in (("sync",), ("allow", "make lint"), ("forget", "make lint")):
+            self.ok(*step)
+            assert_kept(step)
+        # Aimed at an ask or a deny itself, neither command weakens it, whether it refuses or does nothing.
+        for command in ("allow", "forget"):
+            for rule in ("npm publish", "terraform destroy", "git push --force"):
+                self.run_tool(command, rule)
+                self.ok("sync")
+                assert_kept((command, rule))
+
+    def test_an_exact_rule_stays_exact(self):
+        self.write_json(self.claude_settings, {"permissions": {"allow": ["Bash(make check)"]}})
+        for step in (("sync",), ("allow", "make lint"), ("forget", "make lint"), ("sync",)):
+            self.ok(*step)
+            allow = json.loads(self.claude_settings.read_text(encoding="utf-8"))["permissions"]["allow"]
+            self.assertEqual([e for e in allow if "make check" in e], ["Bash(make check)"], step)
+            # The other files and the shared list only hold prefixes, so a copy there would be wider.
+            self.assertEqual(self.places("make check"), {"claude"}, step)
 
 
 if __name__ == "__main__":
