@@ -2622,6 +2622,11 @@ class ReadonlyScratchTests(HookTestCase):
             ("backticks", f"echo `date` > {s}/x", None),
             ("an ANSI-C string", f"echo $'a\\tb' > {s}/x", None),
             ("a ( inside a word", f"ls *(N) > {s}/x", None),
+            ("a digit before &>", f"2&>{s}/x ls", "2&>"),
+            ("[[", f"mkdir -p {s}/x; [[ a =~ a|#c ]] && ls", r"\[\["),
+            ("a [ after a name", f"mkdir -p {s}/x; a[ # ]=1 ls", r"a\["),
+            ("a word after a }", f"{{ mkdir -p {s}/x; }} always {{ ls; }}", None),
+            ("a continued line right after &", f"mkdir -p {s}/x &\\\n> {s}/y", None),
         ]
         # The shell runs the substitutions in a here-document whose delimiter is not quoted.
         rows += [("an unquoted here-document", command, None) for command in (
@@ -2698,6 +2703,44 @@ class ReadonlyScratchTests(HookTestCase):
         ):
             with self.subTest(command=command):
                 self.assertIsNone(self.judge(command))
+
+    def test_empty_here_documents_keep_the_scratch_permission(self):
+        """A here-document may hold nothing. Each command is judged twice: writing to a scratch path
+        where the {} is, and writing to a path outside there."""
+        s, out = self.scratch, self.outside
+        for label, form in (
+            ("the only command", "cat > {} <<E\nE"),
+            ("first", f"cat > {s}/a <<E\nE\nls > {{}}"),
+            ("in the middle", f"mkdir -p {s}/x\ncat > {s}/x/a <<E\nE\nls > {{}}"),
+            ("last", f"ls > {{}}; cat > {s}/a <<E\nE"),
+            ("last, with a newline", f"ls > {{}}; cat > {s}/a <<E\nE\n"),
+            ("two on one line", f"cat > {s}/a <<E; cat > {{}} <<F\nE\nF"),
+            ("before one with text", f"cat > {s}/a <<E\nE\ncat > {{}} <<E\nx\nE"),
+            ("after one with text", f"cat > {s}/a <<E\nx\nE\ncat > {{}} <<E\nE"),
+        ):
+            for quote in ("", "'"):
+                command = re.sub(r"<<(\w)", rf"<<{quote}\1{quote}", form)
+                with self.subTest(label, command=command):
+                    self.assertIsNone(self.judge(command.format(f"{s}/new")))
+                    reason = self.judge(command.format(f"{out}/new"))
+                    self.assertIsNotNone(reason, "allowed")
+                    self.assertIn(f"it writes to {out}/new through a redirection", reason)
+
+    def test_many_here_documents_are_judged_in_time(self):
+        """The hook has 10 s, so its time may not grow with the square of their number. Measured as this
+        process's CPU time, which other work on the machine hardly changes."""
+        s, out = self.scratch, self.outside
+        self.assertIsNone(self.judge(f"echo hi > {s}/x"))  # the real process; the others run in this one
+        for delimiter in ("'E'", "E"):
+            with self.subTest(delimiter=delimiter):
+                many = f"cat <<{delimiter}\nx\nE\n" * 5000
+                start = time.process_time()
+                reason = self.judge(f"mkdir -p {s}/x && echo hi > {s}/x/o\n{many}echo hi > {out}/new")
+                spent = time.process_time() - start
+                # refused for its last line alone, so all before it was read and found plain
+                self.assertIsNotNone(reason, "allowed")
+                self.assertTrue(reason.startswith(f'Refused "echo hi > {out}/new"'), reason)
+                self.assertLess(spent, 3)
 
 
 class ReadonlyRulesTests(unittest.TestCase):

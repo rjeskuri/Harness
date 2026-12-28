@@ -114,6 +114,11 @@ SCRATCH_RULE = (
     "temporary folder (/tmp/claude-<uid>/...), outside any git repository and not a file with "
     "several hard links."
 )
+# In words, not symbols, so that only the place it quotes shows a piece of the command's syntax.
+PLAIN_RULE = (
+    "In a command that writes there, put a blank before each redirection, quote a here-document's "
+    "delimiter, and use no process substitution, arithmetic expansion or double brackets"
+)
 # xargs and find -exec add operands to their command and may rewrite a script's text.
 HIDDEN_WORDS = "What xargs or find -exec runs may not, as the command does not show all its words"
 
@@ -285,9 +290,11 @@ def not_plain(command: str) -> str:
                 end = text.find(f"\n{delimiter}\n", at - 1)
                 if end < 0:
                     return f"<<{written}"  # its body has no end
-                odd = BODY.match(text, at).end()
-                if written == delimiter and odd < end:
-                    return text[odd : odd + 20]
+                if written == delimiter:
+                    # up to the newline before the delimiter; for an empty body that is `at` itself
+                    odd = BODY.match(text, at, end + 1).end()
+                    if odd < end:
+                        return text[odd : odd + 20]
                 at = end + len(delimiter) + 2
             delimiters = []
     return ""
@@ -483,7 +490,10 @@ def refusal(command: str, depth: int = 0, void: str = "") -> tuple[str, str] | N
         return None
     odd = "" if void else not_plain(command)
     if odd:
-        void = f"The command must also be in plain syntax throughout, which it is not at {odd!r}"
+        void = (
+            f"The command must also be in plain syntax throughout, which it is not at {odd!r}. "
+            f"{PLAIN_RULE}"
+        )
     for part in split_command(command):
         why = part_refusal(part, depth, void)
         if why:
