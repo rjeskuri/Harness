@@ -87,11 +87,17 @@ def skills_home(directory=None, gemini_dir=None) -> Path:
     return gemini_home(gemini_dir) / "config" / "skills"
 
 
+def hook_command(script: Path) -> str:
+    """The command to register for this plugin's `script`, through active-plugin when that leads to one (#833)."""
+    relative = script.relative_to(PLUGIN)
+    return shlex.join(["python3", str(active_plugin.stable_plugin(PLUGIN, relative) / relative)])
+
+
 def expected_harness_hooks() -> dict:
-    pre = {"type": "command", "command": shlex.join(["python3", str(ADAPTER)]), "timeout": 40}
-    post = {"type": "command", "command": shlex.join(["python3", str(EVENTS_ADAPTER)]), "timeout": 60}
-    start = {"type": "command", "command": shlex.join(["python3", str(EVENTS_ADAPTER)]), "timeout": 30}
-    stop = {"type": "command", "command": shlex.join(["python3", str(EVENTS_ADAPTER)]), "timeout": 120}
+    pre = {"type": "command", "command": hook_command(ADAPTER), "timeout": 40}
+    post = {"type": "command", "command": hook_command(EVENTS_ADAPTER), "timeout": 60}
+    start = {"type": "command", "command": hook_command(EVENTS_ADAPTER), "timeout": 30}
+    stop = {"type": "command", "command": hook_command(EVENTS_ADAPTER), "timeout": 120}
     return {
         "PreToolUse": [{"matcher": "*", "hooks": [pre]}],
         "PostToolUse": [{"matcher": POST_TOOL_MATCHER, "hooks": [post]}],
@@ -110,37 +116,52 @@ def read_hooks(path: Path) -> dict:
     return data
 
 
+def harness_group(path: Path) -> dict:
+    """The "harness" group of a hooks.json; empty when the file or the group is absent or malformed."""
+    try:
+        group = read_hooks(path).get("harness")
+    except Problem:
+        return {}
+    return group if isinstance(group, dict) else {}
+
+
+def hook_script(hook) -> Path | None:
+    """The script a `python3 <script>` hook entry runs, as spelled in hooks.json; None for any other entry."""
+    cmd = hook.get("command") if isinstance(hook, dict) else None
+    try:
+        argv = shlex.split(cmd) if isinstance(cmd, str) else []
+    except ValueError:
+        return None
+    if len(argv) != 2 or not Path(argv[0]).name.startswith("python"):
+        return None
+    return Path(argv[1])
+
+
+def registered_scripts(group: dict) -> list[Path]:
+    """The script of every command in the harness group, whether nested under a matcher or flat."""
+    scripts = []
+    for rows in group.values():
+        for row in rows if isinstance(rows, list) else ():
+            nested = row.get("hooks") if isinstance(row, dict) else None
+            scripts += [hook_script(hook) for hook in (nested if isinstance(nested, list) else [row])]
+    return [script for script in scripts if script is not None]
+
+
 def _hook_cmd_matches(actual: dict, expected: dict, expected_script: Path) -> bool:
-    if not isinstance(actual, dict):
+    script = hook_script(actual)
+    if script is None:
         return False
     if actual.get("type") != expected.get("type") or actual.get("timeout") != expected.get("timeout"):
         return False
-    cmd = actual.get("command")
-    if not isinstance(cmd, str):
-        return False
-    if cmd == expected.get("command"):
-        return True
-    try:
-        argv = shlex.split(cmd)
-    except ValueError:
-        return False
-    if len(argv) != 2 or not Path(argv[0]).name.startswith("python"):
-        return False
-    return gemini_readiness.adapters_equivalent(Path(argv[1]), expected_script)
+    return gemini_readiness.adapters_equivalent(script, expected_script)
 
 
 def hooks_active(path: Path) -> bool:
-    if not path.is_file():
-        return False
-    try:
-        data = read_hooks(path)
-    except Problem:
-        return False
-    actual = data.get("harness")
+    """Whether hooks.json runs this plugin root's own hook files or byte-equal ones. The expected command alone
+    proves nothing: it can name the active release, whose files may differ from this checkout's (#833)."""
+    actual = harness_group(path)
     expected = expected_harness_hooks()
-    if actual == expected:
-        return True
-    if not isinstance(actual, dict) or actual.get("enabled") is False:
+    if actual.get("enabled") is False:
         return False
     for event, script in (("PreToolUse", ADAPTER), ("PostToolUse", EVENTS_ADAPTER)):
         ag, eg = actual.get(event), expected[event]
@@ -160,6 +181,35 @@ def hooks_active(path: Path) -> bool:
         if not _hook_cmd_matches(ah[0], eh[0], EVENTS_ADAPTER):
             return False
     return True
+
+
+def hooks_state(path: Path):
+    group = harness_group(path)
+    settled = group == expected_harness_hooks()   # a further install would answer `unchanged`
+    scripts = registered_scripts(group)
+    for script in scripts:
+        if not os.path.isfile(script):
+            fault = "is missing"
+        elif active_plugin.in_dated_release(script):
+            fault = "is in a dated release, which later releases delete"
+        else:
+            continue
+        where = " from the Harness checkout" if settled else ""
+        return False, f"registered hook {script} {fault}: run `harness-gemini install`{where}"
+    if hooks_active(path):
+        return True, path
+    if not settled:
+        return False, f"this checkout's harness hooks are not registered in {path}"
+    differ = dict.fromkeys(
+        str(script) for script in scripts
+        if not gemini_readiness.adapters_equivalent(script, PLUGIN / "hooks" / script.name)
+    )
+    return False, (
+        f"registered {' and '.join(differ)}: not the same as this checkout's own in {PLUGIN / 'hooks'}, and "
+        "installing again does not change that. Check the registered hooks with "
+        f"{harness_home('active-plugin', 'bin', 'harness-gemini')}; this checkout's own run only once a landing "
+        "or scripts/install.sh publishes them"
+    )
 
 
 def install_hooks(path: Path) -> str:
@@ -435,13 +485,7 @@ def cmd_status(args):
     def item(name, ok, detail):
         items.append({"name": name, "ok": bool(ok), "detail": one_line(detail)})
 
-    hpath = hooks_path(args.gemini_home)
-    active = hooks_active(hpath)
-    item(
-        "hooks",
-        active,
-        hpath if active else f"this checkout's harness hooks are not registered in {hpath}",
-    )
+    item("hooks", *hooks_state(hooks_path(args.gemini_home)))
     item("instructions", *instructions_state(instructions_path(args.gemini_home)))
     _, _, version, _ = gemini_readiness.resolve_executable()
     item("canary", *canary_state(version))
@@ -673,8 +717,9 @@ def _run_canary(args, *, purpose_override=None):
     try:
         if exe_missing or not exe or not version:
             raise Problem(f"agy executable unavailable ({exe_missing or 'missing'})")
-        if not hooks_active(hpath):
-            raise Problem(f"this checkout's harness hooks are not installed in {hpath}")
+        hooks_ok, hooks_detail = hooks_state(hpath)
+        if not hooks_ok:
+            raise Problem(hooks_detail)
 
         before_snap = None
         checkout_canon = None
