@@ -1,9 +1,11 @@
-"""Bidirectional 3-CLI command permissions sync across Claude, Codex, and Gemini (agy).
+"""One shared list of command permissions for Claude, Codex, and Gemini (agy).
 
-Canonical manifest: ~/.claude/harness/permissions.json (mode 0600).
+Canonical manifest: ~/.claude/harness/permissions.json (mode 0600). It decides what is allowed: allows come from
+`DEFAULT_ALLOW` and the manifest only, asks and denies from the manifest and all three tools. An allow the owner wrote
+into one tool stays there and is never copied; `allow` and `forget` add and remove a shared one.
 Targets:
   - Claude Code: ~/.claude/settings.json (`permissions.allow|ask|deny` `Bash(...)` rules)
-  - Codex: ~/.codex/rules/harness.rules (`# BEGIN Harness synced permissions` block; imports all `~/.codex/rules/*.rules`)
+  - Codex: ~/.codex/rules/harness.rules (`# BEGIN Harness synced permissions` block; asks and denies are read from all `~/.codex/rules/*.rules`)
   - Gemini (agy): ~/.gemini/antigravity-cli/settings.json (`permissions.allow|ask|deny` `command(...)` rules)
 
 Precedence is strictly `deny > ask > allow` so a safety rule can never be downgraded by any CLI.
@@ -191,6 +193,11 @@ def normalize_pattern(raw: str) -> str | None:
     return " ".join(tokens)
 
 
+def _is_claude_prefix(inner: str) -> bool:
+    """Whether the text inside `Bash(...)` is a prefix rule; `x y` is exact and `x/*` is a path glob, both narrower."""
+    return inner.strip().endswith((":*", " *"))
+
+
 def _format_claude(pattern: str) -> str:
     tokens = pattern.split(" ")
     if len(tokens) == 1:
@@ -333,17 +340,22 @@ def _parse_codex_rules_text(text: str) -> dict[str, list[str]]:
     return found
 
 
-def _import_codex(rules_dir: Path) -> dict[str, list[str]]:
-    found: dict[str, list[str]] = {"allow": [], "ask": [], "deny": []}
-    if not rules_dir.is_dir():
-        return found
-    for rule_file in sorted(rules_dir.glob("*.rules")):
+def _read_codex_rules(rules_dir: Path) -> list[tuple[str, str]]:
+    """Name and text of every Codex rules file."""
+    files = []
+    for rule_file in sorted(rules_dir.glob("*.rules")) if rules_dir.is_dir() else ():
         if not rule_file.is_file():
             continue
         try:
-            text = rule_file.read_text(encoding="utf-8")
-        except OSError as err:
+            files.append((rule_file.name, rule_file.read_text(encoding="utf-8")))
+        except (OSError, UnicodeDecodeError) as err:
             raise Problem(f"failed to read Codex rules ({rule_file}): {err}") from None
+    return files
+
+
+def _import_codex(rules_dir: Path) -> dict[str, list[str]]:
+    found: dict[str, list[str]] = {"allow": [], "ask": [], "deny": []}
+    for _, text in _read_codex_rules(rules_dir):
         parsed = _parse_codex_rules_text(text)
         for bucket in ("allow", "ask", "deny"):
             found[bucket].extend(parsed[bucket])
@@ -383,7 +395,9 @@ def merge_rules(*sources: dict[str, list[str]]) -> dict[str, list[str]]:
     }
 
 
-def _plan_claude(path: Path, canonical: dict[str, list[str]]) -> tuple[str, bytes | None]:
+def _plan_claude(
+    path: Path, canonical: dict[str, list[str]], forget: str | None = None
+) -> tuple[str, bytes | None]:
     data, existed = _read_json_obj(path, "Claude settings")
     perms = data.get("permissions")
     if perms is None:
@@ -417,7 +431,12 @@ def _plan_claude(path: Path, canonical: dict[str, list[str]]) -> tuple[str, byte
                 continue
             if bucket == "allow" and (norm in deny_set or norm in ask_set):
                 continue
-            if bucket == "ask" and (norm in deny_set or norm in RETIRED_ASK):
+            if not _is_claude_prefix(match.group(1)):
+                kept.append(entry)  # narrower than the prefix rule, so it never stands in for it
+                continue
+            if bucket == "allow" and norm == forget:
+                continue
+            if bucket == "ask" and norm in RETIRED_ASK:
                 continue
             if norm in seen_norms:
                 continue
@@ -441,7 +460,9 @@ def _plan_claude(path: Path, canonical: dict[str, list[str]]) -> tuple[str, byte
     return "installed", rendered
 
 
-def _plan_gemini(path: Path, canonical: dict[str, list[str]]) -> tuple[str, bytes | None]:
+def _plan_gemini(
+    path: Path, canonical: dict[str, list[str]], forget: str | None = None
+) -> tuple[str, bytes | None]:
     data, existed = _read_json_obj(path, "Gemini settings")
     updated = dict(data)
     perms = updated.get("permissions")
@@ -479,7 +500,7 @@ def _plan_gemini(path: Path, canonical: dict[str, list[str]]) -> tuple[str, byte
             if norm is None:
                 kept.append(entry)
                 continue
-            if bucket == "allow" and (norm in deny_set or norm in ask_set):
+            if bucket == "allow" and (norm in deny_set or norm in ask_set or norm == forget):
                 continue
             if bucket == "ask" and (norm in deny_set or norm in RETIRED_ASK):
                 continue
@@ -545,20 +566,52 @@ def _plan_codex(path: Path, canonical: dict[str, list[str]]) -> tuple[str, bytes
     return ("updated" if existed else "installed"), rendered
 
 
-def compute_canonical() -> dict[str, list[str]]:
-    return merge_rules(
-        _load_manifest(manifest_path()),
+def compute_canonical(manifest: dict[str, list[str]] | None = None) -> dict[str, list[str]]:
+    """The shared rules: allows from the defaults and the manifest only, asks and denies from every tool as well."""
+    tools = (
         _import_claude(claude_settings_path()),
         _import_codex(codex_rules_dir()),
         _import_gemini(gemini_settings_path()),
     )
+    return merge_rules(
+        _load_manifest(manifest_path()) if manifest is None else manifest,
+        *({"ask": found["ask"], "deny": found["deny"]} for found in tools),
+    )
+
+
+def _own_allows(shared: list[str]) -> dict[str, list[dict[str, str]]]:
+    """Per tool, the command allows that are not in the shared list: `entry` as the tool spells it, `rule` its prefix."""
+    own: dict[str, list[dict[str, str]]] = {"claude": [], "codex": [], "gemini": []}
+    for tool, path, label, pattern in (
+        ("claude", claude_settings_path(), "Claude settings", CLAUDE_BASH_RE),
+        ("gemini", gemini_settings_path(), "Gemini settings", GEMINI_CMD_RE),
+    ):
+        data, _ = _read_json_obj(path, label)
+        for entry in (data.get("permissions") or {}).get("allow") or []:
+            match = pattern.match(entry.strip()) if isinstance(entry, str) else None
+            if not match:
+                continue
+            rule = normalize_pattern(match.group(1)) or ""
+            if rule in shared or (tool == "gemini" and rule in GEMINI_HOOK_GUARDED_ALLOW_SET):
+                continue
+            own[tool].append({"entry": entry, "rule": rule})
+    for name, text in _read_codex_rules(codex_rules_dir()):
+        if name == codex_rules_path().name:
+            text = SYNC_BLOCK_RE.sub("", text)
+        for rule in _parse_codex_rules_text(text)["allow"]:
+            if rule not in shared:
+                own["codex"].append({"entry": f"{rule} ({name})", "rule": rule})
+    return own
+
+
+def _render_manifest(canonical: dict[str, list[str]]) -> bytes:
+    return (json.dumps({"version": 1, **canonical}, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
 def init_manifest() -> dict:
     canonical = compute_canonical()
     mpath = manifest_path()
-    payload = {"version": 1, **canonical}
-    raw = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    raw = _render_manifest(canonical)
     existed = mpath.exists()
     changed = not existed or mpath.read_bytes() != raw
     if changed:
@@ -581,34 +634,35 @@ def status() -> dict:
         "gemini": {"status": "in_sync" if g_status == "unchanged" else g_status, "path": str(gemini_settings_path())},
     }
     in_sync = manifest_path().is_file() and all(t["status"] == "in_sync" for t in targets.values())
+    own = _own_allows(canonical["allow"])
     return {
         "in_sync": in_sync,
         "manifest": str(manifest_path()),
         "counts": {k: len(canonical[k]) for k in ("allow", "ask", "deny")},
         "targets": targets,
+        "unshared_allow": {tool: [row["entry"] for row in rows] for tool, rows in own.items()},
     }
 
 
-def sync() -> dict:
-    canonical = compute_canonical()
+def _apply(canonical: dict[str, list[str]], forget: str | None = None) -> dict:
+    """Plan the manifest and the three files, then write them; a file that cannot be planned stops every write."""
     c_path, x_path, g_path = claude_settings_path(), codex_rules_path(), gemini_settings_path()
-    c_status, c_bytes = _plan_claude(c_path, canonical)
+    c_status, c_bytes = _plan_claude(c_path, canonical, forget)
     x_status, x_bytes = _plan_codex(x_path, canonical)
-    g_status, g_bytes = _plan_gemini(g_path, canonical)
+    g_status, g_bytes = _plan_gemini(g_path, canonical, forget)
 
     mpath = manifest_path()
-    mpayload = (json.dumps({"version": 1, **canonical}, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    mpayload = _render_manifest(canonical)
     m_existed = mpath.exists()
     m_changed = not m_existed or mpath.read_bytes() != mpayload
-    if m_changed:
+    # A forget writes the manifest last: if a write fails before it, the rule is still shared and forget can run again.
+    if m_changed and forget is None:
         _write_atomic(mpath, mpayload, mode=0o600)
-
-    if c_bytes is not None:
-        _write_atomic(c_path, c_bytes, backup=True)
-    if x_bytes is not None:
-        _write_atomic(x_path, x_bytes, backup=True)
-    if g_bytes is not None:
-        _write_atomic(g_path, g_bytes, backup=True)
+    for path, data in ((c_path, c_bytes), (x_path, x_bytes), (g_path, g_bytes)):
+        if data is not None:
+            _write_atomic(path, data, backup=True)
+    if m_changed and forget is not None:
+        _write_atomic(mpath, mpayload, mode=0o600)
 
     return {
         "manifest": {
@@ -622,3 +676,56 @@ def sync() -> dict:
             "gemini": {"status": g_status, "path": str(g_path)},
         },
     }
+
+
+def sync() -> dict:
+    return _apply(compute_canonical())
+
+
+def _command_prefix(raw: str) -> str:
+    """The prefix named on the command line, or a Problem: a guess here could share more than the owner typed."""
+    text = raw.strip()
+    if CLAUDE_BASH_RE.match(text) or GEMINI_CMD_RE.match(text):
+        raise Problem(f"`{raw}` is one tool's entry: give the command prefix alone, such as `make lint`")
+    rule = None if text.endswith("/*") else normalize_pattern(text)
+    if rule is None:
+        raise Problem(f"`{raw}` is not a command prefix: give whole words, no wildcard or absolute path")
+    return rule
+
+
+def _refuse_ask_or_deny(rule: str, canonical: dict[str, list[str]], command: str) -> None:
+    for bucket in ("deny", "ask"):
+        for strict in canonical[bucket]:
+            if rule == strict or (command == "allow" and rule.startswith(strict + " ")):
+                raise Problem(f"`{rule}` falls under the {bucket} rule `{strict}`, which {command} never changes")
+
+
+def allow(raw: str) -> dict:
+    """Add a prefix to the shared list and sync it to the three tools."""
+    rule = _command_prefix(raw)
+    manifest = _load_manifest(manifest_path())
+    canonical = compute_canonical(manifest)
+    _refuse_ask_or_deny(rule, canonical, "allow")
+    already = rule in canonical["allow"]
+    manifest["allow"].append(rule)
+    return {"rule": rule, "already_shared": already, **_apply(compute_canonical(manifest))}
+
+
+def forget(raw: str) -> dict:
+    """Remove a shared prefix from the manifest and the three files; the owner's own entries stay and are named."""
+    rule = _command_prefix(raw)
+    if rule in DEFAULT_ALLOW:
+        raise Problem(f"`{rule}` is a default rule of the harness (DEFAULT_ALLOW): every sync writes it back")
+    manifest = _load_manifest(manifest_path())
+    canonical = compute_canonical(manifest)
+    _refuse_ask_or_deny(rule, canonical, "forget")
+    shared = rule in manifest["allow"]
+    result: dict = {"rule": rule, "forgotten": shared}
+    if shared:
+        manifest["allow"] = [r for r in manifest["allow"] if r != rule]
+        canonical = compute_canonical(manifest)
+        result.update(_apply(canonical, forget=rule))
+    held = _own_allows(canonical["allow"])
+    result["still_allowed"] = {tool: [r["entry"] for r in rows if r["rule"] == rule] for tool, rows in held.items()}
+    result["gemini_hook_guarded"] = rule in GEMINI_HOOK_GUARDED_ALLOW_SET
+    return result

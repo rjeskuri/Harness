@@ -40,7 +40,16 @@ The read-only `hooks/list` RPC must also identify the exact enabled, trusted com
 
 ### harness-perms
 
-`harness-perms <init|status|sync> [--json]` (`harness_lib/perms_sync.py`) bidirectionally mirrors command permission rules (`allow`, `ask`, `deny`) across Claude Code (`~/.claude/settings.json` `Bash(...)`), Codex (`~/.codex/rules/harness.rules` `# BEGIN Harness synced permissions` block, importing all `~/.codex/rules/*.rules`), and Antigravity/Gemini (`~/.gemini/antigravity-cli/settings.json` `command(...)` + default `agentMode: "auto"` when unset), backed by the canonical mode-`0600` manifest `~/.claude/harness/permissions.json`. Precedence is strictly `deny > ask > allow`, non-command rules and owner settings (`trustedWorkspaces`, explicit `agentMode`, `model`, `# BEGIN Harness terminal rules`) are preserved untouched, dated backups are written on change, and malformed target files fail closed before any write.
+`harness-perms <init|status|sync> [--json]` and `harness-perms <allow|forget> PREFIX [--json]` (`harness_lib/perms_sync.py`) keep one shared list of command permission rules (`allow`, `ask`, `deny`), the mode-`0600` manifest `~/.claude/harness/permissions.json`, and write it to Claude Code (`~/.claude/settings.json` `Bash(...)`), Codex (`~/.codex/rules/harness.rules` `# BEGIN Harness synced permissions` block) and Antigravity/Gemini (`~/.gemini/antigravity-cli/settings.json` `command(...)`). User-level files only, never a project's settings.
+
+- **Sources.** Allows come from `DEFAULT_ALLOW` and the manifest only. Asks and denies come from the manifest and all three tools (for Codex, every `~/.codex/rules/*.rules`), so a stricter rule in one tool reaches the others. Precedence is strictly `deny > ask > allow`.
+- **`sync`** writes the shared list to the three files. An allow the owner wrote into one tool stays there and is not copied. `init` writes the manifest alone.
+- **`status`** changes nothing. It reports whether the files are in sync and names, per tool, each command allow that is not in the shared list (`unshared_allow` in the JSON); such an allow does not make `in_sync` false.
+- **`allow PREFIX`** adds a prefix to the shared list and syncs. It exits 1 for a wildcard, an absolute path, one tool's own spelling (`Bash(...)`, `command(...)`), and a prefix that is, or falls under, an ask or deny rule.
+- **`forget PREFIX`** removes the whole rule (never a longer or shorter one) from the manifest and the three files. It exits 1 for a default rule, which every sync would write back, and for an ask or deny. A prefix that is not in the shared list changes no file and exits 0. It never edits an exact Claude entry or another Codex rules file, and names each entry that still allows the prefix. `rm`, `unlink` and `rmdir` stay in Gemini's file, where the harness's hook guards them, and the output says so.
+- **Exact rules.** In Claude's file only `Bash(x y *)` and `Bash(x y:*)` are the prefix rule `x y`. An exact `Bash(x y)` is kept as written beside it and never stands in for it. An exact allow is never widened; an exact ask or deny also counts as the prefix rule in the shared list, the stricter reading, since the other two tools hold prefixes only.
+
+Non-command rules and owner settings (`trustedWorkspaces`, `agentMode`, `model`, `# BEGIN Harness terminal rules`) are preserved untouched, dated backups are written on change, and every file is read and planned before the first write, so a malformed one stops the command with nothing changed.
 
 ### harness-agents
 

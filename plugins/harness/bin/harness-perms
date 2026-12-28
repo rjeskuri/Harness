@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bidirectional 3-CLI permissions sync across Claude, Codex, and Gemini (agy)."""
+"""One shared list of command permissions for Claude, Codex, and Gemini (agy)."""
 from __future__ import annotations
 
 import sys
@@ -29,12 +29,13 @@ def cmd_status(args):
     for name in ("claude", "codex", "gemini"):
         row = data["targets"][name]
         lines.append(f"{name}: {row['status']} {row['path']}")
+    for name in ("claude", "codex", "gemini"):
+        lines.extend(f"not shared, {name}'s own allow: {entry}" for entry in data["unshared_allow"][name])
     emit(args.json, data, "\n".join(lines))
     return 0
 
 
-def cmd_sync(args):
-    data = perms_sync.sync()
+def _sync_lines(data):
     c = data["counts"]
     lines = [
         f"manifest: {data['manifest']['status']} {data['manifest']['path']} (allow={c['allow']}, ask={c['ask']}, deny={c['deny']})",
@@ -42,6 +43,33 @@ def cmd_sync(args):
     for name in ("claude", "codex", "gemini"):
         row = data["targets"][name]
         lines.append(f"{name}: {row['status']} {row['path']}")
+    return lines
+
+
+def cmd_sync(args):
+    data = perms_sync.sync()
+    emit(args.json, data, "\n".join(_sync_lines(data)))
+    return 0
+
+
+def cmd_allow(args):
+    data = perms_sync.allow(args.prefix)
+    first = f"`{data['rule']}` {'was already' if data['already_shared'] else 'is now'} in the shared list"
+    emit(args.json, data, "\n".join([first, *_sync_lines(data)]))
+    return 0
+
+
+def cmd_forget(args):
+    data = perms_sync.forget(args.prefix)
+    rule = data["rule"]
+    if data["forgotten"]:
+        lines = [f"`{rule}` is no longer in the shared list", *_sync_lines(data)]
+    else:
+        lines = [f"`{rule}` is not in the shared list: nothing changed"]
+    for name in ("claude", "codex", "gemini"):
+        lines.extend(f"still allowed by {name}'s own entry, left alone: {e}" for e in data["still_allowed"][name])
+    if data["gemini_hook_guarded"]:
+        lines.append(f"still allowed in gemini: `{rule}` is guarded by the harness's hook there, and every sync writes it")
     emit(args.json, data, "\n".join(lines))
     return 0
 
@@ -60,15 +88,23 @@ def cmd_report(args):
 def main(argv=None):
     parser = Parser(
         prog="harness-perms",
-        description="Bidirectional command permission sync across Claude Code, Codex, and Antigravity (agy).",
+        description="One shared list of command permissions for Claude Code, Codex, and Antigravity (agy).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     for name, fn, help_text in (
-        ("init", cmd_init, "Seed ~/.claude/harness/permissions.json from defaults and current CLI configs."),
-        ("status", cmd_status, "Show whether Claude, Codex, and Gemini permission rules are in sync."),
-        ("sync", cmd_sync, "Bidirectionally merge and sync permission rules across Claude, Codex, and Gemini."),
+        ("init", cmd_init, "Seed ~/.claude/harness/permissions.json from the defaults and the asks and denies of the three CLIs."),
+        ("status", cmd_status, "Show whether the three CLIs are in sync, and the allows that only one of them holds."),
+        ("sync", cmd_sync, "Write the shared allows, and the asks and denies of every CLI, to Claude, Codex, and Gemini."),
     ):
         p = sub.add_parser(name, help=help_text)
+        p.add_argument("--json", action="store_true", help="Emit JSON output.")
+        p.set_defaults(func=fn)
+    for name, fn, help_text in (
+        ("allow", cmd_allow, "Add a command prefix to the shared list and sync it to the three CLIs."),
+        ("forget", cmd_forget, "Remove a shared command prefix from the list and the three CLIs."),
+    ):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("prefix", metavar="PREFIX", help="The command prefix in quotes, such as 'make lint'.")
         p.add_argument("--json", action="store_true", help="Emit JSON output.")
         p.set_defaults(func=fn)
     rep = sub.add_parser(
