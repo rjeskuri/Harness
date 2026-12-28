@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -16,9 +17,28 @@ TOOL = PLUGIN / "bin" / "harness-perms"
 
 
 EVERYWHERE = {"manifest", "claude", "codex", "gemini"}
+DECISIONS = {"allow": "allow", "ask": "prompt", "deny": "forbidden"}
+# Entries that only their own tool can hold: a star glued to a word, a path glob, an absolute path, a word that needs
+# quotes. The tool, the list and the entry as its owner wrote it; for Codex, the words of the pattern.
+ONE_TOOL_ONLY = (
+    ("claude", "deny", "Bash(tf destroy*)"),
+    ("claude", "deny", "Bash(tf wipe /data *)"),
+    ("claude", "deny", "Bash(rm -rf /*)"),
+    ("claude", "deny", 'Bash(say "it\'s" *)'),
+    ("claude", "ask", "Bash(tf run ./*)"),
+    ("claude", "ask", 'Bash(say "a b" *)'),
+    ("claude", "ask", "Bash(say 'c\\d' *)"),
+    ("codex", "deny", ["/opt/tf", "nuke"]),
+    ("codex", "ask", ["say", "e f"]),
+    ("gemini", "deny", "command(tools/*)"),
+    ("gemini", "ask", 'command(say "g h")'),
+    ("gemini", "allow", "command(kit/*)"),
+)
 
 
-class PermsSyncTest(unittest.TestCase):
+class PermsHome(unittest.TestCase):
+    """A temporary home with the shared list and the files of the three tools, and the real command run in it."""
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="harness-perms-")
         self.addCleanup(self._tmp.cleanup)
@@ -45,6 +65,8 @@ class PermsSyncTest(unittest.TestCase):
             check=False,
         )
         self.assertNotIn("Traceback", res.stderr, res.stderr)
+        # An exception nobody expected is printed as its type: a crash, even though it exits 1 like a refusal.
+        self.assertNotRegex(res.stderr, r"^harness-perms: \w+(Error|Exception): ", f"{args} crashed")
         return res
 
     def ok(self, *args):
@@ -76,8 +98,7 @@ class PermsSyncTest(unittest.TestCase):
             entries = json.loads(self.gemini_settings.read_text(encoding="utf-8"))["permissions"].get(bucket, [])
             if {f"command({rule})", f"command({rule} *)"} & set(entries):
                 found.add("gemini")
-        decision = {"allow": "allow", "ask": "prompt", "deny": "forbidden"}[bucket]
-        line = f'prefix_rule(pattern={json.dumps(rule.split())}, decision="{decision}")'
+        line = f'prefix_rule(pattern={json.dumps(rule.split())}, decision="{DECISIONS[bucket]}")'
         if self.codex_rules.exists() and line in self.codex_rules.read_text(encoding="utf-8").splitlines():
             found.add("codex")
         return found
@@ -86,6 +107,37 @@ class PermsSyncTest(unittest.TestCase):
         """Every file under the temporary home, with its bytes."""
         return {str(p.relative_to(self.home)): p.read_bytes() for p in self.home.rglob("*") if p.is_file()}
 
+    def restore(self, files):
+        """The temporary home holds these files again, and no other."""
+        for path in [p for p in self.home.rglob("*") if p.is_file()]:
+            path.unlink()
+        for name, data in files.items():
+            (self.home / name).write_bytes(data)
+
+    def assert_unchanged(self, before, msg=None):
+        after = self.files()
+        changed = sorted(name for name in {*before, *after} if before.get(name) != after.get(name))
+        self.assertEqual(changed, [], msg)
+
+    def entries(self, tool, bucket):
+        """The entries of one list in Claude's or Gemini's file, as written there."""
+        path = {"claude": self.claude_settings, "gemini": self.gemini_settings}[tool]
+        return json.loads(path.read_text(encoding="utf-8"))["permissions"].get(bucket, [])
+
+    def hold(self, tool, bucket, entry):
+        """The owner writes an entry into one tool's own file by hand; for Codex, a rule in personal.rules."""
+        if tool == "codex":
+            self.codex_personal.parent.mkdir(parents=True, exist_ok=True)
+            with self.codex_personal.open("a", encoding="utf-8") as fh:
+                fh.write(f'prefix_rule(pattern={json.dumps(entry)}, decision="{DECISIONS[bucket]}")\n')
+            return
+        path = {"claude": self.claude_settings, "gemini": self.gemini_settings}[tool]
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        data.setdefault("permissions", {}).setdefault(bucket, []).append(entry)
+        self.write_json(path, data)
+
+
+class PermsSyncTest(PermsHome):
     def test_bidirectional_sync_mirrors_claude_codex_and_gemini(self):
         self.claude_settings.parent.mkdir(parents=True)
         self.claude_settings.write_text(
@@ -345,7 +397,8 @@ class PermsSyncTest(unittest.TestCase):
         self.ok("sync")
         self.assertEqual(self.places("make lint"), EVERYWHERE)
         before = self.files()
-        for rule in ("*", ""):  # would allow every command
+        # The first two would allow every command; a word that needs quotes cannot be a rule of all three tools.
+        for rule in ("*", "", 'say "a b"', 'say "it\'s"'):
             res = self.run_tool("allow", rule)
             self.assertEqual(res.returncode, 1, f"{rule!r}: {res.stdout}{res.stderr}")
             self.assertEqual(self.files(), before, repr(rule))
@@ -417,6 +470,249 @@ class PermsSyncTest(unittest.TestCase):
             self.assertEqual([e for e in allow if "make check" in e], ["Bash(make check)"], step)
             # The other files and the shared list only hold prefixes, so a copy there would be wider.
             self.assertEqual(self.places("make check"), {"claude"}, step)
+
+    def test_an_exact_ask_or_deny_stays_beside_the_prefix_rule(self):
+        own = {
+            "deny": ["Bash(terraform destroy)", "Bash(terraform destroy *)", "Bash(git push --force)", "Bash(npm publish)"],
+            "ask": ["Bash(kubectl delete)", "Bash(kubectl delete *)", "Bash(npm publish *)"],
+        }
+        self.write_json(self.claude_settings, {"permissions": own})
+        self.ok("sync")
+        for bucket, entries in own.items():
+            held = self.entries("claude", bucket)
+            self.assertEqual([e for e in entries if e not in held], [], f"{bucket} entries lost")
+        # The exact entry does not hide the default deny of the whole prefix either.
+        self.assertIn("Bash(git push --force *)", self.entries("claude", "deny"))
+        before = self.files()
+        self.ok("sync")
+        self.assert_unchanged(before, "second sync")
+
+    def test_forget_leaves_a_rule_that_is_not_shared(self):
+        self.ok("sync")
+        self.hold("claude", "allow", "Bash(make lint *)")
+        self.hold("codex", "allow", ["make", "lint"])
+        self.hold("gemini", "allow", "command(make lint)")
+        before = self.files()
+        out = self.ok("forget", "make lint")
+        self.assert_unchanged(before, "forget changed a file")
+        for named in ("Bash(make lint *)", "personal.rules", "command(make lint)"):
+            self.assertIn(named, out)
+        self.ok("sync")
+        self.assert_unchanged(before, "sync after forget")
+
+    def test_forget_names_every_entry_that_still_allows_the_rule(self):
+        self.share("ma", "make", "make check", "make checker", "gh issue list", "rm -i")
+
+        def lines_naming(word, out, rule):
+            """The lines that name `word` as a whole, apart from the forgotten rule itself."""
+            whole = re.compile(rf"(?<![\w/.-]){re.escape(word)}(?![\w/.-])")
+            return [line for line in out.splitlines() if whole.search(line.replace(rule, ""))]
+
+        with self.subTest("a shorter rule of the shared list"):
+            out = self.ok("forget", "make checker")
+            self.assertTrue(lines_naming("make", out, "make checker"), out)
+            for other in ("ma", "make check"):  # the same letters, but not the same words
+                self.assertEqual(lines_naming(other, out, "make checker"), [], out)
+        with self.subTest("a shorter default"):
+            out = self.ok("forget", "gh issue list")
+            self.assertTrue(lines_naming("gh", out, "gh issue list"), out)
+        with self.subTest("a remover that only Gemini holds"):
+            out = self.ok("forget", "rm -i")
+            self.assertTrue([x for x in lines_naming("rm", out, "rm -i") if "gemini" in x.lower()], out)
+        with self.subTest("the tools' own entries"):
+            still = {
+                "claude": ["Bash(make check)", "Bash(make che*)", 'Bash(make  "check" *)'],
+                "gemini": ["command(make  check)"],
+            }
+            for tool, entries in still.items():
+                for entry in entries:
+                    self.hold(tool, "allow", entry)
+            self.hold("codex", "allow", ["make"])
+            # None of these allows `make check`: an exact entry covers its own words only.
+            self.hold("claude", "allow", "Bash(make)")
+            self.hold("claude", "allow", "Bash(make fmt *)")
+            self.hold("codex", "allow", ["make", "fmt"])
+            out = self.ok("forget", "make check")
+            self.assertNotIn("Bash(make check *)", self.entries("claude", "allow"))
+            self.assertNotIn("command(make check)", self.entries("gemini", "allow"))
+            for tool, entries in still.items():
+                for entry in entries:
+                    self.assertIn(entry, self.entries(tool, "allow"))
+                    self.assertIn(entry, out)
+            self.assertIn("personal.rules", out)
+            for entry in ("Bash(make)", "make fmt"):
+                self.assertNotIn(entry, out)
+
+    def test_the_shared_list_keeps_its_other_keys_and_gets_a_backup(self):
+        self.write_json(self.manifest, {"version": 1, "notes": "why", "allow": ["make lint"], "ask": [], "deny": []})
+        for step in (("init",), ("allow", "make fmt"), ("forget", "make fmt"), ("sync",)):
+            with self.subTest(step):
+                if step == ("sync",):
+                    self.hold("claude", "deny", "Bash(tf destroy *)")  # so that the sync has something to write
+                old = self.manifest.read_bytes()
+                self.ok(*step)
+                self.assertNotEqual(self.manifest.read_bytes(), old, "the step must write the shared list")
+                backups = list(self.manifest.parent.glob("permissions.json.bak-*"))
+                self.assertIn(old, [b.read_bytes() for b in backups], "no dated backup from before the write")
+                self.assertEqual({stat.S_IMODE(b.stat().st_mode) for b in backups}, {0o600})
+                self.assertEqual(json.loads(self.manifest.read_text(encoding="utf-8")).get("notes"), "why")
+        before = self.files()
+        self.ok("sync")
+        self.assert_unchanged(before, "second sync")
+
+    def test_an_unreadable_entry_of_the_shared_list_stops_every_command(self):
+        self.share("make lint")
+        clean = self.files()
+
+        def assert_stops(bucket, entry, *command):
+            self.restore(clean)
+            data = json.loads(self.manifest.read_text(encoding="utf-8"))
+            data[bucket].append(entry)
+            self.write_json(self.manifest, data)
+            before = self.files()
+            res = self.run_tool(*command)
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn(entry, res.stderr)
+            self.assert_unchanged(before)
+
+        for bucket, entry in (
+            ("deny", "Bash(tf destroy:*)"), ("deny", "tf wipe*"), ("deny", "/opt/tf nuke"),
+            ("ask", "tf apply*"), ("ask", 'say "a b"'), ("allow", 'say "it\'s"'), ("allow", "tools/*"),
+        ):
+            with self.subTest(bucket=bucket, entry=entry):
+                assert_stops(bucket, entry, "sync")
+        for command in (("init",), ("status",), ("allow", "make fmt"), ("forget", "make lint")):
+            with self.subTest(command=command):
+                assert_stops("deny", "tf wipe*", *command)
+
+
+class OneToolEntriesTest(PermsHome):
+    """Entries that are not the plain form of a rule: they stay as written and never pass for another rule."""
+
+    def test_an_entry_only_one_tool_can_hold_stays_there_as_written(self):
+        self.ok("sync")
+        clean = self.files()
+        for row in ONE_TOOL_ONLY:
+            with self.subTest(row):
+                self.restore(clean)
+                self.hold(*row)
+                before = self.files()
+                self.ok("sync")
+                self.assert_unchanged(before, "the entry was rewritten, or another rule was made of it")
+        with self.subTest("all of them, with every command"):
+            self.restore(clean)
+            for row in ONE_TOOL_ONLY:
+                self.hold(*row)
+            before = self.files()
+            for step in (("status",), ("init",), ("allow", "make lint"), ("forget", "make lint"), ("sync",), ("sync",)):
+                self.ok(*step)
+            # A rule shared and forgotten again leaves nothing behind but the dated backups.
+            after = self.files()
+            self.assertEqual([name for name in before if after.get(name) != before[name]], [])
+
+    def test_another_spelling_does_not_stand_in_for_the_plain_rule(self):
+        self.write_json(self.manifest, {"version": 1, "allow": ["make lint"], "ask": [], "deny": []})
+        own = (
+            ("claude", "deny", ['Bash(tf wipe "$HOME" *)', "Bash(tf wipe $HOME *)", 'Bash(tf "nuke" *)', "Bash(tf gone:*)"]),
+            ("claude", "ask", ["Bash(tf  apply *)", "Bash(tf apply *)"]),
+            ("claude", "allow", ['Bash(make "lint" *)']),
+            ("gemini", "deny", ["command(tf nuke)", "command(tf  drop)"]),
+            ("gemini", "allow", ["command(make  lint)"]),
+        )
+        for tool, bucket, entries in own:
+            for entry in entries:
+                self.hold(tool, bucket, entry)
+        self.ok("sync")
+        # What the sync adds beside the owner's entries; `Bash(tf gone:*)` is a plain form, so it needs nothing beside it.
+        added = {
+            ("claude", "deny"): ["Bash(tf nuke *)", "Bash(tf drop *)"],
+            ("claude", "ask"): [],
+            ("claude", "allow"): ["Bash(make lint *)"],
+            ("gemini", "deny"): ["command(tf drop)", "command(tf wipe $HOME)", "command(tf gone)"],
+            ("gemini", "allow"): ["command(make lint)"],
+        }
+        for tool, bucket, entries in own:
+            with self.subTest(tool=tool, bucket=bucket):
+                held = [e for e in self.entries(tool, bucket) if re.match(r"\w+\((tf|make) ", e)]
+                self.assertCountEqual(held, entries + added[tool, bucket])
+        for rule in ("tf wipe $HOME", "tf nuke", "tf drop", "tf gone"):
+            self.assertEqual(self.places(rule, "deny"), EVERYWHERE, rule)
+        self.assertEqual(self.places("tf apply", "ask"), EVERYWHERE)
+        before = self.files()
+        self.ok("sync")
+        self.assert_unchanged(before, "second sync")
+
+    def test_allow_refuses_a_prefix_that_such_an_entry_may_cover(self):
+        self.ok("sync")
+        clean = self.files()
+        files = {"claude": ".claude/settings.json", "codex": "personal.rules", "gemini": "antigravity-cli/settings.json"}
+        for tool, bucket, entry, prefixes in (
+            ("claude", "deny", "Bash(tf destroy*)", ("tf destroy", "tf destroy all", "tf")),
+            ("claude", "deny", "Bash(tf wipe /data *)", ("tf wipe",)),
+            ("claude", "ask", "Bash(* --force *)", ("tf plan",)),  # nothing before its star: it may cover any command
+            ("claude", "ask", 'Bash(say "a b" *)', ("say",)),
+            ("codex", "deny", ["tf", "wipe", "/data"], ("tf wipe",)),
+            ("codex", "ask", ["say", "e f"], ("say",)),
+            ("gemini", "ask", "command(tools/*)", ("tools/build",)),
+        ):
+            for prefix in prefixes:
+                with self.subTest(tool=tool, entry=entry, prefix=prefix):
+                    self.restore(clean)
+                    self.hold(tool, bucket, entry)
+                    before = self.files()
+                    res = self.run_tool("allow", prefix)
+                    self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                    for named in (*(entry if tool == "codex" else [entry]), files[tool]):
+                        self.assertIn(named, res.stderr)
+                    self.assert_unchanged(before)
+
+    def test_allow_accepts_a_prefix_that_no_such_entry_covers(self):
+        self.hold("claude", "deny", "Bash(tf destroy*)")
+        self.hold("claude", "deny", "Read(./kit/**)")  # not a command
+        self.hold("claude", "ask", "Bash(kit push *)")  # every tool can hold it, so it still wins over `kit`
+        self.hold("claude", "allow", "Bash(kit run*)")
+        self.hold("gemini", "deny", "command(tools/*)")
+        for prefix in ("tf plan", "kit"):
+            self.ok("allow", prefix)
+            self.assertEqual(self.places(prefix), EVERYWHERE, prefix)
+        self.assertEqual(self.places("kit push", "ask"), EVERYWHERE)
+
+    def test_status_names_the_asks_and_denies_only_one_tool_can_hold(self):
+        self.hold("claude", "ask", "Bash(npm publish *)")
+        self.hold("gemini", "deny", "command(docker push)")
+        self.ok("sync")
+        clean = self.files()
+        strict = [row for row in ONE_TOOL_ONLY if row[1] != "allow"]
+
+        def words(tool, entry):
+            return entry if tool == "codex" else [entry]
+
+        for tool, bucket, entry in strict:
+            with self.subTest(tool=tool, bucket=bucket, entry=entry):
+                self.restore(clean)
+                self.hold(tool, bucket, entry)
+                before = self.files()
+                out = self.ok("status")
+                self.assert_unchanged(before, "status changed a file")
+                named = [x for x in out.splitlines() if all(word in x for word in words(tool, entry))]
+                self.assertTrue([x for x in named if tool in x.lower() and re.search(rf"\b{bucket}\b", x)], out)
+                for carried in ("npm publish", "docker push", "git push"):  # every tool holds these
+                    self.assertNotIn(carried, out)
+
+        with self.subTest("--json"):
+            self.restore(clean)
+            for row in strict:
+                self.hold(*row)
+            texts, todo = [], [json.loads(self.ok("status", "--json"))]
+            while todo:
+                item = todo.pop()
+                if isinstance(item, str):
+                    texts.append(item)
+                elif isinstance(item, (dict, list)):
+                    todo.extend(item.values() if isinstance(item, dict) else item)
+            for tool, bucket, entry in strict:
+                for word in words(tool, entry):
+                    self.assertTrue([x for x in texts if word in x], f"{word} of {tool} is not in the JSON")
 
 
 if __name__ == "__main__":

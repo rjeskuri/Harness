@@ -31,6 +31,8 @@ def cmd_status(args):
         lines.append(f"{name}: {row['status']} {row['path']}")
     for name in ("claude", "codex", "gemini"):
         lines.extend(f"not shared, {name}'s own allow: {entry}" for entry in data["unshared_allow"][name])
+        for bucket, held in data["one_tool_only"].items():
+            lines.extend(f"cannot be shared, {name}'s own {bucket}: {entry}" for entry in held[name])
     emit(args.json, data, "\n".join(lines))
     return 0
 
@@ -66,10 +68,13 @@ def cmd_forget(args):
         lines = [f"`{rule}` is no longer in the shared list", *_sync_lines(data)]
     else:
         lines = [f"`{rule}` is not in the shared list: nothing changed"]
+    still = data["still_allowed"]
+    lines.extend(f"still allowed by the shared list: {r}" for r in still["shared"])
+    lines.extend(f"still allowed by a default rule of the harness: {r}" for r in still["default"])
     for name in ("claude", "codex", "gemini"):
-        lines.extend(f"still allowed by {name}'s own entry, left alone: {e}" for e in data["still_allowed"][name])
-    if data["gemini_hook_guarded"]:
-        lines.append(f"still allowed in gemini: `{rule}` is guarded by the harness's hook there, and every sync writes it")
+        lines.extend(f"still allowed by {name}'s own entry, left alone: {e}" for e in still[name])
+    for r in data["gemini_hook_guarded"]:
+        lines.append(f"still allowed in gemini: `{r}` is guarded by the harness's hook there, and every sync writes it")
     emit(args.json, data, "\n".join(lines))
     return 0
 
@@ -93,7 +98,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     for name, fn, help_text in (
         ("init", cmd_init, "Seed ~/.claude/harness/permissions.json from the defaults and the asks and denies of the three CLIs."),
-        ("status", cmd_status, "Show whether the three CLIs are in sync, and the allows that only one of them holds."),
+        ("status", cmd_status, "Show whether the three CLIs are in sync, and the rules that only one of them holds."),
         ("sync", cmd_sync, "Write the shared allows, and the asks and denies of every CLI, to Claude, Codex, and Gemini."),
     ):
         p = sub.add_parser(name, help=help_text)
