@@ -2559,6 +2559,146 @@ class ReadonlyScratchTests(HookTestCase):
             with self.subTest("a relative path, the session in a repository", command=command):
                 self.assertIsNotNone(self.judge(command, "harness:researcher", cwd=repo))
 
+    def test_unusual_syntax_voids_the_scratch_permission(self):
+        """The permission holds for a command in plain syntax: a short list says what may stand outside
+        quotes and here-document bodies. With anything else in the command, a write to a scratch path
+        is refused and the reason names the piece."""
+        s, out = self.scratch, self.outside
+        repo, new = out / "repo", out / "new"
+        copy_repo(_SHARED["template"], repo)
+        (s / "f").write_text("x\n")
+        (out / "kept.txt").write_text("x\n")
+        os.link(out / "kept.txt", s / "hard")
+        (s / "to-hard").symlink_to(s / "hard")
+
+        hidden = f"mkdir -p {s}/x < <(true) {new}"  # the shells make both folders
+        proc, arith, cr = r"<\(", r"\(\(", r"(?i)carriage return|\\r"
+        # (what it is, the command, the piece of syntax the reason names or None)
+        rows = [
+            ("a process substitution as the input", hidden, proc),
+            ("as the here-string", f"mkdir -p {s}/x <<< <(true) {new}", proc),
+            ("a # right after it starts no comment", f"mkdir -p {s}/x <(true)# {new}", proc),
+            ("an output one", f"mkdir -p {s}/x >(cat)# {new}", r">\("),
+            ("a ) in its comment", f"mkdir -p {s}/x <(echo # )\n) {new}", proc),
+            ("a ) in its here-document", f"mkdir -p {s}/x <(cat <<'E'\n)\nE\n) {new}", proc),
+            ("a ) in its case pattern", f"mkdir -p {s}/x <(case a in a)\n true;; esac) {new}", proc),
+            ("in another part of the command", f"mkdir -p {s}/x && diff <(git show HEAD:a.py) a.py", proc),
+            # the same where the command is not the first or the outermost one
+            ("in a script", f"bash -c 'mkdir -p {s}/x < <(true) {new}'", proc),
+            ("in a script from a here-document", f"bash <<'E'\n{hidden}\nE", proc),
+            ("in a substitution", f"echo $({hidden})", proc),
+            ("in a quoted substitution", f'echo "$({hidden})"', proc),
+            ("after a here-document", f"cat > {s}/a <<'E'\n((\nE\n{hidden}", proc),
+            ("after quoted text like a here-document", f"echo \"<<'E'\" > {s}/a\n{hidden}", proc),
+            ("after an apostrophe in a comment", f"ls  # don't\n{hidden}  # '", proc),
+            # ((
+            ("(( as the target", f"echo hi > ((README).md) {s}/x", arith),
+            ("((...)) as the target", f"echo hi > ((README.md)) {s}/x", arith),
+            ("((...)) as an operand", f"setopt nonomatch; mkdir -p {s}/x ((a))", arith),
+            ("((...)) as the target, after a line", f"setopt nonomatch\necho hi > ((a)) {s}/x", arith),
+            # a redirection followed by another one before its word
+            ("a number range as the target", f"echo hi > <1-5> {s}/y", None),
+            ("an open range as the target", f"echo hi > <-> {s}/y", None),
+            ("a range, then >>", f"echo hi > <1-5>>{s}/y", None),
+            ("a number as the target", f"echo hi > 12>{s}/y", None),
+            # what stands before a redirection is a descriptor only as one plain digit
+            ("two digits", f"mkdir -p {s}/x 12>{s}/y", "12"),
+            ("two digits before an input", f"mkdir -p {s}/x 12</dev/null", "12"),
+            ("a quoted digit", f"mkdir -p {s}/x '2'>{s}/y", None),
+            ("a digit after empty quotes", f"mkdir -p {s}/x ''2>{s}/y", None),
+            ("an escaped digit", f"mkdir -p {s}/x \\2>{s}/y", None),
+            ("a digit outside ASCII", f"mkdir -p {s}/x \u00b2>{s}/y", None),
+            # a carriage return is part of a name
+            ("a carriage return as an operand", f"mkdir -p {s}/x \r\n", cr),
+            ("as the target", f"echo hi > \r {s}/x", cr),
+            ("in a folder's name", f"echo hi > {s}/cr\r/x", cr),
+            ("at the end of a name", f"echo hi > {s}/f\r", cr),
+            # the other redirections
+            ("<&- with a word", f"mkdir -p {s}/x <&-{new}", "<&"),
+            ("<& with a digit and a word", f"mkdir -p {s}/x <&0{new}", "<&"),
+            ("<>", f"cat <> {s}/f", "<>"),
+            (">& with a file", f"echo hi >& {s}/x", None),
+            # harmless here, and not on the list of what a command may hold
+            ("backticks", f"echo `date` > {s}/x", None),
+            ("an ANSI-C string", f"echo $'a\\tb' > {s}/x", None),
+            ("a ( inside a word", f"ls *(N) > {s}/x", None),
+        ]
+        # The shell runs the substitutions in a here-document whose delimiter is not quoted.
+        rows += [("an unquoted here-document", command, None) for command in (
+            f"cat > {s}/notes.md <<EOF\nThe fix runs `git stash` first\nEOF",
+            f"cat > {s}/notes.md <<EOF\n$(mkdir -p {repo}/y)\nEOF",
+            f"cat > {s}/notes.md <<-EOF\n\t$(mkdir -p {repo}/y)\n\tEOF",
+            f"cat <<EOF | head > {s}/notes.md\n$(mkdir -p {repo}/y)\nEOF",
+            f"cat > {s}/a <<'EOF'\nx\nEOF\ncat > {s}/b <<EOF\n`git stash`\nEOF",
+        )]
+        rows += [("what find runs", command, None) for command in (
+            f"find {s}/f -exec mkdir -p {s}/x + {new} \\;",
+            f"find {s}/f -exec mkdir -p {s}/x \\;",
+            f"find {s}/f -execdir mkdir -p {s}/x \\;",
+            f"find {s}/f -ok mkdir -p {s}/x \\;",
+            f"find {s}/f -okdir mkdir -p {s}/x \\;",
+            f"find {s}/f -exec bash -c 'echo hi > {s}/x' \\;",
+        )]
+        rows += [("a file with a second name outside", command, None) for command in (
+            f"echo hi > {s}/hard",
+            f"echo hi >> {s}/hard",
+            f"echo hi > {s}/to-hard",
+        )]
+        for label, command, piece in rows:
+            with self.subTest(label, command=command):
+                reason = self.judge(command)
+                self.assertIsNotNone(reason, "allowed")
+                self.assertTrue(reason.startswith('Refused "'), reason)
+                self.assertIn("The reviewer only reads", reason)
+                if piece:  # looked for after the quoted command, which holds it anyway
+                    self.assertRegex(reason.split('": ', 1)[1].replace(str(s), "<scratch>"), piece)
+
+    def test_everyday_commands_keep_the_scratch_permission(self):
+        s = self.scratch
+        (s / "sub" / "inner").mkdir(parents=True)  # a folder has several links of its own
+        (s / "f").write_text("x\n")
+        odd = "`git stash` $(git stash) $((1 + 1)) ((a)) <(b) >(c) <& <> 12> > > \u00b2>\r"
+        for command in (
+            f"mkdir -p {s}/a {s}/b {s}/c/d",
+            f"mkdir -p {s}/sub {s}/sub/inner/new",
+            f"echo hi > {s}/f; echo hi >> {s}/f",
+            f"git diff > {s}/x 2>&1",
+            f"git diff main...HEAD 2>/dev/null > {s}/x",
+            f"pytest -q 1>{s}/out.txt 2>{s}/err.txt",
+            f"ls >| {s}/x; ls &>> {s}/x",
+            f"pytest -q 2>&1 | tail -n 20 > {s}/x",
+            f"git log --oneline | head -n 20 > {s}/x || echo none",
+            f"pytest -q > {s}/x 2>&1 &",
+            f"sort < {s}/f > {s}/x",
+            f'grep foo <<< "$USER" > {s}/x',
+            f"(cd src && ls) > {s}/x",
+            f"{{ git status; git diff; }} > {s}/x",
+            # here-documents: data when the delimiter is quoted, and harmless without a substitution
+            f"cat > {s}/notes.md <<'EOF'\n{odd}\nit's \"odd\nEOF",
+            f'cat > {s}/notes.md <<"EOF"\n{odd}\nEOF\nmkdir -p {s}/x',
+            f"cat > {s}/notes.md <<\\EOF\n{odd}\nEOF",
+            f"cat > {s}/notes.md <<EOF\n$USER's note: 2 < 3, ((a)), <(b), 12> and <&\nEOF",
+            # loops
+            f"for f in a.py b.py; do wc -l $f; done > {s}/x",
+            f'for f in a.py b.py; do\n  head -n 3 "$f" >> {s}/x\ndone',
+            f"while read -r f; do echo ${{f}}; done < {s}/f > {s}/x",
+            # substitutions as arguments
+            f'git show "$(git rev-parse HEAD)" > {s}/x',
+            f"git diff $(git merge-base main HEAD) > {s}/x",
+            # quoted text and comments
+            f"echo '{odd}' > {s}/x",
+            f'grep -rnE "<\\(|\\(\\(|<&|<>|12>" src > {s}/x',
+            f"mkdir -p {s}/x  # don't use <(a) or ((b)) here",
+            # find's own redirection is not what -exec runs
+            f"find . -name '*.py' -exec grep -l foo {{}} + > {s}/x",
+            f"find . -name '*.py' -exec grep -l foo {{}} \\; > {s}/x",
+            f"echo 'git status' > {s}/a.sh && bash {s}/a.sh",
+            # no scratch path, so no permission to lose
+            "diff <(git show HEAD:a.py) a.py 2>/dev/null",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.judge(command))
+
 
 class ReadonlyRulesTests(unittest.TestCase):
     """readonly_bash.py's command splitting and rules, called directly."""
