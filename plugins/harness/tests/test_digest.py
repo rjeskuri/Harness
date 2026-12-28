@@ -29,6 +29,8 @@ import unittest
 from importlib.machinery import SourceFileLoader
 from unittest import mock
 
+from gitrepo_support import run_in_process
+
 sys.dont_write_bytecode = True      # importing the bin script must not leave a __pycache__ in bin/
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -123,7 +125,7 @@ def setUpModule():
         raise unittest.SkipTest("git is not installed")
     root = os.path.realpath(tempfile.mkdtemp(prefix="harness-digest-"))
     W.update(root=root, fakebin=os.path.join(root, "fakebin"), slowbin=os.path.join(root, "slowbin"),
-             githome=os.path.join(root, "githome"))
+             latebin=os.path.join(root, "latebin"), githome=os.path.join(root, "githome"))
     try:
         os.makedirs(W["githome"])
         py = sys.executable
@@ -132,6 +134,8 @@ def setUpModule():
         for name in ("terminal-notifier", "osascript", "launchctl"):
             executable(os.path.join(W["fakebin"], name), f'#!/bin/sh\nexec "{py}" "{recorder}" "$0" "$@"\n')
         executable(os.path.join(W["slowbin"], "gh"), "#!/bin/sh\nexec sleep 30\n")
+        executable(os.path.join(W["latebin"], "gh"), '#!/bin/sh\ncase " $* " in *" graphql "*) exec sleep 30;; esac\n'
+                                                     f'sleep 1\nexec "{py}" "{FAKEGH}" "$@"\n')
 
         now = time.time()
         W["alpha"] = alpha = os.path.join(root, "alpha")
@@ -210,6 +214,63 @@ ALPHA_LINES = [
 ]
 
 
+# Parked tickets (#851): number -> (days since status:blocked was added, days since the ticket was opened). The two
+# orders differ, so sorting by number, by gh's order or by the ticket's own age is not "longest parked first".
+ALPHA_PARKED = {27: (8, 25), 26: (2, 45), 25: (6, 30), 24: (12, 13), 23: (1, 60), 22: (9, 20), 21: (3, 50)}
+GAMMA_PARKED = {35: (2, 3), 34: (5, 90), 33: (None, 10), 32: (15, 16), 31: (20, 21)}    # #33: no blocked event
+
+
+def labeled(name, seconds_ago):
+    return {"createdAt": z(seconds_ago), "label": {"name": name}}
+
+
+def parked_issue(slug, number, parked_days, opened_days):
+    """A status:blocked issue as the parked query's --jq prints it. Its labeled events come oldest first, as GitHub
+    lists them, with another label added after status:blocked. parked_days None: no status:blocked event is there."""
+    events = [labeled("task", opened_days * DAY + 30), labeled("size:S", 3600)]
+    if parked_days is not None:
+        events.insert(1, labeled("status:blocked", parked_days * DAY + 60))
+    return {"number": number, "title": f"Stuck {number}", "url": f"https://github.com/o/{slug}/issues/{number}",
+            "createdAt": z(opened_days * DAY + 60), "timelineItems": {"nodes": events}}
+
+
+def blocked_call(slug, issues=(), **answer):
+    """The answer to the parked query for o/<slug>: the list `issues`, or `answer` (stdout, stderr, exit)."""
+    return dict({"contains": ["api", "graphql", "owner=o", f"name={slug}"]},
+                **(answer or {"stdout_json": list(issues)}))
+
+
+# The query as ruled on #851; only its spacing is free.
+PARKED_QUERY = """
+query($owner:String!,$name:String!){repository(owner:$owner,name:$name){
+  issues(first:100,states:OPEN,labels:["status:blocked"]){nodes{number title url createdAt
+    timelineItems(last:20,itemTypes:[LABELED_EVENT]){nodes{... on LabeledEvent{createdAt label{name}}}}}}}}
+"""
+
+# Ways for the parked call alone to give no list: (name, its answer, what the reason says).
+NO_PARKED_LIST = [
+    ("fails", {"stderr": "HTTP 502: Bad Gateway\nmore detail", "exit": 1}, "HTTP 502: Bad Gateway"),
+    ("prints no JSON", {"stdout": "<html>oops</html>"}, "JSON"),
+    ("prints null", {"stdout": "null\n"}, "JSON"),
+    ("prints nothing", {"stdout": ""}, "JSON"),
+    ("prints an object", {"stdout_json": {"message": "Something went wrong"}}, "JSON"),
+]
+
+
+def section(text, project):
+    """The lines under `## <project>`."""
+    return text.split(f"## {project}\n", 1)[1].split("\n## ", 1)[0].splitlines()
+
+
+def block(text, project, title):
+    """The lines of one `### <title>` block of a project; none without the block."""
+    lines = section(text, project)
+    if f"### {title}" not in lines:
+        return []
+    start = lines.index(f"### {title}") + 1
+    return lines[start:lines.index("", start)] if "" in lines[start:] else lines[start:]
+
+
 class Digest(unittest.TestCase):
 
     def setUp(self):
@@ -268,6 +329,10 @@ class Digest(unittest.TestCase):
         return subprocess.run([sys.executable, TOOL] + list(args), cwd=self.tmp, env=self.env(**extra),
                               capture_output=True, text=True, timeout=60)
 
+    def run_here(self, *args):
+        """run_tool in this process: a table's further rows."""
+        return run_in_process(TOOL, args, cwd=self.tmp, env=self.env())
+
     def lines(self, path):
         if not os.path.exists(path):
             return []
@@ -280,6 +345,26 @@ class Digest(unittest.TestCase):
         self.assertNotIn("Traceback", p.stderr)
         for needle in needles:
             self.assertIn(needle, p.stderr)
+
+    def assertParkedQuery(self, argv, owner, name):
+        """argv is `gh api graphql` with the ruled query and --jq, asking for owner/name."""
+        self.assertEqual(argv[:2], ["api", "graphql"], argv)
+        fields = dict(value.split("=", 1) for flag, value in zip(argv, argv[1:])
+                      if flag in ("-f", "-F", "--raw-field", "--field"))
+        self.assertEqual((fields.get("owner"), fields.get("name")), (owner, name), argv)
+        self.assertEqual("".join(fields.get("query", "").split()), "".join(PARKED_QUERY.split()))
+        self.assertIn("--jq", argv)
+        self.assertEqual(argv[argv.index("--jq") + 1], ".data.repository.issues.nodes")
+
+    def assertFourListsAndTheParkedQuery(self, name):
+        calls = [c["argv"] for c in self.lines(self.ghlog)]
+        self.assertEqual(len(calls), 5, calls)
+        lists = [c for c in calls if c[0] != "api"]
+        self.assertEqual(len(lists), 4, calls)
+        self.assertTrue(all(c[-2:] == ["-R", f"o/{name}"] for c in lists), calls)
+        (parked,) = [c for c in calls if c[0] == "api"]
+        self.assertParkedQuery(parked, "o", name)
+        return calls
 
     # ------------------------------------------------------------ the digest
     def test_markdown_file_and_notification(self):
@@ -301,9 +386,7 @@ class Digest(unittest.TestCase):
         self.assertEqual(self.lines(self.notifylog), [[
             "terminal-notifier", "-title", "Harness", "-message", "Harness digest: 1 PRs to review, 2 need input, 2 stale",
             "-group", "harness-digest", "-activate", "com.microsoft.VSCode", "-sound", "Glass"]])
-        calls = [c["argv"] for c in self.lines(self.ghlog)]
-        self.assertEqual(len(calls), 4)                                  # four lists, alpha only, all with -R
-        self.assertTrue(all(c[-2:] == ["-R", "o/alpha"] for c in calls), calls)
+        calls = self.assertFourListsAndTheParkedQuery("alpha")           # alpha only
         self.assertIn(["pr", "list", "--author", "@me", "--state", "open", "--json",
                        "number,title,isDraft,createdAt,url,headRefName", "--limit", "100", "-R", "o/alpha"], calls)
 
@@ -397,7 +480,7 @@ class Digest(unittest.TestCase):
         p = self.run_tool("--json")
         self.assertEqual(p.returncode, 0, p.stderr)
         data = json.loads(p.stdout)
-        self.assertEqual(data["counts"], {"prs": 1, "needs_input": 2, "stale": 2})
+        self.assertEqual(data["counts"], {"prs": 1, "needs_input": 2, "stale": 2, "parked": 0})
         self.assertTrue(data["notified"])
         self.assertTrue(os.path.isfile(data["file"]))
         self.assertEqual(data["date"], dt.date.today().isoformat())
@@ -423,9 +506,7 @@ class Digest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout, f"# Harness digest, {dt.date.today().isoformat()}\n\nNothing waiting on you.\n")
         self.assertEqual(self.lines(self.notifylog), [])                 # no notification at all
-        calls = [c["argv"] for c in self.lines(self.ghlog)]
-        self.assertEqual(len(calls), 4)
-        self.assertTrue(all(c[-2:] == ["-R", "o/gamma"] for c in calls), calls)
+        self.assertFourListsAndTheParkedQuery("gamma")
 
     def test_no_projects_registered(self):
         p = self.run_tool()
@@ -461,6 +542,195 @@ class Digest(unittest.TestCase):
         self.assertOneLineError(self.run_tool("--install-launchd", "--uninstall-launchd"), "not allowed with")
         write(os.path.join(self.state, "projects.json"), "{not json")
         self.assertOneLineError(self.run_tool(), "not valid JSON")
+
+    # ------------------------------------------------------------ parked tickets (#851)
+    def test_parked_tickets_are_listed(self):
+        self.registry("alpha", "gamma")
+        self.gh({"calls": [blocked_call(slug, [parked_issue(slug, n, *days) for n, days in issues.items()])
+                           for slug, issues in (("alpha", ALPHA_PARKED), ("gamma", GAMMA_PARKED))],
+                 "default": {"stdout": "[]"}})
+        p = self.run_tool()
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+        def assertTicket(line, slug, number, days):
+            url = re.escape(f"<https://github.com/o/{slug}/issues/{number}>")
+            self.assertRegex(line, rf"^- #{number} Stuck {number}\b.*\b{days}d ago\b.*{url}$")
+
+        alpha = block(p.stdout, "alpha", "Parked")
+        self.assertEqual(len(alpha), 6, alpha)
+        for line, (number, days) in zip(alpha, [(24, 12), (22, 9), (27, 8), (25, 6), (21, 3)]):
+            assertTicket(line, "alpha", number, days)
+        self.assertRegex(alpha[5], r"^(- )?and 2 more\b")
+        gamma = block(p.stdout, "gamma", "Parked")                       # exactly five: nothing more to say
+        self.assertEqual(len(gamma), 5, gamma)
+        for line, (number, days) in zip(gamma, [(31, 20), (32, 15), (33, 10), (34, 5), (35, 2)]):
+            assertTicket(line, "gamma", number, days)
+
+        data = json.loads(self.run_tool("--json").stdout)
+        by = {x["name"]: x["parked"] for x in data["projects"]}
+        self.assertEqual([x["number"] for x in by["alpha"]], [24, 22, 27, 25, 21, 26, 23])
+        self.assertEqual([x["number"] for x in by["gamma"]], [31, 32, 33, 34, 35])
+        self.assertEqual((by["alpha"][-1]["title"], by["alpha"][-1]["url"], by["alpha"][-1]["age"]),
+                         ("Stuck 23", "https://github.com/o/alpha/issues/23", "1d ago"))
+        self.assertEqual(data["counts"]["parked"], 12)
+        self.assertEqual([x.get("parked_error", "no key") for x in data["projects"]], [None, None])
+
+    def test_a_ticket_blocked_again_is_aged_by_its_newest_block(self):
+        again = parked_issue("gamma", 41, 4, 30)                          # blocked, released, blocked again
+        again["timelineItems"]["nodes"][1:1] = [labeled("status:blocked", 20 * DAY + 60),
+                                                labeled("status:ready", 15 * DAY)]
+        others = [parked_issue("gamma", 42, 2, 30), parked_issue("gamma", 43, 10, 30)]
+        self.registry("gamma")
+        self.gh({"calls": [blocked_call("gamma", [again] + others)], "default": {"stdout": "[]"}})
+        p = self.run_tool("--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        (project,) = json.loads(p.stdout)["projects"]
+        self.assertEqual([(x["number"], x["age"]) for x in project.get("parked", [])],
+                         [(43, "10d ago"), (41, "4d ago"), (42, "2d ago")])
+
+    def test_the_parked_query_asks_the_projects_own_repository(self):
+        # o/<name> on github.com is pinned above. Off github.com the slug is HOST/OWNER/REPO, and gh api takes the
+        # host apart; without a slug gh fills {owner} and {repo} itself, which it does for -F fields only.
+        tool = load_tool()
+        self.gh({"calls": [], "default": {"stdout": "[]"}})
+        for slug, owner, name in (("ghe.example.com/acme/widget", "acme", "widget"), (None, "{owner}", "{repo}")):
+            with self.subTest(slug=slug):
+                if os.path.exists(self.ghlog):
+                    os.unlink(self.ghlog)
+                tool.repo_slug = lambda url: slug
+                with mock.patch.dict(os.environ, self.env(), clear=True):
+                    out = tool.project_digest({"name": "gamma", "path": W["gamma"]},
+                                              os.path.join(W["fakebin"], "gh"), time.time())
+                self.assertIsNone(out["error"], out)
+                asked = [c["argv"] for c in self.lines(self.ghlog) if c["argv"][0] == "api"]
+                self.assertEqual(len(asked), 1, self.lines(self.ghlog))
+                (argv,) = asked
+                self.assertParkedQuery(argv, owner, name)
+                if slug:
+                    self.assertIn("--hostname", argv)
+                    self.assertEqual(argv[argv.index("--hostname") + 1], "ghe.example.com")
+                else:
+                    for field in ("owner={owner}", "name={repo}"):
+                        self.assertIn(argv[argv.index(field) - 1], ("-F", "--field"), argv)
+
+    def assertOnlyParkedLost(self, data, alpha, reason):
+        """alpha as it is without its parked tickets: the block says why, everything else and the counts stay."""
+        self.assertIsNone(alpha["error"], alpha)
+        self.assertEqual(alpha.get("parked"), [], alpha)
+        why = alpha.get("parked_error") or ""
+        self.assertIn(reason, why, alpha)
+        self.assertEqual([x["number"] for x in alpha["prs"]], [7])
+        self.assertEqual([x["number"] for x in alpha["needs_input"]], [12, 13])
+        self.assertEqual([x["number"] for x in alpha["in_progress"]], [5])
+        self.assertEqual([x["branch"] for x in alpha["stale_worktrees"]], ["t/3-old"])
+        self.assertEqual(data["counts"], {"prs": 1, "needs_input": 2, "stale": 2, "parked": 0})
+        expected = ALPHA_LINES[1:-1]
+        at = expected.index("### In progress over 3 days without a PR")
+        expected[at:at] = ["### Parked", f"- could not read the parked tickets: {why}", ""]
+        with open(data["file"], encoding="utf-8") as fh:
+            self.assertEqual(section(fh.read(), "alpha"), expected)
+        self.assertTrue(data["notified"])
+        self.assertEqual([x[x.index("-message") + 1] for x in self.lines(self.notifylog)],
+                         ["Harness digest: 1 PRs to review, 2 need input, 2 stale"])
+
+    def test_a_parked_call_without_a_list_costs_only_the_parked_block(self):
+        self.registry("alpha")
+        for row, (case, answer, reason) in enumerate(NO_PARKED_LIST):
+            with self.subTest(case):
+                if os.path.exists(self.notifylog):
+                    os.unlink(self.notifylog)
+                scenario = alpha_scenario()
+                scenario["calls"].append(blocked_call("alpha", **answer))
+                self.gh(scenario)
+                p = (self.run_here if row else self.run_tool)("--json")
+                self.assertEqual(p.returncode, 0, p.stderr)
+                data = json.loads(p.stdout)
+                (alpha,) = data["projects"]
+                self.assertOnlyParkedLost(data, alpha, reason)
+
+        # Nothing else waiting: the block still says so, and it is no reason to notify.
+        if os.path.exists(self.notifylog):
+            os.unlink(self.notifylog)
+        self.registry("gamma")
+        self.gh({"calls": [blocked_call("gamma", **NO_PARKED_LIST[0][1])], "default": {"stdout": "[]"}})
+        p = self.run_here()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("## gamma\n", p.stdout)
+        self.assertRegex("\n".join(section(p.stdout, "gamma")),
+                         r"^\n### Parked\n- could not read the parked tickets: .*HTTP 502: Bad Gateway$")
+        self.assertEqual(self.lines(self.notifylog), [])
+
+    def test_a_late_parked_call_costs_only_the_parked_block(self):
+        # The four lists answer after 1 s, the parked query never. One 3 s budget covers them all: a parked query
+        # given its own time after the lists would hold the project for 4 s or more.
+        self.registry("alpha")
+        self.gh(alpha_scenario())
+        tool = load_tool()
+        tool.GH_BUDGET = 3
+        read, took = tool.project_digest, []
+
+        def timed(*args):
+            started = time.monotonic()
+            out = read(*args)
+            took.append(time.monotonic() - started)
+            return out
+
+        tool.project_digest = timed
+        late = os.path.join(W["latebin"], "gh")
+        subprocess.run([late, "warm-up"], env=self.env(), capture_output=True)    # macOS's check of a new executable
+        with mock.patch.dict(os.environ, self.env(HARNESS_GH=late), clear=True):
+            data, _ = tool.digest(time.time())
+        (alpha,) = data["projects"]
+        self.assertOnlyParkedLost(data, alpha, "timed out")
+        self.assertLess(took[0], 4)
+
+    def test_a_failed_list_still_costs_the_whole_project(self):
+        self.registry("alpha")
+        parked = blocked_call("alpha", [parked_issue("alpha", 5, 2, 30)])
+        rows = (("pr list", "@me", "gh pr list"),
+                ("issue list", "status:needs-input", "gh issue list --label status:needs-input"),
+                ("issue list", "status:in-progress", "gh issue list --label status:in-progress"),
+                ("pr list", "headRefName", "gh pr list"))
+        for row, (command, token, call) in enumerate(rows):
+            with self.subTest(failing=token):
+                failing = {"contains": command.split() + [token, "o/alpha"], "stderr": "HTTP 502: Bad Gateway",
+                           "exit": 1}
+                scenario = alpha_scenario()
+                scenario["calls"] = [failing, parked] + scenario["calls"]
+                self.gh(scenario)
+                p = (self.run_here if row else self.run_tool)()
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(p.stdout.splitlines()[2:],
+                                 ["## alpha", f"- could not read it: {call} failed: HTTP 502: Bad Gateway"])
+                self.assertEqual(self.lines(self.notifylog), [])
+
+    def test_parked_tickets_alone_do_not_notify(self):
+        gamma = blocked_call("gamma", [parked_issue("gamma", n, n, 30) for n in (1, 2, 3, 4)])
+        self.registry("gamma")
+        self.gh({"calls": [gamma], "default": {"stdout": "[]"}})
+        p = self.run_tool("--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        data = json.loads(p.stdout)
+        self.assertEqual(data["counts"], {"prs": 0, "needs_input": 0, "stale": 0, "parked": 4})
+        self.assertFalse(data["notified"])
+        self.assertEqual(self.lines(self.notifylog), [])
+        with open(data["file"], encoding="utf-8") as fh:
+            self.assertEqual(len(block(fh.read(), "gamma", "Parked")), 4)     # listed all the same
+
+        # With a pull request waiting (and alpha's other blocks), the one notification also names all 7 parked.
+        self.registry("alpha", "gamma")
+        scenario = alpha_scenario()
+        scenario["calls"] += [gamma, blocked_call("alpha", [parked_issue("alpha", n, n, 30) for n in (5, 6, 7)])]
+        self.gh(scenario)
+        p = self.run_tool()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        (sent,) = self.lines(self.notifylog)
+        message = sent[sent.index("-message") + 1]
+        self.assertIn("1 PRs to review", message)
+        self.assertRegex(message, r"\b7 parked\b")
+        self.assertEqual([x[4:] for x in section(p.stdout, "alpha") if x.startswith("### ")],
+                         ["PRs awaiting review", "Needs input", "Parked", "In progress over 3 days without a PR",
+                          "Stale worktrees"])
 
     # ------------------------------------------------------------ launchd
     def test_install_and_uninstall_launchd(self):
