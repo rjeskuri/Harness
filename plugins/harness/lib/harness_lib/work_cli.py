@@ -56,7 +56,7 @@ def parser():
     nested_json.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print JSON")
     ap = Parser(prog="harness-work", description="Ticket worktrees, attempts, dispatch, runs and budgets.")
     sub = ap.add_subparsers(dest="cmd",
-                            metavar="{start,attempt,stage,advance,run,cost,finish,driver,role,dispatch,cloud,runs,"
+                            metavar="{start,attempt,stage,advance,cost,finish,driver,role,dispatch,cloud,runs,"
                                     "waves,wave,budget,worktrees,branches,worktree,backup}")
     sub.required = True
 
@@ -161,12 +161,6 @@ def parser():
                      help="validate evidence, write the bounded brief, and record the handoff without launching")
     adv.add_argument("--breaker-required", action="store_true",
                      help="route tests -> breaker instead of tests -> code on a risk:high ticket")
-
-    runner = sub.add_parser("run", parents=[with_repo, with_json],
-                            help="execute the deterministic Python ticket loop end to end with checkpoint resume")
-    runner.add_argument("number", type=issue_number, metavar="N")
-    runner.add_argument("--driver", choices=("claude", "codex", "gemini"),
-                        help="override the active driver for role launches and stage routing")
 
     driver = sub.add_parser("driver", parents=[with_repo, with_json], help="show the selected ticket driver and its source")
     driver.add_argument("--stage", choices=("code", "review"),
@@ -331,7 +325,7 @@ def main(*, save_run_fn=None, **_bindings):
             args.max = ALL_PROJECTS_MAX if args.all_projects else DISPATCH_MAX
     try:
         now()  # an unreadable HARNESS_NOW stops here, before any command has written anything
-        if args.cmd in ("role", "dispatch", "finish", "advance", "run", "watchdog") and roles.bound_role():
+        if args.cmd in ("role", "dispatch", "finish", "advance", "watchdog") and roles.bound_role():
             raise Problem(f"only the main session may run harness-work {args.cmd}")
         if args.cmd == "runs":
             cmd_runs(args)
@@ -361,7 +355,7 @@ def main(*, save_run_fn=None, **_bindings):
                                       f"(saved {verified['record']})")
         else:
             command = {"start": cmd_start, "attempt": cmd_attempt, "stage": cmd_stage, "advance": cmd_advance,
-                       "run": cmd_run, "cost": cmd_cost, "dispatch": cmd_dispatch,
+                       "cost": cmd_cost, "dispatch": cmd_dispatch,
                        "role": cmd_role, "driver": cmd_driver, "provider-status": cmd_provider_status, "cloud": cmd_cloud, "waves": cmd_waves, "wave": cmd_wave_drop, "worktrees": cmd_worktrees,
                        "branches": cmd_branches, "worktree": cmd_worktree_remove}[args.cmd]
             if args.cmd == "dispatch":
