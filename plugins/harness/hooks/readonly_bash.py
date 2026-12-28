@@ -41,14 +41,16 @@ rewrite the words the command shows.
 
 Only a command in plain syntax may write to a scratch path, because that permission rests on
 the operands and targets the walker reads. Plain syntax is:
-  - words, with '...', "..." and \\x in them; $x and ${x}; $(...) that holds only words, $x,
-    '...', "..." and |;
+  - words, with '...', "..." and \\x in them, that do not start with a brace ({} alone may),
+    [[ or name[; $x and ${x};
+  - $(...) that holds only |, $x, '...', "..." with no \\, ` or other $ in it, and words of
+    letters, digits and _./:,=@%^~+*?- without the word case;
   - ;, &&, ||, |, &, newlines, comments, and a backslash after a blank that continues the line;
   - (...) and { ...; } where a command starts: first, or after one of those operators, ( or {;
   - >, >>, >|, <, <<< and <<WORD, right after a blank, an operator or a single digit; &> and
     &>>, right after a blank or an operator; N>&M and >&M;
-  - a here-document's body: anything when WORD is quoted, else text with $x and ${x} but no
-    other substitution and no backslash.
+  - a here-document's WORD: only letters, digits and _, quoted or not; its body: anything when
+    WORD is quoted, else text with $x and ${x} but no other substitution and no backslash.
 With anything else in the command, such as <(...), $((...)), [[ or a carriage return, the
 write is refused and the reason quotes the place. A script that the command hands to a shell
 is read the same way, on its own.
@@ -117,7 +119,8 @@ SCRATCH_RULE = (
 # In words, not symbols, so that only the place it quotes shows a piece of the command's syntax.
 PLAIN_RULE = (
     "In a command that writes there, put a blank before each redirection, quote a here-document's "
-    "delimiter, and use no process substitution, arithmetic expansion or double brackets"
+    "delimiter, put only words, quotes, plain variables and pipes inside a command substitution, "
+    "and use no process substitution, arithmetic expansion or double brackets"
 )
 # xargs and find -exec add operands to their command and may rewrite a script's text.
 HIDDEN_WORDS = "What xargs or find -exec runs may not, as the command does not show all its words"
