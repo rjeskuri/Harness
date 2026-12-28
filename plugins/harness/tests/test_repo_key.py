@@ -629,7 +629,7 @@ class Migration(KeyFixture):
         self.assertEqual(cache["branch"], BRANCH)
         self.assertEqual([(a["stage"], a["result"]) for a in cache["attempts"]], [("tests", "pass"), ("code", "fail")])
         # a second run works on the moved state and does not bring the old directory back
-        self.assertEqual(self.ok("harness-work", "attempt", "12", "code", "fail").stdout.strip(), "escalate opus")
+        self.assertEqual(self.ok("harness-work", "attempt", "12", "code", "fail").stdout.strip(), "escalate opus high")
         self.assertMoved()
         self.assertEqual(len(read_json(os.path.join(self.canon, "tickets", "12.json"))["attempts"]), 3)
 

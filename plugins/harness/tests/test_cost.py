@@ -806,7 +806,7 @@ class CostCommand(CostBase):
             Msg(f"msg_{n}_1", T("09:00:00.000"), T("09:00:45.000"), (1, 98, 0, 900))])])
         self.write_cache(n, size="S", tier="sonnet")
         answers = [self.attempt(n, stage, result) for stage, result in seq]
-        self.assertEqual(answers, ["done", "done", "done", "retry", "done", "escalate opus", "done",
+        self.assertEqual(answers, ["done", "done", "done", "retry", "done", "escalate opus high", "done",
                                    "done", "done"])
         expected = {"stages": {"breaker": stage_counts(6, 5), "tests": stage_counts(1),
                                "code": stage_counts(2, 2, retry=1, escalate=1)},
