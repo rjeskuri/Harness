@@ -2388,9 +2388,7 @@ class ReadonlyScratchTests(HookTestCase):
         super().setUp()
         temp = Path(os.path.realpath("/tmp"))
         root = temp / f"claude-{os.getuid()}"
-        if not root.is_dir():
-            root.mkdir(mode=0o700)
-            self.addCleanup(root.rmdir)
+        root.mkdir(mode=0o700, exist_ok=True)  # left in place: other tests and sessions share it
         session = Path(tempfile.mkdtemp(prefix="hr-", dir=root))
         self.addCleanup(shutil.rmtree, session, True)
         self.scratch = session / "scratchpad"
