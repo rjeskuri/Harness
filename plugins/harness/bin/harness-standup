@@ -612,7 +612,8 @@ def markdown(reports, fleet, fleet_error, registered, budgets=(), runs=(), now=N
         out += ["", "## Prompts"] + [
             f"- {row['count']}x [{row['cli']}] {row['repo']} · `{row['prefix']}` ({row['cause']})"
             for row in prompts["top"]
-        ] + ["- run `harness-perms report` for suggested fixes"]
+        ] + [f"- guard refusals, nobody asked: {prompts['guard_refusals']}",
+             "- run `harness-perms report` for suggested fixes"]
     return "\n".join(out)
 
 
