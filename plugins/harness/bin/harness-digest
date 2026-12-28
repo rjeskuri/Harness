@@ -2,12 +2,13 @@
 """
 The daily digest: what is waiting on you across the registered projects. For each project in
 ~/.claude/harness/projects.json with an `origin` remote: your open pull requests awaiting review,
-tickets labeled status:needs-input (with the first line of the question), tickets in progress for more
-than 3 days without a pull request, and ticket worktrees (.claude/worktrees/) with no commit for 7 days
-and no open pull request, and a runner-<repo> container (harness-runner) that GitHub does not report online,
+tickets labeled status:needs-input (with the first line of the question), parked tickets (status:blocked,
+the longest parked first, five shown), tickets in progress for more than 3 days without a pull request,
+ticket worktrees (.claude/worktrees/) with no commit for 7 days and no open pull request,and a runner-<repo> container (harness-runner) that GitHub does not report online,
 since its pull requests' CI queues instead of failing (`## Runners` when docker does not answer). Then exhausted budgets and the runs that failed (billing, auth, error) or ended
 early (no PR) since the previous digest. Writes ~/.claude/harness/digest/<yyyy-mm-dd>.md, prints it, and sends one
-notification `Harness digest: <p> PRs to review, <q> need input, <s> stale` (none when all three are 0).
+notification `Harness digest: <p> PRs to review, <q> need input, <s> stale`, then `, <k> parked` when any
+are (none when the first three are 0).
 
 Usage:
     harness-digest                       # write, print, notify
@@ -54,6 +55,8 @@ IN_PROGRESS_DAYS = 3      # an in-progress ticket older than this without a PR i
 RUNS_WINDOW = 86400       # failed runs since the previous digest, or in this many seconds without one
 WIDTH = 160               # a longer title or question is cut
 NEEDS_INPUT = "**Needs your input**"
+PARKED = "**Parked**"     # the first line of the comment `harness-board park` posts
+PARKED_SHOWN = 5          # parked tickets listed per project; the JSON has them all
 FAILED = ("billing", "auth", "error", "early")   # early: ended ok, the ticket still in progress with no PR
 LABEL = "com.ryaneskuri.harness-digest"
 DIGEST_NAME = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
@@ -104,6 +107,14 @@ def question(comments):
     return next((clip(line.strip()) for line in rest.splitlines() if line.strip()), None)
 
 
+def parked_since(issue):
+    """When the newest **Parked** comment was posted; for a ticket blocked by hand, when the issue was opened."""
+    comments = issue.get("comments") if isinstance(issue.get("comments"), list) else []
+    stamps = [parse_iso_seconds(c.get("createdAt")) for c in comments
+              if isinstance(c, dict) and str(c.get("body") or "").startswith(PARKED)]
+    return max((t for t in stamps if t is not None), default=parse_iso_seconds(issue.get("createdAt")))
+
+
 def old_worktrees(path, now, deadline):
     """Worktrees under .claude/worktrees/ whose last commit is older than STALE_DAYS (open PRs not checked)."""
     def listing(cwd, *args):
@@ -138,7 +149,9 @@ def gh_calls(slug):
              "number,title,url,comments", "--limit", "100"] + flag,
             ["issue", "list", "--state", "open", "--label", "status:in-progress", "--json",
              "number,title,createdAt,url", "--limit", "100"] + flag,
-            ["pr", "list", "--state", "open", "--json", "headRefName", "--limit", "200"] + flag]
+            ["pr", "list", "--state", "open", "--json", "headRefName", "--limit", "200"] + flag,
+            ["issue", "list", "--state", "open", "--label", "status:blocked", "--json",
+             "number,title,createdAt,url,comments", "--limit", "100"] + flag]
 
 
 def opened(item, now):
@@ -149,8 +162,8 @@ def opened(item, now):
 def project_digest(project, gh, now):
     """What waits on you in one project. "skipped" says why a project was not read (no origin remote);
     "error" is the one line for a project that could not be read."""
-    out = dict(project, repo=None, skipped=None, error=None, prs=[], needs_input=[], in_progress=[],
-               stale_worktrees=[])
+    out = dict(project, repo=None, skipped=None, error=None, prs=[], needs_input=[], parked=[],
+               in_progress=[], stale_worktrees=[])
     deadline = time.monotonic() + GH_BUDGET
     try:
         path = project["path"]
@@ -167,7 +180,7 @@ def project_digest(project, gh, now):
         batch = GhBatch(gh, gh_calls(out["repo"]), path, deadline, budget_seconds=GH_BUDGET)
         try:
             old = old_worktrees(path, now, deadline)
-            mine, asking, started, open_prs = batch.results()
+            mine, asking, started, open_prs, blocked = batch.results()
         finally:
             batch.close()
         heads = {str(p.get("headRefName") or "") for p in open_prs} | {str(p.get("headRefName") or "") for p in mine}
@@ -180,6 +193,11 @@ def project_digest(project, gh, now):
             comments = issue.get("comments") if isinstance(issue.get("comments"), list) else []
             out["needs_input"].append({"number": issue.get("number"), "title": clip(issue.get("title") or ""),
                                        "url": issue.get("url"), "question": question(comments)})
+        for since, issue in sorted(((parked_since(i), i) for i in blocked),
+                                   key=lambda pair: float("inf") if pair[0] is None else pair[0]):
+            out["parked"].append({"number": issue.get("number"), "title": clip(issue.get("title") or ""),
+                                  "url": issue.get("url"),
+                                  "age": age_text(since, now) if since is not None else "at an unknown time"})
         for issue in started:
             created, when = opened(issue, now)
             if created is None or now - created <= IN_PROGRESS_DAYS * 86400:
@@ -287,6 +305,10 @@ def markdown(data):
         if p["needs_input"]:
             blocks.append(("Needs input", [f"- #{x['number']} {x['title']}" + (f": {x['question']}" if x["question"] else "")
                                            + f" <{x['url']}>" for x in p["needs_input"]]))
+        if p["parked"]:
+            lines = [f"- #{x['number']} {x['title']} ({x['age']}) <{x['url']}>" for x in p["parked"][:PARKED_SHOWN]]
+            more = len(p["parked"]) - PARKED_SHOWN
+            blocks.append(("Parked", lines + ([f"- and {more} more"] if more > 0 else [])))
         if p["in_progress"]:
             blocks.append((f"In progress over {IN_PROGRESS_DAYS} days without a PR",
                            [f"- #{x['number']} {x['title']} (opened {x['age']}) <{x['url']}>" for x in p["in_progress"]]))
@@ -369,7 +391,8 @@ def digest(now):
     readable = [p for p in data["projects"] if not p["error"]]
     data["counts"] = {"prs": sum(len(p["prs"]) for p in readable),
                       "needs_input": sum(len(p["needs_input"]) for p in readable),
-                      "stale": sum(len(p["stale_worktrees"]) + len(p["in_progress"]) for p in readable)}
+                      "stale": sum(len(p["stale_worktrees"]) + len(p["in_progress"]) for p in readable),
+                      "parked": sum(len(p["parked"]) for p in readable)}
     text = markdown(data)
     try:
         os.makedirs(folder, exist_ok=True)
@@ -380,8 +403,9 @@ def digest(now):
     c = data["counts"]
     data["notified"] = False
     if c["prs"] or c["needs_input"] or c["stale"]:
+        parked = f", {c['parked']} parked" if c["parked"] else ""
         data["notified"] = notify(f"Harness digest: {c['prs']} PRs to review, {c['needs_input']} need input, "
-                                  f"{c['stale']} stale", "harness-digest")
+                                  f"{c['stale']} stale{parked}", "harness-digest")
     return data, text
 
 
