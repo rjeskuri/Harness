@@ -528,6 +528,18 @@ class Digest(unittest.TestCase):
                          ("Stuck 23", "https://github.com/o/alpha/issues/23", "1d ago"))
         self.assertEqual(data["counts"]["parked"], 12)
 
+    def test_a_ticket_parked_again_is_aged_by_its_newest_park(self):
+        again = parked_issue("gamma", 41, 4, 30)                          # gh lists comments oldest first
+        again["comments"].insert(0, parked_issue("gamma", 41, 20, 30)["comments"][0])
+        others = [parked_issue("gamma", 42, 2, 30), parked_issue("gamma", 43, 10, 30)]
+        self.registry("gamma")
+        self.gh({"calls": [blocked_call("gamma", [again] + others)], "default": {"stdout": "[]"}})
+        p = self.run_tool("--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        (project,) = json.loads(p.stdout)["projects"]
+        self.assertEqual([(x["number"], x["age"]) for x in project.get("parked", [])],
+                         [(43, "10d ago"), (41, "4d ago"), (42, "2d ago")])
+
     def test_parked_tickets_alone_do_not_notify(self):
         gamma = blocked_call("gamma", [parked_issue("gamma", n, n, 30) for n in (1, 2, 3, 4)])
         self.registry("gamma")
