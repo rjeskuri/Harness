@@ -619,6 +619,24 @@ class Advance(tw.WorkTest):
         self.assertEqual((out2["from_stage"], out2["to_stage"], out2["role"], out2["head"]), ("code", "review", "reviewer", head))
         self.assertTrue(out2.get("run_id"))
 
+    def test_advance_names_the_routes_effort_at_a_kept_cached_tier(self):
+        """#848: a coding stage keeps the tier the cache holds when the labels now route elsewhere, at the effort of
+        the route: high, xhigh for risk:high, or HARNESS_CODE_EFFORT."""
+        for number, risk, cached, setting, effort in ((351, "low", "opus", None, "high"),
+                                                      (352, "high", "sonnet", None, "xhigh"),
+                                                      (353, "low", "opus", "medium", "medium")):
+            with self.subTest(risk=risk, cached=cached, setting=setting):
+                self.assertNotEqual(tw.route_of("task", "S", risk)[0], cached)
+                self._setup_ticket_worktree(number, risk=risk, size="S")
+                cache = self.read_json(self.cache_path(number))
+                tw.write(self.cache_path(number), json.dumps(dict(cache, tier=cached)))
+                tw.write(os.path.join(self.repo, ".claude", "settings.json"),
+                         json.dumps({"env": {"HARNESS_CODE_EFFORT": setting} if setting else {}}))
+                self.ok("stage", str(number), "tests", "pass")
+                out = json.loads(self.ok("advance", str(number), "--dry-run", "--json").stdout)
+                self.assertEqual((out["to_stage"], out["provider"], out["tier"], out["effort"]),
+                                 ("code", "claude", cached, effort))
+
     def test_advance_recovers_interrupted_and_replayed_handoffs(self):
         """Repeating advance reconciles the existing pending/completed role run without duplicate launches or attempts."""
         wt, head = self._setup_ticket_worktree(342)

@@ -113,8 +113,8 @@ def parser():
 
     attempt = sub.add_parser("attempt", parents=[with_repo, with_json],
                              help="record a stage's result; prints done, retry, escalate <tier> [<effort>] or "
-                                  "park (escalate opus, then escalate opus xhigh, then park; fix retries, then "
-                                  "park; a breaker failure is done)")
+                                  "park (escalate opus high, then escalate opus xhigh, then park; fix retries, "
+                                  "then park; a breaker failure is done)")
     attempt.add_argument("number", type=issue_number, metavar="N")
     attempt.add_argument("stage", choices=STAGES)
     attempt.add_argument("result", choices=("pass", "fail"))

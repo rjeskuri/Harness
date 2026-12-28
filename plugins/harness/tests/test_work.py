@@ -59,11 +59,11 @@ class Attempt(WorkTest):
     def test_escalation_starts_from_the_overridden_tier(self):
         """#175: HARNESS_CODE_TIER in the main checkout's .claude/settings.json is the tier `start` reports and the
         cache holds, and `attempt` escalates from it, not from the labels' route (opus xhigh here). #239: the override
-        replaces the labels' effort too, so opus escalates to opus xhigh and sonnet to opus."""
+        replaces the labels' effort too, so opus escalates to opus xhigh and sonnet to opus high (#848)."""
         hard = ("task", "status:ready", "size:L", "risk:high")
         self.scenario(issues=[issue(labels=hard), issue(number=13, labels=hard)])
         settings = os.path.join(self.repo, ".claude", "settings.json")
-        for number, setting, escalated in ((12, "opus", "opus xhigh"), (13, "sonnet", "opus")):
+        for number, setting, escalated in ((12, "opus", "opus xhigh"), (13, "sonnet", "opus high")):
             with self.subTest(setting=setting):
                 write(settings, json.dumps({"env": {"HARNESS_CODE_TIER": setting}}))
                 data = self.ok_json("start", str(number), "--json")

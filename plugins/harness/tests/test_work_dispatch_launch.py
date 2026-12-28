@@ -265,7 +265,7 @@ class DispatchLaunch(RowsInProcess, CopiedProject, WorkTest):
         self.ok("dispatch", env=self.env(HARNESS_DISPATCH_MCP="usr"))
         [call] = self.claude_calls()
         self.assertEqual(call["argv"], ["--bg", "-n", f"proj #12 {OPS_TITLE}", "--permission-mode", "auto",
-                                        "--model", "opus", PROMPT])
+                                        "--model", "opus", "--effort", "high", PROMPT])
         self.assertEqual(os.path.realpath(call["cwd"]), os.path.realpath(self.repo))
         self.assertEqual(self.run_records()[0].get("model"), "opus")
 

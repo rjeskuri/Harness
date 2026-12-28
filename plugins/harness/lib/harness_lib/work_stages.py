@@ -415,8 +415,8 @@ def _advance_route(repo, cache, to_stage, *, dry_run=False):
     if provider == "gemini":
         route = gemini_ticket_route(cache, to_stage)
         return provider, route["tier"], route["effort"]
-    route_tier, route_effort, default_tier = stage_route(repo, cache, to_stage)
-    return provider, default_tier, route_effort if default_tier == route_tier else None
+    _, effort, tier = stage_route(repo, cache, to_stage)     # a kept cached tier runs at the route's effort too
+    return provider, tier, effort
 
 
 def cmd_advance(repo, args):

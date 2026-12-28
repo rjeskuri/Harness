@@ -1072,7 +1072,7 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         self.assertEqual(calls, {
             "proj #12 Add the board tool": bg_launch("proj #12 Add the board tool", "/harness:work 12", "sonnet"),
             "proj #13 Second": bg_launch("proj #13 Second", "/harness:work 13", "sonnet")})
-        self.assertTrue(all("effort" not in r for r in self.run_records()))
+        self.assertEqual([r.get("effort") for r in self.run_records()], ["high", "high"])     # #848: the default
 
     def test_an_invalid_effort_is_warned_about_on_paths_that_launch_nothing(self):
         bad = "turbo"
