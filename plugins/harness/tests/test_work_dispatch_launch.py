@@ -74,10 +74,10 @@ class DispatchLaunch(RowsInProcess, CopiedProject, WorkTest):
     def test_every_launch_names_its_code_routes_tier_as_the_model(self):
         # One bg dispatch of four tickets: sonnet only for a size:S risk:low non-bug, opus otherwise, the route's
         # effort beside it, and the model in each run record.
-        rows = [(12, "Small task", labels("task", "S", "low"), "sonnet", None),
-                (13, "Medium task", labels("task", "M", "low"), "opus", None),
+        rows = [(12, "Small task", labels("task", "S", "low"), "sonnet", "high"),
+                (13, "Medium task", labels("task", "M", "low"), "opus", "high"),
                 (14, "Risky task", labels("task", "S", "high"), "opus", "xhigh"),
-                (15, "Small bug", labels("bug", "S", "low"), "opus", None)]
+                (15, "Small bug", labels("bug", "S", "low"), "opus", "high")]
         self.scenario(issues=[issue(n, labels=lab, title=t) for n, t, lab, _, _ in rows],
                       ready=[ready_row(n, t, labels=lab) for n, t, lab, _, _ in rows])
         p = self.ok("dispatch", "--max", "4")

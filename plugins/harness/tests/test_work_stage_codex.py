@@ -41,7 +41,7 @@ class CodexStages(CopiedProject, WorkTest):
 
     def test_board_tier_under_claude_unchanged(self):
         self.assertEqual(self.tier(HARNESS_DRIVER="claude"), {"number": 12, "tier": "sonnet", "source": "cache",
-                         "stage": "code", "from": "labels", "labels_tier": "sonnet", "effort": None,
+                         "stage": "code", "from": "labels", "labels_tier": "sonnet", "effort": "high",
                          "provider": "claude"})
 
     def test_stage_escalation_ladder_under_codex(self):

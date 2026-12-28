@@ -312,6 +312,12 @@ class Install(unittest.TestCase):
         self.assertEqual(merged["model"], "opus")
         self.assertEqual({k: merged[k] for k in ("model", "effortLevel", "modelSettings")},
                          {k: snippet[k] for k in ("model", "effortLevel", "modelSettings")})
+        # #848: the current models have their own level (one saved for an older model does not carry over)
+        levels = {name: entry.get("effortLevel") for name, entry in merged["modelSettings"].items()}
+        self.assertEqual({name: levels.get(name) for name in ("claude-opus-5-6", "claude-sonnet-5-6",
+                                                              "claude-fable-5-2", "claude-opus-5-5")},
+                         {"claude-opus-5-6": "high", "claude-sonnet-5-6": "high", "claude-fable-5-2": "xhigh",
+                          "claude-opus-5-5": "high"})
         self.assertNotIn("_comment", merged)
         self.assertNotIn("retired", merged)                                           # the merge's, not a setting
         self.assertEqual(merged["enabledPlugins"], {"harness@ryan": True})          # companion gone

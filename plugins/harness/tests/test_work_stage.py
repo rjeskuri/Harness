@@ -210,7 +210,7 @@ class Stage(tw.WorkTest):
     def test_failures_repeat_the_stage_and_a_breaker_failure_goes_to_code(self):
         specs = [("task", "S", "low"), ("task", "M", "low"), ("bug", "S", "low"), ("task", "M", "high")]
         known = {   # line 1 of three failures in a row, from the escalation rule (#239, #252)
-            (("task", "S", "low"), "code"): ["retry", "escalate opus", "park"],
+            (("task", "S", "low"), "code"): ["retry", "escalate opus high", "park"],
             (("task", "M", "low"), "code"): ["retry", "escalate opus xhigh", "park"],
             (("task", "M", "high"), "code"): ["retry", "park", "park"],
             (("task", "S", "low"), "fix"): ["retry", "park", "park"],
@@ -253,7 +253,7 @@ class Stage(tw.WorkTest):
         # an explicit tier escalates as attempt does, and the stage still repeats
         n = self.put_ticket("high", size="L")
         self.assertEqual(self.stage(n, "code", "fail", "--tier", "sonnet"), ("retry", "code"))
-        self.assertEqual(self.stage(n, "code", "fail", "--tier", "sonnet"), ("escalate opus", "code"))
+        self.assertEqual(self.stage(n, "code", "fail", "--tier", "sonnet"), ("escalate opus high", "code"))
         self.assertEqual(self.stage(n, "ci", "fail", "--tier", "opus", "--effort", "high"), ("retry", "ci"))
         self.assertEqual(self.stage(n, "ci", "fail", "--tier", "opus", "--effort", "high"),
                          ("escalate opus xhigh", "ci"))
@@ -510,7 +510,7 @@ class Stage(tw.WorkTest):
             (["breaker", "fail"], None, "code"),
             (["breaker", "fail"], None, "code"),
             (["code", "fail", "--tier", "sonnet"], None, "code"),
-            (["code", "fail", "--tier", "sonnet"], None, "code"),       # escalate opus
+            (["code", "fail", "--tier", "sonnet"], None, "code"),       # escalate opus high
             (["code", "pass"], None, "review"),
             (["review", "pass"], 2, "fix"),
             (["fix", "fail"], None, "fix"),

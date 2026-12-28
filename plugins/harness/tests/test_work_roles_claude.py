@@ -560,8 +560,8 @@ os.execv(str(native), [str(native), *sys.argv[1:]])
 
     def test_fable_requires_explicit_selection(self):
         receipt = self.discover()
-        for risk, override, expected in (("high", None, ("opus", "xhigh")), ("low", None, ("opus", None)),
-                                         ("high", "sonnet", ("sonnet", None)), ("low", "fable", ("fable", "xhigh"))):
+        for risk, override, expected in (("high", None, ("opus", "xhigh")), ("low", None, ("opus", "high")),
+                                         ("high", "sonnet", ("sonnet", "high")), ("low", "fable", ("fable", "xhigh"))):
             with self.subTest(risk=risk, review_tier=override):
                 self.ticket(risk)
                 settings = {"HARNESS_CODE_TIER": "fable"}

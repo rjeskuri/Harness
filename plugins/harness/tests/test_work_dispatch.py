@@ -924,7 +924,7 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         self.assertNotIn(SECRET, json.dumps(self.claude_calls()))
         self.settle()
 
-    def test_without_the_setting_argv_and_record_are_unchanged(self):
+    def test_without_the_setting_argv_and_record_say_high(self):
         # No settings file at all, a settings file without the key, and a blank value: all three are "not set".
         cases = (("no settings file", None), ("other keys only", {"HARNESS_CODE_TIER": "opus"}),
                  ("blank value", {"HARNESS_CODE_EFFORT": "  "}))
@@ -941,20 +941,20 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
                 self.assertEqual(parsed_argv(call["argv"]),
                                  bg_launch("proj #12 Add the board tool", "/harness:work 12", model))
                 [record] = self.run_records()
-                self.assertNotIn("effort", record)
+                self.assertEqual(record["effort"], "high")
                 self.assertEqual(record["model"], model)
                 self.assertEqual(sorted(record), sorted(["id", "ticket", "repo", "worktree", "branch", "venue", "log",
                                                          "started_at", "ended_at", "exit", "outcome", "bg_id",
-                                                         "model"]))
+                                                         "model", "effort"]))
         with self.subTest("headless"):
             self.setUp()
             self.scenario(issues=[issue()], ready=[ready_row(12)])
             self.ok("dispatch", "--venue", "headless")
             argv = self.headless_call()["argv"]
             self.assertEqual(parsed_argv(argv), headless_launch("/harness:work 12", DEFAULT_KEY_CMD, "sonnet"))
-            self.assertNotIn("--effort", argv)
+            self.assertEqual(argv[argv.index("--effort") + 1], "high")
             [record] = self.run_records()
-            self.assertNotIn("effort", record)
+            self.assertEqual(record["effort"], "high")
             self.settle()
 
     def test_dry_run_and_json_name_the_effort(self):
@@ -999,13 +999,13 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         [launched] = data["launched"]
         self.assertEqual((launched["ticket"], launched["effort"]), (12, "high"))
 
-        self.setUp()                                             # unset: the key is there, null, the record has none
+        self.setUp()                                             # unset: the key is there, null, the launch at the route's high (#848)
         self.scenario(issues=[issue()], ready=[ready_row(12)])
         data = self.ok_json("dispatch", "--json")
         self.assertIn("effort", data)
         self.assertIsNone(data["effort"])
         [launched] = data["launched"]
-        self.assertNotIn("effort", launched)
+        self.assertEqual(launched["effort"], "high")
 
         self.setUp()                                             # nothing to launch: the key is still there
         self.configure(HARNESS_CODE_EFFORT="high")
@@ -1039,12 +1039,12 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         self.ok("dispatch", env=self.env(CLAUDE_EFFORT="max"))
         [call] = self.claude_calls()
         self.assertEqual(parsed_argv(call["argv"]), self.BG_TODAY)
-        self.assertNotIn("--effort", call["argv"])
+        self.assertEqual(call["argv"][call["argv"].index("--effort") + 1], "high")
         self.assertNotIn("CLAUDE_EFFORT", call["env"])
         [record] = self.run_records()
-        self.assertNotIn("effort", record)
+        self.assertEqual(record["effort"], "high")
 
-    def test_invalid_effort_warns_and_launches_without_the_flag(self):
+    def test_invalid_effort_warns_and_launches_at_high(self):
         for bad in ("turbo", "extra-high", "5"):
             with self.subTest(bad=bad):
                 self.setUp()
@@ -1054,9 +1054,9 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
                 self.assertEqual(self.warnings(p), [self.effort_problem(bad)], p.stderr)
                 [call] = self.claude_calls()
                 self.assertEqual(parsed_argv(call["argv"]), self.BG_TODAY)
-                self.assertNotIn("--effort", call["argv"])
+                self.assertEqual(call["argv"][call["argv"].index("--effort") + 1], "high")
                 [record] = self.run_records()
-                self.assertNotIn("effort", record)
+                self.assertEqual(record["effort"], "high")
                 self.assertIn(f"#12 bg on {BRANCH} (id abc123)", p.stdout)    # the ticket still launched
 
     def test_an_invalid_effort_is_one_warning_per_dispatch_not_per_launch(self):
@@ -1118,7 +1118,7 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
                 self.assertIsNone(data["effort"])
                 if label == "launch":
                     [launched] = data["launched"]
-                    self.assertNotIn("effort", launched)
+                    self.assertEqual(launched["effort"], "high")
 
     def test_a_valid_effort_is_not_warned_about(self):
         self.configure(HARNESS_CODE_EFFORT="medium")
@@ -1199,7 +1199,7 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         self.assertEqual(self.warnings(p), [self.effort_problem("turbo")], p.stderr)
         [call] = self.claude_calls()
         self.assertEqual(parsed_argv(call["argv"]), self.BG_TODAY)
-        self.assertNotIn("effort", self.run_records()[0])
+        self.assertEqual(self.run_records()[0]["effort"], "high")
 
     def test_settings_local_json_is_never_read(self):
         write(os.path.join(self.repo, ".claude", "settings.local.json"),
@@ -1211,7 +1211,7 @@ class DispatchEffort(RowsInProcess, CopiedProject, WorkTest):
         self.assertEqual(self.warnings(p), [])
         [call] = self.claude_calls()
         self.assertEqual(parsed_argv(call["argv"]), self.BG_TODAY)
-        self.assertNotIn("effort", self.run_records()[0])
+        self.assertEqual(self.run_records()[0]["effort"], "high")
 
         self.setUp()                                             # nor does it override settings.json
         write(os.path.join(self.repo, ".claude", "settings.local.json"),
@@ -1300,7 +1300,7 @@ class DispatchRouteEffort(RowsInProcess, CopiedProject, WorkTest):
         return bg_launch(self.name(n, title), f"/harness:work {n}", model)
 
     def test_each_ticket_launches_at_its_routes_effort(self):
-        # One dispatch, four tickets: the route's effort per ticket (xhigh for size:L or risk:high, else no flag).
+        # One dispatch, four tickets: the route's effort per ticket (xhigh for size:L or risk:high, else high, #848).
         tickets = [(12, "Small", "task", "S", "low"), (13, "Risky", "task", "M", "high"),
                    (14, "Large", "task", "L", "low"), (15, "Medium bug", "bug", "M", "low")]
         self.scenario(issues=[issue(n, labels=self.labels_for(s, r, k), title=t) for n, t, k, s, r in tickets],
@@ -1312,13 +1312,9 @@ class DispatchRouteEffort(RowsInProcess, CopiedProject, WorkTest):
         for n, title, kind, size, risk in tickets:
             model, effort = route_of(kind, size, risk)
             with self.subTest(ticket=n, size=size, risk=risk):
-                if effort:
-                    self.assertEqual(calls[self.name(n, title)],
-                                     self.bg_with_effort(self.name(n, title), effort, f"/harness:work {n}", model))
-                    self.assertEqual(records[n]["effort"], effort)
-                else:
-                    self.assertEqual(calls[self.name(n, title)], self.bg_today(n, title, model))
-                    self.assertNotIn("effort", records[n])
+                self.assertEqual(calls[self.name(n, title)],
+                                 self.bg_with_effort(self.name(n, title), effort, f"/harness:work {n}", model))
+                self.assertEqual(records[n]["effort"], effort)
 
     def test_a_size_l_ticket_launches_bg_with_effort_xhigh(self):
         large = self.labels_for("L", "low")
@@ -1364,16 +1360,12 @@ class DispatchRouteEffort(RowsInProcess, CopiedProject, WorkTest):
                 for n, title, size, risk in tickets:
                     model = route_of("task", size, risk)[0]
                     want = level or route_of("task", size, risk)[1]
-                    if want:
-                        self.assertEqual(calls[self.name(n, title)],
-                                         self.bg_with_effort(self.name(n, title), want, f"/harness:work {n}", model))
-                        self.assertEqual(records[n]["effort"], want)
-                    else:
-                        self.assertEqual(calls[self.name(n, title)], self.bg_today(n, title, model))
-                        self.assertNotIn("effort", records[n])
+                    self.assertEqual(calls[self.name(n, title)],
+                                     self.bg_with_effort(self.name(n, title), want, f"/harness:work {n}", model))
+                    self.assertEqual(records[n]["effort"], want)
 
     def test_a_tier_override_replaces_the_labels_effort(self):
-        # HARNESS_CODE_TIER replaces the label rubric, its effort included: a size:L ticket launches with no flag
+        # HARNESS_CODE_TIER replaces the label rubric, its effort included: a size:L ticket launches at high
         # unless HARNESS_CODE_EFFORT is set too. Without the override the same ticket launches at xhigh.
         large = self.labels_for("L", "high")
         for tier in (None, "opus", "sonnet", "fable"):
@@ -1386,7 +1378,7 @@ class DispatchRouteEffort(RowsInProcess, CopiedProject, WorkTest):
                 [call] = self.claude_calls()
                 if tier:                                            # #603: the override's tier is the model
                     self.assertEqual(parsed_argv(call["argv"]), self.bg_today(12, TITLE, tier))
-                    self.assertNotIn("effort", self.run_records()[0])
+                    self.assertEqual(self.run_records()[0]["effort"], "high")
                 else:
                     self.assertEqual(parsed_argv(call["argv"]),       # size:L risk:high: opus at xhigh
                                      self.bg_with_effort(self.name(12, TITLE), "xhigh", "/harness:work 12", "opus"))

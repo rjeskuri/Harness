@@ -33,7 +33,7 @@ class Attempt(WorkTest):
         write(self.cache_path(), json.dumps({"number": 12, "title": TITLE, "tier": "sonnet", "attempts": []}))
         sequence = [
             (["code", "fail"], "retry"),
-            (["code", "fail"], "escalate opus"),
+            (["code", "fail"], "escalate opus high"),
             (["code", "fail"], "park"),
             (["code", "fail"], "park"),
             (["tests", "fail"], "retry"),                    # each stage counts its own failures
@@ -167,7 +167,7 @@ class Attempt(WorkTest):
         Their failures count apart, and neither counts for code."""
         sequence = [
             (["fail"], "retry"),
-            (["fail"], "escalate opus"),
+            (["fail"], "escalate opus high"),
             (["fail"], "park"),
             (["fail"], "park"),
             (["pass"], "done"),
@@ -209,13 +209,13 @@ class Attempt(WorkTest):
         interleaved = [
             (["tests", "fail"], "retry"),
             (["ci", "fail"], "retry"),                       # tests' failure is not ci's
-            (["tests", "fail"], "escalate opus"),           # ci's failure did not reset verify
+            (["tests", "fail"], "escalate opus high"),           # ci's failure did not reset verify
             (["code", "fail"], "retry"),                     # nor does either count for code
             (["ci", "pass"], "done"),
             (["tests", "fail"], "park"),             # a ci pass does not end tests' run
             (["ci", "fail"], "retry"),
             (["tests", "pass"], "done"),
-            (["ci", "fail"], "escalate opus"),               # a tests pass does not end ci's run
+            (["ci", "fail"], "escalate opus high"),               # a tests pass does not end ci's run
             (["tests", "fail"], "retry"),
             (["ci", "fail"], "park"),
             (["tests", "fail", "--tier", "opus"], "escalate opus xhigh"),
@@ -289,7 +289,7 @@ class Attempt(WorkTest):
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             return p.stdout
 
-        tiers = [("sonnet", None), ("opus", None), ("opus", "xhigh"), ("fable", None)]
+        tiers = [("sonnet", "high"), ("opus", "high"), ("opus", "xhigh"), ("fable", "high")]
         seen = set()
         n = 500
         for stage in ("tests", "code", "review", "fix", "ci"):
@@ -297,7 +297,7 @@ class Attempt(WorkTest):
                 flags = ["--tier", tier] + (["--effort", effort] if effort else [])
                 for output in ("text", "json"):
                     n += 1
-                    # an S/low task: its code and review routes name no effort, so the flags alone decide
+                    # an S/low task: its code and review routes are at high; the flags decide
                     write(self.cache_path(n), json.dumps({
                         "number": n, "title": TITLE, "type": "task", "size": "S", "risk": "low", "flags": [],
                         "labels": ["task", "status:in-progress", "size:S", "risk:low"], "tier": "sonnet",
@@ -318,7 +318,7 @@ class Attempt(WorkTest):
 
 class AttemptEffort(WorkTest):
     """Ticket #239: `harness-work attempt` knows the effort a stage ran at (`--effort`, else the ticket's own route
-    for that stage) and never escalates to Fable: sonnet goes to opus (`escalate opus`), opus to opus at xhigh
+    for that stage) and never escalates to Fable: sonnet goes to opus (`escalate opus high`), opus to opus at xhigh
     (`escalate opus xhigh`), and a stage already at opus xhigh (or max), or on an explicit fable, goes to park
     on its second failure. --json carries `effort` and `next_effort` beside `tier` and `next_tier`. WorkTest.env drops
     every HARNESS_* variable of the real environment."""
@@ -379,7 +379,7 @@ class AttemptEffort(WorkTest):
                 done = self.attempt_json(n, "code", "pass")
                 self.assertEqual((done["action"], done["next_tier"], done["next_effort"]), ("done", None, None))
         # the spread reaches all three answers
-        self.assertEqual(seen, {"escalate opus", "escalate opus xhigh", "park"})
+        self.assertEqual(seen, {"escalate opus high", "escalate opus xhigh", "park"})
 
     def test_size_l_and_risk_high_run_at_opus_xhigh_and_go_to_park(self):
         # DoD: a failure at opus xhigh gives park; nothing prints fable. Every retrying stage alike
@@ -396,7 +396,7 @@ class AttemptEffort(WorkTest):
                     self.assertEqual(self.attempt(n, stage, "fail"), "park")
 
     def test_a_second_failure_at_opus_says_escalate_opus_xhigh(self):
-        # DoD: an M/low ticket runs at opus with no effort; its second failure escalates to opus at xhigh
+        # DoD: an M/low ticket runs at opus at high (#848); its second failure escalates to opus at xhigh
         for n, kind in ((41, "task"), (42, "bug"), (43, "refactor")):
             with self.subTest(kind=kind):
                 self.put_ticket(n, kind, "M", "low")
@@ -413,8 +413,10 @@ class AttemptEffort(WorkTest):
                 flags = ["--tier", tier] + (["--effort", effort] if effort else [])
                 with self.subTest(tier=tier, effort=effort):
                     n += 1
-                    self.put_ticket(n, "task", "M", "low")              # code route: opus, no effort
-                    first = self.attempt_json(n, "code", "fail", *flags)
+                    self.put_ticket(n, "task", "M", "low")              # code route: opus at high
+                    if tier == "opus" and effort is None:
+                        effort = "high"         # the route's own tier without --effort ran at the route's effort
+                    first =self.attempt_json(n, "code", "fail", *flags)
                     self.assertEqual((first["tier"], first["effort"], first["action"]), (tier, effort, "retry"))
                     second = self.attempt_json(n, "code", "fail", *flags)
                     self.assertEqual((second["tier"], second["effort"]), (tier, effort))
@@ -433,11 +435,11 @@ class AttemptEffort(WorkTest):
                     text = self.attempt(n, "code", "fail", *flags)
                     self.assertNotIn("fable", text)
                     if tier == "sonnet":
-                        self.assertTrue(text.startswith("escalate opus"), text)
+                        self.assertTrue(text.startswith("escalate opus high"), text)
                     else:
                         self.assertEqual(text, escalation_text(tier, effort))
                     if tier == "sonnet" and effort is None:
-                        self.assertEqual(text, "escalate opus")
+                        self.assertEqual(text, "escalate opus high")
 
     def test_an_explicit_tier_that_matches_the_stage_route_takes_its_effort(self):
         # Without --effort, an attempt at the tier its stage routes to ran at that route's effort; at another tier it
@@ -449,7 +451,7 @@ class AttemptEffort(WorkTest):
             (("task", "M", "high"), "review", ["--tier", "opus"], "park"),        # review route: opus xhigh
             (("task", "M", "high"), "code", ["--tier", "opus"], "park"),
             (("task", "M", "low"), "review", ["--tier", "opus"], "escalate opus xhigh"),
-            (("task", "L", "low"), "code", ["--tier", "sonnet"], "escalate opus"),       # not the route's tier
+            (("task", "L", "low"), "code", ["--tier", "sonnet"], "escalate opus high"),       # not the route's tier
             (("task", "L", "low"), "code", ["--tier", "opus", "--effort", "high"], "escalate opus xhigh"),
             (("task", "M", "high"), "review", ["--tier", "fable"], "park"),
         ]
@@ -509,7 +511,7 @@ class AttemptEffort(WorkTest):
                  ("high", ("bug", "M", "high"), "escalate opus xhigh"),
                  ("max", ("task", "M", "low"), "park"),
                  ("xhigh", ("task", "M", "low"), "park"),
-                 ("medium", ("task", "S", "low"), "escalate opus")]
+                 ("medium", ("task", "S", "low"), "escalate opus high")]
         for i, (level, (kind, size, risk), want) in enumerate(cases):
             with self.subTest(level=level, labels=(kind, size, risk)):
                 self.configure(HARNESS_CODE_EFFORT=level)
@@ -521,7 +523,7 @@ class AttemptEffort(WorkTest):
 
     def test_a_code_tier_override_drops_the_labels_xhigh(self):
         # Ruling: HARNESS_CODE_TIER replaces the labels' tier and their effort. A size:L ticket under
-        # HARNESS_CODE_TIER=opus runs at opus with no effort, so its second failure escalates to opus xhigh.
+        # HARNESS_CODE_TIER=opus runs at opus at high, so its second failure escalates to opus xhigh.
         for n, how, (kind, size, risk) in ((91, "settings.json", ("task", "L", "low")),
                                            (92, "environment", ("bug", "L", "high")),
                                            (93, "settings.json", ("task", "M", "high"))):
@@ -534,9 +536,9 @@ class AttemptEffort(WorkTest):
                     env = self.env(HARNESS_CODE_TIER="opus")
                 self.put_ticket(n, kind, size, risk, tier="opus")       # the effective tier harness-board writes
                 first = self.attempt_json(n, "code", "fail", env=env)
-                self.assertEqual((first["tier"], first["effort"], first["action"]), ("opus", None, "retry"))
+                self.assertEqual((first["tier"], first["effort"], first["action"]), ("opus", "high", "retry"))
                 self.assertEqual(self.attempt(n, "code", "fail", env=env), "escalate opus xhigh")
-                self.assertEqual([(a["tier"], a["effort"]) for a in self.attempts(n)], [("opus", None)] * 2)
+                self.assertEqual([(a["tier"], a["effort"]) for a in self.attempts(n)], [("opus", "high")] * 2)
                 # HARNESS_CODE_EFFORT set beside it is the effort the stage ran at
                 self.put_ticket(n + 10, kind, size, risk, tier="opus")
                 env2 = self.env(HARNESS_CODE_TIER="opus", HARNESS_CODE_EFFORT="xhigh")
@@ -546,11 +548,11 @@ class AttemptEffort(WorkTest):
     def test_a_review_tier_override_drops_the_labels_xhigh(self):
         # Ruling: HARNESS_REVIEW_TIER replaces the labels' review rule, their xhigh included. A risk:high review
         # recorded at `--tier opus` ran at opus xhigh by the labels (park on the second failure), but at opus
-        # with no effort under HARNESS_REVIEW_TIER=opus (escalate opus xhigh). HARNESS_REVIEW_TIER=fable runs at
+        # at high under HARNESS_REVIEW_TIER=opus (escalate opus xhigh). HARNESS_REVIEW_TIER=fable runs at
         # fable xhigh and tops out.
         cases = [
             (None, "opus", "xhigh", "park"),
-            ({"HARNESS_REVIEW_TIER": "opus"}, "opus", None, "escalate opus xhigh"),
+            ({"HARNESS_REVIEW_TIER": "opus"}, "opus", "high", "escalate opus xhigh"),
             ({"HARNESS_REVIEW_TIER": "fable"}, "fable", "xhigh", "park"),
         ]
         for i, (settings, tier, effort, want) in enumerate(cases):
@@ -606,12 +608,12 @@ class AttemptEffort(WorkTest):
         self.assertEqual(self.attempt(88, "code", "fail", env=env), "park")
 
     def test_a_cache_without_labels_keeps_its_tier(self):
-        # Caches written by hand or by old tools carry no labels: the cached tier stands, with no effort.
-        for n, tier, want in ((81, "sonnet", "escalate opus"), (82, "opus", "escalate opus xhigh")):
+        # Caches written by hand or by old tools carry no labels: the cached tier stands, at high (#848).
+        for n, tier, want in ((81, "sonnet", "escalate opus high"), (82, "opus", "escalate opus xhigh")):
             with self.subTest(tier=tier):
                 write(self.cache_path(n), json.dumps({"number": n, "title": TITLE, "tier": tier, "attempts": []}))
                 first = self.attempt_json(n, "code", "fail")
-                self.assertEqual((first["tier"], first["effort"]), (tier, None))
+                self.assertEqual((first["tier"], first["effort"]), (tier, "high"))
                 self.assertEqual(self.attempt(n, "code", "fail"), want)
 
 
