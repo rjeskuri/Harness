@@ -1,4 +1,5 @@
 {
+  "test_active_plugin": 0.1,
   "test_agents_console": 1.0,
   "test_agy_prompts_779": 3.3,
   "test_autoland": 26.2,
@@ -487,9 +488,6 @@
   "test_pr_learn": 0.3,
   "test_pr_optional_gpt": 5.7,
   "test_prefer_independent": 6.8,
-  "test_provider_failover": 0.1,
-  "test_provider_failover.ActivePluginSnapshotTests": 0.0,
-  "test_provider_failover.ProviderFailoverTests": 0.1,
   "test_readonly_allow": 14.9,
   "test_red": 65.2,
   "test_red.NoTests": 2.5,
