@@ -210,6 +210,40 @@ ALPHA_LINES = [
 ]
 
 
+# Parked tickets (#851): number -> (days since the park comment, days since the ticket was opened). The two orders
+# differ, so sorting by number, by gh's order or by the ticket's own age is not "longest parked first".
+ALPHA_PARKED = {27: (8, 25), 26: (2, 45), 25: (6, 30), 24: (12, 13), 23: (1, 60), 22: (9, 20), 21: (3, 50)}
+GAMMA_PARKED = {35: (2, 3), 34: (5, 90), 33: (None, 10), 32: (15, 16), 31: (20, 21)}    # #33: blocked by hand
+
+
+def parked_issue(slug, number, parked_days, opened_days):
+    """A status:blocked issue as `gh issue list` prints it: harness-board park's comment and a later reply, or no
+    comment at all (parked_days None, the label set by hand)."""
+    comments = []
+    if parked_days is not None:
+        comments = [{"author": {"login": "ryan"}, "createdAt": z(parked_days * DAY + 60),
+                     "body": "**Parked**\n\nThe tests kept failing.\n\n<!-- harness -->"},
+                    {"author": {"login": "someone"}, "createdAt": z(3600), "body": "Looking at it."}]
+    return {"number": number, "title": f"Stuck {number}", "url": f"https://github.com/o/{slug}/issues/{number}",
+            "createdAt": z(opened_days * DAY + 60), "comments": comments}
+
+
+def blocked_call(slug, issues):
+    return {"contains": ["issue", "list", "status:blocked", f"o/{slug}"], "stdout_json": issues}
+
+
+def section(text, project):
+    """The lines under `## <project>`."""
+    return text.split(f"## {project}\n", 1)[1].split("\n## ", 1)[0].splitlines()
+
+
+def block(text, project, title):
+    """The lines of one `### <title>` block of a project."""
+    lines = section(text, project)
+    start = lines.index(f"### {title}") + 1
+    return lines[start:lines.index("", start)] if "" in lines[start:] else lines[start:]
+
+
 class Digest(unittest.TestCase):
 
     def setUp(self):
@@ -302,7 +336,8 @@ class Digest(unittest.TestCase):
             "terminal-notifier", "-title", "Harness", "-message", "Harness digest: 1 PRs to review, 2 need input, 2 stale",
             "-group", "harness-digest", "-activate", "com.microsoft.VSCode", "-sound", "Glass"]])
         calls = [c["argv"] for c in self.lines(self.ghlog)]
-        self.assertEqual(len(calls), 4)                                  # four lists, alpha only, all with -R
+        self.assertEqual(len(calls), 5)                                  # five lists, alpha only, all with -R
+        self.assertIn(["--state", "open", "--label", "status:blocked"], [c[2:6] for c in calls], calls)
         self.assertTrue(all(c[-2:] == ["-R", "o/alpha"] for c in calls), calls)
         self.assertIn(["pr", "list", "--author", "@me", "--state", "open", "--json",
                        "number,title,isDraft,createdAt,url,headRefName", "--limit", "100", "-R", "o/alpha"], calls)
@@ -397,7 +432,7 @@ class Digest(unittest.TestCase):
         p = self.run_tool("--json")
         self.assertEqual(p.returncode, 0, p.stderr)
         data = json.loads(p.stdout)
-        self.assertEqual(data["counts"], {"prs": 1, "needs_input": 2, "stale": 2})
+        self.assertEqual(data["counts"], {"prs": 1, "needs_input": 2, "stale": 2, "parked": 0})
         self.assertTrue(data["notified"])
         self.assertTrue(os.path.isfile(data["file"]))
         self.assertEqual(data["date"], dt.date.today().isoformat())
@@ -424,7 +459,7 @@ class Digest(unittest.TestCase):
         self.assertEqual(p.stdout, f"# Harness digest, {dt.date.today().isoformat()}\n\nNothing waiting on you.\n")
         self.assertEqual(self.lines(self.notifylog), [])                 # no notification at all
         calls = [c["argv"] for c in self.lines(self.ghlog)]
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 5)
         self.assertTrue(all(c[-2:] == ["-R", "o/gamma"] for c in calls), calls)
 
     def test_no_projects_registered(self):
@@ -461,6 +496,65 @@ class Digest(unittest.TestCase):
         self.assertOneLineError(self.run_tool("--install-launchd", "--uninstall-launchd"), "not allowed with")
         write(os.path.join(self.state, "projects.json"), "{not json")
         self.assertOneLineError(self.run_tool(), "not valid JSON")
+
+    # ------------------------------------------------------------ parked tickets (#851)
+    def test_parked_tickets_are_listed(self):
+        self.registry("alpha", "gamma")
+        self.gh({"calls": [blocked_call(slug, [parked_issue(slug, n, *days) for n, days in issues.items()])
+                           for slug, issues in (("alpha", ALPHA_PARKED), ("gamma", GAMMA_PARKED))],
+                 "default": {"stdout": "[]"}})
+        p = self.run_tool()
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+        def assertTicket(line, slug, number, days):
+            url = re.escape(f"<https://github.com/o/{slug}/issues/{number}>")
+            self.assertRegex(line, rf"^- #{number} Stuck {number}\b.*\b{days}d ago\b.*{url}$")
+
+        alpha = block(p.stdout, "alpha", "Parked")
+        self.assertEqual(len(alpha), 6, alpha)
+        for line, (number, days) in zip(alpha, [(24, 12), (22, 9), (27, 8), (25, 6), (21, 3)]):
+            assertTicket(line, "alpha", number, days)
+        self.assertRegex(alpha[5], r"^(- )?and 2 more\b")
+        gamma = block(p.stdout, "gamma", "Parked")                       # exactly five: nothing more to say
+        self.assertEqual(len(gamma), 5, gamma)
+        for line, (number, days) in zip(gamma, [(31, 20), (32, 15), (33, 10), (34, 5), (35, 2)]):
+            assertTicket(line, "gamma", number, days)
+
+        data = json.loads(self.run_tool("--json").stdout)
+        by = {x["name"]: x["parked"] for x in data["projects"]}
+        self.assertEqual([x["number"] for x in by["alpha"]], [24, 22, 27, 25, 21, 26, 23])
+        self.assertEqual([x["number"] for x in by["gamma"]], [31, 32, 33, 34, 35])
+        self.assertEqual((by["alpha"][-1]["title"], by["alpha"][-1]["url"], by["alpha"][-1]["age"]),
+                         ("Stuck 23", "https://github.com/o/alpha/issues/23", "1d ago"))
+        self.assertEqual(data["counts"]["parked"], 12)
+
+    def test_parked_tickets_alone_do_not_notify(self):
+        gamma = blocked_call("gamma", [parked_issue("gamma", n, n, 30) for n in (1, 2, 3, 4)])
+        self.registry("gamma")
+        self.gh({"calls": [gamma], "default": {"stdout": "[]"}})
+        p = self.run_tool("--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        data = json.loads(p.stdout)
+        self.assertEqual(data["counts"], {"prs": 0, "needs_input": 0, "stale": 0, "parked": 4})
+        self.assertFalse(data["notified"])
+        self.assertEqual(self.lines(self.notifylog), [])
+        with open(data["file"], encoding="utf-8") as fh:
+            self.assertEqual(len(block(fh.read(), "gamma", "Parked")), 4)     # listed all the same
+
+        # With a pull request waiting (and alpha's other blocks), the one notification also names all 7 parked.
+        self.registry("alpha", "gamma")
+        scenario = alpha_scenario()
+        scenario["calls"] += [gamma, blocked_call("alpha", [parked_issue("alpha", n, n, 30) for n in (5, 6, 7)])]
+        self.gh(scenario)
+        p = self.run_tool()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        (sent,) = self.lines(self.notifylog)
+        message = sent[sent.index("-message") + 1]
+        self.assertIn("1 PRs to review", message)
+        self.assertRegex(message, r"\b7 parked\b")
+        self.assertEqual([x[4:] for x in section(p.stdout, "alpha") if x.startswith("### ")],
+                         ["PRs awaiting review", "Needs input", "Parked", "In progress over 3 days without a PR",
+                          "Stale worktrees"])
 
     # ------------------------------------------------------------ launchd
     def test_install_and_uninstall_launchd(self):

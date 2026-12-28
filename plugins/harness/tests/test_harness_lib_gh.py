@@ -576,7 +576,7 @@ class ToolsUseTheLibTests(unittest.TestCase):
         tool = load(DIGEST, "harness_digest_gh_budget")
         for budget, slug in ((9, "rec/one"), (3, "rec/two")):
             with self.subTest(budget=budget):
-                rec = Recorder([[], [], [], []])
+                rec = Recorder([[], [], [], [], []])
                 urls, tool.repo_slug = self.slug_recorder(slug)
                 tool.GhBatch, tool.GH_BUDGET = rec, budget
                 out = tool.project_digest({"name": "repo", "path": self.repo}, "/recorded/gh", time.time())
