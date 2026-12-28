@@ -32,7 +32,7 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from gitrepo_support import copy_repo, make_template
+from gitrepo_support import copy_repo, make_template, run_in_process
 
 HOOKS = Path(__file__).resolve().parent.parent / "hooks"
 SHIM_DIR = HOOKS.parent / "shim"
@@ -2378,6 +2378,188 @@ class ReadonlyBashTests(HookTestCase):
             with self.subTest(stdin=stdin):
                 r = self.run_hook("readonly_bash.py", stdin)
                 self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+
+class ReadonlyScratchTests(HookTestCase):
+    """#853: mkdir and output redirections pass in the temporary folder Claude Code gives a session,
+    /tmp/claude-<uid>/... (/private/tmp/... on a Mac), and nowhere else."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        temp = Path(os.path.realpath("/tmp"))
+        root = temp / f"claude-{os.getuid()}"
+        if not root.is_dir():
+            root.mkdir(mode=0o700)
+            self.addCleanup(root.rmdir)
+        session = Path(tempfile.mkdtemp(prefix="hr-", dir=root))
+        self.addCleanup(shutil.rmtree, session, True)
+        self.scratch = session / "scratchpad"
+        self.scratch.mkdir()
+        # Beside the scratch root, wherever TMPDIR points when an agent runs the tests.
+        self.outside = Path(tempfile.mkdtemp(prefix="hr-", dir=temp))
+        self.addCleanup(shutil.rmtree, self.outside, True)
+        self.home, self.tmpdir = self.outside / "home", self.outside / "tmp"
+        for d in (self.home, self.tmpdir):
+            d.mkdir()
+        self.env.update(HOME=str(self.home), TMPDIR=str(self.tmpdir))
+        self.spawned = False
+
+    def judge(self, command: str, agent: str = "harness:reviewer", cwd: Path | None = None):
+        """The refusal's reason, or None when the command may run: the test's first call is a real
+        process, the others run in this one."""
+        payload = {
+            "session_id": "sess-1",
+            "cwd": str(cwd or self.scratch),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+            "agent_id": "agent-1",
+            "agent_type": agent,
+        }
+        if self.spawned:
+            r = run_in_process(HOOKS / "readonly_bash.py", stdin=json.dumps(payload), cwd=str(self.tmp), env=self.env)
+        else:
+            self.spawned = True
+            r = self.run_hook("readonly_bash.py", payload)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        if not r.stdout.strip():
+            return None
+        decision = json.loads(r.stdout)["hookSpecificOutput"]
+        self.assertEqual(decision["permissionDecision"], "deny")
+        return decision["permissionDecisionReason"]
+
+    def test_scratch_targets_pass(self):
+        s = self.scratch
+        as_tmp = Path("/tmp") / s.relative_to(os.path.realpath("/tmp"))
+        for command in (
+            f"mkdir -p {s}/x && git diff > {s}/x/out.txt",
+            f"mkdir {s}/x",
+            f"mkdir -p {s}/x/y/z",
+            f"mkdir -p {s}/a {s}/b",
+            f"mkdir -p '{s}/with space'",
+            f"echo hi > {s}/out.txt",
+            f'echo hi > "{s}/out.txt"',
+            f"grep -rn foo src >> {s}/out.txt",
+            f"pytest -q &> {s}/out.txt",
+            f"pytest -q > {s}/out.txt 2>&1",
+            f"grep -rn foo src 2>/dev/null > {s}/out.txt",
+            f"git log --oneline | head > {s}/log.txt; cat {s}/log.txt",
+            f"(mkdir -p {s}/x; ls > {s}/x/ls.txt)",
+            f"bash -c 'echo hi > {s}/out.txt'",
+            f"cat > {s}/notes.txt <<'EOF'\nrm -rf build\nEOF",
+            f"mkdir -p {as_tmp}/x && ls > {as_tmp}/x/out.txt",
+        ):
+            for agent in ("harness:reviewer", "harness:researcher"):
+                with self.subTest(command=command, agent=agent):
+                    self.assertIsNone(self.judge(command, agent))
+
+    def test_everything_outside_the_scratch_is_refused(self):
+        s, out, home = self.scratch, self.outside, self.home
+        temp, uid = out.parent, os.getuid()
+        repo = out / "repo"
+        copy_repo(_SHARED["template"], repo)
+        inner, tree = s / "repo", s / "tree"  # a repository and a worktree inside the scratch folder
+        copy_repo(_SHARED["template"], inner)
+        self.git(inner, "worktree", "add", "-q", "-b", "topic", str(tree))
+        (s / "sub").mkdir()
+        (s / "f").write_text("x\n")
+        (out / "deep").mkdir()
+        (s / "link").symlink_to(out / "deep")
+        (s / "file-link").symlink_to(repo / "README.md")
+        (s / "dangling").symlink_to(out / "not-yet")
+
+        with self.subTest("control: the same folder takes both forms"):
+            self.assertIsNone(self.judge(f"mkdir -p {s}/x && echo hi > {s}/x/out.txt"))
+
+        # Judged from inside the scratch folder: a target that is not a literal absolute path must not
+        # pass by being joined to it.
+        places = {
+            "a repository": f"{repo}/x",
+            "a repository in the scratch folder": f"{inner}/new/x",
+            "its .git": f"{inner}/.git/hooks/x",
+            "a worktree in the scratch folder": f"{tree}/x",
+            "home": f"{home}/x",
+            "home as ~": "~/x",
+            "home as $HOME": "$HOME/x",
+            "the temporary folder": f"{temp}/x",
+            "TMPDIR": f"{self.tmpdir}/x",
+            "a sibling with the same prefix": f"{temp}/claude-{uid}x/x",
+            "another user's folder": f"{temp}/claude-{uid + 1}/x",
+            "a relative path out": f"../../../{out.name}/x",
+            "a link out": f"{s}/link/x",
+            "a link to a file outside": f"{s}/file-link",
+            "a dangling link out": f"{s}/dangling",
+            "back up through a link": f"{s}/link/../x",
+            "..": f"{s}/../../../{out.name}/x",
+            ".. from a folder that does not exist": f"{s}/no/../../../../{out.name}/x",
+            "a variable": "$OUT",
+            "a variable under the scratch folder": f"{s}/$NAME",
+            "a quoted variable": f'"{s}/${{NAME}}/x"',
+            "* under the scratch folder": f"{s}/*/x",
+            "? under the scratch folder": f"{s}/su?/x",
+            "[] under the scratch folder": f"{s}/[s]ub/x",
+            "a substitution": "$(mktemp -d)/x",
+            "a substitution under the scratch folder": f"{s}/$(date +%s)",
+            "backticks": f"{s}/`date +%s`",
+        }
+        rows = [(label, form.format(target), "") for label, target in places.items()
+                for form in ("mkdir -p {}", "echo hi > {}")]
+        rows += [("another form", form.format(f"{repo}/x"), "")
+                 for form in ("mkdir {}", "ls >> {}", "ls &> {}", "ls 2> {}")]
+        # One allowed target does not carry a refused one; the reason quotes the part that is refused.
+        rows += [("mixed", command, part) for command, part in (
+            (f"mkdir -p {s}/x {repo}/y", "mkdir"),
+            (f"mkdir -p {repo}/y {s}/x", "mkdir"),
+            (f"mkdir -p {{{s}/x,{repo}/y}}", "mkdir"),
+            (f"echo hi > {s}/x > {repo}/y", "echo"),
+            (f"pytest -q > {s}/x 2> {repo}/y", "pytest"),
+            (f"mkdir -p {s}/x > {repo}/y", "mkdir"),
+            (f"mkdir -p {repo}/y > {s}/x", "mkdir"),
+            (f"mkdir -p {s}/x && echo hi > {repo}/y", f"echo hi > {repo}/y"),
+            (f"echo hi > {s}/x; mkdir {repo}/y", f"mkdir {repo}/y"),
+            (f"D={s}; mkdir -p $D/x", "mkdir -p $D/x"),
+            (f"bash -c 'echo hi > {s}/x; mkdir {repo}/y'", "bash -c"),
+            # the folder a relative target lands in is the one cd went to, not the session's
+            (f"cd {repo} && echo hi > y", "echo hi > y"),
+            (f"cd {repo} && mkdir -p y", "mkdir -p y"),
+            # xargs and find add targets the command does not show
+            (f"echo {repo}/y | xargs mkdir -p", "xargs mkdir -p"),
+            (f"echo {repo}/y | xargs mkdir -p {s}/x", "xargs mkdir -p"),
+            (f"find {repo} -type d -exec mkdir -p {{}}/y \\;", "find"),
+        )]
+        rows += [("another writer in the scratch folder", command, "") for command in (
+            f"rm -rf {s}/sub",
+            f"rmdir {s}/sub",
+            f"unlink {s}/f",
+            f"mv {s}/f {s}/g",
+            f"cp {repo}/README.md {s}/g",
+            f"echo hi | tee {s}/g",
+            f"touch {s}/g",
+            f"chmod +x {s}/f",
+            f"chown {uid} {s}/f",
+            f"chgrp {os.getgid()} {s}/f",
+            f"ln -s {repo} {s}/g",
+            f"truncate -s 0 {s}/f",
+            f"dd if=/dev/zero of={s}/g count=1",
+            f"sed -i '' s/x/y/ {s}/f",
+            f"perl -pi -e s/x/y/ {s}/f",
+            f"find {s} -name f -delete",
+            f"python3 -c \"open('{s}/g', 'w').write('1')\"",
+            f"git init {s}/g",
+            f"git diff --output={s}/g",
+            f"rm -rf {s}/sub > {s}/log.txt",
+            f"mkdir -p {s}/x && rm -rf {s}/sub",
+        )]
+        for label, command, part in rows:
+            with self.subTest(label, command=command):
+                reason = self.judge(command)
+                self.assertIsNotNone(reason, "allowed")
+                self.assertTrue(reason.startswith(f'Refused "{part}'), reason)
+                self.assertIn("The reviewer only reads", reason)
+
+        for command in ("echo hi > x", "mkdir -p x"):
+            with self.subTest("a relative path, the session in a repository", command=command):
+                self.assertIsNotNone(self.judge(command, "harness:researcher", cwd=repo))
 
 
 class ReadonlyRulesTests(unittest.TestCase):
