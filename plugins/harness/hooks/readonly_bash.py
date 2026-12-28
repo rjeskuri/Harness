@@ -10,9 +10,10 @@ the main session and every other agent pass through untouched.
 For a guarded agent it splits the command into simple commands (on &&, ||, ;, |, &,
 newlines and parentheses, and inside $(...), backticks, sh -c strings and find -exec) and
 refuses the call when one of them would change files, git state, packages or processes:
-  - an output redirection (>, >>, &>) to anything but /dev/null;
-  - rm, rmdir, unlink, mv, cp, tee, touch, chmod, chown, chgrp, mkdir, ln, truncate, dd,
-    kill, pkill or killall; sed -i or perl -i; find -delete;
+  - an output redirection (>, >>, &>) to anything but /dev/null or a scratch path (below);
+  - mkdir, unless every operand is a scratch path and -p, before them, is its only option;
+  - rm, rmdir, unlink, mv, cp, tee, touch, chmod, chown, chgrp, ln, truncate, dd, kill,
+    pkill or killall, in the scratch folder too; sed -i or perl -i; find -delete;
   - git, except diff, log, show, status, blame, ls-files, rev-parse, describe, cat-file,
     grep, shortlog, ls-tree, merge-base, rev-list, show-ref, for-each-ref, diff-tree,
     range-diff, version and help, and the listing forms of branch, tag, remote, config,
@@ -29,6 +30,13 @@ looked through; a heredoc body is data unless a shell or python reads it as its 
 Everything else runs, test runners included. The splitting is harness_lib.shellwalk's, the
 walker branch_guard.py uses too; its marker parts around a subshell or a substitution have
 no words and no targets, so they refuse nothing and the commands inside them are judged.
+
+A scratch path (#853) is a literal absolute path that resolves, links followed, to a place
+below /tmp/claude-<uid> (/private/tmp/claude-<uid> on a Mac), the temporary folder Claude
+Code gives its sessions, and outside every git repository. A relative path, a `..`, a
+variable, a wildcard, a brace, a substitution, a leading ~ and any other character a shell
+may expand are refused, and so is a path whose check fails. What xargs runs may not use
+one, because xargs adds to or rewrites the words the command shows.
 
 A refusal prints {"hookSpecificOutput": {"hookEventName": "PreToolUse",
 "permissionDecision": "deny", "permissionDecisionReason": "..."}} and exits 0; Claude
@@ -80,9 +88,16 @@ GUARDED = {
 MAX_SHOWN = 160
 
 WRITERS = set(
-    "rm rmdir unlink mv cp tee touch chmod chown chgrp mkdir ln truncate dd".split()
+    "rm rmdir unlink mv cp tee touch chmod chown chgrp ln truncate dd".split()
 )
 KILLERS = {"kill", "pkill", "killall"}
+
+# An absolute path of characters no shell expands: anything else may name another place.
+LITERAL_PATH = re.compile(r"/[\w /.,:@%+=-]*")
+SCRATCH_RULE = (
+    "mkdir -p and output redirections may only name a literal absolute path in the session's "
+    "temporary folder (/tmp/claude-<uid>/...), outside any git repository."
+)
 
 GIT_READERS = set(
     "diff log show status blame ls-files rev-parse describe cat-file grep shortlog "
@@ -127,6 +142,67 @@ PY_WRITERS = re.compile(
 )
 
 
+# ---------- the scratch folder ----------
+
+
+class ScratchReason(str):
+    """The reason for a refusal that a scratch path avoids; `detail` names what is not one."""
+
+    detail = ""
+
+
+def scratch_reason(reason: str, detail: str) -> ScratchReason:
+    why = ScratchReason(reason)
+    why.detail = detail
+    return why
+
+
+def exists(path: str) -> bool:
+    """Whether `path` names an entry, a link counting as one; any error but absence raises."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def in_scratch(target: str) -> bool:
+    """Whether `target` is a scratch path (see the header); False when a check fails."""
+    # mkdir -p a/../b also makes a, so a `..` is refused even where it stays inside.
+    if not LITERAL_PATH.fullmatch(target) or ".." in target.split("/"):
+        return False
+    try:
+        root = os.path.join(os.path.realpath("/tmp"), f"claude-{os.getuid()}")
+        place = os.path.realpath(target)
+        if place == root or os.path.commonpath((place, root)) != root:
+            return False
+        while True:  # a repository, or a bare one, at the place or above it
+            if exists(os.path.join(place, ".git")) or all(
+                exists(os.path.join(place, name)) for name in ("HEAD", "objects", "refs")
+            ):
+                return False
+            if place == os.path.dirname(place):
+                return True
+            place = os.path.dirname(place)
+    except Exception:  # not checked, so refused: run_fail_open would allow the command
+        return False
+
+
+def mkdir_refusal(args: list[str], scratch: bool) -> str | None:
+    operands = args[1:] if args[:1] == ["-p"] else args
+    detail = ""
+    if not scratch:
+        detail = "The command does not show every folder mkdir makes"
+    elif not operands:
+        detail = "mkdir names no folder"
+    for a in operands:
+        if detail:
+            break
+        if a.startswith("-"):
+            detail = f"mkdir may only have the option -p, before the folders, not {a}"
+        elif not in_scratch(a):
+            detail = f"Not such a path: {a or 'an empty name'}"
+    return scratch_reason("mkdir changes files", detail) if detail else None
 
 
 # ---------- judging one simple command ----------
@@ -167,14 +243,14 @@ def git_refusal(args: list[str]) -> str | None:
     return f"git {sub} can change files or git state"
 
 
-def package_refusal(name: str, args: list[str], depth: int) -> str | None:
+def package_refusal(name: str, args: list[str], depth: int, scratch: bool) -> str | None:
     plain = [a for a in args if not a.startswith("-")]
     if plain[:1] in (["run"], ["exec"]):  # uv run pytest: judge the command it runs
         rest = args[args.index(plain[0]) + 1 :]
         while rest and rest[0].startswith("-"):
             rest = rest[1:]
         words = command_words(rest)
-        return words_refusal(words, depth + 1) if words else None
+        return words_refusal(words, depth + 1, scratch) if words else None
     verbs = plain[1:2] if plain[:1] and plain[0] in PACKAGE_GROUPS else plain[:1]
     if verbs and verbs[0] in PACKAGE_WRITES:
         return f"{name} {' '.join(plain[: plain.index(verbs[0]) + 1])} changes packages"
@@ -227,7 +303,7 @@ def make_refusal(args: list[str]) -> str | None:
     return f"make {other[0]} is not check, test or lint" if other else None
 
 
-def find_refusal(args: list[str], depth: int) -> str | None:
+def find_refusal(args: list[str], depth: int, scratch: bool) -> str | None:
     for k, a in enumerate(args):
         if a in ("-delete", "-fprint", "-fprint0", "-fprintf", "-fls"):
             return f"find {a} deletes or writes files"
@@ -238,15 +314,18 @@ def find_refusal(args: list[str], depth: int) -> str | None:
                     break
                 sub.append(b)
             words = command_words(sub)
-            why = words_refusal(words, depth + 1) if words else None
+            why = words_refusal(words, depth + 1, scratch) if words else None
             if why:
                 return why
     return None
 
 
-def words_refusal(words: list[str], depth: int) -> str | None:
-    """Why the command `words` (name first) would change something, or None."""
+def words_refusal(words: list[str], depth: int, scratch: bool) -> str | None:
+    """Why the command `words` (name first) would change something, or None. `scratch`:
+    whether it may write to scratch paths."""
     name, args = os.path.basename(words[0]), words[1:]
+    if name == "mkdir":
+        return mkdir_refusal(args, scratch)
     if name in WRITERS:
         return f"{name} changes files"
     if name in KILLERS:
@@ -256,11 +335,11 @@ def words_refusal(words: list[str], depth: int) -> str | None:
     if name == "perl" and any(PERL_IN_PLACE.match(a) for a in args):
         return "perl -i edits files in place"
     if name == "find":
-        return find_refusal(args, depth)
+        return find_refusal(args, depth, scratch)
     if name == "git":
         return git_refusal(args)
     if name in PACKAGE_TOOLS:
-        return package_refusal(name, args, depth)
+        return package_refusal(name, args, depth, scratch)
     if PYTHON.match(name):
         return python_refusal(args)
     if name == "make":
@@ -277,39 +356,47 @@ def words_refusal(words: list[str], depth: int) -> str | None:
                 if a.startswith("-") and not a.startswith("--") and "c" in a[1:]
             ]
             script = args[flags[0] + 1] if flags and flags[0] + 1 < len(args) else None
-        found = refusal(script, depth + 1) if script is not None else None
+        found = refusal(script, depth + 1, scratch) if script is not None else None
         return found[1] if found else None
     return None
 
 
-def part_refusal(part: Part, depth: int) -> str | None:
+def part_refusal(part: Part, depth: int, scratch: bool = True) -> str | None:
     """Why `part` would change something, or None: for a marker part (no words, no
-    targets) always None."""
+    targets) always None. `scratch`: whether it may write to scratch paths."""
+    # Text cut off at a "(" may be a zsh pattern, as in /tmp/(a|b)/c: the path is not whole.
+    scratch = scratch and part.sep != "("
     for target in part.targets:
-        if target != "/dev/null":
-            return f"it writes to {target or 'a file'} through a redirection"
+        if target != "/dev/null" and not (scratch and in_scratch(target)):
+            return scratch_reason(
+                f"it writes to {target or 'a file'} through a redirection",
+                f"Not such a path: {target or 'an empty name'}",
+            )
     words = command_words(part.words)
     if not words:
         return None
-    why = words_refusal(words, depth)
+    # xargs adds operands to its command and may rewrite a script's text (-I).
+    scratch = scratch and not any(os.path.basename(w) == "xargs" for w in part.words)
+    why = words_refusal(words, depth, scratch)
     name, args = os.path.basename(words[0]), words[1:]
     for body in part.heredocs:
         if why or not stdin_program(args):
             break
         if name in SHELLS:
-            found = refusal(body, depth + 1)
+            found = refusal(body, depth + 1, scratch)
             why = found[1] if found else None
         elif PYTHON.match(name):
             why = code_refusal(body)
     return why
 
 
-def refusal(command: str, depth: int = 0) -> tuple[str, str] | None:
-    """The first simple command in `command` that would change something, and why."""
+def refusal(command: str, depth: int = 0, scratch: bool = True) -> tuple[str, str] | None:
+    """The first simple command in `command` that would change something, and why.
+    `scratch`: whether its commands may write to scratch paths."""
     if depth > MAX_DEPTH:
         return None
     for part in split_command(command):
-        why = part_refusal(part, depth)
+        why = part_refusal(part, depth, scratch)
         if why:
             return part.text, why
     return None
@@ -336,8 +423,9 @@ def main() -> int:
     if len(text) > MAX_SHOWN:
         text = text[: MAX_SHOWN - 1] + "\u2026"
     role = agent.split(":")[-1]
+    rule = f"{SCRATCH_RULE} {why.detail}. " if isinstance(why, ScratchReason) else ""
     reason = (
-        f'Refused "{text}": {why}. The {role} only reads, searches, diffs and runs '
+        f'Refused "{text}": {why}. {rule}The {role} only reads, searches, diffs and runs '
         "tests, so a hook refuses Bash commands that would change files or git state; "
         "describe the change instead of making it."
     )
