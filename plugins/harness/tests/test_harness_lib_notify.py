@@ -1402,7 +1402,7 @@ class DigestNotifiesThroughTheLib(SentinelLog, td.Digest):
                     self.assert_no_notifier_ran(self.notifylog)
                     if args:
                         data = json.loads(p.stdout)
-                        self.assertEqual(data["counts"], {"prs": 1, "needs_input": 2, "stale": 2})
+                        self.assertEqual(data["counts"], {"prs": 1, "needs_input": 2, "stale": 2, "parked": 0})
                         self.assertIs(data["notified"], result == "true")  # the lib's answer
                     else:
                         self.assertTrue(p.stdout.startswith("# Harness digest, "), p.stdout[:80])
