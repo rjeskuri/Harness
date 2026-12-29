@@ -174,6 +174,29 @@ def status_context(name, state):
     return {"__typename": "StatusContext", "context": name, "state": state, "targetUrl": "https://ci.example/1"}
 
 
+def job_url(job, run="900"):
+    return f"https://github.com/o/r/actions/runs/{run}/job/{job}"
+
+
+# What GitHub annotates a job with that it never started (#844): the start is fixed, the reason after it varies.
+NO_START = ("The job was not started because recent account payments have failed or your spending limit needs to be "
+            "increased. Please check the 'Billing & plans' section in your settings")
+NO_START_LOCKED = "The job was not started because your account is locked due to a billing issue."
+RAN = {"steps": [{"name": "Set up job", "number": 1, "status": "completed", "conclusion": "failure"}],
+       "runner": "GitHub Actions 3", "notes": ["Process completed with exit code 1."]}
+
+
+def job_calls(job, conclusion="failure", steps=(), runner="", notes=(NO_START,)):
+    """fakegh's answers about one GitHub Actions job (#844): actions/jobs/<job>, then the annotations `notes` of its
+    check run. As it stands a job GitHub never started; with **RAN one that ran and failed at its first step."""
+    data = {"id": int(job), "status": "completed", "conclusion": conclusion, "steps": list(steps),
+            "runner_id": 7 if runner else 0, "runner_name": runner}
+    annotations = [{"path": ".github", "start_line": 1, "end_line": 1, "annotation_level": "failure", "title": "",
+                    "message": note, "raw_details": ""} for note in notes]
+    return [fakegh.rest_entry(f"actions/jobs/{job}", "GET", exact=True, stdout_json=data),
+            fakegh.rest_entry(f"check-runs/{job}/annotations", "GET", exact=True, stdout_json=annotations)]
+
+
 def gql_comment(login, body, when, path="widget.py", line=None):
     return {"author": {"login": login}, "body": body, "path": path, "line": line, "createdAt": when,
             "url": f"https://github.com/o/r/pull/34#discussion_r{abs(hash(body)) % 100000}"}

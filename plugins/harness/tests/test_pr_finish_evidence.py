@@ -2,13 +2,15 @@
 
 `harness-pr checks P --head H [--wait] [--timeout S] --json` reads the PR's head and its checks in one view and says
 which revision the checks it reports belong to: its JSON is the unpinned document plus `requested_head` (H), `head`
-(the headRefOid of the view whose checks it lists) and `outcome` (success, failure, pending, none or head-changed).
+(the headRefOid of the view whose checks it lists) and `outcome` (success, failure, pending, none, head-changed or,
+when every failed check is a job GitHub never started, not-started: #844, test_pr.py).
 Only checks of H itself are a success of H; a PR whose head moved off H is head-changed, exit nonzero, never a
 success or a CI failure of H. Without --head the document and exits are as before.
 
 `harness-pr land P --catch-up --loop --json` prints one JSON document on stdout (its progress goes to stderr) and
 keeps land's exits (0 landed, 8 pending, 9 manual-land, 1 anything else): {"pr", "outcome": landed | pending |
-ci-failure | uncovered-review | conflict | manual-land | refused | post-merge, "head" (the PR head the land judged),
+ci-failure | not-started | uncovered-review | conflict | manual-land | refused | post-merge, "head" (the PR head the
+land judged),
 "checks_state" (success, none, ... at that head), "failed" (the failed checks' names), "reviewed_head" (the latest
 harness review's commit, null when there is none), "catch_up_head" (the merge of main the land pushed, null when it
 pushed none), "conflicts" (the conflicted paths), "merged", "merge_commit" (null while unknown), "cleanup" (done,
@@ -275,7 +277,9 @@ def tearDownModule():
 
 RED = [check_run("unit-tests", conclusion="FAILURE"), check_run("lint"), status_context("e2e/smoke", "FAILURE")]
 RED_NAMES = {"unit-tests", "e2e/smoke"}
-ROLLUPS = {"green": GREEN, "pending": PENDING, "red": RED, "none": []}
+UNSTARTED = [check_run("browser-tests", conclusion="FAILURE", url=job_url(9001)), check_run("lint")]
+ROLLUPS = {"green": GREEN, "pending": PENDING, "red": RED, "none": [], "unstarted": UNSTARTED,
+           "unstarted_red": UNSTARTED + RED}
 SQUASH = "Add the widget (#34)"
 LAND = ("land", "34", "--catch-up", "--loop", "--json")
 LEGACY_CHECKS_KEYS = {"number", "state", "checks", "failed", "pending", "logs"}
@@ -648,6 +652,33 @@ class FinishLand(FinishTest):
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertEqual(len(self.merges()), 1)
             self.assertFalse(os.path.exists(self.wt), "the owner's land removes the worktree")
+
+    def test_json_land_tells_a_job_that_never_started_from_a_failure(self):
+        """#844: the head's only failed check is a job GitHub never started, at the PR's own head or at the merge of
+        main the land just pushed: not-started, exit 1, the reason naming the job, the head still red and nothing
+        merged. With checks that really failed beside it: ci-failure, as before."""
+        for name, checks, outcome in (("at the head", "unstarted", "not-started"),
+                                      ("beside a real failure", "unstarted_red", "ci-failure")):
+            with self.subTest(name):
+                self.live(checks={self.head0: checks})
+                self.conversation(extra=job_calls(9001))
+                refs = self.origin_refs()
+                data = self.land_json(self.pr(*LAND), 1, outcome)
+                self.assertNothingLanded(data, refs)
+                self.assertEqual((data.get("head"), data.get("checks_state")), (self.head0, "failure"), data)
+                self.assertIn("browser-tests", data["reason"])
+
+        with self.subTest("at the pushed merge"):
+            tip = self.advance_main(1)
+            self.live(new_heads=[["pending", "unstarted"]])
+            self.conversation(extra=job_calls(9001))
+            data = self.land_json(self.pr(*LAND), 1, "not-started")
+            self.assertNothingLanded(data)
+            merge = self.origin_rev(f"refs/heads/{BRANCH}")
+            self.assertEqual(self.parents(merge), [self.head0, tip], "the catch-up pushed M")
+            self.assertEqual((data.get("head"), data.get("catch_up_head"), data.get("checks_state")),
+                             (merge, merge, "failure"), data)
+            self.assertIn("browser-tests", data["reason"])
 
     def test_completed_receipt_does_not_replay_landing_effects(self):
         """A land with no harness review and green checks: landed, its evidence saying so (reviewed head null,
