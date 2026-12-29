@@ -20,8 +20,9 @@ whitespace-separated word, read as harness-pr reads P, so `570` is not 57); else
 
 `harness-work finish N --pr P` (#635; `--repo PATH` reads labels in that project) readies PR P and runs
 `harness-pr land P --loop`. Bound roles and native subagents are refused before label checks, as they are for role
-management, dispatch and provider launches. The main Claude and Codex sessions can finish a manual-land PR at ready.
-Unreadable labels deny finish. A direct land of a manual-land PR from `codex-main` is denied regardless of transcript.
+management, dispatch, stop (#842) and provider launches. The main Claude and Codex sessions can finish a manual-land PR
+at ready. Unreadable labels deny finish. A direct land of a manual-land PR from `codex-main` is denied regardless of
+transcript.
 
 A part that starts a session (`claude` with --bg, -p or --print) whose prompt starts with /harness:land is denied,
 on any PR and in any session: dispatch only ever sends /harness:work N. Any of its arguments counts as the prompt,
@@ -155,7 +156,7 @@ def finishing(guard, name: str, args: list[str]):
 def role_refusal(guard, name, args):
     if name == "harness-work":
         words = guard.plain_args(args, FINISH_VALUES)
-        if words and words[0] in ("role", "dispatch", "finish"):
+        if words and words[0] in ("role", "dispatch", "stop", "finish"):
             return f"Only the main session may run harness-work {words[0]}."
     if name in ("claude", "codex", "agy", "gemini"):
         return f"A subrole cannot launch another provider through {name}."

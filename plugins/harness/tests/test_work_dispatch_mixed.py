@@ -355,7 +355,7 @@ class MixedDispatch(CodexDispatchFixture):
     def test_redispatch_cap_counts_both_drivers(self):
         rows = [(("codex", "error"), ("bg", "error")),
                 (("codex", "error"), ("bg", "early"), ("codex", "error")),
-                (("headless", "error"), ("codex", "early"), ("bg", "stopped")),
+                (("bg", "stopped"), ("headless", "error"), ("codex", "early")),     # a last run `stopped` holds (#842)
                 (("codex", "error"), ("bg", "error"), ("codex", "usage-limit"), ("bg", "usage-limit"))]
         for index, row in enumerate(rows):
             self.reset_runs()

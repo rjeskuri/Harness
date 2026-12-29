@@ -260,6 +260,14 @@ def role_live(record):
     try:
         if _alive(record) or (record.get("tree_lease") and _held(record["log"])):
             return True
+    except (OSError, OverflowError):
+        return True
+    return group_live(pid)
+
+
+def group_live(pid):
+    """Whether process group `pid` still has a member that is not a zombie; an uncertain answer is yes."""
+    try:
         if not _signal_group(pid, 0):
             return False
         # Some systems keep an orphaned zombie in its group until init reaps it.
@@ -284,9 +292,10 @@ def _signal_group(pid, sig):
         return False
 
 
-def _refresh(key, role_id, stop=False):
+def _refresh(key, role_id, stop=False, any_host=False):
     initial = load_role(key, role_id)
-    require_owner(initial)
+    if not any_host:
+        require_owner(initial)
     if initial["outcome"] or (not stop and role_live(initial)):
         return initial
     with _locked(initial, blocking=stop) as locked:
@@ -335,15 +344,17 @@ def wait_role(key, role_id, timeout):
             time.sleep(0.1)
 
 
-def stop_role(key, role_id):
-    return _refresh(key, role_id, stop=True)
+def stop_role(key, role_id, *, any_host=False):
+    """End a role run. `any_host` skips require_owner: `harness-work stop` ends a writer of any host (#842)."""
+    return _refresh(key, role_id, stop=True, any_host=any_host)
 
 
-def settle(key, role_id, step):
+def settle(key, role_id, step, *, any_host=False):
     """`step(record)` on the run under its lock; the fields it returns (None for none) are saved before the lock
-    goes, so a step that records its own result runs once however many waits race."""
+    goes, so a step that records its own result runs once however many waits race. `any_host` as in stop_role."""
     record = load_role(key, role_id)
-    require_owner(record)
+    if not any_host:
+        require_owner(record)
     with _locked(record):
         record = load_role(key, role_id)
         if record.get("released_at") or not record.get("outcome"):

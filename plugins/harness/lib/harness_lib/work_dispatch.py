@@ -409,6 +409,8 @@ def reserve_run(repo, n, venue, args, env_limit, observed, inactive, driver_from
                     return None, f"live run {rid}", None
                 if request is None and rid not in observed:
                     return None, f"run {rid} recorded since planning", None
+        if n in held_tickets([r for r in records if of_repo(r, repo)]):     # stopped since planning (#842)
+            return None, stopped_why(n), None
         why = role_block(repo, n)       # a role started since planning still blocks
         if why:
             return None, why, None
@@ -440,10 +442,17 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
                   save_run_fn=None):
     """Plan, start and launch in one repository. `preview` counts earlier projects' dry-run admissions. For the
     `watchdog` (#836) each reserved run is marked `started_by` and kept when its start fails, so counted_tries sees
-    it, and a ready ticket at REDISPATCH_MAX is skipped too and listed in the result's `at_limit`."""
+    it, and a ready ticket at REDISPATCH_MAX is skipped too and listed in the result's `at_limit`.
+    A ticket the owner stopped (owner_held, #842) is skipped. His own --only releases it first (a dry run plans as if
+    it did and saves nothing); the watchdog's `only` does not."""
     venue = args.venue or "bg"
     effort = CODEX_EFFORT if venue == "codex" else (None if venue == "gemini" else routing["code_effort"])
     mine = [r for r in records if of_repo(r, repo)]
+    if args.only and not watchdog:
+        for n, record in held_tickets(mine).items():
+            if n in args.only:
+                release_stop(record, dry_run=args.dry_run)
+    owner_stopped = held_tickets(mine)
     active = active_runs(records, inactive)
     capacity = dispatch_capacity(repo, args, active, env_limit, preview)
     live = {}
@@ -463,7 +472,8 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
     request = args.handoff
     runs = successor_runs(repo, request, mine) if request else []
     served = served_successor(request, runs) if request else None
-    ready = [] if served else board_json(repo, "ready", "--json")
+    successor_stopped = bool(request) and request["ticket"] in owner_stopped
+    ready = [] if served or successor_stopped else board_json(repo, "ready", "--json")
     if request and not isinstance(ready, list):
         raise Problem("harness-board ready printed no list of ready tickets")
     ready = [r for r in ready if isinstance(r, dict)] if isinstance(ready, list) else []
@@ -477,6 +487,8 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
             if not args.dry_run and not request.get("served"):
                 remember_served(repo, request, served)
             handoff_skips.append({"number": n, "why": f"post-land successor already launched (run {served})"})
+        elif successor_stopped:
+            handoff_skips.append({"number": n, "why": stopped_why(n)})
         elif not ready:
             if n in live:
                 handoff_skips.append({"number": n, "why": f"live run {live[n]['id']}"})
@@ -494,7 +506,8 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
                     handoff_skips.append({"number": n, "why": f"saved successor is not ready; retry with "
                                                                 f"harness-work dispatch --after {args.after}"})
     elif args.after is not None:    # --only's path, with the tickets N unblocked, else the next ready one
-        named, after = after_tickets(args.after, ready, live)
+        named, after, passed = after_tickets(args.after, ready, live, owner_stopped)
+        handoff_skips += [{"number": n, "why": stopped_why(n)} for n in passed]
     only = set(named) if named is not None else None
     again, capped, _ = redispatch_candidates(repo, mine, live, only=only) if args.handoff is None else ([], [], {})
     candidates, seen = [], set()
@@ -515,6 +528,7 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
                         "not ready, and not in progress with an ended run to redispatch, nor in review with one that "
                         "ended before the land"})
     kept_local = []                 # ops / needs-local tickets skipped on this host or venue
+    stopped = []                    # ready tickets the owner stopped (#842)
     held = []                       # tickets a live role run keeps from a new orchestrator (#568), no slot taken
     skip_local = skip_local_enabled(args)
     tries, at_limit = counted_tries(mine) if watchdog else {}, []
@@ -522,6 +536,9 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
     for row in candidates:
         if row["number"] in live:
             skipped.append({"number": row["number"], "why": f"live run {live[row['number']]['id']}"})
+        elif row["number"] in owner_stopped:
+            stopped.append({"number": row["number"], "why": stopped_why(row["number"])})
+            skipped.append(stopped[-1])
         elif skip_local and is_ops(repo, row):
             kept_local.append({"number": row["number"], "why": "an ops ticket (skipped by HARNESS_SKIP_LOCAL / --skip-local)"})
             skipped.append(kept_local[-1])
@@ -633,6 +650,7 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
                     "Nothing to launch: " + "; ".join([f"#{s['number']} has a {s['why']}" for s in skipped
                                                        if s not in capped and s["why"].startswith("live run")]
                                                       + [f"#{s['number']} is {s['why']}" for s in kept_local]
+                                                      + [f"#{s['number']} was stopped by the owner" for s in stopped]
                                                       + [f"#{s['number']} waits for {s['why']}" for s in held]) + ".")
     gemini_tuple = None
     if venue == "codex":            # before any reservation or start: this Mac ready for a full-access Codex session
@@ -874,7 +892,8 @@ def cmd_watchdog(args, *, save_run_fn=None):
     3. Restart recoverable failed/early/orphaned tickets on their driver, up to REDISPATCH_MAX tries
        (counted_tries: each start tried here counts, one that fails or ends on a budget too, #836).
     4. Alert once (macOS notification + board comment) when retries are exhausted or recovery is blocked.
-    5. Dispatch ready tickets under the same limit in HARNESS_AUTODISPATCH=1 repos on their resolved driver."""
+    5. Dispatch ready tickets under the same limit in HARNESS_AUTODISPATCH=1 repos on their resolved driver.
+    A ticket the owner stopped (owner_held, #842) gets none of 2 to 5, only a skip line, until he releases it."""
     if args.max < 1:
         raise Problem("--max must be at least 1")
     as_json = wants_json(args)
@@ -904,7 +923,6 @@ def cmd_watchdog(args, *, save_run_fn=None):
         else:
             targets = load_registry()
 
-        cutoff = now() - REDISPATCH_WINDOW
         rolled_back, restarted, exhausted, blocked = [], [], [], []
         for project in targets:
             if not os.path.isdir(project.path):
@@ -927,10 +945,10 @@ def cmd_watchdog(args, *, save_run_fn=None):
             live = live_runs(mine, agents)
 
             tries = counted_tries(mine)
+            told = set()                    # stopped tickets (#842) whose skip line is printed
 
             for n, latest in sorted(latest_runs(mine).items()):
-                ended = parse_iso(latest.get("ended_at"))
-                if n in live or ended is None or ended < cutoff:
+                if n in live or not in_window(latest):
                     continue
                 if role_block(repo, n):
                     continue
@@ -953,6 +971,11 @@ def cmd_watchdog(args, *, save_run_fn=None):
                     except Problem:
                         in_review_landing = False
                 if not (in_progress or is_ready or in_review_landing):
+                    continue
+                if owner_held(latest):
+                    told.add(n)
+                    if not as_json:
+                        print(f"skip #{n}: {stopped_why(n)}", flush=True)
                     continue
 
                 outcome = latest.get("outcome") or "ended"
@@ -1020,6 +1043,9 @@ def cmd_watchdog(args, *, save_run_fn=None):
                             repo, auto_args, routing_of(repo), fresh, inactive_runs(fresh, agents), watchdog=True,
                             save_run_fn=save_run_fn,
                         )
+                        for n, why in ((s["number"], s["why"]) for s in data["skipped"]):
+                            if why == stopped_why(n) and n not in told and not as_json:
+                                print(f"skip #{n}: {why}", flush=True)
                         ours = [r for r in fresh if of_repo(r, repo)]
                         for n in data["at_limit"]:      # those the loop above did not stop: a last run that ended `ok`
                             if not any(e["repo"] == repo.name and e["ticket"] == n for e in exhausted):
@@ -1161,6 +1187,87 @@ def cmd_wave_drop(repo, args):
         raise Problem(f"#{args.number} is not in wave {args.id}")
     wave = waves.drop_ticket(repo.key, args.id, args.number)
     emit(wants_json(args), wave, f"dropped #{args.number} from wave {args.id}")
+
+
+def release_stop(record, *, dry_run=False):
+    """Let the ticket of this latest run start again (#842), under `dry_run` in memory only. Its tries still count."""
+    stop = dict(record.get("owner_stop") or {}, released_at=iso(now()))
+    if dry_run:
+        record["owner_stop"] = stop
+    else:
+        save_stop(record, stop)
+
+
+def stop_refusal(record):
+    """Why `harness-work stop` cannot end this live run, else None."""
+    which = f"run {record['id']} of #{record['ticket']}"
+    if is_cloud(record):
+        return f"{which} is in the cloud ({record.get('url')}), out of this command's reach; nothing was stopped"
+    if not record.get("bg_id") and not record.get("pid"):
+        return f"{which} has no session or process id on record yet; nothing was stopped, try again in a minute"
+    if record.get("bg_id") in own_session_ids() or record.get("pid") == os.getsid(0):
+        return f"{which} is the session this command runs in; nothing was stopped, run it from another session"
+    return None
+
+
+def cmd_stop(repo, args):
+    """The owner stops ticket N, whatever its driver (#842): its live runs end, then its live roles, and nothing starts
+    N until he releases it (--release, or his own dispatch --only N). The mark is saved before anything ends, so that
+    no sweep or watchdog restarts N in between, and taken back when a run or a role does not end. The runs end first,
+    since a live host could start a fresh role after its roles ended."""
+    n, as_json, agents = args.number, wants_json(args), Agents()
+
+    def on_record():
+        return {r["id"]: r for r in load_runs(n, strict=True) if r.get("ticket") == n and of_repo(r, repo)}
+
+    runs = on_record()
+    live = {rid: r for rid, r in runs.items() if run_live(r, agents)}
+    exited = [r for rid, r in runs.items() if rid not in live and not r.get("ended_at")]
+    if args.release:
+        sweep(exited, agents, as_json)          # a session ended with `claude stop` holds N once its record is closed
+        held = held_tickets(runs.values()).get(n)
+        if held is not None:
+            release_stop(held)
+        emit(as_json, {"ticket": n, "stopped": [], "roles": [], "held": False},
+             f"#{n} is not held; nothing to release" if held is None else
+             f"#{n} is released: the watchdog and dispatch may start it again")
+        return
+    if not runs:
+        raise Problem(f"#{n} has no run on record in {repo.name}; nothing to stop")
+    refused = next(filter(None, map(stop_refusal, live.values())), None)
+    if refused:
+        raise Problem(refused)
+    sweep(exited, agents, as_json)
+    latest = latest_runs(runs.values())[n]
+    marked = list({**live, latest["id"]: latest}.values())
+    before = [(record, record.get("owner_stop")) for record in marked]
+    try:
+        with dispatch_lock():                   # no run of N is reserved between the check and the mark
+            if set(on_record()) - set(runs):
+                raise Problem(f"a run of #{n} started meanwhile; nothing was stopped, run harness-work stop {n} again")
+            for record in marked:
+                if not owner_held(record):
+                    save_stop(record, {"at": iso(now())})
+        for record in live.values():
+            end_run(record)
+        try:
+            role_ids = stop_ticket_roles(repo, n)
+        except Problem as err:
+            raise Problem(f"{err}; #{n} was not marked as stopped, run harness-work stop {n} again") from None
+        for record in marked:
+            if record["id"] in live or not record.get("ended_at"):
+                save_stop(record, record.get("owner_stop"), ended_at=iso(now()), outcome="stopped")
+    except BaseException:
+        for record, stop in before:
+            save_stop(record, stop)
+        raise
+    ended = [{"id": r["id"], "driver": "codex" if is_codex(r) else "gemini" if is_gemini(r) else "claude"}
+             for r in live.values()]
+    lines = [f"stopped run {r['id']} ({r['driver']})" for r in ended] + [f"stopped role {rid}" for rid in role_ids]
+    if not ended:
+        lines.append(f"#{n} has no live run; its latest is {latest['id']}")
+    lines.append(f"#{n} is held: the watchdog and dispatch start nothing for it until harness-work stop {n} --release")
+    emit(as_json, {"ticket": n, "stopped": ended, "roles": role_ids, "held": True}, "\n".join(lines))
 
 
 def cmd_runs(args):
