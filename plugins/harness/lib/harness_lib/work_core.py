@@ -175,8 +175,9 @@ USAGE_LIMIT_HOURS = 5.0       # a refusal that names no reset time: its timestam
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")   # a bg_id that can name a file
 RECENT = dt.timedelta(hours=24)
 REDISPATCH_WINDOW = dt.timedelta(days=7)   # an ended run older than this is not picked up again
-REDISPATCH_MAX = 3            # ended runs of a ticket within the window after which dispatch skips it
+REDISPATCH_MAX = 3            # counted tries of a ticket within the window after which dispatch skips it
 UNCOUNTED = ("billing", "auth", "usage-limit")   # outcomes not counted toward REDISPATCH_MAX: the budget's fault
+WATCHDOG = "watchdog"         # `started_by` of a run the watchdog reserved: counted whatever its outcome (#836)
 EXHAUST_HOURS = 24.0
 CALLS_HOURS = 24.0            # budget calls: the default window
 CALLS_TOP = 15                # budget calls: rows of the text COMMAND table
