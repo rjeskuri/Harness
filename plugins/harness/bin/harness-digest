@@ -2,12 +2,16 @@
 """
 The daily digest: what is waiting on you across the registered projects. For each project in
 ~/.claude/harness/projects.json with an `origin` remote: your open pull requests awaiting review,
-tickets labeled status:needs-input (with the first line of the question), tickets in progress for more
-than 3 days without a pull request, and ticket worktrees (.claude/worktrees/) with no commit for 7 days
+tickets labeled status:needs-input (with the first line of the question), parked tickets (status:blocked,
+the longest parked first, five shown; a line saying so when only they could not be read), tickets in progress
+for more than 3 days without a pull request, ticket worktrees (.claude/worktrees/) with no commit for 7 days
 and no open pull request, and a runner-<repo> container (harness-runner) that GitHub does not report online,
 since its pull requests' CI queues instead of failing (`## Runners` when docker does not answer). Then exhausted budgets and the runs that failed (billing, auth, error) or ended
 early (no PR) since the previous digest. Writes ~/.claude/harness/digest/<yyyy-mm-dd>.md, prints it, and sends one
-notification `Harness digest: <p> PRs to review, <q> need input, <s> stale` (none when all three are 0).
+notification `Harness digest: <p> PRs to review, <q> need input, <s> stale`, then `, <k> parked` when any
+are (none when the first three are 0). When more than half of the projects could not be read, it reads those
+again after 1, 5 and 15 minutes (a line on stderr before each wait); when some still could not be, the
+notification says `could not read <n> of <m> projects`, after the counts when there are any.
 
 Usage:
     harness-digest                       # write, print, notify
@@ -16,6 +20,7 @@ Usage:
     harness-digest --uninstall-launchd
 
 gh is HARNESS_GH when set, else `gh` on PATH; launchctl is HARNESS_LAUNCHCTL when set.
+HARNESS_DIGEST_WAITS replaces the waits: whole seconds, comma-separated (default 60,300,900).
 """
 from __future__ import annotations
 
@@ -49,11 +54,19 @@ except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
     sys.exit(f"harness-digest: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
 
 GH_BUDGET = 6             # seconds for one project's gh and git calls (the gh calls run side by side)
+WAITS = "60,300,900"      # seconds before each new try when most projects are unread (HARNESS_DIGEST_WAITS)
 STALE_DAYS = 7            # a ticket worktree with no commit for this long and no open PR is stale
 IN_PROGRESS_DAYS = 3      # an in-progress ticket older than this without a PR is listed
 RUNS_WINDOW = 86400       # failed runs since the previous digest, or in this many seconds without one
 WIDTH = 160               # a longer title or question is cut
 NEEDS_INPUT = "**Needs your input**"
+BLOCKED = "status:blocked"   # the label of a parked ticket
+PARKED_SHOWN = 5          # parked tickets listed per project; the JSON has them all
+# The parked tickets with the times their labels were added, which `gh issue list` does not give.
+PARKED_QUERY = ("query($owner:String!,$name:String!){repository(owner:$owner,name:$name){"
+                f'issues(first:100,states:OPEN,labels:["{BLOCKED}"]){{nodes{{number title url createdAt '
+                "timelineItems(last:20,itemTypes:[LABELED_EVENT]){nodes{... on LabeledEvent{createdAt label{name}}}}"
+                "}}}}")
 FAILED = ("billing", "auth", "error", "early")   # early: ended ok, the ticket still in progress with no PR
 LABEL = "com.ryaneskuri.harness-digest"
 DIGEST_NAME = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
@@ -104,6 +117,15 @@ def question(comments):
     return next((clip(line.strip()) for line in rest.splitlines() if line.strip()), None)
 
 
+def parked_since(issue):
+    """When status:blocked was last added to the issue; without such an event, when the issue was opened."""
+    timeline = issue.get("timelineItems")
+    events = timeline.get("nodes") if isinstance(timeline, dict) else None
+    stamps = [parse_iso_seconds(e.get("createdAt")) for e in (events if isinstance(events, list) else [])
+              if isinstance(e, dict) and isinstance(e.get("label"), dict) and e["label"].get("name") == BLOCKED]
+    return max((t for t in stamps if t is not None), default=parse_iso_seconds(issue.get("createdAt")))
+
+
 def old_worktrees(path, now, deadline):
     """Worktrees under .claude/worktrees/ whose last commit is older than STALE_DAYS (open PRs not checked)."""
     def listing(cwd, *args):
@@ -141,6 +163,16 @@ def gh_calls(slug):
             ["pr", "list", "--state", "open", "--json", "headRefName", "--limit", "200"] + flag]
 
 
+def parked_call(slug):
+    """The parked tickets as a JSON list. Without a slug gh fills {owner} and {repo}, in -F fields only."""
+    if slug:
+        *host, owner, name = slug.split("/")
+        where = ["-f", f"owner={owner}", "-f", f"name={name}"] + (["--hostname", host[0]] if host else [])
+    else:
+        where = ["-F", "owner={owner}", "-F", "name={repo}"]
+    return ["api", "graphql", "-f", f"query={PARKED_QUERY}"] + where + ["--jq", ".data.repository.issues.nodes"]
+
+
 def opened(item, now):
     created = parse_iso_seconds(item.get("createdAt"))
     return created, (age_text(created, now) if created is not None else "at an unknown time")
@@ -148,9 +180,10 @@ def opened(item, now):
 
 def project_digest(project, gh, now):
     """What waits on you in one project. "skipped" says why a project was not read (no origin remote);
-    "error" is the one line for a project that could not be read."""
-    out = dict(project, repo=None, skipped=None, error=None, prs=[], needs_input=[], in_progress=[],
-               stale_worktrees=[])
+    "error" is the one line for a project that could not be read; "parked_error" is the reason when only its
+    parked tickets could not be."""
+    out = dict(project, repo=None, skipped=None, error=None, prs=[], needs_input=[], parked=[], parked_error=None,
+               in_progress=[], stale_worktrees=[])
     deadline = time.monotonic() + GH_BUDGET
     try:
         path = project["path"]
@@ -164,12 +197,20 @@ def project_digest(project, gh, now):
         out["repo"] = repo_slug(url)
         if gh is None:
             raise Problem(f"gh not found ({gh_exe()}); install it with `brew install gh`")
-        batch = GhBatch(gh, gh_calls(out["repo"]), path, deadline, budget_seconds=GH_BUDGET)
+        batches = []
         try:
+            # All start side by side. The parked call has its own batch, so losing it costs only its block.
+            for calls in (gh_calls(out["repo"]), [parked_call(out["repo"])]):
+                batches.append(GhBatch(gh, calls, path, deadline, budget_seconds=GH_BUDGET))
             old = old_worktrees(path, now, deadline)
-            mine, asking, started, open_prs = batch.results()
+            mine, asking, started, open_prs = batches[0].results()
+            try:
+                (blocked,) = batches[1].results()
+            except Problem as err:
+                blocked, out["parked_error"] = [], str(err)
         finally:
-            batch.close()
+            for batch in batches:
+                batch.close()
         heads = {str(p.get("headRefName") or "") for p in open_prs} | {str(p.get("headRefName") or "") for p in mine}
         for pr in mine:
             if pr.get("isDraft") is False:
@@ -180,6 +221,11 @@ def project_digest(project, gh, now):
             comments = issue.get("comments") if isinstance(issue.get("comments"), list) else []
             out["needs_input"].append({"number": issue.get("number"), "title": clip(issue.get("title") or ""),
                                        "url": issue.get("url"), "question": question(comments)})
+        for since, issue in sorted(((parked_since(i), i) for i in blocked),
+                                   key=lambda pair: float("inf") if pair[0] is None else pair[0]):
+            out["parked"].append({"number": issue.get("number"), "title": clip(issue.get("title") or ""),
+                                  "url": issue.get("url"),
+                                  "age": age_text(since, now) if since is not None else "at an unknown time"})
         for issue in started:
             created, when = opened(issue, now)
             if created is None or now - created <= IN_PROGRESS_DAYS * 86400:
@@ -287,6 +333,12 @@ def markdown(data):
         if p["needs_input"]:
             blocks.append(("Needs input", [f"- #{x['number']} {x['title']}" + (f": {x['question']}" if x["question"] else "")
                                            + f" <{x['url']}>" for x in p["needs_input"]]))
+        if p["parked_error"]:
+            blocks.append(("Parked", [f"- could not read the parked tickets: {p['parked_error']}"]))
+        elif p["parked"]:
+            lines = [f"- #{x['number']} {x['title']} ({x['age']}) <{x['url']}>" for x in p["parked"][:PARKED_SHOWN]]
+            more = len(p["parked"]) - PARKED_SHOWN
+            blocks.append(("Parked", lines + ([f"- and {more} more"] if more > 0 else [])))
         if p["in_progress"]:
             blocks.append((f"In progress over {IN_PROGRESS_DAYS} days without a PR",
                            [f"- #{x['number']} {x['title']} (opened {x['age']}) <{x['url']}>" for x in p["in_progress"]]))
@@ -328,13 +380,29 @@ def markdown(data):
         out += ["## Prompts"] + [
             f"- {row['count']}x [{row['cli']}] {row['repo']} · `{row['prefix']}` ({row['cause']})"
             for row in prompts["top"]
-        ] + ["- run `harness-perms report` for suggested fixes", ""]
+        ] + [f"- guard refusals, nobody asked: {prompts['guard_refusals']}",
+             "- run `harness-perms report` for suggested fixes", ""]
     if not said:
         out += ["Nothing waiting on you.", ""]
     return "\n".join(out).rstrip("\n") + "\n"
 
 
 # --------------------------------------------------------------- the digest
+def retry_waits():
+    """The seconds to wait before each new try: HARNESS_DIGEST_WAITS, or WAITS when it is unset or malformed."""
+    text = "".join(os.environ.get("HARNESS_DIGEST_WAITS", "").split())
+    return [int(n) for n in (text if re.fullmatch(r"[0-9]+(,[0-9]+)*", text) else WAITS).split(",")]
+
+
+def read_projects(projects, gh, now):
+    """(each project's project_digest in order, then runner_checks' two results for them), read side by side."""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, len(projects)))) as pool:
+        runner_job = pool.submit(runner_checks, [p["path"] for p in projects if os.path.isdir(p["path"])])
+        read = list(pool.map(lambda p: project_digest(p, gh, now), projects))
+        runners, runners_error = runner_job.result()
+    return read, runners, runners_error
+
+
 def digest(now):
     """Read every project, write the digest file, notify; the structure behind it."""
     projects = load_projects()
@@ -343,11 +411,23 @@ def digest(now):
     date = dt.date.fromtimestamp(now).isoformat()
     previous = previous_digest(folder, date)
     since = previous if previous is not None else now - RUNS_WINDOW
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, len(projects)))) as pool:
-        runner_job = pool.submit(runner_checks, [p["path"] for p in projects if os.path.isdir(p["path"])])
-        read = list(pool.map(lambda p: project_digest(p, gh, now), projects))
-        runners, runners_error = runner_job.result()
-    for p in read:                          # only a project with a runner container gets the key
+    read, runners, runners_error = read_projects(projects, gh, now)
+    unread = [i for i, p in enumerate(read) if p["error"]]
+    total = sum(not p["skipped"] for p in read)
+    blind = 2 * len(unread) > total         # the network or GitHub did not answer, not just one project
+    for seconds in retry_waits() if blind else []:
+        if not unread:
+            break
+        print(f"harness-digest: could not read {len(unread)} of {total} projects; trying again in {seconds} s",
+              file=sys.stderr)
+        time.sleep(seconds)
+        now += seconds                      # so that ages and `generated` are as of the last try
+        again, found, runners_error = read_projects([projects[i] for i in unread], gh, now)
+        for i, p in zip(unread, again):
+            read[i] = p
+        runners.update(found)
+        unread = [i for i in unread if read[i]["error"]]
+    for p in read:                         # only a project with a runner container gets the key
         if not p["error"] and p["path"] in runners:
             p["runner"] = runners[p["path"]]
     data = {"date": date, "generated": iso(now), "since": iso(since), "file": os.path.join(folder, f"{date}.md"),
@@ -369,7 +449,8 @@ def digest(now):
     readable = [p for p in data["projects"] if not p["error"]]
     data["counts"] = {"prs": sum(len(p["prs"]) for p in readable),
                       "needs_input": sum(len(p["needs_input"]) for p in readable),
-                      "stale": sum(len(p["stale_worktrees"]) + len(p["in_progress"]) for p in readable)}
+                      "stale": sum(len(p["stale_worktrees"]) + len(p["in_progress"]) for p in readable),
+                      "parked": sum(len(p["parked"]) for p in readable)}
     text = markdown(data)
     try:
         os.makedirs(folder, exist_ok=True)
@@ -378,10 +459,13 @@ def digest(now):
     except OSError as err:
         raise Problem(f"cannot write {data['file']}: {err.strerror or err}")
     c = data["counts"]
-    data["notified"] = False
+    news = []
     if c["prs"] or c["needs_input"] or c["stale"]:
-        data["notified"] = notify(f"Harness digest: {c['prs']} PRs to review, {c['needs_input']} need input, "
-                                  f"{c['stale']} stale", "harness-digest")
+        parked = f", {c['parked']} parked" if c["parked"] else ""
+        news.append(f"{c['prs']} PRs to review, {c['needs_input']} need input, {c['stale']} stale{parked}")
+    if blind and unread:
+        news.append(f"could not read {len(unread)} of {len(data['projects'])} projects")
+    data["notified"] = notify(f"Harness digest: {'; '.join(news)}", "harness-digest") if news else False
     return data, text
 
 

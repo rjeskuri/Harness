@@ -1,9 +1,9 @@
-"""Cross-CLI approval prompt telemetry, diagnosis, and safe rule recommendations (#810).
+"""Cross-CLI approval prompt telemetry and diagnosis (#810, #850).
 
 Appends redacted permission/approval prompt events from Claude, Codex, and Gemini (agy)
 to `~/.claude/harness/prompts/events.jsonl`, provides a lightweight transcript scanner
-for CLI-native sandbox/auto-mode prompts, and aggregates recurring prompts into actionable
-fix suggestions while strictly refusing to recommend auto-allowing ask-first boundaries.
+for CLI-native sandbox/auto-mode prompts, and reports how often a person was asked, by project
+and command. Guard refusals are only totalled, and nothing here proposes allowing a command.
 
 Standard library only; Python 3.9+ compatible.
 """
@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from harness_lib.azure_compute import redact as redact_azure
-from harness_lib.perms_sync import DEFAULT_ALLOW, DEFAULT_ASK, DEFAULT_DENY, RETIRED_ALLOW, covers
+from harness_lib.perms_sync import DEFAULT_ALLOW, DEFAULT_ASK, DEFAULT_DENY, covers
 from harness_lib.text import harness_home, now_iso, parse_iso
 
 MAX_LOG_BYTES = 2 * 1024 * 1024  # 2 MiB rotation threshold
@@ -84,6 +84,10 @@ _ASK_FIRST_PATTERNS = (
 _SHELL_TOOLS = frozenset({"bash", "run_command", "exec_command", "shell", "command"})
 _CANARY_PATH_MARKERS = ("/harness-gemini-canary-", "/harness-codex-canary-")
 _CANARY_FIXTURE_REPOS = frozenset({"fixture", "worktree"})
+# `harness-codex check` rows logged before it turned the log off: its scratch folder is the repo, or
+# (the live turn, in the checkout that is checked) holds the marker file the command writes.
+_SELF_TEST_REPO_RE = re.compile(r"harness-codex-(?:canary-)?[a-z0-9_]{8}")
+_SELF_TEST_MARKER_RE = re.compile(r"/harness-codex-[a-z0-9_]{8}/(?:shell|patch)-check\.txt\b")
 
 
 def log_path(path: str | os.PathLike[str] | None = None) -> Path:
@@ -244,9 +248,19 @@ def _logging_disabled(cwd: str = "") -> bool:
     return any(marker in norm_cwd for marker in _CANARY_PATH_MARKERS)
 
 
+def _is_guard_refusal(ev: dict[str, Any]) -> bool:
+    """True when a guard refused the call and nobody was asked. The Codex adapter turns "ask" into a denial."""
+    source = ev.get("source")
+    return source == "pretool_deny" or (source == "pretool_ask" and ev.get("cli") == "codex")
+
+
 def _is_noisy_event(ev: dict[str, Any]) -> bool:
     repo = str(ev.get("repo") or "")
     source = str(ev.get("source") or "")
+    if _is_guard_refusal(ev) and (
+        _SELF_TEST_REPO_RE.fullmatch(repo) or _SELF_TEST_MARKER_RE.search(str(ev.get("redacted_command") or ""))
+    ):
+        return True
     if repo in _CANARY_FIXTURE_REPOS and source in ("pretool_deny", "pretool_ask"):
         return True
     if source == "sandbox_bypass" and is_auto_allowed(str(ev.get("redacted_command") or "")):
@@ -649,46 +663,35 @@ def load_events(
     return filtered
 
 
-def classify_event(ev: dict[str, Any]) -> tuple[str, bool, str]:
-    """Return `(cause, safe_to_auto_allow, suggestion)` for one prompt event."""
+def classify_event(ev: dict[str, Any]) -> tuple[str, str]:
+    """Return `(cause, suggestion)` for one prompt event."""
     prefix = str(ev.get("prefix") or "")
     cmd = str(ev.get("redacted_command") or "")
     flags = set(ev.get("shape_flags") or ())
     if ev.get("ask_first") or is_ask_first(cmd, prefix):
         return (
             "ask_first_boundary",
-            False,
             "Intentional ask-first safety boundary (backups/history, money/external, secrets/auth, or the shared permissions); do not auto-allow.",
         )
     if "ssh_vm" in flags:
         return (
             "vm_ssh_remote",
-            False,
             "Route remote VM checks/pulls through bare `harness-compute probe` or `harness-compute sync --pull --shared` (avoid chained SSH/rsync).",
         )
     if flags & _METACHAR_FLAGS and _prefix_in_default_allow(prefix):
         return (
             "shell_metacharacter_chain",
-            False,
             f"`{prefix}` is already allowed, but shell chaining/metacharacters broke prefix matching; split into single-step bare commands.",
         )
     tool = str(ev.get("tool") or "").lower()
     if "abs_bin_path" in flags and prefix and tool in _SHELL_TOOLS:
         return (
             "abs_bin_path",
-            False,
             f"Absolute binary path broke prefix matching for `{prefix}`; use bare `{prefix}` or `uv --directory <repo> run {prefix}` instead.",
-        )
-    if prefix and tool in _SHELL_TOOLS and prefix not in RETIRED_ALLOW and not _prefix_in_default_allow(prefix):
-        return (
-            "missing_allow_rule",
-            True,
-            f"Consider adding `{prefix}` to `perms_sync.DEFAULT_ALLOW` and running `harness-perms sync`.",
         )
     return (
         "harness_guard_or_sandbox",
-        False,
-        "Triggered by a Harness guard or CLI sandbox boundary; review reason and update repo rules or wrapper if recurring.",
+        "Asked by a Harness guard or the CLI's own permission check; review the reason and change the workflow if it recurs.",
     )
 
 
@@ -700,17 +703,18 @@ def build_report(
     include_transcripts: bool = False,
     path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
-    """Aggregate recent prompt events into ranked clusters with actionable recommendations."""
+    """Rank the recent events where a person was asked, and total the guard refusals."""
     events = load_events(days=days, repo=repo, cli=cli, include_transcripts=include_transcripts, path=path)
+    asked = [ev for ev in events if not _is_guard_refusal(ev)]
     by_cli: dict[str, int] = {}
     by_repo: dict[str, int] = {}
     buckets: dict[tuple[str, str, str, str], dict[str, Any]] = {}
 
-    for ev in events:
-        ev_cli = str(ev.get("cli") or "unknown")
+    for ev in asked:
+        ev_cli =str(ev.get("cli") or "unknown")
         ev_repo = str(ev.get("repo") or "unknown")
         prefix = str(ev.get("prefix") or ev.get("tool") or "unknown")
-        cause, safe_allow, suggestion = classify_event(ev)
+        cause, suggestion =classify_event(ev)
 
         by_cli[ev_cli] = by_cli.get(ev_cli, 0) + 1
         by_repo[ev_repo] = by_repo.get(ev_repo, 0) + 1
@@ -724,7 +728,6 @@ def build_report(
                 "prefix": prefix,
                 "cause": cause,
                 "count": 0,
-                "safe_to_auto_allow": safe_allow,
                 "suggestion": suggestion,
                 "sample_command": str(ev.get("redacted_command") or ""),
                 "sample_reason": str(ev.get("reason") or ""),
@@ -741,7 +744,8 @@ def build_report(
     )
     return {
         "days": int(days),
-        "total_events": len(events),
+        "total_events": len(asked),
+        "guard_refusals": len(events) - len(asked),
         "by_cli": dict(sorted(by_cli.items())),
         "by_repo": dict(sorted(by_repo.items())),
         "clusters": clusters,
@@ -752,11 +756,12 @@ def format_report_text(report: dict[str, Any]) -> str:
     """Format `build_report()` output as concise plain text."""
     total = report.get("total_events", 0)
     days = report.get("days", 7)
+    refusals = f"Guard refusals, nobody asked: {report.get('guard_refusals', 0)}"
     if not total:
-        return f"No approval prompts logged in the last {days} day(s)."
+        return f"No approval prompts logged in the last {days} day(s).\n{refusals}"
     lines = [
         f"Approval prompts (last {days}d): {total} total "
-        + "(" + ", ".join(f"{k}={v}" for k, v in report.get("by_cli", {}).items()) + ")",
+        + "(" + ", ".join(f"{k}={v}" for k, v in report.get("by_repo", {}).items()) + ")",
         "",
     ]
     for row in report.get("clusters", []):
@@ -766,11 +771,12 @@ def format_report_text(report: dict[str, Any]) -> str:
         if row.get("sample_command"):
             lines.append(f"    sample: {row['sample_command']}")
         lines.append(f"    fix: {row['suggestion']}")
+    lines += ["", refusals]
     return "\n".join(lines)
 
 
 def digest_summary(*, days: int = 7, limit: int = 5, path: str | os.PathLike[str] | None = None) -> dict[str, Any] | None:
-    """Concise prompt-friction summary for `harness-digest` and `harness-standup`; None when 0 events."""
+    """Concise prompt-friction summary for `harness-digest` and `harness-standup`; None when nobody was asked."""
     target = log_path(path)
     if not target.is_file() and not target.with_name(target.name + ".1").is_file():
         return None
@@ -780,6 +786,7 @@ def digest_summary(*, days: int = 7, limit: int = 5, path: str | os.PathLike[str
     return {
         "days": report["days"],
         "total": report["total_events"],
+        "guard_refusals": report["guard_refusals"],
         "by_cli": report["by_cli"],
         "top": report["clusters"][:limit],
     }

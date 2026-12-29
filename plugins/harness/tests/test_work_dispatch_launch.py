@@ -74,10 +74,10 @@ class DispatchLaunch(RowsInProcess, CopiedProject, WorkTest):
     def test_every_launch_names_its_code_routes_tier_as_the_model(self):
         # One bg dispatch of four tickets: sonnet only for a size:S risk:low non-bug, opus otherwise, the route's
         # effort beside it, and the model in each run record.
-        rows = [(12, "Small task", labels("task", "S", "low"), "sonnet", None),
-                (13, "Medium task", labels("task", "M", "low"), "opus", None),
+        rows = [(12, "Small task", labels("task", "S", "low"), "sonnet", "high"),
+                (13, "Medium task", labels("task", "M", "low"), "opus", "high"),
                 (14, "Risky task", labels("task", "S", "high"), "opus", "xhigh"),
-                (15, "Small bug", labels("bug", "S", "low"), "opus", None)]
+                (15, "Small bug", labels("bug", "S", "low"), "opus", "high")]
         self.scenario(issues=[issue(n, labels=lab, title=t) for n, t, lab, _, _ in rows],
                       ready=[ready_row(n, t, labels=lab) for n, t, lab, _, _ in rows])
         p = self.ok("dispatch", "--max", "4")
@@ -265,7 +265,7 @@ class DispatchLaunch(RowsInProcess, CopiedProject, WorkTest):
         self.ok("dispatch", env=self.env(HARNESS_DISPATCH_MCP="usr"))
         [call] = self.claude_calls()
         self.assertEqual(call["argv"], ["--bg", "-n", f"proj #12 {OPS_TITLE}", "--permission-mode", "auto",
-                                        "--model", "opus", PROMPT])
+                                        "--model", "opus", "--effort", "high", PROMPT])
         self.assertEqual(os.path.realpath(call["cwd"]), os.path.realpath(self.repo))
         self.assertEqual(self.run_records()[0].get("model"), "opus")
 

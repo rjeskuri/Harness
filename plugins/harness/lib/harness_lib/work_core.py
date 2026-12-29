@@ -33,8 +33,8 @@ from harness_lib.repo import NotARepository, RepoError, git_index_transaction, r
 from harness_lib import repo as _repo
 from harness_lib.routing import (CODEX_CODER, CODEX_REVIEWER, GEMINI_LADDER, codex_code_route,
                                  codex_planner_route, codex_review_route, gemini_code_route, gemini_review_route)
-from harness_lib.routing import EFFORTS, REVIEW_FABLE_EFFORT, cached_code_route, code_route, load_routing
-from harness_lib.routing import next_attempt_route, review_route
+from harness_lib.routing import DEFAULT_EFFORT, EFFORTS, REVIEW_FABLE_EFFORT, cached_code_route, code_route
+from harness_lib.routing import load_routing, next_attempt_route, review_route
 from harness_lib.settings import DEFAULT_SOURCE_EXEMPT, DEFAULT_TEST_PATTERNS, patterns, setting, settings_env
 from harness_lib.settings import TEST_CONFIG, committed_env, glob_match, other_project, project_setting, setting_from
 from harness_lib.registry import load_registry
@@ -175,8 +175,9 @@ USAGE_LIMIT_HOURS = 5.0       # a refusal that names no reset time: its timestam
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")   # a bg_id that can name a file
 RECENT = dt.timedelta(hours=24)
 REDISPATCH_WINDOW = dt.timedelta(days=7)   # an ended run older than this is not picked up again
-REDISPATCH_MAX = 3            # ended runs of a ticket within the window after which dispatch skips it
+REDISPATCH_MAX = 3            # counted tries of a ticket within the window after which dispatch skips it
 UNCOUNTED = ("billing", "auth", "usage-limit")   # outcomes not counted toward REDISPATCH_MAX: the budget's fault
+WATCHDOG = "watchdog"         # `started_by` of a run the watchdog reserved: counted whatever its outcome (#836)
 EXHAUST_HOURS = 24.0
 CALLS_HOURS = 24.0            # budget calls: the default window
 CALLS_TOP = 15                # budget calls: rows of the text COMMAND table
