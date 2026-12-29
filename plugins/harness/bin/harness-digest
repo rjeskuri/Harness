@@ -7,10 +7,13 @@ the longest parked first, five shown; a line saying so when only they could not 
 for more than 3 days without a pull request, ticket worktrees (.claude/worktrees/) with no commit for 7 days
 and no open pull request, and a `self-hosted` job in the workflows committed on main without an online runner that
 has its labels, since its pull requests' CI queues instead of failing (or that GitHub's runner list could not be
-read; `## Runners` when a runner is not online and docker does not answer). Then exhausted budgets and the runs
-that failed (billing, auth, error) or ended early (no PR) since the previous digest. Writes
+read; `## Runners` when a runner is not online and docker does not answer). Also the three largest bug patterns in
+its bugs.md (harness-bugs), only read, and since when their grouping is overdue, shown even when GitHub could not be
+read. Then exhausted budgets and the runs that failed (billing, auth, error) or ended early (no PR) since the
+previous digest. Writes
 ~/.claude/harness/digest/<yyyy-mm-dd>.md, prints it, and sends one notification `Harness digest: <p> PRs to review, <q> need input, <s> stale`, then `, <k> parked` when any
-are (none when the first three are 0). When more than half of the projects could not be read, it reads those
+are (none when the first three are 0). An overdue grouping is enough to send it, and it then ends with
+`, bugs not grouped in <n> projects`. When more than half of the projects could not be read, it reads those
 again after 1, 5 and 15 minutes (a line on stderr before each wait); when some still could not be, the
 notification says `could not read <n> of <m> projects`, after the counts when there are any.
 
@@ -41,6 +44,7 @@ _LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__))
 if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
+    from harness_lib import bugs
     from harness_lib.active_plugin import stable_plugin
     from harness_lib.cli import Parser, Problem, run_main
     from harness_lib.compute import local_summary as compute_summary
@@ -180,12 +184,30 @@ def opened(item, now):
     return created, (age_text(created, now) if created is not None else "at an unknown time")
 
 
+def bug_patterns(path, now, deadline):
+    """The project's bugs.summary, its titles cut; {"error"} when it cannot be read. Never raises: the bug list costs
+    its own block, not the project."""
+    try:
+        common = git(path, ["rev-parse", "--git-common-dir"], deadline)
+        if common.returncode != 0 or not common.stdout.strip():
+            raise Problem(f"git rev-parse failed: {first_line(common.stderr) or f'exit {common.returncode}'}")
+        found = bugs.summary(os.path.join(path, common.stdout.strip()),
+                             dt.datetime.fromtimestamp(now, dt.timezone.utc).date())
+        for pattern in found["top"] if found else []:
+            pattern["title"] = clip(pattern["title"])
+        return found
+    except Problem as err:
+        return {"error": str(err)}
+    except Exception as err:
+        return {"error": f"{type(err).__name__}: {' '.join(str(err).split())}"}
+
+
 def project_digest(project, gh, now):
     """What waits on you in one project. "skipped" says why a project was not read (no origin remote);
     "error" is the one line for a project that could not be read; "parked_error" is the reason when only its
-    parked tickets could not be."""
+    parked tickets could not be; "bugs" is read before GitHub, so it is there beside an "error" too."""
     out = dict(project, repo=None, skipped=None, error=None, prs=[], needs_input=[], parked=[], parked_error=None,
-               in_progress=[], stale_worktrees=[])
+               in_progress=[], stale_worktrees=[], bugs=None)
     deadline = time.monotonic() + GH_BUDGET
     try:
         path = project["path"]
@@ -197,6 +219,7 @@ def project_digest(project, gh, now):
             out["skipped"] = "no origin remote"
             return out
         out["repo"] = repo_slug(url)
+        out["bugs"] = bug_patterns(path, now, deadline)
         if gh is None:
             raise Problem(f"gh not found ({gh_exe()}); install it with `brew install gh`")
         batches = []
@@ -317,6 +340,33 @@ def run_text(r):
     return f"- {r['project']}{ticket} {r.get('venue') or 'run'}: {r['outcome']}{exit_code}, ended {r['age']}{log}"
 
 
+def bug_lines(found):
+    """The lines of a project's `Bug patterns` block; none when there is nothing to say."""
+    if not found:
+        return []
+    if "error" in found:
+        return [f"- could not read the bug patterns: {found['error']}"]
+    lines = []
+    for p in found["top"]:
+        marks = [f"pattern {p['number']}"]
+        if p["needs_check"]:
+            marks.append("not checked yet")
+        if p["private"]:
+            marks.append(f"{p['private']} private")
+        if p["since_fixed"]:
+            marks.append(f"{p['since_fixed']} more since it was fixed on {p['fixed']}")
+        change = f". Change: {p['change']}" if p["change"] else ""      # whole: the owner decides on it
+        lines.append(f"- {p['count']} times: {p['title']} ({', '.join(marks)}){change}")
+    if found["more"]:
+        lines.append(f"- {bugs.counted(found['more'], 'more pattern')}")
+    late = found["overdue"]
+    if late:
+        lines.append(f"- {'not grouped since ' + late['since'] if late['since'] else 'never grouped'}: {late['reason']}")
+    if found["top"]:
+        lines.append("- plan one fix with `/harness:plan fix bug pattern <n>`")
+    return lines
+
+
 def markdown(data):
     out = [f"# Harness digest, {data['date']}", ""]
     if not data["registered"]:
@@ -324,8 +374,11 @@ def markdown(data):
                 "`harness-projects add <path>` registers one.", ""]
     said = False
     for p in data["projects"]:
+        patterns = bug_lines(p["bugs"])
         if p["error"]:
             out += [f"## {p['name']}", f"- could not read it: {p['error']}", ""]
+            if patterns:
+                out += ["### Bug patterns", *patterns, ""]
             said = True
             continue
         blocks = []
@@ -351,6 +404,8 @@ def markdown(data):
         problem = runner_problem(p.get("runner"))
         if problem:
             blocks.append(("Runner", [f"- {problem}"]))
+        if patterns:
+            blocks.append(("Bug patterns", patterns))
         if not blocks:
             continue
         said = True
@@ -463,13 +518,15 @@ def digest(now):
     except OSError as err:
         raise Problem(f"cannot write {data['file']}: {err.strerror or err}")
     c = data["counts"]
+    ungrouped = sum(1 for p in data["projects"] if p["bugs"] and p["bugs"].get("overdue"))      # an unread one too
     news = []
-    if c["prs"] or c["needs_input"] or c["stale"]:
+    if c["prs"] or c["needs_input"] or c["stale"] or (ungrouped and not (blind and unread)):
         parked = f", {c['parked']} parked" if c["parked"] else ""
         news.append(f"{c['prs']} PRs to review, {c['needs_input']} need input, {c['stale']} stale{parked}")
     if blind and unread:
         news.append(f"could not read {len(unread)} of {len(data['projects'])} projects")
-    data["notified"] = notify(f"Harness digest: {'; '.join(news)}", "harness-digest") if news else False
+    late = f", bugs not grouped in {ungrouped} projects" if ungrouped else ""
+    data["notified"] = notify(f"Harness digest: {'; '.join(news)}{late}", "harness-digest") if news else False
     return data, text
 
 
