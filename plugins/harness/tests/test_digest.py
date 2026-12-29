@@ -4,7 +4,7 @@
 
 The repositories are built once for the module: alpha has an `origin` on github.com (never contacted) and
 ticket worktrees under .claude/worktrees/ (one stale, one old but with an open PR, one fresh) plus an old
-worktree elsewhere; beta has no remote; gamma has an origin and nothing waiting. Every test has its own
+worktree elsewhere; beta has no remote; gamma and delta have an origin and nothing waiting. Every test has its own
 temporary HOME with the registry, budgets.json and run records. A `fakebin` first on PATH holds gh (a
 wrapper around fakegh.py) and recorders for terminal-notifier, osascript and launchctl, so nothing here
 reads the real ~/.claude, shows a notification, loads a LaunchAgent or needs the network. The fake
@@ -26,6 +26,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections import Counter
 from importlib.machinery import SourceFileLoader
 from unittest import mock
 
@@ -51,6 +52,24 @@ if name == "launchctl" and args and args[0] in os.environ.get("LAUNCHCTL_FAIL", 
     sys.stderr.write(args[0] + " failed: 5: Input/output error\\n")
     sys.exit(5)
 """
+
+# A gh that fails a project's own-pull-requests call (one per reading of the project) as often as the number in
+# $BLIND/<project> says, then answers through fakegh; $BLIND/asked gets the project's name for each reading.
+FLAKY_GH = """#!/bin/sh
+for last; do :; done
+name=${{last##*/}}
+case " $* " in *" @me "*)
+    echo "$name" >> "$BLIND/asked"
+    left=$(cat "$BLIND/$name" 2>/dev/null || echo 0)
+    if [ "$left" -gt 0 ]; then
+        echo $((left - 1)) > "$BLIND/$name"
+        echo "error connecting to api.github.com" >&2
+        exit 1
+    fi;;
+esac
+exec "{py}" "{fakegh}" "$@"
+"""
+ALWAYS = 99                 # more failures than any digest has tries
 
 
 def write(path, text, mtime=None):
@@ -125,7 +144,8 @@ def setUpModule():
         raise unittest.SkipTest("git is not installed")
     root = os.path.realpath(tempfile.mkdtemp(prefix="harness-digest-"))
     W.update(root=root, fakebin=os.path.join(root, "fakebin"), slowbin=os.path.join(root, "slowbin"),
-             latebin=os.path.join(root, "latebin"), githome=os.path.join(root, "githome"))
+             latebin=os.path.join(root, "latebin"), flakybin=os.path.join(root, "flakybin"),
+             githome=os.path.join(root, "githome"))
     try:
         os.makedirs(W["githome"])
         py = sys.executable
@@ -136,6 +156,7 @@ def setUpModule():
         executable(os.path.join(W["slowbin"], "gh"), "#!/bin/sh\nexec sleep 30\n")
         executable(os.path.join(W["latebin"], "gh"), '#!/bin/sh\ncase " $* " in *" graphql "*) exec sleep 30;; esac\n'
                                                      f'sleep 1\nexec "{py}" "{FAKEGH}" "$@"\n')
+        executable(os.path.join(W["flakybin"], "gh"), FLAKY_GH.format(py=py, fakegh=FAKEGH))
 
         now = time.time()
         W["alpha"] = alpha = os.path.join(root, "alpha")
@@ -155,11 +176,13 @@ def setUpModule():
         git(beta, "init", "-q")
         commit(beta, "README.md", "Initial commit")
 
-        W["gamma"] = gamma = os.path.join(root, "gamma")                                 # origin, nothing waiting
-        os.makedirs(gamma)
-        git(gamma, "init", "-q")
-        commit(gamma, "README.md", "Initial commit")
-        git(gamma, "remote", "add", "origin", "git@github.com:o/gamma.git")
+        for name in ("gamma", "delta"):                                                  # origin, nothing waiting
+            W[name] = path = os.path.join(root, name)
+            os.makedirs(path)
+            git(path, "init", "-q")
+            commit(path, "README.md", "Initial commit")
+            git(path, "remote", "add", "origin", f"git@github.com:o/{name}.git")
+        W["gone"] = os.path.join(root, "gone")                                           # registered, no such folder
     except BaseException:
         shutil.rmtree(root, True)
         raise
@@ -321,7 +344,8 @@ class Digest(unittest.TestCase):
     def env(self, **extra):
         env = base_env(self.home)
         env.update(FAKEGH_SCENARIO=self.scenario, FAKEGH_LOG=self.ghlog, NOTIFY_LOG=self.notifylog,
-                   LAUNCHCTL_LOG=self.launchlog, HARNESS_LAUNCHCTL=os.path.join(W["fakebin"], "launchctl"))
+                   LAUNCHCTL_LOG=self.launchlog, HARNESS_LAUNCHCTL=os.path.join(W["fakebin"], "launchctl"),
+                   HARNESS_DIGEST_WAITS="0,0,0")           # the digest's waits before it reads again (#854)
         env.update(extra)
         return env
 
@@ -329,9 +353,9 @@ class Digest(unittest.TestCase):
         return subprocess.run([sys.executable, TOOL] + list(args), cwd=self.tmp, env=self.env(**extra),
                               capture_output=True, text=True, timeout=60)
 
-    def run_here(self, *args):
+    def run_here(self, *args, **extra):
         """run_tool in this process: a table's further rows."""
-        return run_in_process(TOOL, args, cwd=self.tmp, env=self.env())
+        return run_in_process(TOOL, args, cwd=self.tmp, env=self.env(**extra))
 
     def lines(self, path):
         if not os.path.exists(path):
@@ -685,7 +709,7 @@ class Digest(unittest.TestCase):
         self.assertLess(took[0], 4)
 
     def test_a_failed_list_still_costs_the_whole_project(self):
-        self.registry("alpha")
+        self.registry("alpha", "gamma")             # gamma is read, so the digest is not blind (#854)
         parked = blocked_call("alpha", [parked_issue("alpha", 5, 2, 30)])
         rows = (("pr list", "@me", "gh pr list"),
                 ("issue list", "status:needs-input", "gh issue list --label status:needs-input"),
@@ -731,6 +755,116 @@ class Digest(unittest.TestCase):
         self.assertEqual([x[4:] for x in section(p.stdout, "alpha") if x.startswith("### ")],
                          ["PRs awaiting review", "Needs input", "Parked", "In progress over 3 days without a PR",
                           "Stale worktrees"])
+
+    # ------------------------------------------------------------ projects that could not be read (#854)
+    def blind(self, *registered, **failures):
+        """Register the projects, with alpha's scenario; each project in `failures` cannot be read that many times.
+        The environment that puts the failing gh in place."""
+        self.registry(*registered)
+        self.gh(alpha_scenario())
+        folder = os.path.join(self.tmp, "blind")
+        shutil.rmtree(folder, True)
+        os.makedirs(folder)
+        for name, times in failures.items():
+            write(os.path.join(folder, name), str(times))
+        if os.path.exists(self.notifylog):
+            os.unlink(self.notifylog)
+        return {"HARNESS_GH": os.path.join(W["flakybin"], "gh"), "BLIND": folder}
+
+    def readings(self):
+        """How often each project was read."""
+        with open(os.path.join(self.tmp, "blind", "asked"), encoding="utf-8") as fh:
+            return dict(Counter(fh.read().split()))
+
+    def messages(self):
+        return [x[x.index("-message") + 1] for x in self.lines(self.notifylog)]
+
+    def digest_here(self, blind, waits=None):
+        """(the digest's structure, the seconds it slept) in this process, no wait taking any time. waits None:
+        HARNESS_DIGEST_WAITS is not set."""
+        env = self.env(**blind)
+        env.pop("HARNESS_DIGEST_WAITS")
+        if waits is not None:
+            env["HARNESS_DIGEST_WAITS"] = waits
+        real, slept = time.sleep, []
+
+        def sleep(seconds):
+            if seconds < 1:                 # subprocess polls a child with short sleeps
+                real(seconds)
+            else:
+                slept.append(seconds)
+
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("time.sleep", sleep):
+            data, _ = load_tool().digest(time.time())
+        return data, slept
+
+    def test_a_blind_digest_tries_again(self):
+        blind = self.blind("alpha", "beta", "gamma", "delta", alpha=1, gamma=1, delta=1)
+        p = self.run_tool(**blind)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        today = dt.date.today().isoformat()
+        self.assertEqual(p.stdout.splitlines(), [f"# Harness digest, {today}", ""] + ALPHA_LINES[:-1])
+        with open(os.path.join(self.state, "digest", f"{today}.md"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), p.stdout)
+        self.assertEqual(self.messages(), ["Harness digest: 1 PRs to review, 2 need input, 2 stale"])
+        self.assertEqual(self.readings(), {"alpha": 2, "gamma": 2, "delta": 2})      # all read: no third try
+
+    def test_a_digest_that_stays_blind_says_so(self):
+        # beta (no origin) and gone (no folder) are skipped, not unread: they are in neither number.
+        blind = self.blind("alpha", "beta", "gamma", "gone", "delta", alpha=ALWAYS, gamma=ALWAYS, delta=ALWAYS)
+        p = self.run_tool("--json", **blind)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.readings(), {"alpha": 4, "gamma": 4, "delta": 4})      # the first and three more
+        self.assertEqual(len(self.messages()), 1, self.messages())
+        self.assertRegex(self.messages()[0], r"\bcould not read 3 of 3 projects\b")
+        data = json.loads(p.stdout)
+        self.assertTrue(data["notified"])
+        self.assertEqual([(x["name"], "error connecting" in (x["error"] or "")) for x in data["projects"]],
+                         [("alpha", True), ("gamma", True), ("delta", True)])
+        with open(data["file"], encoding="utf-8") as fh:
+            self.assertEqual(fh.read().count("- could not read it: "), 3)
+
+    def test_a_retry_reads_only_the_unread_projects(self):
+        # alpha is read at once, 2 of 3 are not (skipped projects do not count: 2 of 5 would be no reason to wait).
+        # The tries go on until every project is read, also once fewer than half are left.
+        usual = "Harness digest: 1 PRs to review, 2 need input, 2 stale"
+        rows = (({"gamma": 1, "delta": 2}, {"alpha": 1, "gamma": 2, "delta": 3}, None),
+                ({"gamma": 1, "delta": ALWAYS}, {"alpha": 1, "gamma": 2, "delta": 4}, "could not read 1 of 3 projects"),
+                ({"gamma": ALWAYS, "delta": ALWAYS}, {"alpha": 1, "gamma": 4, "delta": 4},
+                 "could not read 2 of 3 projects"))
+        for row, (failures, readings, unread) in enumerate(rows):
+            with self.subTest(failures=failures):
+                blind = self.blind("alpha", "beta", "gamma", "gone", "delta", **failures)
+                p = (self.run_here if row else self.run_tool)(**blind)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(self.readings(), readings)
+                self.assertEqual(section(p.stdout, "alpha")[:len(ALPHA_LINES) - 2], ALPHA_LINES[1:-1])
+                self.assertEqual(len(self.messages()), 1, self.messages())       # the counts and the loss in one
+                (message,) = self.messages()
+                if unread is None:
+                    self.assertEqual(message, usual)
+                else:
+                    self.assertIn(usual, message)
+                    self.assertRegex(message, rf"\b{unread}\b")
+
+    def test_a_digest_that_reads_half_the_projects_or_more_does_not_wait(self):
+        rows = ((("alpha", "gamma", "delta"), {"alpha": 1, "gamma": 1, "delta": 1}),       # 1 of 3 unread
+                (("alpha", "beta", "gamma"), {"alpha": 1, "gamma": 1}))                    # 1 of 2: exactly half
+        for registered, readings in rows:
+            with self.subTest(registered=registered):
+                data, slept = self.digest_here(self.blind(*registered, gamma=ALWAYS))
+                self.assertEqual(slept, [])
+                self.assertEqual(self.readings(), readings)
+                self.assertEqual([x["name"] for x in data["projects"] if x["error"]], ["gamma"])
+                self.assertEqual(self.messages(), ["Harness digest: 1 PRs to review, 2 need input, 2 stale"])
+
+    def test_a_blind_digest_waits_1_5_and_15_minutes_unless_told_otherwise(self):
+        rows = ((None, ALWAYS, [60, 300, 900]), (None, 1, [60]), ("7,11", ALWAYS, [7, 11]))
+        for waits, failures, expected in rows:
+            with self.subTest(waits=waits, failures=failures):
+                _, slept = self.digest_here(self.blind("gamma", gamma=failures), waits)
+                self.assertEqual(slept, expected)
+                self.assertEqual(self.readings(), {"gamma": 1 + len(expected)})
 
     # ------------------------------------------------------------ launchd
     def test_install_and_uninstall_launchd(self):
