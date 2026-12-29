@@ -55,6 +55,7 @@ _LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__))
 if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
+    from harness_lib.active_plugin import stable_plugin
     from harness_lib.cli import Parser, Problem, emit, run_main
     from harness_lib.gh import gh_json
     from harness_lib.paths import canonical_path, repo_key
@@ -1162,7 +1163,8 @@ def write_agent(main, disk_only):
     does, labelled for that repository."""
     label = label_for(main)
     path = plist_path(label)
-    script = os.path.realpath(os.path.abspath(__file__))
+    tool = "bin/harness-deadcode"
+    script = str(stable_plugin(os.path.dirname(_LIB), tool) / tool)      # outlives the dated releases (#838)
     job_path = ":".join(["/opt/homebrew/bin", "/usr/local/bin", home(".local", "bin"), "/usr/bin", "/bin"])
     python = shutil.which("python3", path=job_path) or sys.executable    # the python3 the job's own PATH finds
     log = harness_home("deadcode", "launchd.log")

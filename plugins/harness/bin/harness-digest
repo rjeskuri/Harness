@@ -40,6 +40,7 @@ _LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__))
 if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
+    from harness_lib.active_plugin import stable_plugin
     from harness_lib.cli import Parser, Problem, run_main
     from harness_lib.compute import local_summary as compute_summary
     from harness_lib.gh import GhBatch, describe_list_call, gh_binary, gh_exe, repo_slug
@@ -487,7 +488,8 @@ def launchctl(args):
 
 def install_launchd():
     path = plist_path()
-    script = os.path.realpath(os.path.abspath(__file__))
+    tool = "bin/harness-digest"
+    script = str(stable_plugin(os.path.dirname(_LIB), tool) / tool)      # outlives the dated releases (#838)
     job_path = ":".join(["/opt/homebrew/bin", "/usr/local/bin", home(".local", "bin"), "/usr/bin", "/bin"])
     python = shutil.which("python3", path=job_path) or sys.executable    # the python3 the job's own PATH finds
     log = harness_home("digest", "launchd.log")
