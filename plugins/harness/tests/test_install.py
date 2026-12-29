@@ -369,6 +369,39 @@ class Install(unittest.TestCase):
             self.assertEqual(fh.read(), text)
         self.assertEqual(self.backups(), [f"settings.json.bak-{today}"])
 
+    def test_a_second_run_of_the_day_keeps_the_first_backup(self):
+        """Two runs on one day replace two versions of the owner's CLAUDE.md: each stays in a backup the run names."""
+        folder = os.path.join(self.home, ".claude")
+        versions, outputs, kept = ["# mine, in the morning\n", "# mine, in the afternoon\n"], [], {}
+        for text in versions:
+            write(os.path.join(folder, "CLAUDE.md"), text)
+            p = self.install()
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            outputs.append(p.stdout)
+        for name in os.listdir(folder):
+            if name.startswith("CLAUDE.md.bak-"):
+                with open(os.path.join(folder, name), encoding="utf-8") as fh:
+                    kept[fh.read()] = name
+        self.assertEqual(sorted(kept), sorted(versions))
+        for text, out in zip(versions, outputs):
+            self.assertIn(f"({kept[text]})", out)
+
+    def test_the_checkout_is_recorded_by_its_canonical_path(self):
+        """Started through a link, or in other capitals where the disk ignores them, the installer still hands on the
+        checkout's one real path: what records it (the marketplace, Codex's hooks and rules) compares it as text."""
+        link = os.path.join(self.tmp, "link")
+        os.symlink(REPO, link)
+        capitals = os.path.join(os.path.dirname(REPO), os.path.basename(REPO).swapcase())
+        for folder in [link] + ([capitals] if os.path.isdir(capitals) else []):
+            with self.subTest(folder=folder):
+                home = os.path.join(self.tmp, f"home-{os.path.basename(folder)}")
+                log = os.path.join(self.tmp, f"claude-{os.path.basename(folder)}.log")
+                os.makedirs(home)
+                p = self.install(os.path.join(folder, "scripts", "install.sh"), HOME=home, CLAUDE_LOG=log)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn(["plugin", "marketplace", "add", REPO], self.lines(log))
+                self.assertNotIn(folder, p.stdout)
+
     def test_codex_owner_rules_and_settings_survive_install(self):
         folder = Path(self.home, ".codex")
         rules = folder / "rules" / "harness.rules"
