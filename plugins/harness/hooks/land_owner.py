@@ -22,6 +22,8 @@ That question is all `harness-pr land P` is asked: the tool checks the rest itse
 whoever asked for it: no check at the head failed or still running (autoland.overall), then merge_rule.judge. The facts
 are those of the checkout the part runs in; a merge that names another repository is denied, and so is a part whose PR,
 repository or directory only the shell knows (`$PR`, `$(...)`, what xargs adds). Any other PR gets no decision.
+The hook reads the head before the command runs and gh merges the one it finds then, so a plain merge after a part that
+moves a head (moves_head: a push, an update-branch, a catch-up) is denied: it belongs in a command of its own.
 
 `harness-work finish N --pr P` (#635; `--repo PATH` reads labels in that project) readies PR P and runs
 `harness-pr land P --loop`. Bound roles and native subagents are refused before label checks, as they are for role
@@ -86,6 +88,7 @@ LAUNCH_FLAGS = {"--bg", "-p", "--print"}
 PR_NUMBER = re.compile(r"#?(\d+)$")  # harness-pr's P: 57 or #57
 PR_URL = re.compile(r"https?://([^/]+/[^/]+/[^/]+)/pull/(\d+)", re.I)  # HOST/OWNER/REPO and the number
 MERGE_PATH = re.compile(r"(?:(.*)/)?pulls/(.+)/merge/?(?:[?#].*)?$", re.S)  # what names the repository, the number
+UPDATE_PATH = re.compile(r"(?:^|/)pulls/[^/]+/update-branch/?(?:[?#].*)?$", re.S)
 API_ROOT = re.compile(r"(?:https?://api\.github\.com)?/*(?:repos/)?", re.I)
 OWN_REPO = {"", "{owner}/{repo}", ":owner/:repo"}  # gh api fills these from the checkout
 SHELL_ONLY = re.compile(r"[$`]")
@@ -196,6 +199,23 @@ def finishing(guard, name: str, args: list[str]) -> Land | None:
         return None
     number = PR_NUMBER.match(guard.option_value(args, ("--pr",)) or "")
     return Land(name, number.group(1), path=guard.option_value(args, ("--repo",))) if number else None
+
+
+def moves_head(guard, name: str, args: list[str]) -> bool:
+    """Whether a part gives a pull request a new head: a git push, whatever it pushes; `gh pr update-branch` or a PUT to
+    pulls/P/update-branch; `harness-pr open`; `harness-pr land --catch-up`."""
+    if name == "git":
+        return guard.git_split(args, None)[1] == "push"
+    if name == "harness-pr":
+        words, options = parsed(args, LAND_VALUES)
+        return words[:1] == ["open"] or (words[:1] == ["land"] and ("--catch-up", "") in options)
+    if name != "gh":
+        return False
+    words, options = parsed(args, API_VALUES if args[:1] == ["api"] else MERGE_VALUES)
+    if words[:1] == ["api"]:
+        put = (last(options, "-X", "--method") or "").upper() == "PUT"
+        return put and any(map(UPDATE_PATH.search, words[1:]))
+    return words[:2] == ["pr", "update-branch"]
 
 
 def role_refusal(guard, name, args):
@@ -372,6 +392,7 @@ def refusal(data: dict, command: str, notes: list) -> str | None:
     agent, agent_type = data.get("agent_id"), data.get("agent_type")
     subrole = bool(agent_type or (agent and agent not in MAIN_AGENTS) or roles.bound_role())
     prompt, before = [], None  # prompt: the newest human entry's text, once read
+    moved = ""  # the first part that moves a pull request's head, as shown
 
     def not_the_owner(number: int) -> str:
         if subrole:
@@ -394,6 +415,14 @@ def refusal(data: dict, command: str, notes: list) -> str | None:
         if any(os.path.basename(word) == "xargs" for word in front):
             args = [*args, "$(xargs)"]  # it adds words only the shell knows
         land = finishing(guard, name, args) or landing(guard, name, args)
+        if moved and land is not None and land.tool == "gh":
+            return (
+                f"`{moved}` moves a pull request's head earlier in this command, so `{guard.shown(part.text)}` could "
+                "merge a commit no check ran on. Run the merge on its own once the new head's checks have run. "
+                f"{BY_HAND}"
+            )
+        if not moved and moves_head(guard, name, args):
+            moved = guard.shown(part.text)
         if land is None:
             continue
         if land.tool == "gh" and not land.repo:

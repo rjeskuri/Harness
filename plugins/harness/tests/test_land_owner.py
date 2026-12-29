@@ -13,6 +13,8 @@ The contract these tests read from the tickets:
     check run that succeeded at the head with none failed or still running, and a harness review of the head above a
     small chore. `harness-pr land P` is asked only whether it waits for the owner: the tool checks the rest;
   - a plain merge of another repository's pull request is denied: it belongs in that project's checkout;
+  - so is a plain merge after a part of the same command that moves a pull request's head (`git push`, `gh pr
+    update-branch`, `harness-pr open N`): the hook reads the head before the command runs, gh merges the one after it;
   - when a fact or the transcript cannot be read, or the hook's own 25 seconds run out, the land is denied and the reason
     says to retry; for a plain merge so does any other error;
   - every one of these denials says that the owner can merge from his own terminal, where no hook runs;
@@ -99,6 +101,8 @@ GEMINI_MAIN = ("gemini-main", None)              # gemini_pretool.py's main Gemi
 # PR 57 merged past harness-pr, both ways; and landed with it.
 MERGES = ("gh pr merge 57 --squash --delete-branch", "gh api -X PUT repos/o/proj/pulls/57/merge -f merge_method=squash")
 LANDS = ("harness-pr land 57 --catch-up", "harness-pr land 57 --loop --catch-up")
+# What a refusal says of a merge chained after a push: run it in a command of its own (its meaning, not its words).
+ALONE = r"(?i)\b(alone|by itself|(on|of|in) its own|its own (command|call)|separate(ly)?)\b"
 
 KILLED_AFTER = guards_support.hook_timeouts("land_owner.py")["Bash"]     # seconds; a killed hook lets the call through
 # land_owner.py with another BUDGET (the hook's name for the seconds all its calls share), as its own process.
@@ -576,6 +580,38 @@ class LandOwnerTests(GuardTestCase):
         with self.subTest("every check done"):
             r = self.land_hook(auto, self.loop, gh=self.about(checks=[RAN, STATUS]))
             self.assert_no_decision(r, f"{auto!r}, every check done")
+
+    def test_a_merge_after_a_push_in_the_same_command_is_denied(self):
+        """The hook judges the head it reads before the command runs, so a plain merge after a part that moves a pull
+        request's head would merge a commit no check ran on: denied, whatever joins or parts the two, also in the turn
+        of /harness:land 57, and told to run alone once the new head's checks have run. A merge before the push, a push
+        that is only quoted, a part that pushes nothing and harness-pr's land, which reads the new head itself, go on."""
+        chore, merge = self.about(), "gh pr merge 57 --squash"
+        moves = ("git push", "git push origin HEAD", f"git -C {shlex.quote(str(self.wt))} push",
+                 "gh pr update-branch 57", "harness-pr open 40")
+        denied = [(f"{move} && {land}", self.loop) for move in moves for land in MERGES]
+        denied += [(command, self.loop) for command in (
+            f"git push; {merge}",
+            f"git push\n{merge}",
+            "git push && gh pr merge --squash",                         # the current branch's pull request
+            "git push origin HEAD && gh pr merge 57 --auto --squash",
+            f"git commit -am fix && git push -u origin {TICKET_BRANCH} && {merge} --delete-branch",
+            f"git push && gh pr checks 57 --watch && {merge}",
+        )]
+        denied += [(f"{move} && {land}", self.owner) for move, land in zip(moves, MERGES)]
+        for command, transcript in denied:
+            with self.subTest(command=command, context=transcript.stem):
+                r = self.land_hook(command, transcript, cwd=self.wt, gh=chore)
+                self.assert_refused(r, f"{command!r}, a small chore until the push", ALONE, A_CHECK)
+        for command in (f"{merge} && git push",
+                        f'git commit -m "git push" && {merge}',
+                        f"git fetch && {merge}",
+                        f"git stash push -m wip && {merge}",
+                        f"gh pr view 57 && harness-pr status 57 && {merge}",
+                        "git push && harness-pr land 57"):
+            with self.subTest(command=command):
+                r = self.land_hook(command, self.loop, cwd=self.wt, gh=chore)
+                self.assert_no_decision(r, f"{command!r}, a small chore")
 
     def test_another_repository_is_denied(self):
         """The hook has only this checkout to judge by, so a merge that names another repository is denied, in the turn
