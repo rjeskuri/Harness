@@ -102,7 +102,7 @@ Hooks run outside the sandbox with your permissions. Point `CLAUDE_VERIFY_CMD` a
 | `harness-pr` | Open, review, check, mark ready and land pull requests |
 | `harness-gpt` | Prepare source bundles with `discover` and `release`, run read-only GPT consultations, run one blind planning `council` round, or open one member's `followup` |
 | `harness-scaffold` | Set up a new or existing repo for the harness |
-| `harness-digest` | The daily digest across projects; installs its launchd job |
+| `harness-digest` | The daily digest across projects, with each project's three largest bug patterns and whether their grouping has stopped; installs its launchd job |
 | `harness-perms` | The shared command permissions of the three CLIs: `allow PREFIX` and `forget PREFIX` change them everywhere, `sync` writes them, `status` names a rule only one tool holds |
 | `harness-projects` | The project registry |
 | `harness-standup` | The cross-project standup behind `/harness:standup` |

@@ -6,8 +6,8 @@ The repositories are built once for the module: alpha has an `origin` on github.
 ticket worktrees under .claude/worktrees/ (one stale, one old but with an open PR, one fresh) plus an old
 worktree elsewhere; beta has no remote; gamma and delta have an origin and nothing waiting. Every test has its own
 temporary HOME with the registry, budgets.json and run records. A `fakebin` first on PATH holds gh (a
-wrapper around fakegh.py) and recorders for terminal-notifier, osascript and launchctl, so nothing here
-reads the real ~/.claude, shows a notification, loads a LaunchAgent or needs the network. The fake
+wrapper around fakegh.py) and recorders for terminal-notifier, osascript, claude and launchctl, so nothing here
+reads the real ~/.claude, shows a notification, starts a model, loads a LaunchAgent or needs the network. The fake
 executables are written once: macOS checks a new executable on its first run, which costs time.
 """
 from __future__ import annotations
@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import importlib.util
+import itertools
 import json
 import os
 import plistlib
@@ -152,7 +153,7 @@ def setUpModule():
         py = sys.executable
         recorder = write(os.path.join(root, "recorder.py"), RECORDER)
         executable(os.path.join(W["fakebin"], "gh"), f'#!/bin/sh\nexec "{py}" "{FAKEGH}" "$@"\n')
-        for name in ("terminal-notifier", "osascript", "launchctl"):
+        for name in ("terminal-notifier", "osascript", "claude", "launchctl"):
             executable(os.path.join(W["fakebin"], name), f'#!/bin/sh\nexec "{py}" "{recorder}" "$0" "$@"\n')
         executable(os.path.join(W["slowbin"], "gh"), "#!/bin/sh\nexec sleep 30\n")
         executable(os.path.join(W["latebin"], "gh"), '#!/bin/sh\ncase " $* " in *" graphql "*) exec sleep 30;; esac\n'
@@ -295,6 +296,47 @@ def block(text, project, title):
     return lines[start:lines.index("", start)] if "" in lines[start:] else lines[start:]
 
 
+# Bug patterns (#870): the texts of a project's bugs.md. `@5@` stands for the day five days ago, see `dated`.
+BUG_IDS = itertools.count(0x1a2b3c01)
+STEP, INPUT, DATES = ("A scheduled step stops and nobody is told", "Missing input counts as a pass",
+                      "A date is compared as text")
+REPORT, FAIL, COMPARE = ("Every scheduled job reports its own failure.", "A check that cannot read its input fails.",
+                         "Dates are compared as dates.")
+PLAN_LINE = "- plan one fix with `/harness:plan fix bug pattern <n>`"
+TYPED = "- Typed by hand, so it has no id and no date yet."
+BROKEN = "- A bug with marks nobody knows. [1a2b3c00 @5@ sometimes]"
+NOTHING_TO_SAY = {"top": [], "more": 0, "overdue": None}
+
+
+def dated(text, today):
+    return re.sub(r"@(\d+)@", lambda m: (today - dt.timedelta(days=int(m[1]))).isoformat(), text)
+
+
+def utc_day():
+    return dt.datetime.now(UTC).date()
+
+
+def other_day_zone():
+    """A TZ in which the local date is not the UTC day: twelve hours behind before noon UTC, ahead after it."""
+    return "AAA+12" if dt.datetime.now(UTC).hour < 12 else "AAA-12"
+
+
+def bugs(count, ago=8, marks=""):
+    """`count` bug lines noted `ago` days ago."""
+    return [f"- A job fails unseen. [{next(BUG_IDS):08x} @{ago}@ #101{marks} at bin/nightly:12]" for _ in range(count)]
+
+
+def pattern(number, title, change, lines, *keys):
+    return "\n".join([f"## {number}. {title}", "", f"Change: {change}", *keys, "", *lines, ""])
+
+
+def bugs_md(*patterns, grouped=2, failed=None, still_open=()):
+    """A bugs.md last grouped `grouped` days ago (None: never), its last run failed for the reason `failed`."""
+    head = [] if grouped is None else [f"Grouped: @{grouped}@T08:31:04Z, open 5b1e77a0"]
+    head += [] if failed is None else [f"Failed: @0@T00:00:00Z {failed}"]
+    return "\n".join(["# Bugs", "", "One line per bug.", "", *head, "", *patterns, "## Not grouped", "", *still_open, ""])
+
+
 class Digest(unittest.TestCase):
 
     def setUp(self):
@@ -305,6 +347,7 @@ class Digest(unittest.TestCase):
         self.scenario = os.path.join(self.tmp, "scenario.json")
         self.ghlog, self.notifylog = os.path.join(self.tmp, "gh.log"), os.path.join(self.tmp, "notify.log")
         self.launchlog = os.path.join(self.tmp, "launchctl.log")
+        self.started = False                                             # whether bug_digest has run the tool
 
     # ------------------------------------------------------------ helpers
     def registry(self, *names):
@@ -866,6 +909,234 @@ class Digest(unittest.TestCase):
                 _, slept = self.digest_here(self.blind("gamma", gamma=failures), waits)
                 self.assertEqual(slept, expected)
                 self.assertEqual(self.readings(), {"gamma": 1 + len(expected)})
+
+    # ------------------------------------------------------------ bug patterns (#870)
+    def bug_digest(self, files, real=False, **extra):
+        """(the digest's JSON, the Markdown it wrote, the UTC day it ran on) with the projects of `files` registered,
+        each with that text as its bugs.md, or without the file for None. When midnight UTC passes during the run, the
+        file's days no longer count back from the digest's, so it is run again. `real`: always its own process."""
+        self.registry(*files)
+        if not os.path.exists(self.scenario):
+            self.gh({"calls": [], "default": {"stdout": "[]"}})
+        today = None
+        while today != utc_day():
+            today = utc_day()
+            for name, text in files.items():
+                folder = os.path.join(W[name], ".git", "harness-bugs")
+                self.addCleanup(shutil.rmtree, folder, True)
+                shutil.rmtree(folder, True)
+                if text is not None:
+                    write(os.path.join(folder, "bugs.md"), dated(text, today))
+            if os.path.exists(self.notifylog):
+                os.unlink(self.notifylog)
+            p = (self.run_here if self.started and not real else self.run_tool)("--json", **extra)
+            self.started = True
+        self.assertEqual(p.returncode, 0, p.stderr)
+        data = json.loads(p.stdout)
+        with open(data["file"], encoding="utf-8") as fh:
+            return data, fh.read(), today
+
+    def bugs_of(self, data, name="gamma"):
+        project = next(x for x in data["projects"] if x["name"] == name)
+        self.assertIn("bugs", project)
+        return project["bugs"]
+
+    def bug_block(self, text, name="gamma"):
+        self.assertRegex(text, rf"(?m)^## {name}$")
+        lines = block(text, name, "Bug patterns")
+        self.assertTrue(lines, f"no bug patterns:\n{text}")
+        return lines
+
+    def assertBugs(self, text, today, expected, name="gamma"):
+        self.assertEqual(self.bug_block(text, name), [dated(line, today) for line in expected])
+
+    def assertTop(self, found, *expected):
+        """`found` has the expected patterns, in order; the keys the ticket names count, others may stand beside."""
+        keys = ("number", "title", "change", "count", "private", "needs_check", "since_fixed")
+        self.assertEqual([tuple(entry.get(key, "no key") for key in keys) for entry in found["top"]], list(expected))
+
+    def test_the_largest_patterns_are_shown(self):
+        data, text, today = self.bug_digest({"gamma": bugs_md(
+            pattern(1, STEP, REPORT, bugs(7) + bugs(2, marks=" private"), "Checked: @3@ real 9"),
+            pattern(2, INPUT, FAIL, bugs(12)),
+            pattern(3, DATES, COMPARE, bugs(7), "Checked: @3@ real 7"),
+            pattern(4, "A flag is read twice", "Flags are read once.", bugs(3), "Checked: @3@ real 3"),
+            pattern(5, "Only a topic", "None.", bugs(8), "Checked: @3@ topic 8"))})
+        self.assertBugs(text, today, [
+            f"- 12 times: {INPUT} (pattern 2, not checked yet). Change: {FAIL}",
+            f"- 9 times: {STEP} (pattern 1, 2 private). Change: {REPORT}",
+            f"- 7 times: {DATES} (pattern 3). Change: {COMPARE}",
+            "- 1 more pattern",
+            PLAN_LINE])
+        self.assertNotIn("Only a topic", text)
+        found = self.bugs_of(data)
+        self.assertTop(found, (2, INPUT, FAIL, 12, 0, True, None), (1, STEP, REPORT, 9, 2, False, None),
+                       (3, DATES, COMPARE, 7, 0, False, None))
+        self.assertEqual((found["more"], found["overdue"]), (1, None))
+
+    def test_a_grown_pattern_is_not_checked_yet_and_the_change_is_whole(self):
+        title, change = "T" * 200, " ".join(["Every caller goes through one reader."] * 15)
+        data, text, today = self.bug_digest({"gamma": bugs_md(
+            pattern(1, STEP, REPORT, bugs(5), "Checked: @3@ real 4"),
+            pattern(2, INPUT, FAIL, bugs(6), "Checked: @3@ real 4"),                     # half as many again
+            pattern(3, title, change, bugs(4), "Checked: @3@ real 4"),
+            pattern(4, DATES, COMPARE, bugs(3)), pattern(5, "A flag is read twice", "Flags are read once.", bugs(3)))})
+        self.assertBugs(text, today, [
+            f"- 6 times: {INPUT} (pattern 2, not checked yet). Change: {FAIL}",
+            f"- 5 times: {STEP} (pattern 1). Change: {REPORT}",
+            f"- 4 times: {'T' * 159}… (pattern 3). Change: {change}",                    # the digest's 160 characters
+            "- 2 more patterns",
+            PLAN_LINE])
+        found = self.bugs_of(data)
+        self.assertEqual([(x["number"], x["needs_check"]) for x in found["top"]], [(2, True), (1, False), (3, False)])
+        self.assertEqual(found["more"], 2)
+
+    def test_a_fixed_pattern_returns_with_new_lines(self):
+        other = pattern(2, INPUT, FAIL, bugs(3), "Checked: @3@ real 3")
+        other_line = f"- 3 times: {INPUT} (pattern 2). Change: {FAIL}"
+        first, older, later = bugs(5, 20), bugs(1, 15) + bugs(1, 10), bugs(1, 9) + bugs(1, 1)
+        for case, lines in (("as it was fixed", first), ("older lines joined", first + older)):
+            with self.subTest(case):                                     # a line of the day of the fix is older too
+                data, text, today = self.bug_digest({"gamma": bugs_md(
+                    pattern(1, STEP, REPORT, lines, "Checked: @12@ real 7", "Fixed: @10@ 5"), other)})
+                self.assertBugs(text, today, [other_line, PLAN_LINE])
+                found = self.bugs_of(data)
+                self.assertTop(found, (2, INPUT, FAIL, 3, 0, False, None))
+                self.assertEqual(found["more"], 0)
+
+        data, text, today = self.bug_digest({"gamma": bugs_md(
+            pattern(1, STEP, REPORT, first + older + later, "Checked: @12@ real 7", "Fixed: @10@ 5"), other)})
+        lines = self.bug_block(text)
+        self.assertEqual(lines[1:], [other_line, PLAN_LINE])
+        self.assertRegex(lines[0], dated(rf"^- 9 times: {STEP} \(pattern 1\b.*\b2 more since it was fixed on @10@\b.*\)"
+                                         rf"\. Change: {re.escape(REPORT)}$", today))
+        self.assertTop(self.bugs_of(data), (1, STEP, REPORT, 9, 0, False, 2), (2, INPUT, FAIL, 3, 0, False, None))
+
+    def test_an_overdue_grouping_is_loud(self):
+        # The days are UTC days: the zone's own date is another one. The lines of a fixed pattern count as lines, and
+        # the pattern itself is not listed, so the overdue line stands alone.
+        fixed = pattern(1, STEP, REPORT, bugs(3, 9), "Checked: @8@ real 3", "Fixed: @7@ 3")
+        rows = ((5, None, "no run since"), (5, "timed out after 900 s", "timed out after 900 s"),
+                (4, None, None), (4, "timed out after 900 s", None))
+        for grouped, failed, reason in rows:
+            with self.subTest(grouped=grouped, failed=failed):
+                data, text, today = self.bug_digest({"gamma": bugs_md(fixed, grouped=grouped, failed=failed)}, real=True,
+                                                    TZ=other_day_zone())
+                overdue = self.bugs_of(data)["overdue"]
+                if reason:
+                    self.assertEqual(overdue, {"since": dated("@5@", today), "reason": reason})
+                    self.assertBugs(text, today, [f"- not grouped since @5@: {reason}"])
+                    self.assertTrue(data["notified"])
+                    (message,) = self.messages()
+                    self.assertRegex(message, r"^Harness digest: .*, bugs not grouped in 1 projects$")
+                else:
+                    self.assertIsNone(overdue)
+                    self.assertNotIn("Bug patterns", text)
+                    self.assertFalse(data["notified"])
+                    self.assertEqual(self.messages(), [])
+
+    def test_a_file_never_grouped_is_overdue_by_its_oldest_line(self):
+        rows = ((5, None, "no run since"), (5, "claude not found", "claude not found"), (4, "claude not found", None))
+        for oldest, failed, reason in rows:
+            with self.subTest(oldest=oldest, failed=failed):
+                still_open = [TYPED, *bugs(1, 1), *bugs(1, oldest), *bugs(1, 2)]
+                never = bugs_md(grouped=None, failed=failed, still_open=still_open)
+                data, text, today = self.bug_digest({"gamma": never}, real=True, TZ=other_day_zone())
+                overdue = self.bugs_of(data)["overdue"]
+                if reason:
+                    self.assertEqual(overdue, {"since": None, "reason": reason})
+                    self.assertBugs(text, today, [f"- never grouped: {reason}"])
+                    (message,) = self.messages()
+                    self.assertRegex(message, r", bugs not grouped in 1 projects$")
+                else:
+                    self.assertIsNone(overdue)
+                    self.assertNotIn("Bug patterns", text)
+                    self.assertEqual(self.messages(), [])
+
+    def test_the_notification_counts_the_overdue_projects(self):
+        late, fresh = bugs_md(grouped=9, still_open=bugs(1)), bugs_md(still_open=bugs(1))
+        data, _, _ = self.bug_digest({"gamma": late, "delta": late})
+        self.assertTrue(data["notified"])
+        (message,) = self.messages()
+        self.assertRegex(message, r", bugs not grouped in 2 projects$")
+
+        # With the counts it is one message. beta has no origin, so the digest leaves it out; delta is not late.
+        self.gh(alpha_scenario())
+        data, _, _ = self.bug_digest({"alpha": late, "beta": late, "delta": fresh})
+        self.assertEqual(self.messages(), ["Harness digest: 1 PRs to review, 2 need input, 2 stale, "
+                                           "bugs not grouped in 1 projects"])
+        self.assertEqual([x["name"] for x in data["projects"]], ["alpha", "delta"])
+
+    def test_patterns_alone_do_not_notify(self):
+        data, text, today = self.bug_digest({"gamma": bugs_md(pattern(1, STEP, REPORT, bugs(4)))})
+        self.assertBugs(text, today, [f"- 4 times: {STEP} (pattern 1, not checked yet). Change: {REPORT}", PLAN_LINE])
+        self.assertFalse(data["notified"])
+        self.assertEqual(self.messages(), [])
+
+    def test_a_broken_bugs_file_costs_one_line(self):
+        self.gh(alpha_scenario())
+        broken = bugs_md(pattern(1, STEP, REPORT, bugs(4)), grouped=9, still_open=[BROKEN])
+        data, text, _ = self.bug_digest({"alpha": broken})
+        found = self.bugs_of(data, "alpha")
+        self.assertEqual(list(found), ["error"])
+        self.assertIn(f"line {broken.splitlines().index(BROKEN) + 1} ", found["error"])       # the line to mend
+        lines = self.bug_block(text, "alpha")
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(found["error"], lines[0])
+        usual = "\n".join(ALPHA_LINES)
+        for title in re.findall("^### (.*)$", usual, re.M):              # the rest of the project is all there
+            self.assertEqual(block(text, "alpha", title), block(usual, "alpha", title))
+        self.assertEqual(self.messages(), ["Harness digest: 1 PRs to review, 2 need input, 2 stale"])
+
+    def test_a_project_with_nothing_to_say_looks_as_before(self):
+        rows = (("no file", None, None),
+                ("no lines", bugs_md(grouped=9, failed="timed out after 900 s"), NOTHING_TO_SAY),
+                ("never grouped, no lines", bugs_md(grouped=None), NOTHING_TO_SAY),
+                ("open lines only", bugs_md(still_open=[TYPED, *bugs(6)]), NOTHING_TO_SAY),
+                ("a topic that grew, a fixed one", bugs_md(
+                    pattern(1, STEP, REPORT, bugs(8), "Checked: @3@ topic 3"),
+                    pattern(2, INPUT, FAIL, bugs(4), "Fixed: @3@ 4")), NOTHING_TO_SAY))
+        for case, text, expected in rows:
+            with self.subTest(case):
+                data, shown, _ = self.bug_digest({"gamma": text})
+                self.assertEqual(shown, f"# Harness digest, {data['date']}\n\nNothing waiting on you.\n")
+                self.assertEqual(self.messages(), [])
+                self.assertEqual(self.bugs_of(data), expected)
+
+    def test_the_block_is_shown_when_github_cannot_be_read(self):
+        # One project of two is lost to GitHub, then both to a missing gh, after the tries of a blind digest.
+        no_gh = {"HARNESS_GH": os.path.join(self.tmp, "no-such-gh")}
+        rows = (({}, "HTTP 502: Bad Gateway", "Harness digest: "),
+                (no_gh, "gh not found", "could not read 2 of 2 projects"))
+        self.gh({"calls": [{"contains": ["o/alpha"], "stderr": "HTTP 502: Bad Gateway", "exit": 1}],
+                 "default": {"stdout": "[]"}})
+        late = bugs_md(pattern(3, STEP, REPORT, bugs(4), "Checked: @8@ real 4"), grouped=9,
+                       failed="timed out after 900 s")
+        for extra, reason, said in rows:
+            with self.subTest(reason):
+                data, text, today = self.bug_digest({"alpha": late, "gamma": None}, **extra)
+                self.assertIn(reason, data["projects"][0]["error"])
+                self.assertIn(f"- could not read it: {data['projects'][0]['error']}", section(text, "alpha"))
+                self.assertBugs(text, today, [f"- 4 times: {STEP} (pattern 3). Change: {REPORT}",
+                                              "- not grouped since @9@: timed out after 900 s", PLAN_LINE], "alpha")
+                self.assertEqual(self.bugs_of(data, "alpha")["overdue"],
+                                 {"since": dated("@9@", today), "reason": "timed out after 900 s"})
+                (message,) = self.messages()
+                self.assertIn(said, message)
+                self.assertRegex(message, r", bugs not grouped in 1 projects$")
+
+    def test_the_digest_only_reads_the_bugs_file(self):
+        # Everything that harness-bugs would write or ask a model about: a line without an id, new lines, a pattern
+        # without a check, a late grouping.
+        text = bugs_md(pattern(1, STEP, REPORT, bugs(4)), grouped=9, still_open=[TYPED, *bugs(6)])
+        _, shown, today = self.bug_digest({"gamma": text, "delta": None})
+        self.assertEqual(len(self.bug_block(shown)), 3, shown)
+        folder = os.path.join(W["gamma"], ".git", "harness-bugs")
+        with open(os.path.join(folder, "bugs.md"), "rb") as fh:
+            self.assertEqual(fh.read(), dated(text, today).encode("utf-8"))
+        self.assertEqual(os.listdir(folder), ["bugs.md"])
+        self.assertFalse(os.path.exists(os.path.join(W["delta"], ".git", "harness-bugs")))
+        self.assertEqual([x[0] for x in self.lines(self.notifylog)], ["terminal-notifier"])      # and no claude
 
     # ------------------------------------------------------------ launchd
     def test_install_and_uninstall_launchd(self):

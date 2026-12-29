@@ -44,6 +44,7 @@ TITLE_LIMIT, CHANGE_LIMIT = 80, 600  # characters in a new pattern's title and i
 WHY_LIMIT, PLACES = 200, 10  # characters in another place's `at` and in its `why`; how many places are stored
 MIN_LINES, MIN_TICKETS = 3, 2  # what a new pattern needs, and what a check must leave of one
 EXAMPLES = 8  # lines of a pattern that a grouper gets
+TOP, OVERDUE_DAYS = 3, 4  # patterns in `summary`; a grouping is overdue when more days than this have passed
 HEADING = "## Not grouped"
 NEW_FILE = f"""# Bugs
 
@@ -256,8 +257,8 @@ def _state(pattern, bugs):
 
 
 def _read(path):
-    """(what `read` gives, the patterns as `_load` gives them)."""
-    _lines, entries, patterns = _load(path)
+    """(what `read` gives, the patterns and the lines as `_load` gives them)."""
+    lines, entries, patterns = _load(path)
     counts, home = [], {}
     for number, pattern in patterns.items():
         bugs = [entries[i] for i in pattern["bugs"]]
@@ -266,7 +267,7 @@ def _read(path):
                        "tickets": _tickets(bugs), "private": sum(entry["private"] for entry in bugs),
                        **_state(pattern, bugs)})
     return {"patterns": sorted(counts, key=lambda p: (-p["count"], p["number"])),
-            "lines": [{**entry, "pattern": home.get(i)} for i, entry in entries.items()]}, patterns
+            "lines": [{**entry, "pattern": home.get(i)} for i, entry in entries.items()]}, patterns, lines
 
 
 def read(path):
@@ -285,7 +286,7 @@ def show(path, number, public=False):
     """Pattern `number` as `read` gives it, with the other `places`, the tickets it is `covered_by` and its `lines`.
     `public` leaves out the private lines and, when there is one, every place, their number then being `other_places`;
     it is a Problem when all lines are private, because the title and the change would tell what they hide."""
-    data, patterns = _read(path)
+    data, patterns, _lines = _read(path)
     stored = _numbered(patterns, number)
     pattern = next(p for p in data["patterns"] if p["number"] == number)
     if public and pattern["private"] and pattern["private"] == pattern["count"]:
@@ -430,20 +431,61 @@ def _set_notes(lines, new):
         _insert(lines, head, [*new, ""])
 
 
+def _day(text):
+    """The date in `text`, YYYY-MM-DD; None when it is no day of the calendar."""
+    try:
+        return dt.date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
 def _last_success(lines):
     """(day, digest) of the `Grouped:` line; (None, None) without one that can be read."""
     _head, grouped, _failed = _notes(lines)
     noted = GROUPED.fullmatch(lines[grouped]) if grouped is not None else None
-    try:
-        return (dt.date.fromisoformat(noted[1]), noted[2]) if noted else (None, None)
-    except ValueError:      # no day of the calendar
-        return None, None
+    day = _day(noted[1]) if noted else None
+    return (day, noted[2]) if day else (None, None)
 
 
 def last_grouping(path):
     """(the day of the last success or None, how many lines are open)."""
     lines, entries, patterns = _load(path)
     return _last_success(lines)[0], len(_open(entries, patterns))
+
+
+def _overdue(lines, bugs, today):
+    """{"since", "reason"} when the last success, or without one the oldest dated line, is more than OVERDUE_DAYS
+    before `today`; None when it is not, or when there is no line. `since` is the success's day, None without one."""
+    success = _last_success(lines)[0]
+    oldest = min(filter(None, (_day(entry["date"]) for entry in bugs if entry["date"])), default=None)
+    start = success or oldest
+    if not bugs or start is None or (today - start).days <= OVERDUE_DAYS:
+        return None
+    failed = _notes(lines)[2]
+    reason = lines[failed].strip().split(None, 2)[2:] if failed is not None else []      # `Failed: <time> <reason>`
+    return {"since": success.isoformat() if success else None, "reason": reason[0] if reason else "no run since"}
+
+
+def summary(common_dir, today):
+    """What the digest says about the bug list on the UTC day `today`, a date (#870); None without a file. {"top": the
+    TOP largest patterns, "more": how many others there are, "overdue": see `_overdue`}. Left out are topics, patterns
+    without a line and fixed ones without a later line; `fixed` is the day of the fix, None without one. Only reads."""
+    path = _list_path(common_dir)
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:      # _load says why it cannot be opened
+        pass
+    data, patterns, lines = _read(path)
+    shown = [pattern for pattern in data["patterns"] if pattern["count"] and pattern["since_fixed"] != 0
+             and not _is_topic(patterns[pattern["number"]])]
+    top = []
+    for pattern in shown[:TOP]:
+        fix = _stored(patterns[pattern["number"]], "Fixed")
+        top.append({**{key: pattern[key] for key in ("number", "title", "change", "count", "private", "needs_check",
+                                                     "since_fixed")}, "fixed": fix[0][1] if fix else None})
+    return {"top": top, "more": len(shown) - len(top), "overdue": _overdue(lines, data["lines"], today)}
 
 
 def nothing_new(path, fresh=False):
