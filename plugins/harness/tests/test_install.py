@@ -353,7 +353,8 @@ class Install(unittest.TestCase):
         self.assertEqual(os.listdir(os.path.dirname(plist)), [os.path.basename(plist)])    # the only agent it adds
         with open(plist, "rb") as fh:
             job = plistlib.load(fh)
-        self.assertEqual(job["ProgramArguments"][1:], [launchd_support.linked(self.home, "harness-digest")])   # #838
+        self.assertEqual(job["ProgramArguments"][1:],
+                         [launchd_support.linked(self.home, "harness-digest"), "--scheduled"])          # #838, #872
         self.assertEqual(job["StartCalendarInterval"], {"Hour": 8, "Minute": 30})
         self.assertIn(["bootstrap", f"gui/{os.getuid()}", plist], self.lines(self.launch_log))
         self.assertIn("harness-digest: wrote", p.stdout)
