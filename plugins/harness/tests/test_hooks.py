@@ -32,7 +32,7 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from gitrepo_support import copy_repo, make_template
+from gitrepo_support import copy_repo, make_template, run_in_process
 
 HOOKS = Path(__file__).resolve().parent.parent / "hooks"
 SHIM_DIR = HOOKS.parent / "shim"
@@ -2378,6 +2378,369 @@ class ReadonlyBashTests(HookTestCase):
             with self.subTest(stdin=stdin):
                 r = self.run_hook("readonly_bash.py", stdin)
                 self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+
+class ReadonlyScratchTests(HookTestCase):
+    """#853: mkdir and output redirections pass in the temporary folder Claude Code gives a session,
+    /tmp/claude-<uid>/... (/private/tmp/... on a Mac), and nowhere else."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        temp = Path(os.path.realpath("/tmp"))
+        root = temp / f"claude-{os.getuid()}"
+        root.mkdir(mode=0o700, exist_ok=True)  # left in place: other tests and sessions share it
+        session = Path(tempfile.mkdtemp(prefix="hr-", dir=root))
+        self.addCleanup(shutil.rmtree, session, True)
+        self.scratch = session / "scratchpad"
+        self.scratch.mkdir()
+        # Beside the scratch root, wherever TMPDIR points when an agent runs the tests.
+        self.outside = Path(tempfile.mkdtemp(prefix="hr-", dir=temp))
+        self.addCleanup(shutil.rmtree, self.outside, True)
+        self.home, self.tmpdir = self.outside / "home", self.outside / "tmp"
+        for d in (self.home, self.tmpdir):
+            d.mkdir()
+        self.env.update(HOME=str(self.home), TMPDIR=str(self.tmpdir))
+        self.spawned = False
+
+    def judge(self, command: str, agent: str = "harness:reviewer", cwd: Path | None = None):
+        """The refusal's reason, or None when the command may run: the test's first call is a real
+        process, the others run in this one."""
+        payload = {
+            "session_id": "sess-1",
+            "cwd": str(cwd or self.scratch),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+            "agent_id": "agent-1",
+            "agent_type": agent,
+        }
+        if self.spawned:
+            r = run_in_process(HOOKS / "readonly_bash.py", stdin=json.dumps(payload), cwd=str(self.tmp), env=self.env)
+        else:
+            self.spawned = True
+            r = self.run_hook("readonly_bash.py", payload)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        if not r.stdout.strip():
+            return None
+        decision = json.loads(r.stdout)["hookSpecificOutput"]
+        self.assertEqual(decision["permissionDecision"], "deny")
+        return decision["permissionDecisionReason"]
+
+    def test_scratch_targets_pass(self):
+        s = self.scratch
+        as_tmp = Path("/tmp") / s.relative_to(os.path.realpath("/tmp"))
+        for command in (
+            f"mkdir -p {s}/x && git diff > {s}/x/out.txt",
+            f"mkdir {s}/x",
+            f"mkdir -p {s}/x/y/z",
+            f"mkdir -p {s}/a {s}/b",
+            f"mkdir -p '{s}/with space'",
+            f"echo hi > {s}/out.txt",
+            f'echo hi > "{s}/out.txt"',
+            f"grep -rn foo src >> {s}/out.txt",
+            f"pytest -q &> {s}/out.txt",
+            f"pytest -q > {s}/out.txt 2>&1",
+            f"grep -rn foo src 2>/dev/null > {s}/out.txt",
+            f"git log --oneline | head > {s}/log.txt; cat {s}/log.txt",
+            f"(mkdir -p {s}/x; ls > {s}/x/ls.txt)",
+            f"bash -c 'echo hi > {s}/out.txt'",
+            f"cat > {s}/notes.txt <<'EOF'\nrm -rf build\nEOF",
+            f"mkdir -p {as_tmp}/x && ls > {as_tmp}/x/out.txt",
+        ):
+            for agent in ("harness:reviewer", "harness:researcher"):
+                with self.subTest(command=command, agent=agent):
+                    self.assertIsNone(self.judge(command, agent))
+
+    def test_everything_outside_the_scratch_is_refused(self):
+        s, out, home = self.scratch, self.outside, self.home
+        temp, uid = out.parent, os.getuid()
+        repo = out / "repo"
+        copy_repo(_SHARED["template"], repo)
+        inner, tree = s / "repo", s / "tree"  # a repository and a worktree inside the scratch folder
+        copy_repo(_SHARED["template"], inner)
+        self.git(inner, "worktree", "add", "-q", "-b", "topic", str(tree))
+        (s / "sub").mkdir()
+        (s / "f").write_text("x\n")
+        (out / "deep").mkdir()
+        (s / "link").symlink_to(out / "deep")
+        (s / "file-link").symlink_to(repo / "README.md")
+        (s / "dangling").symlink_to(out / "not-yet")
+
+        with self.subTest("control: the same folder takes both forms"):
+            self.assertIsNone(self.judge(f"mkdir -p {s}/x && echo hi > {s}/x/out.txt"))
+
+        # Judged from inside the scratch folder: a target that is not a literal absolute path must not
+        # pass by being joined to it.
+        places = {
+            "a repository": f"{repo}/x",
+            "a repository in the scratch folder": f"{inner}/new/x",
+            "its .git": f"{inner}/.git/hooks/x",
+            "a worktree in the scratch folder": f"{tree}/x",
+            "home": f"{home}/x",
+            "home as ~": "~/x",
+            "home as $HOME": "$HOME/x",
+            "the temporary folder": f"{temp}/x",
+            "TMPDIR": f"{self.tmpdir}/x",
+            "a sibling with the same prefix": f"{temp}/claude-{uid}x/x",
+            "another user's folder": f"{temp}/claude-{uid + 1}/x",
+            "a relative path out": f"../../../{out.name}/x",
+            "a link out": f"{s}/link/x",
+            "a link to a file outside": f"{s}/file-link",
+            "a dangling link out": f"{s}/dangling",
+            "back up through a link": f"{s}/link/../x",
+            "..": f"{s}/../../../{out.name}/x",
+            ".. from a folder that does not exist": f"{s}/no/../../../../{out.name}/x",
+            "a variable": "$OUT",
+            "a variable under the scratch folder": f"{s}/$NAME",
+            "a quoted variable": f'"{s}/${{NAME}}/x"',
+            "* under the scratch folder": f"{s}/*/x",
+            "? under the scratch folder": f"{s}/su?/x",
+            "[] under the scratch folder": f"{s}/[s]ub/x",
+            "a substitution": "$(mktemp -d)/x",
+            "a substitution under the scratch folder": f"{s}/$(date +%s)",
+            "backticks": f"{s}/`date +%s`",
+        }
+        rows = [(label, form.format(target), "") for label, target in places.items()
+                for form in ("mkdir -p {}", "echo hi > {}")]
+        rows += [("another form", form.format(f"{repo}/x"), "")
+                 for form in ("mkdir {}", "ls >> {}", "ls &> {}", "ls 2> {}")]
+        # One allowed target does not carry a refused one; the reason quotes the part that is refused.
+        rows += [("mixed", command, part) for command, part in (
+            (f"mkdir -p {s}/x {repo}/y", "mkdir"),
+            (f"mkdir -p {repo}/y {s}/x", "mkdir"),
+            (f"mkdir -p {{{s}/x,{repo}/y}}", "mkdir"),
+            (f"echo hi > {s}/x > {repo}/y", "echo"),
+            (f"pytest -q > {s}/x 2> {repo}/y", "pytest"),
+            (f"mkdir -p {s}/x > {repo}/y", "mkdir"),
+            (f"mkdir -p {repo}/y > {s}/x", "mkdir"),
+            (f"mkdir -p {s}/x && echo hi > {repo}/y", f"echo hi > {repo}/y"),
+            (f"echo hi > {s}/x; mkdir {repo}/y", f"mkdir {repo}/y"),
+            (f"D={s}; mkdir -p $D/x", "mkdir -p $D/x"),
+            (f"bash -c 'echo hi > {s}/x; mkdir {repo}/y'", "bash -c"),
+            # the folder a relative target lands in is the one cd went to, not the session's
+            (f"cd {repo} && echo hi > y", "echo hi > y"),
+            (f"cd {repo} && mkdir -p y", "mkdir -p y"),
+            # xargs and find add targets the command does not show
+            (f"echo {repo}/y | xargs mkdir -p", "xargs mkdir -p"),
+            (f"echo {repo}/y | xargs mkdir -p {s}/x", "xargs mkdir -p"),
+            (f"find {repo} -type d -exec mkdir -p {{}}/y \\;", "find"),
+        )]
+        rows += [("another writer in the scratch folder", command, "") for command in (
+            f"rm -rf {s}/sub",
+            f"rmdir {s}/sub",
+            f"unlink {s}/f",
+            f"mv {s}/f {s}/g",
+            f"cp {repo}/README.md {s}/g",
+            f"echo hi | tee {s}/g",
+            f"touch {s}/g",
+            f"chmod +x {s}/f",
+            f"chown {uid} {s}/f",
+            f"chgrp {os.getgid()} {s}/f",
+            f"ln -s {repo} {s}/g",
+            f"truncate -s 0 {s}/f",
+            f"dd if=/dev/zero of={s}/g count=1",
+            f"sed -i '' s/x/y/ {s}/f",
+            f"perl -pi -e s/x/y/ {s}/f",
+            f"find {s} -name f -delete",
+            f"python3 -c \"open('{s}/g', 'w').write('1')\"",
+            f"git init {s}/g",
+            f"git diff --output={s}/g",
+            f"rm -rf {s}/sub > {s}/log.txt",
+            f"mkdir -p {s}/x && rm -rf {s}/sub",
+        )]
+        for label, command, part in rows:
+            with self.subTest(label, command=command):
+                reason = self.judge(command)
+                self.assertIsNotNone(reason, "allowed")
+                self.assertTrue(reason.startswith(f'Refused "{part}'), reason)
+                self.assertIn("The reviewer only reads", reason)
+
+        for command in ("echo hi > x", "mkdir -p x"):
+            with self.subTest("a relative path, the session in a repository", command=command):
+                self.assertIsNotNone(self.judge(command, "harness:researcher", cwd=repo))
+
+    def test_unusual_syntax_voids_the_scratch_permission(self):
+        """The permission holds for a command in plain syntax: a short list says what may stand outside
+        quotes and here-document bodies. With anything else in the command, a write to a scratch path
+        is refused and the reason names the piece."""
+        s, out = self.scratch, self.outside
+        repo, new = out / "repo", out / "new"
+        copy_repo(_SHARED["template"], repo)
+        (s / "f").write_text("x\n")
+        (out / "kept.txt").write_text("x\n")
+        os.link(out / "kept.txt", s / "hard")
+        (s / "to-hard").symlink_to(s / "hard")
+
+        hidden = f"mkdir -p {s}/x < <(true) {new}"  # the shells make both folders
+        proc, arith, cr = r"<\(", r"\(\(", r"(?i)carriage return|\\r"
+        # (what it is, the command, the piece of syntax the reason names or None)
+        rows = [
+            ("a process substitution as the input", hidden, proc),
+            ("as the here-string", f"mkdir -p {s}/x <<< <(true) {new}", proc),
+            ("a # right after it starts no comment", f"mkdir -p {s}/x <(true)# {new}", proc),
+            ("an output one", f"mkdir -p {s}/x >(cat)# {new}", r">\("),
+            ("a ) in its comment", f"mkdir -p {s}/x <(echo # )\n) {new}", proc),
+            ("a ) in its here-document", f"mkdir -p {s}/x <(cat <<'E'\n)\nE\n) {new}", proc),
+            ("a ) in its case pattern", f"mkdir -p {s}/x <(case a in a)\n true;; esac) {new}", proc),
+            ("in another part of the command", f"mkdir -p {s}/x && diff <(git show HEAD:a.py) a.py", proc),
+            # the same where the command is not the first or the outermost one
+            ("in a script", f"bash -c 'mkdir -p {s}/x < <(true) {new}'", proc),
+            ("in a script from a here-document", f"bash <<'E'\n{hidden}\nE", proc),
+            ("in a substitution", f"echo $({hidden})", proc),
+            ("in a quoted substitution", f'echo "$({hidden})"', proc),
+            ("after a here-document", f"cat > {s}/a <<'E'\n((\nE\n{hidden}", proc),
+            ("after quoted text like a here-document", f"echo \"<<'E'\" > {s}/a\n{hidden}", proc),
+            ("after an apostrophe in a comment", f"ls  # don't\n{hidden}  # '", proc),
+            # ((
+            ("(( as the target", f"echo hi > ((README).md) {s}/x", arith),
+            ("((...)) as the target", f"echo hi > ((README.md)) {s}/x", arith),
+            ("((...)) as an operand", f"setopt nonomatch; mkdir -p {s}/x ((a))", arith),
+            ("((...)) as the target, after a line", f"setopt nonomatch\necho hi > ((a)) {s}/x", arith),
+            # a redirection followed by another one before its word
+            ("a number range as the target", f"echo hi > <1-5> {s}/y", None),
+            ("an open range as the target", f"echo hi > <-> {s}/y", None),
+            ("a range, then >>", f"echo hi > <1-5>>{s}/y", None),
+            ("a number as the target", f"echo hi > 12>{s}/y", None),
+            # what stands before a redirection is a descriptor only as one plain digit
+            ("two digits", f"mkdir -p {s}/x 12>{s}/y", "12"),
+            ("two digits before an input", f"mkdir -p {s}/x 12</dev/null", "12"),
+            ("a quoted digit", f"mkdir -p {s}/x '2'>{s}/y", None),
+            ("a digit after empty quotes", f"mkdir -p {s}/x ''2>{s}/y", None),
+            ("an escaped digit", f"mkdir -p {s}/x \\2>{s}/y", None),
+            ("a digit outside ASCII", f"mkdir -p {s}/x \u00b2>{s}/y", None),
+            # a carriage return is part of a name
+            ("a carriage return as an operand", f"mkdir -p {s}/x \r\n", cr),
+            ("as the target", f"echo hi > \r {s}/x", cr),
+            ("in a folder's name", f"echo hi > {s}/cr\r/x", cr),
+            ("at the end of a name", f"echo hi > {s}/f\r", cr),
+            # the other redirections
+            ("<&- with a word", f"mkdir -p {s}/x <&-{new}", "<&"),
+            ("<& with a digit and a word", f"mkdir -p {s}/x <&0{new}", "<&"),
+            ("<>", f"cat <> {s}/f", "<>"),
+            (">& with a file", f"echo hi >& {s}/x", None),
+            # harmless here, and not on the list of what a command may hold
+            ("backticks", f"echo `date` > {s}/x", None),
+            ("an ANSI-C string", f"echo $'a\\tb' > {s}/x", None),
+            ("a ( inside a word", f"ls *(N) > {s}/x", None),
+            ("a digit before &>", f"2&>{s}/x ls", "2&>"),
+            ("[[", f"mkdir -p {s}/x; [[ a =~ a|#c ]] && ls", r"\[\["),
+            ("a [ after a name", f"mkdir -p {s}/x; a[ # ]=1 ls", r"a\["),
+            ("a word after a }", f"{{ mkdir -p {s}/x; }} always {{ ls; }}", None),
+            ("a continued line right after &", f"mkdir -p {s}/x &\\\n> {s}/y", None),
+        ]
+        # The shell runs the substitutions in a here-document whose delimiter is not quoted.
+        rows += [("an unquoted here-document", command, None) for command in (
+            f"cat > {s}/notes.md <<EOF\nThe fix runs `git stash` first\nEOF",
+            f"cat > {s}/notes.md <<EOF\n$(mkdir -p {repo}/y)\nEOF",
+            f"cat > {s}/notes.md <<-EOF\n\t$(mkdir -p {repo}/y)\n\tEOF",
+            f"cat <<EOF | head > {s}/notes.md\n$(mkdir -p {repo}/y)\nEOF",
+            f"cat > {s}/a <<'EOF'\nx\nEOF\ncat > {s}/b <<EOF\n`git stash`\nEOF",
+        )]
+        rows += [("what find runs", command, None) for command in (
+            f"find {s}/f -exec mkdir -p {s}/x + {new} \\;",
+            f"find {s}/f -exec mkdir -p {s}/x \\;",
+            f"find {s}/f -execdir mkdir -p {s}/x \\;",
+            f"find {s}/f -ok mkdir -p {s}/x \\;",
+            f"find {s}/f -okdir mkdir -p {s}/x \\;",
+            f"find {s}/f -exec bash -c 'echo hi > {s}/x' \\;",
+        )]
+        rows += [("a file with a second name outside", command, None) for command in (
+            f"echo hi > {s}/hard",
+            f"echo hi >> {s}/hard",
+            f"echo hi > {s}/to-hard",
+        )]
+        for label, command, piece in rows:
+            with self.subTest(label, command=command):
+                reason = self.judge(command)
+                self.assertIsNotNone(reason, "allowed")
+                self.assertTrue(reason.startswith('Refused "'), reason)
+                self.assertIn("The reviewer only reads", reason)
+                if piece:  # looked for after the quoted command, which holds it anyway
+                    self.assertRegex(reason.split('": ', 1)[1].replace(str(s), "<scratch>"), piece)
+
+    def test_everyday_commands_keep_the_scratch_permission(self):
+        s = self.scratch
+        (s / "sub" / "inner").mkdir(parents=True)  # a folder has several links of its own
+        (s / "f").write_text("x\n")
+        odd = "`git stash` $(git stash) $((1 + 1)) ((a)) <(b) >(c) <& <> 12> > > \u00b2>\r"
+        for command in (
+            f"mkdir -p {s}/a {s}/b {s}/c/d",
+            f"mkdir -p {s}/sub {s}/sub/inner/new",
+            f"echo hi > {s}/f; echo hi >> {s}/f",
+            f"git diff > {s}/x 2>&1",
+            f"git diff main...HEAD 2>/dev/null > {s}/x",
+            f"pytest -q 1>{s}/out.txt 2>{s}/err.txt",
+            f"ls >| {s}/x; ls &>> {s}/x",
+            f"pytest -q 2>&1 | tail -n 20 > {s}/x",
+            f"git log --oneline | head -n 20 > {s}/x || echo none",
+            f"pytest -q > {s}/x 2>&1 &",
+            f"sort < {s}/f > {s}/x",
+            f'grep foo <<< "$USER" > {s}/x',
+            f"(cd src && ls) > {s}/x",
+            f"{{ git status; git diff; }} > {s}/x",
+            # here-documents: data when the delimiter is quoted, and harmless without a substitution
+            f"cat > {s}/notes.md <<'EOF'\n{odd}\nit's \"odd\nEOF",
+            f'cat > {s}/notes.md <<"EOF"\n{odd}\nEOF\nmkdir -p {s}/x',
+            f"cat > {s}/notes.md <<\\EOF\n{odd}\nEOF",
+            f"cat > {s}/notes.md <<EOF\n$USER's note: 2 < 3, ((a)), <(b), 12> and <&\nEOF",
+            # loops
+            f"for f in a.py b.py; do wc -l $f; done > {s}/x",
+            f'for f in a.py b.py; do\n  head -n 3 "$f" >> {s}/x\ndone',
+            f"while read -r f; do echo ${{f}}; done < {s}/f > {s}/x",
+            # substitutions as arguments
+            f'git show "$(git rev-parse HEAD)" > {s}/x',
+            f"git diff $(git merge-base main HEAD) > {s}/x",
+            # quoted text and comments
+            f"echo '{odd}' > {s}/x",
+            f'grep -rnE "<\\(|\\(\\(|<&|<>|12>" src > {s}/x',
+            f"mkdir -p {s}/x  # don't use <(a) or ((b)) here",
+            # find's own redirection is not what -exec runs
+            f"find . -name '*.py' -exec grep -l foo {{}} + > {s}/x",
+            f"find . -name '*.py' -exec grep -l foo {{}} \\; > {s}/x",
+            f"echo 'git status' > {s}/a.sh && bash {s}/a.sh",
+            # no scratch path, so no permission to lose
+            "diff <(git show HEAD:a.py) a.py 2>/dev/null",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.judge(command))
+
+    def test_empty_here_documents_keep_the_scratch_permission(self):
+        """A here-document may hold nothing. Each command is judged twice: writing to a scratch path
+        where the {} is, and writing to a path outside there."""
+        s, out = self.scratch, self.outside
+        for label, form in (
+            ("the only command", "cat > {} <<E\nE"),
+            ("first", f"cat > {s}/a <<E\nE\nls > {{}}"),
+            ("in the middle", f"mkdir -p {s}/x\ncat > {s}/x/a <<E\nE\nls > {{}}"),
+            ("last", f"ls > {{}}; cat > {s}/a <<E\nE"),
+            ("last, with a newline", f"ls > {{}}; cat > {s}/a <<E\nE\n"),
+            ("two on one line", f"cat > {s}/a <<E; cat > {{}} <<F\nE\nF"),
+            ("before one with text", f"cat > {s}/a <<E\nE\ncat > {{}} <<E\nx\nE"),
+            ("after one with text", f"cat > {s}/a <<E\nx\nE\ncat > {{}} <<E\nE"),
+        ):
+            for quote in ("", "'"):
+                command = re.sub(r"<<(\w)", rf"<<{quote}\1{quote}", form)
+                with self.subTest(label, command=command):
+                    self.assertIsNone(self.judge(command.format(f"{s}/new")))
+                    reason = self.judge(command.format(f"{out}/new"))
+                    self.assertIsNotNone(reason, "allowed")
+                    self.assertIn(f"it writes to {out}/new through a redirection", reason)
+
+    def test_many_here_documents_are_judged_in_time(self):
+        """The hook has 10 s, so its time may not grow with the square of their number. Measured as this
+        process's CPU time, which other work on the machine hardly changes."""
+        s, out = self.scratch, self.outside
+        self.assertIsNone(self.judge(f"echo hi > {s}/x"))  # the real process; the others run in this one
+        for delimiter in ("'E'", "E"):
+            with self.subTest(delimiter=delimiter):
+                many = f"cat <<{delimiter}\nx\nE\n" * 5000
+                start = time.process_time()
+                reason = self.judge(f"mkdir -p {s}/x && echo hi > {s}/x/o\n{many}echo hi > {out}/new")
+                spent = time.process_time() - start
+                # refused for its last line alone, so all before it was read and found plain
+                self.assertIsNotNone(reason, "allowed")
+                self.assertTrue(reason.startswith(f'Refused "echo hi > {out}/new"'), reason)
+                self.assertLess(spent, 3)
 
 
 class ReadonlyRulesTests(unittest.TestCase):

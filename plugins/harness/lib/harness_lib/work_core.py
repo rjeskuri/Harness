@@ -33,8 +33,8 @@ from harness_lib.repo import NotARepository, RepoError, git_index_transaction, r
 from harness_lib import repo as _repo
 from harness_lib.routing import (CODEX_CODER, CODEX_REVIEWER, GEMINI_LADDER, codex_code_route,
                                  codex_planner_route, codex_review_route, gemini_code_route, gemini_review_route)
-from harness_lib.routing import EFFORTS, REVIEW_FABLE_EFFORT, cached_code_route, code_route, load_routing
-from harness_lib.routing import next_attempt_route, review_route
+from harness_lib.routing import DEFAULT_EFFORT, EFFORTS, REVIEW_FABLE_EFFORT, cached_code_route, code_route
+from harness_lib.routing import load_routing, next_attempt_route, review_route
 from harness_lib.settings import DEFAULT_SOURCE_EXEMPT, DEFAULT_TEST_PATTERNS, patterns, setting, settings_env
 from harness_lib.settings import TEST_CONFIG, committed_env, glob_match, other_project, project_setting, setting_from
 from harness_lib.registry import load_registry

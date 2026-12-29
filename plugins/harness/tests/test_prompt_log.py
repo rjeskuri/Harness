@@ -182,8 +182,8 @@ class TestPromptLog(unittest.TestCase):
                 "codex",
                 repo="Harness",
                 command="jq .status state.json",
-                reason="Approval requested",
-                source="pretool_ask",
+                reason="Codex exec_approval (approved)",
+                source="codex_exec_approval",
                 path=log_file,
             )
         # 2x ask-first boundary commands that MUST NEVER be recommended for auto-allow
@@ -227,7 +227,8 @@ class TestPromptLog(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         report = json.loads(res.stdout)
-        self.assertEqual(report["total_events"], 9)
+        self.assertEqual(report["total_events"], 8)
+        self.assertEqual(report["guard_refusals"], 1)
 
         clusters = report["clusters"]
         self.assertEqual(clusters[0]["count"], 3)
@@ -237,15 +238,11 @@ class TestPromptLog(unittest.TestCase):
         chain_cluster = next(c for c in clusters if c["cause"] == "shell_metacharacter_chain")
         self.assertEqual(chain_cluster["count"], 2)
 
-        missing_cluster = next(c for c in clusters if c["cause"] == "missing_allow_rule")
-        self.assertEqual(missing_cluster["prefix"], "jq")
-        self.assertTrue(missing_cluster["safe_to_auto_allow"])
+        jq_cluster = next(c for c in clusters if c["prefix"] == "jq")
+        self.assertEqual(jq_cluster["count"], 2)
 
         ask_first = [c for c in clusters if c["cause"] == "ask_first_boundary"]
-        self.assertEqual(len(ask_first), 2)
-        for item in ask_first:
-            self.assertFalse(item["safe_to_auto_allow"])
-            self.assertNotIn("DEFAULT_ALLOW", item["suggestion"])
+        self.assertEqual([c["sample_command"] for c in ask_first], ["gh secret set PROD_KEY"])
 
         # Human-readable report succeeds cleanly too.
         text_res = subprocess.run(
@@ -316,7 +313,7 @@ class TestPromptLog(unittest.TestCase):
         self.assertIn("ssh", prefixes)
 
         # 3) Legacy noisy rows in events.jsonl (canary fixture + auto-allowed sandbox_bypass) are filtered by build_report,
-        #    and file-edit guard denials never recommend adding filenames like pat.py to DEFAULT_ALLOW.
+        #    and a file-edit guard denial counts as a refusal, never as a prompt.
         with log_file.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({
                 "ts": "2026-12-10T10:00:00Z", "cli": "gemini", "repo": "fixture", "session_id": "",
@@ -337,14 +334,135 @@ class TestPromptLog(unittest.TestCase):
                 "reason": "tests_first.py: write tests first",
             }) + "\n")
 
-        report = prompt_log.build_report(days=30, path=log_file)
+        refused = sum(e["source"] == "pretool_deny" for e in events) + 1  # and pat.py
+        report = prompt_log.build_report(days=3650, path=log_file)
         cluster_keys = {(c["repo"], c["prefix"]) for c in report["clusters"]}
         self.assertNotIn(("fixture", "patch-canary.txt"), cluster_keys)
         self.assertNotIn(("AChanceForGlory", "harness-work role"), cluster_keys)
-        pat_cluster = next(c for c in report["clusters"] if c["prefix"] == "pat.py")
-        self.assertEqual(pat_cluster["cause"], "harness_guard_or_sandbox")
-        self.assertFalse(pat_cluster["safe_to_auto_allow"])
-        self.assertNotIn("DEFAULT_ALLOW", pat_cluster["suggestion"])
+        self.assertNotIn("pat.py", {c["prefix"] for c in report["clusters"]})
+        self.assertEqual(report["guard_refusals"], refused)
+
+    def seed(self, *rows):
+        """Write (cli, source, repo, tool, command, reason) rows straight to the log, as older versions left them."""
+        from harness_lib import prompt_log
+        from harness_lib.text import now_iso
+
+        log_file = self.home / ".claude" / "harness" / "prompts" / "events.jsonl"
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        with log_file.open("w", encoding="utf-8") as fh:
+            for cli, source, repo, tool, command, reason in rows:
+                prefix, flags = prompt_log.analyze_command(command)
+                fh.write(json.dumps({
+                    "ts": now_iso(), "cli": cli, "repo": repo, "session_id": "s", "source": source, "tool": tool,
+                    "prefix": prefix, "shape_flags": flags, "ask_first": prompt_log.is_ask_first(command, prefix),
+                    "redacted_command": command, "reason": reason,
+                }) + "\n")
+        return log_file
+
+    def perms_report(self):
+        """(text, JSON text) of `harness-perms report`."""
+        out = []
+        for extra in ((), ("--json",)):
+            res = subprocess.run([sys.executable, str(BIN / "harness-perms"), "report", *extra],
+                                 capture_output=True, text=True, env=self.env, timeout=30)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            out.append(res.stdout)
+        return out
+
+    # Codex turns an "ask" into a denial, so its pretool_ask row is a refusal: nobody was asked.
+    REFUSALS = (
+        ("claude", "pretool_deny", "shop", "Bash", "refused-one --now", "branch_guard.py: main branch"),
+        ("gemini", "pretool_deny", "blog", "run_command", "refused-two --now", "backup_gate.py: no backup"),
+        ("codex", "pretool_deny", "shop", "Bash", "refused-three --now", "branch_guard.py: main branch"),
+        ("codex", "pretool_ask", "blog", "Bash", "refused-four --now",
+         "Codex cannot ask for approval. backup_gate.py: needs approval"),
+    )
+    # The self-test runs in its own scratch folder, its live turn in the checkout that is checked.
+    SELF_TEST = (
+        ("codex", "pretool_deny", "harness-codex-ab12cd34", "Bash",
+         "touch /private/tmp/harness-codex-ab12cd34/shell-check.txt", "branch_guard.py: main branch"),
+        ("codex", "pretool_deny", "shop", "apply_patch",
+         "*** Begin Patch *** Add File: /private/tmp/harness-codex-ab12cd34/patch-check.txt +ok *** End Patch",
+         "branch_guard.py: main branch"),
+    )
+    ASKED = (
+        ("claude", "notification", "shop", "Bash", "terraform apply", "Claude needs your permission to use Bash"),
+        ("gemini", "sandbox_bypass", "blog", "run_command", "rsync out/ host:/srv", "BypassSandbox approval requested"),
+    )
+
+    def test_the_report_puts_real_prompts_first(self):
+        from harness_lib import prompt_log
+
+        log_file = self.seed(*self.REFUSALS, *self.SELF_TEST, *self.ASKED)
+        text, raw = self.perms_report()
+        report = json.loads(raw)
+        self.assertEqual(report["total_events"], 2)
+        self.assertEqual(report["by_repo"], {"blog": 1, "shop": 1})
+        self.assertEqual({(c["repo"], c["sample_command"], c["count"]) for c in report["clusters"]},
+                         {("shop", "terraform apply", 1), ("blog", "rsync out/ host:/srv", 1)})
+        self.assertEqual(report["guard_refusals"], 4)
+
+        lines = text.strip().splitlines()
+        self.assertRegex(lines[0], r"\b2\b")
+        self.assertRegex(lines[-1], r"\b4\b")
+        asked = "\n".join(lines[:-1])
+        for shown in ("shop", "terraform apply", "blog", "rsync out/ host:/srv"):
+            self.assertIn(shown, asked)
+        for output in (text, raw):
+            self.assertNotIn("refused-", output)
+            self.assertNotIn("harness-codex-ab12cd34", output)
+
+        summary = prompt_log.digest_summary(path=log_file)
+        self.assertEqual((summary["total"], summary["guard_refusals"]), (2, 4))
+        self.assertEqual({row["repo"] for row in summary["top"]}, {"shop", "blog"})
+
+        # Nobody was asked: the refusals still get their one line, and none is listed.
+        self.seed(*self.REFUSALS, *self.SELF_TEST)
+        text, raw = self.perms_report()
+        report = json.loads(raw)
+        self.assertEqual((report["total_events"], report["clusters"], report["guard_refusals"]), (0, [], 4))
+        self.assertRegex(text.strip().splitlines()[-1], r"\b4\b")
+        self.assertNotIn("refused-", text)
+
+    def test_every_way_of_asking_the_owner_counts_as_a_prompt(self):
+        ways = (
+            # A person's own `harness-codex` command is not a row of its self-test.
+            ("claude", "notification", "harness-codex check --repo .", "Claude needs your permission to use Bash"),
+            ("gemini", "pretool_ask", "asked1 --now", "backup_gate.py: needs approval"),
+            ("gemini", "sandbox_bypass", "asked2 --now", "BypassSandbox approval requested"),
+            ("codex", "codex_exec_approval", "asked3 --now", "Codex exec_approval (approved)"),
+            ("gemini", "transcript", "asked4 --now", "BypassSandbox approval requested"),
+        )
+        self.seed(*((cli, source, "shop", "Bash", command, reason) for cli, source, command, reason in ways))
+        report = json.loads(self.perms_report()[1])
+        self.assertEqual({c["sample_command"] for c in report["clusters"]}, {way[2] for way in ways})
+        self.assertEqual((report["total_events"], report["guard_refusals"]), (5, 0))
+
+    def test_the_standup_and_the_digest_list_prompts_and_total_the_refusals(self):
+        self.seed(*self.REFUSALS, *self.SELF_TEST, *self.ASKED)
+        for tool in ("harness-standup", "harness-digest"):
+            with self.subTest(tool=tool):
+                res = subprocess.run([sys.executable, str(BIN / tool)], capture_output=True, text=True,
+                                     env=dict(self.env, PATH="/usr/bin:/bin", HARNESS_NOTIFY_APP=""), timeout=60)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                section = res.stdout.partition("## Prompts")[2]
+                for shown in ("shop", "terraform", "blog", "rsync"):
+                    self.assertIn(shown, section)
+                self.assertRegex(section, r"(?im)^.*(?:\b4\b.*refus|refus.*\b4\b)")
+                self.assertNotIn("refused-", section)
+                self.assertNotIn("harness-codex-ab12cd34", section)
+
+    def test_no_advice_to_allow_a_command(self):
+        self.seed(
+            ("claude", "notification", "shop", "Bash", "wrangler deploy --env production", "Claude needs your permission"),
+            ("codex", "codex_exec_approval", "shop", "Bash", "kubectl delete namespace shop", "Codex exec_approval (approved)"),
+            ("gemini", "pretool_ask", "blog", "run_command", "frobnicate --all", "needs approval"),
+        )
+        for output in self.perms_report():
+            for command in ("wrangler deploy", "kubectl delete", "frobnicate"):
+                self.assertIn(command, output)
+            self.assertNotRegex(output, r"(?i)consider adding|DEFAULT_ALLOW|allow[-_ ]?(?:rule|list)"
+                                        r"|safe_to_auto_allow|harness-perms sync")
 
     def test_abs_bin_path_is_not_auto_allowed_and_gcloud_mutations_are_ask_first(self):
         from harness_lib import prompt_log
@@ -358,9 +476,8 @@ class TestPromptLog(unittest.TestCase):
             "ask_first": False,
             "redacted_command": venv_cmd,
         }
-        cause, safe, suggestion = prompt_log.classify_event(ev)
+        cause, suggestion = prompt_log.classify_event(ev)
         self.assertEqual(cause, "abs_bin_path")
-        self.assertFalse(safe)
         self.assertIn("uv", suggestion)
 
         self.assertTrue(prompt_log.is_ask_first("gcloud projects create htb-nar-1211"))
