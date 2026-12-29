@@ -354,7 +354,7 @@ def leave_with_the_runner(runner: int, me: int, getppid=os.getppid, killpg=os.ki
     killpg(me, signal.SIGKILL)
 
 
-def worker_loop(pycache_dir: str) -> int:
+def worker_loop(pycache_dir: str, runner: int) -> int:
     """Persistent warm worker reading JSON requests on duplicated fd 0 and writing JSON results on duplicated fd 1."""
     in_fd = os.dup(0)
     out_fd = os.dup(1)
@@ -364,7 +364,7 @@ def worker_loop(pycache_dir: str) -> int:
     os.dup2(devnull, 0)
     proto_in = os.fdopen(in_fd, "r", encoding="utf-8")
     proto_out = os.fdopen(out_fd, "w", encoding="utf-8", buffering=1)
-    threading.Thread(target=leave_with_the_runner, args=(os.getppid(), os.getpid()), daemon=True).start()
+    threading.Thread(target=leave_with_the_runner, args=(runner, os.getpid()), daemon=True).start()
 
     tests_real = os.path.realpath(TESTS)
     os.chdir(TESTS)
@@ -493,7 +493,7 @@ class WarmWorker:
             if self.stopped:
                 return
             self.proc = subprocess.Popen(
-                [sys.executable, os.path.realpath(__file__), "--worker", self.pycache_dir],
+                [sys.executable, os.path.realpath(__file__), "--worker", self.pycache_dir, str(os.getpid())],
                 cwd=TESTS,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -573,9 +573,10 @@ def end_processes(workers: list[WarmWorker]) -> None:
     procs = []
     for w in workers:
         with w.lock:  # held while a pool thread starts the process
-            if w.proc is not None:
-                procs.append(w.proc)
-                signal_group(w.proc, signal.SIGTERM)
+            proc = w.proc  # read once: a pool thread may take it away
+        if proc is not None:
+            procs.append(proc)
+            signal_group(proc, signal.SIGTERM)
     deadline = time.monotonic() + 2
     for proc in procs:
         try:
@@ -654,8 +655,8 @@ def run_warm_pool(todo: list[str], jobs: int, verbose: bool, pycache_dir: str):
 
 
 def main() -> int:
-    if len(sys.argv) >= 3 and sys.argv[1] == "--worker":
-        return worker_loop(sys.argv[2])
+    if len(sys.argv) >= 4 and sys.argv[1] == "--worker":
+        return worker_loop(sys.argv[2], int(sys.argv[3]))
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("modules", nargs="*", help="test modules to run (default: every test_*.py)")

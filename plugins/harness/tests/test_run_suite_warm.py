@@ -1,6 +1,7 @@
 """Tests for warm persistent multi-worker execution in scripts/run_suite.py (#789)."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -114,7 +115,7 @@ class WarmRunSuiteTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def assert_stops(self, signals, meanwhile=lambda: None) -> None:
+    def assert_stops(self, signals) -> None:
         """Two workers are inside a module and more modules wait. After `signals`, half a second apart, the runner exits
         long before a module would end, no waiting module has started, and no worker is left."""
         pids = self.tmp / "pids"
@@ -148,7 +149,6 @@ class WarmRunSuiteTests(unittest.TestCase):
                 if i:
                     time.sleep(0.5)
                 runner.send_signal(sig)
-                meanwhile()
             wait_until(lambda: runner.poll() is not None, 20)
             expected = -signal.SIGKILL if signals[0] == signal.SIGKILL else 128 + signals[0]
             self.assertEqual(runner.poll(), expected, "None: still running 20 s after the signal")
@@ -168,16 +168,42 @@ class WarmRunSuiteTests(unittest.TestCase):
                 self.assert_stops([sig])
 
     def test_a_worker_that_ignores_the_signal_ends_too_and_lets_no_module_start(self) -> None:
-        """The first worker has to be killed. Meanwhile the second one's module ends and another module waits for it, the
-        signal comes once more, as when Ctrl-C is pressed twice, or the runner is gone without a word."""
+        """The first worker has to be killed. Meanwhile the second one's module, which ends once the first has got the
+        signal, would make room for another module, the signal comes once more, as when Ctrl-C is pressed twice, or the
+        runner is gone without a word."""
         go = self.tmp / "go"
-        self.write_module("deaf", "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)", padding=4000)
+        deaf = f"signal.signal(signal.SIGTERM, lambda *_: open({str(go)!r}, 'w').close()); time.sleep(60)"
+        self.write_module("deaf", deaf, padding=4000)
         self.write_module("short", f"for _ in range(1200): os.path.exists({str(go)!r}) or time.sleep(0.05)", padding=2000)
         self.write_module("waiting", "time.sleep(60)")
         for signals in ([signal.SIGTERM], [signal.SIGINT, signal.SIGINT], [signal.SIGKILL]):
             with self.subTest([sig.name for sig in signals]):
                 go.unlink(missing_ok=True)
-                self.assert_stops(signals, meanwhile=go.touch)
+                self.assert_stops(signals)
+
+    def test_a_worker_whose_runner_was_killed_before_it_looked_ends_too(self) -> None:
+        """The runner puts the first module into the pipe of a worker that is still starting."""
+        self.write_module("long", "time.sleep(60)")
+        runner = subprocess.Popen([sys.executable, "-c", ""])
+        runner.wait()
+        worker = subprocess.Popen(
+            [sys.executable, str(self.scripts_dir / "run_suite.py"), "--worker", str(self.tmp / "pycache"), str(runner.pid)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            worker.stdin.write(json.dumps({"module": "test_long"}) + "\n")
+            worker.stdin.flush()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                worker.wait(timeout=20)
+            self.assertEqual(worker.poll(), -signal.SIGTERM, "None: still running 20 s after its start")
+        finally:
+            worker.kill()
+            worker.wait()
+            worker.stdin.close()
 
 
 if __name__ == "__main__":
