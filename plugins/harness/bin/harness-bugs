@@ -6,7 +6,10 @@ harness-bugs.
 
 Usage:
     harness-bugs add "<text>" [--at PATH[:LINE]] [--ticket N] [--private] [--repo PATH] [--json]
-    harness-bugs list [--repo PATH] [--json]      # every line with its id, date, ticket and place
+    harness-bugs list [--repo PATH] [--json]      # the patterns, the largest first, then the open lines
+    harness-bugs show N [--public] [--repo PATH] [--json]      # one pattern; --public without its private lines
+    harness-bugs group --print [--fresh] [--repo PATH]         # what a grouper gets, as JSON
+    harness-bugs group --answer FILE [--fresh] [--repo PATH] [--json]      # check a grouper's answer and apply it
     harness-bugs path [--repo PATH]               # where the file is, or would be
     harness-bugs sync [--ticket N] [--repo PATH] [--json]      # the reviews' lines, from the recorded rounds
 """
@@ -41,10 +44,44 @@ def cmd_add(args, path):
     emit(args.json, {"result": result, "path": path, **entry}, text)
 
 
+def size(pattern):
+    return (f"{bugs.counted(pattern['count'], 'line')}, {bugs.counted(pattern['tickets'], 'ticket')}, "
+            f"{pattern['private']} private")
+
+
 def cmd_list(args, path):
-    entries = bugs.read(path)
-    text = "\n".join(bugs.render(entry) for entry in entries) or "no bugs noted yet"
-    emit(args.json, {"path": path, "lines": entries}, text)
+    data = bugs.read(path)
+    text = []
+    for pattern in data["patterns"]:
+        text += [f"{pattern['number']}. {pattern['title']} ({size(pattern)})",
+                 *(bugs.render(entry) for entry in data["lines"] if entry["pattern"] == pattern["number"]), ""]
+    if text:
+        text.append("Not grouped")
+    text += [bugs.render(entry) for entry in data["lines"] if entry["pattern"] is None]
+    emit(args.json, {"path": path, **data}, "\n".join(text) or "no bugs noted yet")
+
+
+def cmd_show(args, path):
+    pattern = bugs.show(path, args.number, args.public)
+    text = [f"{pattern['number']}. {pattern['title']}", f"Change: {pattern['change'] or 'none given'}", "",
+            *(bugs.render(entry) for entry in pattern["lines"]), "",
+            size(pattern) + (", kept off a public board" if pattern["private"] else "")]
+    emit(args.json, pattern, "\n".join(text))
+
+
+def cmd_group(args, path):
+    if args.request:
+        emit(True, bugs.request(path, args.fresh), "")
+        return
+    if args.answer is None:
+        raise cli.Problem("group needs --print or --answer FILE")
+    done = bugs.group(path, args.answer, args.fresh)
+    new = done["new_patterns"]
+    text = [f"{bugs.counted(done['grouped'], 'line')} grouped, {bugs.counted(len(new), 'new pattern')}"
+            + (f" ({', '.join(map(str, new))})" if new else "") + f", {bugs.counted(done['open'], 'line')} left open"
+            + (f", {done['skipped']} skipped" if done["skipped"] else ""),
+            *(f"left out: {pattern['title']} ({pattern['why']})" for pattern in done["left_out"])]
+    emit(args.json, done, "\n".join(text))
 
 
 def cmd_path(_args, path):
@@ -66,14 +103,23 @@ def main():
     add.add_argument("--at", metavar="PATH[:LINE]", help="where the bug is")
     add.add_argument("--ticket", metavar="N", type=issue_number, help="the ticket it was found on")
     add.add_argument("--private", action="store_true", help="mark the line private")
-    listing = sub.add_parser("list", help="print every noted bug")
+    listing = sub.add_parser("list", help="print the patterns, the largest first, and every noted bug")
+    show = sub.add_parser("show", help="print one pattern: its title, its change and its lines")
+    show.add_argument("number", metavar="N", type=int, help="the pattern's number")
+    show.add_argument("--public", action="store_true", help="leave the private lines out, for a public board")
+    group = sub.add_parser("group", help="put lines of one kind together: print the request, or apply an answer")
+    way = group.add_mutually_exclusive_group()
+    way.add_argument("--print", dest="request", action="store_true", help="print what a grouper gets, as JSON")
+    way.add_argument("--answer", metavar="FILE", help="check a grouper's answer and apply it")
+    group.add_argument("--fresh", action="store_true", help="offer every line again and replace all patterns")
     where = sub.add_parser("path", help="print the file's absolute path, whether or not it exists")
     sync = sub.add_parser("sync", help="bring the reviews' lines in step with the recorded review rounds")
     sync.add_argument("--ticket", metavar="N", type=issue_number, help="only this ticket (default: every ticket)")
-    for p, fn in ((add, cmd_add), (listing, cmd_list), (where, cmd_path), (sync, cmd_sync)):
+    for p, fn in ((add, cmd_add), (listing, cmd_list), (show, cmd_show), (group, cmd_group), (where, cmd_path),
+                  (sync, cmd_sync)):
         p.add_argument("--repo", metavar="PATH", default=".", help="the project (default: the current directory)")
         p.set_defaults(func=fn)
-    for p in (add, listing, sync):
+    for p in (add, listing, show, group, sync):
         p.add_argument("--json", action="store_true", help="print JSON")
     args = parser.parse_args()
     args.func(args, bugs.bugs_path(args.repo))

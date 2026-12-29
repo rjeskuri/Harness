@@ -2,10 +2,8 @@
 
     python3 -m unittest discover -s plugins/harness/tests -p test_bugs.py
 
-Each test's first run of the tool is a real process, its further runs are in this process
-(gitrepo_support.run_in_process); the parallel test starts real processes only. The clock is pinned with
-HARNESS_NOW, and the zone is twelve hours behind UTC, so a local date would show as the day before. How an id
-is made is the tool's own business: the tests pin its shape (8 hex digits) and that no two lines share one.
+The fixtures are in bugs_support.py; the parallel test starts real processes only. How an id is made is the
+tool's own business: the tests pin its shape (8 hex digits) and that no two lines share one.
 """
 
 from __future__ import annotations
@@ -13,24 +11,16 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
 import unittest
-from pathlib import Path
 
 sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from gitrepo_support import GIT, copy_repo, make_template, run_in_process  # noqa: E402
+from bugs_support import ID, NEXT_DAY, TOOL, BugsTest, setUpModule, tearDownModule  # noqa: E402,F401
 
-TOOL = os.path.join(os.path.dirname(HERE), "bin", "harness-bugs")
-PATH = os.pathsep.join([os.path.dirname(GIT), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
-
-DAY = "2026-12-29T08:30:00Z"
-NEXT_DAY = "2026-12-30T08:30:00Z"
 TEXT = "A scheduled job stores the checkout's absolute path, so it fails unnoticed after the folder moves."
 PLACE = "scripts/install.sh:222"
 EXAMPLE = (TEXT, "--at", PLACE, "--ticket", "811")
@@ -42,94 +32,9 @@ One line per bug: the kind of mistake first, then what goes wrong. To add one by
 
 - {TEXT} [<id> 2026-12-29 #811 at {PLACE}]
 """
-ID = r"[0-9a-f]{8}"
-
-_ROOT = {}
 
 
-def setUpModule():
-    _ROOT["path"] = os.path.realpath(tempfile.mkdtemp(prefix="harness-bugs-module-"))
-
-
-def tearDownModule():
-    shutil.rmtree(_ROOT["path"], True)
-
-
-class Bugs(unittest.TestCase):
-    maxDiff = None
-
-    def setUp(self):
-        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="harness-bugs-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        os.makedirs(os.path.join(self.tmp, "home"))
-        template = os.path.join(_ROOT["path"], "template")
-        if not os.path.isdir(template):
-            make_template(Path(template), self.env())
-        self.repo = os.path.join(self.tmp, "repo")
-        copy_repo(Path(template), Path(self.repo))
-        self.folder = os.path.join(self.repo, ".git", "harness-bugs")
-        self.file = os.path.join(self.folder, "bugs.md")
-        self.started = False
-
-    # ------------------------------------------------------------ helpers
-    def env(self, now=DAY):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "HARNESS_", "GIT_"))}
-        env.update(HOME=os.path.join(self.tmp, "home"), PATH=PATH, HARNESS_NOW=now, TZ="AAA+12",
-                   GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
-                   GIT_CEILING_DIRECTORIES=os.path.dirname(self.tmp),
-                   GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@test.invalid",
-                   GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@test.invalid")
-        return env
-
-    def git(self, cwd, *args):
-        p = subprocess.run([GIT, "-C", cwd, *args], env=self.env(), capture_output=True, text=True,
-                           stdin=subprocess.DEVNULL, timeout=60)
-        self.assertEqual(p.returncode, 0, f"git {' '.join(args)}: {p.stderr}")
-        return p.stdout
-
-    def run_tool(self, *args, cwd=None, now=DAY):
-        cwd = cwd or self.repo
-        if self.started:
-            return run_in_process(TOOL, args, cwd=cwd, env=self.env(now))
-        self.started = True
-        return subprocess.run([sys.executable, TOOL, *args], cwd=cwd, env=self.env(now), capture_output=True,
-                              text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=60)
-
-    def ok(self, *args, **kw):
-        p = self.run_tool(*args, **kw)
-        self.assertEqual(p.returncode, 0, f"{args}: {p.stderr}")
-        return p.stdout
-
-    def refused(self, *args, **kw):
-        """The run exits 1 with one line on stderr, which is returned."""
-        p = self.run_tool(*args, **kw)
-        self.assertEqual(p.returncode, 1, f"{args}: {p.stdout}{p.stderr}")
-        self.assertEqual(len(p.stderr.strip().splitlines()), 1, p.stderr)
-        return p.stderr
-
-    def add(self, *args, **kw):
-        """A call that must add a line; returns the id it prints."""
-        out = self.ok("add", *args, **kw).strip()
-        m = re.fullmatch(rf"added ({ID}): (.*)", out)
-        self.assertIsNotNone(m, out)
-        self.assertEqual(m.group(2), args[0])
-        return m.group(1)
-
-    def lines(self, *args, **kw):
-        """`list --json`'s lines by text, once no two share an id."""
-        rows = json.loads(self.ok("list", "--json", *args, **kw))["lines"]
-        self.assertEqual(len({row["id"] for row in rows}), len(rows), rows)
-        return rows
-
-    def read(self):
-        with open(self.file, "rb") as fh:
-            return fh.read()
-
-    def write(self, text):
-        with open(self.file, "w", encoding="utf-8") as fh:
-            fh.write(text)
-
-    # ------------------------------------------------------------ tests
+class Bugs(BugsTest):
     def test_a_noted_line_is_in_the_file(self):
         bug = self.add(*EXAMPLE)
         self.assertEqual(self.read().decode("utf-8"), EXAMPLE_FILE.replace("<id>", bug))
@@ -170,13 +75,14 @@ class Bugs(unittest.TestCase):
         second = self.add("A flag is read twice.", now=NEXT_DAY)
         self.assertEqual(self.ok("path").strip(), before)
         data = json.loads(self.ok("list", "--json"))
-        self.assertEqual(set(data), {"path", "lines"})
+        self.assertEqual(set(data), {"path", "patterns", "lines"})
         self.assertEqual(os.path.realpath(data["path"]), self.file)
+        self.assertEqual(data["patterns"], [])
         self.assertCountEqual(data["lines"], [
             {"id": first, "date": "2026-12-29", "ticket": 811, "at": PLACE, "review": False, "private": False,
-             "text": TEXT},
+             "text": TEXT, "pattern": None},
             {"id": second, "date": "2026-12-30", "ticket": None, "at": None, "review": False, "private": False,
-             "text": "A flag is read twice."},
+             "text": "A flag is read twice.", "pattern": None},
         ])
         shown = self.ok("list")
         for part in (first, "2026-12-29", "811", PLACE, TEXT, second, "2026-12-30", "A flag is read twice."):
