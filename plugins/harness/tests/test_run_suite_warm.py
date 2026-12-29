@@ -102,23 +102,26 @@ class WarmRunSuiteTests(unittest.TestCase):
         self.assertIn("test_c_pass", p.stdout)
         self.assertIn("FAILED", p.stdout)
 
-    def test_a_stopped_run_ends_at_once_and_leaves_no_worker(self) -> None:
-        """Stopped while both workers are inside a module and two more modules wait: the runner exits long before a
-        module would end, starts none of the waiting ones, and its workers are gone with it."""
+    def write_module(self, name: str, body: str, padding: int = 0) -> None:
+        """A module with one test, which notes its worker's process and then runs `body`. The largest file runs first."""
+        (self.tests_dir / f"test_{name}.py").write_text(
+            "import os, signal, time, unittest\n"
+            f"class {name.title()}Test(unittest.TestCase):\n"
+            "    def test_it(self):\n"
+            f"        with open({str(self.tmp / 'pids')!r}, 'a', encoding='utf-8') as fh:\n"
+            "            fh.write(f'{os.getpid()}\\n')\n"
+            f"        {body}\n" + "#" * padding + "\n",
+            encoding="utf-8",
+        )
+
+    def assert_stops(self, signals, meanwhile=lambda: None) -> None:
+        """Two workers are inside a module and more modules wait. After `signals`, half a second apart, the runner exits
+        long before a module would end, no waiting module has started, and no worker is left."""
         pids = self.tmp / "pids"
-        for i in range(4):
-            (self.tests_dir / f"test_slow_{i}.py").write_text(
-                "import os, time, unittest\n"
-                f"class Slow{i}Test(unittest.TestCase):\n"
-                "    def test_wait(self):\n"
-                f"        with open({str(pids)!r}, 'a', encoding='utf-8') as fh:\n"
-                "            fh.write(f'{os.getpid()}\\n')\n"
-                "        time.sleep(60)\n",
-                encoding="utf-8",
-            )
+        pids.write_text("", encoding="utf-8")
 
         def workers() -> list[int]:
-            return [int(pid) for pid in pids.read_text(encoding="utf-8").split()] if pids.exists() else []
+            return [int(pid) for pid in pids.read_text(encoding="utf-8").split()]
 
         def alive(pid: int) -> bool:
             try:
@@ -133,27 +136,48 @@ class WarmRunSuiteTests(unittest.TestCase):
                 time.sleep(0.05)
             return condition()
 
-        for stop in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-            with self.subTest(stop.name):
-                pids.write_text("", encoding="utf-8")
-                runner = subprocess.Popen(
-                    [sys.executable, str(self.scripts_dir / "run_suite.py"), "-j", "2"],
-                    cwd=str(self.fake_root),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                try:
-                    self.assertTrue(wait_until(lambda: len(workers()) == 2, 30), "the workers never started")
-                    runner.send_signal(stop)
-                    wait_until(lambda: runner.poll() is not None, 20)
-                    self.assertEqual(runner.poll(), 128 + stop, "None: still running 20 s after the signal")
-                    self.assertTrue(wait_until(lambda: not any(map(alive, workers())), 20), "a worker outlived its runner")
-                    self.assertEqual(len(workers()), 2, "a waiting module was started after the signal")
-                finally:
-                    runner.kill()
-                    runner.wait()
-                    for pid in filter(alive, workers()):
-                        os.kill(pid, signal.SIGKILL)
+        runner = subprocess.Popen(
+            [sys.executable, str(self.scripts_dir / "run_suite.py"), "-j", "2"],
+            cwd=str(self.fake_root),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            self.assertTrue(wait_until(lambda: len(workers()) == 2, 30), "the workers never started")
+            for i, sig in enumerate(signals):
+                if i:
+                    time.sleep(0.5)
+                runner.send_signal(sig)
+                meanwhile()
+            wait_until(lambda: runner.poll() is not None, 20)
+            expected = -signal.SIGKILL if signals[0] == signal.SIGKILL else 128 + signals[0]
+            self.assertEqual(runner.poll(), expected, "None: still running 20 s after the signal")
+            self.assertTrue(wait_until(lambda: not any(map(alive, workers())), 20), "a worker outlived its runner")
+            self.assertEqual(len(workers()), 2, "a waiting module was started after the signal")
+        finally:
+            runner.kill()
+            runner.wait()
+            for pid in filter(alive, workers()):
+                os.kill(pid, signal.SIGKILL)
+
+    def test_a_stopped_run_ends_at_once_and_leaves_no_worker(self) -> None:
+        for name in ("one", "two", "three", "four"):
+            self.write_module(name, "time.sleep(60)")
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGKILL):  # SIGKILL: no clean-up of its own
+            with self.subTest(sig.name):
+                self.assert_stops([sig])
+
+    def test_a_worker_that_ignores_the_signal_ends_too_and_lets_no_module_start(self) -> None:
+        """The first worker has to be killed. Meanwhile the second one's module ends and another module waits for it, the
+        signal comes once more, as when Ctrl-C is pressed twice, or the runner is gone without a word."""
+        go = self.tmp / "go"
+        self.write_module("deaf", "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)", padding=4000)
+        self.write_module("short", f"for _ in range(1200): os.path.exists({str(go)!r}) or time.sleep(0.05)", padding=2000)
+        self.write_module("waiting", "time.sleep(60)")
+        for signals in ([signal.SIGTERM], [signal.SIGINT, signal.SIGINT], [signal.SIGKILL]):
+            with self.subTest([sig.name for sig in signals]):
+                go.unlink(missing_ok=True)
+                self.assert_stops(signals, meanwhile=go.touch)
 
 
 if __name__ == "__main__":

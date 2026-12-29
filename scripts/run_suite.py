@@ -343,6 +343,17 @@ def _reset_between_modules(tests_real: str, pycache_dir: str) -> None:
     sys.dont_write_bytecode = False
 
 
+def leave_with_the_runner(runner: int, me: int, getppid=os.getppid, killpg=os.killpg, sleep=time.sleep) -> None:
+    """A worker's watch, in a thread of its own: a runner killed outright ends no worker, and a module can take minutes.
+    The functions are bound here because a test may replace them in their modules."""
+    signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())  # signals are for the thread that runs the module
+    while getppid() == runner:
+        sleep(1)
+    killpg(me, signal.SIGTERM)
+    sleep(2)
+    killpg(me, signal.SIGKILL)
+
+
 def worker_loop(pycache_dir: str) -> int:
     """Persistent warm worker reading JSON requests on duplicated fd 0 and writing JSON results on duplicated fd 1."""
     in_fd = os.dup(0)
@@ -353,6 +364,7 @@ def worker_loop(pycache_dir: str) -> int:
     os.dup2(devnull, 0)
     proto_in = os.fdopen(in_fd, "r", encoding="utf-8")
     proto_out = os.fdopen(out_fd, "w", encoding="utf-8", buffering=1)
+    threading.Thread(target=leave_with_the_runner, args=(os.getppid(), os.getpid()), daemon=True).start()
 
     tests_real = os.path.realpath(TESTS)
     os.chdir(TESTS)
@@ -496,11 +508,10 @@ class WarmWorker:
 
     def run(self, module: str, verbose: bool) -> dict:
         started = time.monotonic()
-        proc = self.proc  # stop() takes it away from under a running module
-        if proc is None or proc.poll() is not None:
+        if not self.stopped and (self.proc is None or self.proc.poll() is not None):
             self.close()
             self._spawn()
-            proc = self.proc
+        proc = None if self.stopped else self.proc
         line = ""
         if proc is not None:
             assert proc.stdin is not None and proc.stdout is not None
@@ -508,7 +519,7 @@ class WarmWorker:
                 proc.stdin.write(json.dumps({"module": module, "verbose": verbose}) + "\n")
                 proc.stdin.flush()
                 line = proc.stdout.readline()
-            except (OSError, ValueError):  # ValueError: stop() has closed the pipe
+            except (OSError, ValueError):  # ValueError: stop_workers() has closed the pipe
                 line = ""
         if line:
             try:
@@ -540,30 +551,39 @@ class WarmWorker:
             "tally": {},
         }
 
-    def stop(self) -> None:
-        """End the worker for good: a module that still waits for it is not run."""
-        self.stopped = True
-        self.close()
-
     def close(self) -> None:
-        with self.lock:
-            proc, self.proc = self.proc, None
-        if proc is None:
-            return
-        # The worker ends before its pipes are closed: closing one that a pool thread is reading waits for that read, so
-        # a runner told to stop would hang until the module is over and then be killed without its workers.
-        if proc.poll() is None:
+        end_processes([self])
+        self.proc = None
+
+
+def signal_group(proc: subprocess.Popen, signum: int) -> None:
+    """To the worker and what its module started in its process group, or else to the worker alone."""
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signum)
+        except OSError:
             try:
-                os.killpg(proc.pid, signal.SIGTERM)
-                proc.wait(timeout=2)
-            except (OSError, subprocess.SubprocessError):
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
+                proc.send_signal(signum)
+            except OSError:
+                pass
+
+
+def end_processes(workers: list[WarmWorker]) -> None:
+    """End the workers' processes: SIGTERM to all of them, one wait for all, then SIGKILL to what is left."""
+    procs = []
+    for w in workers:
+        with w.lock:  # held while a pool thread starts the process
+            if w.proc is not None:
+                procs.append(w.proc)
+                signal_group(w.proc, signal.SIGTERM)
+    deadline = time.monotonic() + 2
+    for proc in procs:
+        try:
+            proc.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            signal_group(proc, signal.SIGKILL)
+    # The pipes come last: closing one that a pool thread is reading waits for that read, which ends with the worker.
+    for proc in procs:
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 try:
@@ -572,21 +592,28 @@ class WarmWorker:
                     pass
 
 
+def stop_workers(workers: list[WarmWorker]) -> None:
+    """End the workers for good: a module that still waits for one of them is not run."""
+    for w in workers:
+        w.stopped = True
+    end_processes(workers)
+
+
 def run_warm_pool(todo: list[str], jobs: int, verbose: bool, pycache_dir: str):
     if not todo:
         return
     n_workers = min(len(todo), max(1, jobs))
     workers = [WarmWorker(pycache_dir) for _ in range(n_workers)]
-
-    def _cleanup_workers() -> None:
-        for w in workers:
-            w.stop()
-
     stops = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGINT") if hasattr(signal, name)]
     previous = {sig: signal.getsignal(sig) for sig in stops}
+    stopping = False
 
     def _on_signal(signum, _frame):
-        _cleanup_workers()
+        nonlocal stopping
+        if stopping:
+            return  # a second Ctrl-C must not cut the clean-up short
+        stopping = True
+        stop_workers(workers)
         raise SystemExit(128 + signum)
 
     for sig in stops:
@@ -620,7 +647,7 @@ def run_warm_pool(todo: list[str], jobs: int, verbose: bool, pycache_dir: str):
                     yield pending_by_idx.pop(next_idx)
                     next_idx += 1
     finally:
-        _cleanup_workers()
+        stop_workers(workers)
         for sig, handler in previous.items():
             if handler is not None:
                 signal.signal(sig, handler)
