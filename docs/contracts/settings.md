@@ -10,6 +10,9 @@
   "effortLevel": "high",
   "modelSettings": {
     "claude-opus-5-6": { "effortLevel": "high" },
+    "claude-sonnet-5-6": { "effortLevel": "high" },
+    "claude-fable-5-2": { "effortLevel": "xhigh" },
+    "claude-opus-5-5": { "effortLevel": "high" },
     "claude-fable-5-1": { "effortLevel": "xhigh" },
     "claude-sonnet-5-5": { "effortLevel": "high" }
   },
@@ -57,8 +60,8 @@ A background session can also start inside another project's environment (#345):
 | `HARNESS_BACKUP` | `off` turns backup_gate.py off for this project: no decision and no snapshot, so Claude Code's own rules decide every rm and git form it backs up. Read from the environment first (any other value there, such as `on`, wins over a settings `off`), then `env` in the main checkout's `.claude/settings.json` and `settings.local.json` | on |
 | `HARNESS_BACKUP_CAP_MB` | the most backup_gate.py copies for one command, in MB of 10^6 bytes (the regular files' apparent size); more asks instead. Read as `HARNESS_BACKUP` is; a value that is not a non-negative number counts as the default | 200 |
 | `HARNESS_CODE_TIER` | `sonnet`, `opus` or `fable`: the tier the coding stage uses whatever the labels say | unset (the label rubric decides) |
-| `HARNESS_CODE_EFFORT` | `low`, `medium`, `high`, `xhigh` or `max`: the effort passed with the coding stage's tier | unset (no effort passed) |
-| `HARNESS_REVIEW_TIER` | `sonnet`, `opus` or `fable`: the tier the review stage uses whatever the labels say; a `fable` review carries effort `xhigh`, any other tier none | unset (the labels: `opus`, at effort `xhigh` for `risk:high`) |
+| `HARNESS_CODE_EFFORT` | `low`, `medium`, `high`, `xhigh` or `max`: the effort passed with the coding stage's tier | unset (the labels: `xhigh` for `size:L` or `risk:high`, else `high`; `high` under `HARNESS_CODE_TIER`) |
+| `HARNESS_REVIEW_TIER` | `sonnet`, `opus` or `fable`: the tier the review stage uses whatever the labels say; a `fable` review carries effort `xhigh`, any other tier `high` | unset (the labels: `opus`, at effort `xhigh` for `risk:high`, else `high`) |
 | `HARNESS_WAVE_REVIEW` | `sonnet`, `opus` or `fable` runs a whole-wave review at that tier with effort `xhigh`; `off`, `0`, `false` or `no` turns it off | unset (off) |
 | `HARNESS_DRIVER` | Primary driver for dispatch. The first nonblank value wins, from the process environment, the `.claude/settings.json` env committed at the main checkout’s `HEAD`, then the machine’s `~/.claude/settings.json` env. Values are case-insensitive and default to `claude`. A dispatch in a Codex session the fallback launched (`HARNESS_DRIVER_FROM=fallback` in its environment, #574) skips the process environment, whose `codex` is that launch's. |
 | `HARNESS_DRIVER_FALLBACK` | `codex` (#574): legacy single-hop fallback (honored when `HARNESS_DRIVER_ORDER` is unset); a single-project dispatch under the Claude driver that a usage-limit refusal holds launches under Codex instead (`dispatch`, the ordered spillover). Read as `HARNESS_DRIVER` is (`drivers.resolve_fallback`); case-insensitive, a blank value falls through, and any other value is one `harness-work:` warning and no fallback | unset (the hold holds) |

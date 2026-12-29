@@ -390,10 +390,12 @@ def start_bundle_role(repo, args):
     cache = ticket_cache(repo, args.ticket) if args.role == "reviewer" else {}
     target = role_target(repo, args, cache)[1] if args.role == "reviewer" else repo.root
     if native:
-        tier, effort = stage_route(repo, cache, "review")[:2] if args.role == "reviewer" else (DEFAULT_TIER, None)
+        tier, effort = DEFAULT_TIER, DEFAULT_EFFORT
+        if args.role == "reviewer":
+            tier, effort = stage_route(repo, cache, "review")[:2]
         model = args.model or tier
         if model != tier:
-            effort = REVIEW_FABLE_EFFORT if model == "fable" else None
+            effort = REVIEW_FABLE_EFFORT if model == "fable" else DEFAULT_EFFORT
         binary = claude_role.executable()
     elif gemini:
         model = effort = binary = None   # the verified execution tuple's, read immediately before launch

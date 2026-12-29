@@ -804,17 +804,17 @@ EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 
 
 def route_of(kind, size, risk):
-    """#239's label route for the coding stages, from the ticket's words: S+low non-bug is sonnet with no effort;
-    size:L or risk:high is opus at xhigh; everything else opus with no effort. Never fable."""
+    """#239's label route for the coding stages, from the ticket's words: S+low non-bug is sonnet at high (#848);
+    size:L or risk:high is opus at xhigh; everything else opus at high. Never fable."""
     tier = "sonnet" if size == "S" and risk == "low" and kind != "bug" else "opus"
-    return tier, ("xhigh" if size == "L" or risk == "high" else None)
+    return tier, ("xhigh" if size == "L" or risk == "high" else "high")
 
 
 def escalation_of(tier, effort):
     """#239: where an escalation-worthy failure at (tier, effort) goes: sonnet to opus; opus below xhigh to opus at
     xhigh; opus at xhigh or above, and an explicit fable, have nothing above them (None: park)."""
     if tier == "sonnet":
-        return "opus", None
+        return "opus", "high"
     if tier == "opus" and effort in (None, "low", "medium", "high"):
         return "opus", "xhigh"
     return None
@@ -898,7 +898,7 @@ def parsed_argv(argv):
     return out
 
 
-def bg_launch(name, prompt, model, effort=None, mcp=None, chrome=False, easel=False):
+def bg_launch(name, prompt, model, effort="high", mcp=None, chrome=False, easel=False):
     """#603's `claude --bg` argv as parsed_argv gives it: the code route's model, its effort when set, the strict MCP
     config with only the kept servers `mcp` ({name: definition}, in the run's <id>.mcp.json), Chrome off unless
     `chrome`, the easel plugin off unless `easel`, the prompt last."""
@@ -910,7 +910,7 @@ def bg_launch(name, prompt, model, effort=None, mcp=None, chrome=False, easel=Fa
     return argv + ["--mcp-config=", {"mcpServers": dict(mcp or {})}, prompt]
 
 
-def headless_launch(prompt, key_cmd, model, effort=None, mcp=None):
+def headless_launch(prompt, key_cmd, model, effort="high", mcp=None):
     """#603's `claude -p` argv as parsed_argv gives it: the apiKeyHelper settings as before, then the code route's
     model, its effort when set and the strict MCP config with only the kept servers `mcp`."""
     argv = ["-p", prompt, "--permission-mode", "auto", "--output-format", "json", "--settings",

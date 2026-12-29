@@ -277,8 +277,8 @@ class MixedExecution(WriterFixture):
         # the host's own family needs no run: the selected Claude reviewer here, every stage with no driver settings
         unset = {k: v for k, v in self.environment.items() if k not in MIXED}
         for row, args, env, expected in (
-            ("an unusable Claude review", ("attempt", "12", "review", "fail"), None, ("claude", "opus", None)),
-            ("no builder or reviewer setting", ("attempt", "12", "code", "fail"), unset, ("claude", "sonnet", None)),
+            ("an unusable Claude review", ("attempt", "12", "review", "fail"), None, ("claude", "opus", "high")),
+            ("no builder or reviewer setting", ("attempt", "12", "code", "fail"), unset, ("claude", "sonnet", "high")),
         ):
             with self.subTest(row=row):
                 self.assertEqual(route(self.answer(*args, env=env)), expected)

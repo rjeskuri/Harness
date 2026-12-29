@@ -9,7 +9,9 @@ and no open pull request, and a runner-<repo> container (harness-runner) that Gi
 since its pull requests' CI queues instead of failing (`## Runners` when docker does not answer). Then exhausted budgets and the runs that failed (billing, auth, error) or ended
 early (no PR) since the previous digest. Writes ~/.claude/harness/digest/<yyyy-mm-dd>.md, prints it, and sends one
 notification `Harness digest: <p> PRs to review, <q> need input, <s> stale`, then `, <k> parked` when any
-are (none when the first three are 0).
+are (none when the first three are 0). When more than half of the projects could not be read, it reads those
+again after 1, 5 and 15 minutes (a line on stderr before each wait); when some still could not be, the
+notification says `could not read <n> of <m> projects`, after the counts when there are any.
 
 Usage:
     harness-digest                       # write, print, notify
@@ -18,6 +20,7 @@ Usage:
     harness-digest --uninstall-launchd
 
 gh is HARNESS_GH when set, else `gh` on PATH; launchctl is HARNESS_LAUNCHCTL when set.
+HARNESS_DIGEST_WAITS replaces the waits: whole seconds, comma-separated (default 60,300,900).
 """
 from __future__ import annotations
 
@@ -51,6 +54,7 @@ except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
     sys.exit(f"harness-digest: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
 
 GH_BUDGET = 6             # seconds for one project's gh and git calls (the gh calls run side by side)
+WAITS = "60,300,900"      # seconds before each new try when most projects are unread (HARNESS_DIGEST_WAITS)
 STALE_DAYS = 7            # a ticket worktree with no commit for this long and no open PR is stale
 IN_PROGRESS_DAYS = 3      # an in-progress ticket older than this without a PR is listed
 RUNS_WINDOW = 86400       # failed runs since the previous digest, or in this many seconds without one
@@ -384,6 +388,21 @@ def markdown(data):
 
 
 # --------------------------------------------------------------- the digest
+def retry_waits():
+    """The seconds to wait before each new try: HARNESS_DIGEST_WAITS, or WAITS when it is unset or malformed."""
+    text = "".join(os.environ.get("HARNESS_DIGEST_WAITS", "").split())
+    return [int(n) for n in (text if re.fullmatch(r"[0-9]+(,[0-9]+)*", text) else WAITS).split(",")]
+
+
+def read_projects(projects, gh, now):
+    """(each project's project_digest in order, then runner_checks' two results for them), read side by side."""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, len(projects)))) as pool:
+        runner_job = pool.submit(runner_checks, [p["path"] for p in projects if os.path.isdir(p["path"])])
+        read = list(pool.map(lambda p: project_digest(p, gh, now), projects))
+        runners, runners_error = runner_job.result()
+    return read, runners, runners_error
+
+
 def digest(now):
     """Read every project, write the digest file, notify; the structure behind it."""
     projects = load_projects()
@@ -392,11 +411,23 @@ def digest(now):
     date = dt.date.fromtimestamp(now).isoformat()
     previous = previous_digest(folder, date)
     since = previous if previous is not None else now - RUNS_WINDOW
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, len(projects)))) as pool:
-        runner_job = pool.submit(runner_checks, [p["path"] for p in projects if os.path.isdir(p["path"])])
-        read = list(pool.map(lambda p: project_digest(p, gh, now), projects))
-        runners, runners_error = runner_job.result()
-    for p in read:                          # only a project with a runner container gets the key
+    read, runners, runners_error = read_projects(projects, gh, now)
+    unread = [i for i, p in enumerate(read) if p["error"]]
+    total = sum(not p["skipped"] for p in read)
+    blind = 2 * len(unread) > total         # the network or GitHub did not answer, not just one project
+    for seconds in retry_waits() if blind else []:
+        if not unread:
+            break
+        print(f"harness-digest: could not read {len(unread)} of {total} projects; trying again in {seconds} s",
+              file=sys.stderr)
+        time.sleep(seconds)
+        now += seconds                      # so that ages and `generated` are as of the last try
+        again, found, runners_error = read_projects([projects[i] for i in unread], gh, now)
+        for i, p in zip(unread, again):
+            read[i] = p
+        runners.update(found)
+        unread = [i for i in unread if read[i]["error"]]
+    for p in read:                         # only a project with a runner container gets the key
         if not p["error"] and p["path"] in runners:
             p["runner"] = runners[p["path"]]
     data = {"date": date, "generated": iso(now), "since": iso(since), "file": os.path.join(folder, f"{date}.md"),
@@ -428,11 +459,13 @@ def digest(now):
     except OSError as err:
         raise Problem(f"cannot write {data['file']}: {err.strerror or err}")
     c = data["counts"]
-    data["notified"] = False
+    news = []
     if c["prs"] or c["needs_input"] or c["stale"]:
         parked = f", {c['parked']} parked" if c["parked"] else ""
-        data["notified"] = notify(f"Harness digest: {c['prs']} PRs to review, {c['needs_input']} need input, "
-                                  f"{c['stale']} stale{parked}", "harness-digest")
+        news.append(f"{c['prs']} PRs to review, {c['needs_input']} need input, {c['stale']} stale{parked}")
+    if blind and unread:
+        news.append(f"could not read {len(unread)} of {len(data['projects'])} projects")
+    data["notified"] = notify(f"Harness digest: {'; '.join(news)}", "harness-digest") if news else False
     return data, text
 
 

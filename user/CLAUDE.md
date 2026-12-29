@@ -25,7 +25,7 @@
 
 ## Model routing
 
-- Opus 5.6 at high effort is the default. For each agent in the loop, `harness-board tier N --json` (test-author, breaker, coder) and `harness-board tier N --stage review --json` (reviewer) print the `tier` to pass as `model` and the `effort` to pass when it is not null; `harness-work attempt` names the tier and effort of a retry or escalation. Fable runs only when I launch it or a project setting names it; at the breaker, gaps go to the coder as requirements.
+- Opus 5.6 at high effort is the default. For each agent in the loop, `harness-board tier N --json` (test-author, breaker, coder) and `harness-board tier N --stage review --json` (reviewer) print the `tier` to pass as `model` and the `effort` to pass (null only for a Gemini stage, which takes none); `harness-work attempt` names the tier and effort of a retry or escalation. Fable runs only when I launch it or a project setting names it; at the breaker, gaps go to the coder as requirements.
 - `/harness:work` with no number dispatches one background session per ready ticket. Say what you launched and why.
 
 ## Budgets

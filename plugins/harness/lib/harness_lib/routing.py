@@ -3,8 +3,9 @@
 (Settings, harness_lib).
 
 No rule here picks fable: the labels give sonnet or opus (opus at effort xhigh for `size:L` or
-`risk:high`), escalation tops out at opus xhigh, and fable runs only when a setting or a
-caller names it.
+`risk:high`, else DEFAULT_EFFORT), escalation tops out at opus xhigh, and fable runs only when a setting or a
+caller names it. Every Claude route names an effort, so no role falls back to its session's or
+the vendor's default; a Gemini route has none.
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -23,6 +24,7 @@ GEMINI_LADDER = (GEMINI_CODER_SMALL, GEMINI_CODER, GEMINI_REVIEWER)
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 WAVE_EFFORT = "xhigh"
 REVIEW_FABLE_EFFORT = "xhigh"
+DEFAULT_EFFORT = "high"  # every Claude route that no rule or setting gives another effort
 LABEL_EFFORT = "xhigh"  # size:L or risk:high, a risk:high review, and an escalation from opus
 
 _OFF = ("off", "0", "false", "no")
@@ -38,13 +40,14 @@ def label_tier(kind, size, risk):
 
 
 def label_effort(size, risk):
-    """The coding stages' effort from the labels: xhigh for `size:L` or `risk:high`, else None."""
-    return LABEL_EFFORT if size == "L" or risk == "high" else None
+    """The coding stages' effort from the labels: xhigh for `size:L` or `risk:high`, else
+    DEFAULT_EFFORT."""
+    return LABEL_EFFORT if size == "L" or risk == "high" else DEFAULT_EFFORT
 
 
 def review_label_tier(risk):
-    """The review stage's tier from the labels: opus for every risk (at effort xhigh for
-    `risk:high`, see review_route)."""
+    """The review stage's tier from the labels: opus for every risk (its effort: see
+    review_route)."""
     return "opus"
 
 
@@ -87,11 +90,12 @@ def load_routing(main):
 
 def _code(labels, labels_effort, routing):
     """The coding route from the labels' tier and effort under the settings: HARNESS_CODE_TIER
-    replaces the labels' tier and their effort; HARNESS_CODE_EFFORT, when set, is the effort."""
+    replaces the labels' tier, and their effort with DEFAULT_EFFORT; HARNESS_CODE_EFFORT, when
+    set, is the effort."""
     override = routing.get("code_tier")
     return {
         "tier": override or labels,
-        "effort": routing.get("code_effort") or (None if override else labels_effort),
+        "effort": routing.get("code_effort") or (DEFAULT_EFFORT if override else labels_effort),
         "from": "HARNESS_CODE_TIER" if override else "labels",
         "labels_tier": labels,
     }
@@ -100,35 +104,35 @@ def _code(labels, labels_effort, routing):
 def code_route(kind, size, risk, routing):
     """The coding stage's route: {tier, effort, from, labels_tier}. `from` is
     HARNESS_CODE_TIER when it overrides the labels, else "labels". Effort is
-    HARNESS_CODE_EFFORT when set, else the labels' effort (xhigh for `size:L` or `risk:high`)
-    unless HARNESS_CODE_TIER replaced the labels, their effort with them."""
+    HARNESS_CODE_EFFORT when set, else DEFAULT_EFFORT when HARNESS_CODE_TIER replaced the labels,
+    else the labels' effort (see label_effort)."""
     return _code(label_tier(kind, size, risk), label_effort(size, risk), routing)
 
 
 def cached_code_route(cached_tier, routing):
     """The coding stage's route for a ticket cache that holds a tier and no labels: the cached
     tier stands in for the labels' tier. A cached fable is the pre-#239 rubric's answer for
-    `size:L` or `risk:high`, so it stands for opus at xhigh; a cached sonnet or opus carries no
-    effort. The settings decide as in code_route."""
+    `size:L` or `risk:high`, so it stands for opus at xhigh; a cached sonnet or opus runs at
+    DEFAULT_EFFORT. The settings decide as in code_route."""
     if cached_tier == "fable":
         return _code("opus", LABEL_EFFORT, routing)
-    return _code(cached_tier, None, routing)
+    return _code(cached_tier, DEFAULT_EFFORT, routing)
 
 
 def review_route(risk, routing):
     """The review stage's route: {tier, effort, from, labels_tier}. `from` is
     HARNESS_REVIEW_TIER when it overrides the labels, else "labels". Effort is xhigh on a
     fable review (fable only ever from HARNESS_REVIEW_TIER) and on a `risk:high` review by the
-    labels; an override replaces the labels' effort along with their tier."""
+    labels, else DEFAULT_EFFORT; an override replaces the labels' effort along with their tier."""
     labels = review_label_tier(risk)
     override = routing.get("review_tier")
     tier = override or labels
     if tier == "fable":
         effort = REVIEW_FABLE_EFFORT
-    elif override:
-        effort = None
+    elif risk == "high" and not override:
+        effort = LABEL_EFFORT
     else:
-        effort = LABEL_EFFORT if risk == "high" else None
+        effort = DEFAULT_EFFORT
     return {
         "tier": tier,
         "effort": effort,
@@ -139,11 +143,11 @@ def review_route(risk, routing):
 
 def next_route(tier, effort):
     """Where an escalation from a stage that ran at (tier, effort) goes, as (tier, effort), or
-    None when nothing is above it (needs-input): sonnet goes to opus; opus with no effort or
-    below xhigh goes to opus at xhigh; opus at xhigh or max, and an explicitly named fable, top
+    None when nothing is above it (needs-input): sonnet goes to opus at DEFAULT_EFFORT;
+    opus below xhigh, or with no effort (a stage recorded before every route named one), goes to opus at xhigh; opus at xhigh or max, and an explicitly named fable, top
     out. An escalation never goes to fable."""
     if tier == "sonnet":
-        return ("opus", None)
+        return ("opus", DEFAULT_EFFORT)
     if tier == "opus" and effort in (None, "low", "medium", "high"):
         return ("opus", LABEL_EFFORT)
     return None
@@ -154,7 +158,7 @@ def _codex_route(model, effort):
 
 
 def codex_code_route(kind, size, risk):
-    return _codex_route(CODEX_CODER, label_effort(size, risk) or "high")
+    return _codex_route(CODEX_CODER, label_effort(size, risk))
 
 
 def codex_review_route(risk):
@@ -212,6 +216,7 @@ def stage_route(stage, kind, size, risk, routing=None, *, driver="claude", attem
     `gpt-6.2-sol`), escalating to Frontier (`opus` / `gemini-4-carbon-high` / `gpt-6.3-astra`) on
     Attempt 2+. `review`, `breaker`, `size:L`, and `risk:high` stay on Frontier from Attempt 1.
     Explicit project routing overrides (`HARNESS_CODE_TIER`, `HARNESS_REVIEW_TIER`) still win.
+    Every Claude route names an effort: DEFAULT_EFFORT unless a rule or a setting gives another.
     """
     routing = routing or {}
     attempt = max(1, int(attempt or 1))
@@ -237,9 +242,9 @@ def stage_route(stage, kind, size, risk, routing=None, *, driver="claude", attem
     if stage == "review":
         return review_route(risk, routing)
     if is_mid_eligible:
-        return _code("sonnet", None, routing)
+        return _code("sonnet", DEFAULT_EFFORT, routing)
     if stage == "breaker":
-        return _code("opus", LABEL_EFFORT if (size == "L" or risk == "high") else None, routing)
+        return _code("opus", label_effort(size, risk), routing)
     # Escalated retry (attempt >= 2) or size:L / risk:high on tests/code -> Frontier opus.
-    eff = LABEL_EFFORT if (size == "L" or risk == "high" or attempt >= 3) else None
+    eff = LABEL_EFFORT if (size == "L" or risk == "high" or attempt >= 3) else DEFAULT_EFFORT
     return _code("opus", eff, routing)
