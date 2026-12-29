@@ -8,7 +8,8 @@ gathered so far) and `tickets.json` (the out-of-scope findings ticketed so far, 
      "blocking": [...], "low": [...], "outside": [...], "pr": null, "review_id": null}
 
 and each finding is {"path", "line", "severity", "body"} as harness-pr's load_findings normalises
-it. A round may also hold `dismissed` (#515): the findings the owner dismissed (dismissals.py),
+it, plus `pattern`, the kind of mistake in one line, when the reviewer named it (#866: for bugs.md,
+never posted). A round may also hold `dismissed` (#515): the findings the owner dismissed (dismissals.py),
 each with `from` (blocking, low or outside), `why` and `url` added. See docs/design.md (State).
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
@@ -18,10 +19,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 
-from harness_lib.text import harness_home, read_json, write_json
+from harness_lib.text import harness_home, one_line, read_json, write_json
 
 PREFIX = ".reviews-"
+SENTENCE_END = re.compile(r"[.!?](?= |$)")
 
 
 # --------------------------------------------------------------- paths
@@ -40,6 +43,15 @@ def rulings_path(key, ticket):
 
 def tickets_path(key, ticket):
     return os.path.join(reviews_dir(key, ticket), "tickets.json")
+
+
+def reviewed_tickets(key):
+    """The numbers of the tickets with a reviews folder, in order; [] when there is none."""
+    try:
+        names = os.listdir(harness_home("repos", key, "reviews"))
+    except FileNotFoundError:
+        return []
+    return sorted(int(name) for name in names if re.fullmatch(r"[1-9][0-9]*", name))
 
 
 # --------------------------------------------------------------- rounds
@@ -78,16 +90,43 @@ def latest_round(key, ticket):
     return rounds[-1] if rounds else None
 
 
+def listed(rnd, name):
+    """The findings in the round's list `name`, [] when absent or broken."""
+    found = rnd.get(name) if isinstance(rnd, dict) else None
+    return [f for f in found if isinstance(f, dict)] if isinstance(found, list) else []
+
+
 def blocking(rnd):
     """The round's blocking findings (high or medium, on a file the ticket changed)."""
-    found = rnd.get("blocking") if isinstance(rnd, dict) else None
-    return [f for f in found if isinstance(f, dict)] if isinstance(found, list) else []
+    return listed(rnd, "blocking")
 
 
 def dismissed(rnd):
     """The round's dismissed findings (its optional `dismissed` list), [] when absent or broken."""
-    found = rnd.get("dismissed") if isinstance(rnd, dict) else None
-    return [f for f in found if isinstance(f, dict)] if isinstance(found, list) else []
+    return listed(rnd, "dismissed")
+
+
+def finding_pattern(f):
+    """The `pattern` of a finding or a verdict on one line; "" when it is absent, blank or not a text."""
+    pattern = f.get("pattern")
+    # JSON can hold a lone surrogate, which a UTF-8 file cannot: it becomes "?"
+    return one_line(pattern.encode("utf-8", "replace").decode("utf-8")) if isinstance(pattern, str) else ""
+
+
+def first_sentence(text):
+    """The text's first sentence on one line, without its closing `.`, `!` or `?`."""
+    text = one_line(text)
+    m = SENTENCE_END.search(text)
+    return text[:m.start()] if m else text
+
+
+def shortened(text, limit):
+    """`text`, or its start and `…` in at most `limit` characters, cut at a word when it can."""
+    if len(text) <= limit:
+        return text
+    cut = text[:limit - 1]
+    word = cut.rsplit(" ", 1)[0].rstrip(" .,;:")
+    return (word if len(word) >= limit // 2 else cut.rstrip()) + "…"
 
 
 # --------------------------------------------------------------- rulings

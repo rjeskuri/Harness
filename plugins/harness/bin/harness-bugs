@@ -8,6 +8,7 @@ Usage:
     harness-bugs add "<text>" [--at PATH[:LINE]] [--ticket N] [--private] [--repo PATH] [--json]
     harness-bugs list [--repo PATH] [--json]      # every line with its id, date, ticket and place
     harness-bugs path [--repo PATH]               # where the file is, or would be
+    harness-bugs sync [--ticket N] [--repo PATH] [--json]      # the reviews' lines, from the recorded rounds
 """
 from __future__ import annotations
 
@@ -19,7 +20,7 @@ if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
     from harness_lib import bugs, cli
-    from harness_lib.cli import emit, issue_number, run_main
+    from harness_lib.cli import emit, issue_number, run_main, warn
     from harness_lib.text import one_line
 except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
     sys.exit(f"harness-bugs: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
@@ -50,6 +51,13 @@ def cmd_path(_args, path):
     print(path)
 
 
+def cmd_sync(args, path):
+    done = bugs.sync(args.repo, args.ticket)
+    if done["skipped"]:
+        warn("harness-bugs", f"not noted, for a secret-shaped value: {', '.join(done['skipped'])}")
+    emit(args.json, {"path": path, **done}, f"{len(done['added'])} added, {len(done['removed'])} removed")
+
+
 def main():
     parser = Parser(prog="harness-bugs", description="Note a bug in one line, the kind of mistake first.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -60,10 +68,12 @@ def main():
     add.add_argument("--private", action="store_true", help="mark the line private")
     listing = sub.add_parser("list", help="print every noted bug")
     where = sub.add_parser("path", help="print the file's absolute path, whether or not it exists")
-    for p, fn in ((add, cmd_add), (listing, cmd_list), (where, cmd_path)):
+    sync = sub.add_parser("sync", help="bring the reviews' lines in step with the recorded review rounds")
+    sync.add_argument("--ticket", metavar="N", type=issue_number, help="only this ticket (default: every ticket)")
+    for p, fn in ((add, cmd_add), (listing, cmd_list), (where, cmd_path), (sync, cmd_sync)):
         p.add_argument("--repo", metavar="PATH", default=".", help="the project (default: the current directory)")
         p.set_defaults(func=fn)
-    for p in (add, listing):
+    for p in (add, listing, sync):
         p.add_argument("--json", action="store_true", help="print JSON")
     args = parser.parse_args()
     args.func(args, bugs.bugs_path(args.repo))

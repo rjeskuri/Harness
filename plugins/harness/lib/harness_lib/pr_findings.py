@@ -14,9 +14,11 @@ import tempfile
 import time
 import uuid
 
+from harness_lib.bugs import sync_ticket
 from harness_lib.pr_core import *
 from harness_lib.pr_gates import *
 from harness_lib.pr_review import *
+from harness_lib.reviews import first_sentence, shortened
 
 def touched_files(path, base):
     """The files the branch at `path` changed since `base`."""
@@ -142,20 +144,27 @@ def branch_pr(repo, number, head):
     return pr
 
 
-def first_sentence(text):
-    """The text's first sentence on one line, without its closing `.`, `!` or `?`."""
-    text = one_line(text)
-    m = SENTENCE_END.search(text)
-    return text[:m.start()] if m else text
+def without_pattern(findings):
+    """The findings as they may go to GitHub or GPT: without their `pattern` (#866)."""
+    return [{name: value for name, value in f.items() if name != "pattern"} for f in findings]
+
+
+def note_findings(repo, number):
+    """Bring the ticket's review lines in bugs.md in step with its recorded rounds (#866). Whatever goes wrong there
+    is one warning: the review is recorded and stands."""
+    try:
+        skipped = sync_ticket(repo.common_dir, number, load_rounds(repo.key, number))["skipped"]
+    except Exception as err:
+        warn("harness-pr", f"the findings of #{number} are not noted in bugs.md: {err}; "
+                           "after the repair run harness-bugs sync")
+        return
+    if skipped:
+        warn("harness-pr", f"not noted in bugs.md, for a secret-shaped value: {', '.join(skipped)}")
 
 
 def ticket_title(f):
     """`<path>: <the body's first sentence>`, the sentence cut to at most 60 characters (at a word when it can)."""
-    sentence = first_sentence(f.get("body") or "") or "(no body)"
-    if len(sentence) > TITLE_SENTENCE:
-        cut = sentence[:TITLE_SENTENCE - 1]
-        word = cut.rsplit(" ", 1)[0].rstrip(" .,;:")
-        sentence = (word if len(word) >= TITLE_SENTENCE // 2 else cut.rstrip()) + "…"
+    sentence = shortened(first_sentence(f.get("body") or "") or "(no body)", TITLE_SENTENCE)
     return f"{f.get('path') or '(no path)'}: {sentence}"
 
 
@@ -419,7 +428,8 @@ def triage_candidates(number, head, receipt):
 def triage_verdicts(path, receipt):
     """Opus's verdicts (#534) on the receipt's candidates and prior blockers: ({id: verdict}, {id: verdict}), one
     verdict per id; a Problem naming the first one missing, repeated, unknown or incomplete (an accept without a
-    severity, a set-aside or an override of Sol's call without a reason)."""
+    severity, a set-aside or an override of Sol's call without a reason). An accept's optional `pattern` is never
+    a reason to refuse it."""
     try:
         data = json.loads(read_text(path, "verdicts file"))
     except ValueError:
@@ -480,7 +490,9 @@ def triaged_findings(repo, receipt, verdicts, head, fork):
     for i, c in enumerate(receipt["candidates"], 1):
         v = cands[i]
         if v["verdict"] == "accept":
-            accepted.append({"path": c["path"], "line": c["line"], "severity": v["severity"], "body": c["body"]})
+            pattern = finding_pattern(v)
+            accepted.append({"path": c["path"], "line": c["line"], "severity": v["severity"], "body": c["body"],
+                             **({"pattern": pattern} if pattern else {})})
         else:
             set_aside.append({"path": c["path"], "line": c["line"], "body": c["body"], "why": one_line(v["reason"])})
     findings = merged_findings([[dict(f) for f in receipt["findings"]], unresolved, accepted], unresolved)
@@ -544,6 +556,7 @@ def refresh_findings(args):
     saved = {name: value for name, value in rnd.items() if name not in ("round", "dismissed")}
     saved.update(kept, **({"dismissed": dismissed} if dismissed else {}))
     k = save_round(key, number, saved)["round"]
+    note_findings(repo, number)
     files = round_files(key, number, k)
     blocking, low, outside = kept["blocking"], kept["low"], kept["outside"]
     write_json(files["blocking"], blocking, prefix=".findings-")
@@ -706,7 +719,7 @@ def record_findings(args, repo=None, fallback=None, fallback_pr=None):
             raise Problem(refusal)
         held, unmatched = owner_dismissals(repo, number, pr)        # before the brief: no dismissed prior blocker
         ticket = show_ticket(repo, number)
-        prior_blockers = apply_dismissals(prior_round.get("blocking", []), held)[0] if paired else []
+        prior_blockers = without_pattern(apply_dismissals(prior_round.get("blocking", []), held)[0] if paired else [])
         review_base = fork
         if paired:
             prior = prior_round.get("head") or ""
@@ -818,9 +831,9 @@ def record_findings(args, repo=None, fallback=None, fallback_pr=None):
     held = (held or []) + carried_dismissals(unresolved, origins, held or [])
     kept, dismissed = without_dismissed({"blocking": blocking, "low": low, "outside": outside}, held)
     blocking, low, outside = kept["blocking"], kept["low"], kept["outside"]
-    published = blocking + low
+    published = without_pattern(blocking + low)
     if args.head:
-        published.extend(f for f in outside if f["severity"] == "low")
+        published.extend(without_pattern(f for f in outside if f["severity"] == "low"))
     review_id = None
     inline, off = [], []
     if gpt:
@@ -885,6 +898,7 @@ def record_findings(args, repo=None, fallback=None, fallback_pr=None):
                                    "review_id": review_id, **({"primary": primary} if primary else {}),
                                    **({"gpt_off": fallback} if fallback else {}),
                                    **({"reviewers": reviewers, "fork": fork, "mode": mode} if reviewers else {})})
+    note_findings(repo, number)
     k = rnd["round"]
     files = round_files(key, number, k)
     write_json(files["blocking"], blocking, prefix=".findings-")
