@@ -529,6 +529,7 @@ def check(repo, as_json, *, role_target=None, role="coder", model="gpt-6.2-sol",
                             "CLAUDE_CODE_OAUTH_TOKEN", "HARNESS_API_KEY_CMD", "GH_TOKEN", "GITHUB_TOKEN",
                             "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "OPENAI_BASE_URL", "OPENAI_API_BASE"}}
         env["HARNESS_ROLE"] = role
+        env["HARNESS_PROMPT_LOG"] = "off"
         config = hooks = None
         error = "Codex configuration unavailable"
         if binary and version == PIN and (repo is None or refusal is None):
