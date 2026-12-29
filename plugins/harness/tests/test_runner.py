@@ -1,5 +1,6 @@
 """Tests for harness-runner (ticket #420): self-hosted CI runners on the Mac for private projects, one
-Docker container per repository, and the offline-runner flag in harness-standup and harness-digest.
+Docker container per repository, and the offline-runner flag in harness-standup and harness-digest (#841: from the
+workflows on main and GitHub's runner list, with Docker or without).
 
     python3 -m unittest discover -s plugins/harness/tests -p test_runner.py
 
@@ -31,8 +32,11 @@ the repository name, and `harness-runner add <repo>` takes that name.
 Each test's first run of harness-runner is a real process, its further table rows run in this process
 (gitrepo_support.run_in_process).
 
-Standup and digest are read for one line per flagged project: a line holding `offline` that names the
-project, or that sits under the project's own `## ` heading.
+Standup and digest (class Flags) run on a copy of the four projects of the test's own, whose workflow files each
+test commits. They are read for the runner lines under a project's own `## ` heading: `- runner: ...` in the
+standup, the items of the `### Runner` block in the digest. Flags.docker_is picks the PATH: `up` (fakebin),
+`down` (`downbin` before it, a docker that cannot reach its daemon) or None (`plainbin` alone: git and the
+fakes, no docker anywhere).
 """
 from __future__ import annotations
 
@@ -576,6 +580,12 @@ def setUpModule():
                    '#!/bin/sh\n[ "$1 $2" = "agents --json" ] || exit 64\necho "[]"\n')
         for name in ("terminal-notifier", "osascript"):
             executable(os.path.join(W["fakebin"], name), "#!/bin/sh\nexit 0\n")
+        W.update(downbin=os.path.join(root, "downbin"), plainbin=os.path.join(root, "plainbin"))
+        executable(os.path.join(W["downbin"], "docker"),
+                   '#!/bin/sh\necho "Cannot connect to the Docker daemon. Is the docker daemon running?" >&2\nexit 1\n')
+        executable(os.path.join(W["plainbin"], "git"), f'#!/bin/sh\nexec "{GIT}" "$@"\n')
+        for name in ("gh", "claude", "terminal-notifier", "osascript"):
+            shutil.copy2(os.path.join(W["fakebin"], name), W["plainbin"])
         env = base_env(os.path.join(root, "githome"))
         for name in PROJECTS:
             path = os.path.join(root, name)
@@ -595,17 +605,27 @@ def tearDownModule():
     shutil.rmtree(W.get("root", ""), True)
 
 
-def runner(name, status="online", busy=False):
-    """A runner as GitHub's REST API lists it."""
-    return {"id": RUNNER_IDS[name], "name": f"harness-mac-{name}", "os": "Linux", "status": status, "busy": busy,
-            "labels": [{"id": 1, "name": "self-hosted", "type": "read-only"},
-                       {"id": 2, "name": "Linux", "type": "read-only"},
-                       {"id": 3, "name": "ARM64", "type": "read-only"},
-                       {"id": 4, "name": "harness-mac", "type": "custom"}]}
+def runner(name, status="online", busy=False, called=None, labels=("self-hosted", "Linux", "ARM64", "harness-mac")):
+    """A runner as GitHub's REST API lists it, named harness-mac-<name> unless `called` names it."""
+    return {"id": RUNNER_IDS[name], "name": called or f"harness-mac-{name}", "os": "Linux", "status": status,
+            "busy": busy, "labels": [{"id": i, "name": label, "type": "custom" if label == "harness-mac" else "read-only"}
+                                     for i, label in enumerate(labels, 1)]}
+
+
+def workflow(*runs_on):
+    """A workflow file with one job per argument: the text right after its `runs-on:`."""
+    return "name: CI\non: [pull_request]\njobs:\n" + "".join(
+        f"  job{i}:\n    runs-on:{text}\n    steps:\n      - run: make test\n" for i, text in enumerate(runs_on, 1))
+
+
+MAC = ["self-hosted", "linux", "harness-mac"]          # what the scaffold gives a new private project
+SELF_HOSTED = workflow(" [self-hosted, linux, harness-mac]")
+HOSTED = workflow(" ubuntu-latest")
 
 
 def scenario(runners):
-    """fakegh calls for every project: `runners` maps a project to its GitHub runner list (missing: none)."""
+    """fakegh calls for every project: `runners` maps a project to its GitHub runner list (missing: none), or to
+    the text gh fails with when that list is read."""
     calls = []
     for name in PROJECTS:
         slug, private = f"{OWNER}/{name}", name in PRIVATE
@@ -617,7 +637,8 @@ def scenario(runners):
                 {"contains": [f"{pre}repos/{slug}/actions/runners/registration-token"],
                  "stdout_json": {"token": TOKENS[name], "expires_at": "2026-11-23T09:00:00Z"}},
                 {"contains": [f"{pre}repos/{slug}/actions/runners"],
-                 "stdout_json": {"total_count": len(listed), "runners": listed}},
+                 **({"stderr": listed + "\n", "exit": 1} if isinstance(listed, str) else
+                    {"stdout_json": {"total_count": len(listed), "runners": listed}})},
                 {"contains": [f"{pre}repos/{slug}"],
                  "stdout_json": {"full_name": slug, "name": name, "private": private,
                                  "visibility": "private" if private else "public"}},
@@ -724,22 +745,6 @@ class RunnerTest(unittest.TestCase):
                 "Restart": "unless-stopped", "Labels": {}, "Env": [], "EnvFile": None, "Cmd": [], "Seq": i + 1,
                 "Mounts": [{"Type": "volume", "Name": vol, "Source": vol, "Destination": "/home/runner/config"}]}
         self.set_docker(state)
-
-    def flagged(self, text):
-        """The projects a standup or digest flags: a line holding `offline` that names the project, or that
-        sits under the project's own `## ` heading."""
-        out, heading = set(), ""
-        for line in text.splitlines():
-            if line.startswith("## "):
-                heading = line
-                continue
-            if "offline" not in line.lower():
-                continue
-            for name in PROJECTS:
-                pattern = rf"\b{name}\b"
-                if re.search(pattern, line) or re.search(pattern, heading):
-                    out.add(name)
-        return out
 
 
 # =========================================================================== add
@@ -929,15 +934,89 @@ class List(RunnerTest):
 
 # =========================================================================== standup and digest
 class Flags(RunnerTest):
+    def setUp(self):
+        super().setUp()
+        self.docker_is = "up"
+        self.paths = {n: os.path.join(self.tmp, "projects", n) for n in PROJECTS}
+        for name, path in self.paths.items():
+            shutil.copytree(W[name], path)
+        write(os.path.join(self.state, "projects.json"), json.dumps({"version": 1, "projects": [
+            {"path": p, "name": n, "billable": False, "client": "", "notes": ""} for n, p in self.paths.items()]}))
+
+    # ------------------------------------------------------------ helpers
+    def env(self):
+        env = super().env()
+        if self.docker_is == "down":
+            env["PATH"] = W["downbin"] + os.pathsep + env["PATH"]
+        elif self.docker_is is None:
+            env["PATH"] = W["plainbin"]
+        return env
+
+    def git(self, name, *args):
+        subprocess.run([GIT, "-C", self.paths[name], *args], env=super().env(), check=True, capture_output=True)
+
+    def edit(self, name, text, file="ci.yml"):
+        """A workflow file in the project's working tree, not committed."""
+        write(os.path.join(self.paths[name], ".github", "workflows", file), text)
+
+    def commit(self, workflows, file="ci.yml"):
+        """Commit each project's workflow file on its current branch."""
+        for name, text in workflows.items():
+            self.edit(name, text, file)
+            self.git(name, "add", "-A")
+            self.git(name, "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "Workflow")
+
+    def output(self, tool, *args):
+        p = self.run_tool(tool, *args)
+        self.assertEqual(p.returncode, 0, f"{os.path.basename(tool)}: {p.stdout}{p.stderr}"[-3000:])
+        self.assertNotIn("Traceback", p.stderr)
+        return p.stdout
+
+    def runner_lines(self, tool, text):
+        """{project: its runner lines} of a standup's or digest's Markdown."""
+        out, project, block = {}, "", ""
+        for line in text.splitlines():
+            if line.startswith("## "):
+                project, block = line[3:].split()[0], ""
+            elif line.startswith("### "):
+                block = line[4:].strip()
+            elif project in PROJECTS and (line.startswith("- runner:") if tool == STANDUP
+                                          else block == "Runner" and line.startswith("- ")):
+                out.setdefault(project, []).append(line)
+        return out
+
+    def flagged(self, projects):
+        """{project: [the standup's line, the digest's]}, asserted to be one line in each for exactly `projects`."""
+        found = {name: [] for name in projects}
+        for tool in (STANDUP, DIGEST):
+            text = self.output(tool)
+            lines = self.runner_lines(tool, text)
+            self.assertEqual({n: len(of) for n, of in lines.items()}, dict.fromkeys(projects, 1),
+                             f"{os.path.basename(tool)}:\n{text}")
+            for name, of in lines.items():
+                found[name] += of
+        return found
+
+    def checks(self, tool=STANDUP):
+        """{project: its `runner` object} in a tool's JSON; a project without the key is left out."""
+        return {p["name"]: p["runner"] for p in json.loads(self.output(tool, "--json"))["projects"] if "runner" in p}
+
+    def list_calls(self, name, since=0):
+        """The calls that read the project's runner list on GitHub."""
+        want = f"repos/{OWNER}/{name}/actions/runners"
+        return [c for c in self.gh_calls(since) if any(a.lstrip("/").split("?")[0] == want for a in c)]
+
+    # ------------------------------------------------------------ tests
     def test_standup_and_digest_flag_an_offline_runner_of_a_private_project(self):
-        """Definition of done 3: a private project whose runner GitHub reports offline is flagged in the standup
-        and the digest (its PRs queue instead of failing); one whose runner is online is not, nor a public
-        project, whatever GitHub says of a runner there."""
-        rows = [  # ({project: (container state, GitHub status)}, the private projects flagged)
+        """Definition of done 3 of #420: a private project whose runner GitHub reports offline is flagged in the
+        standup and the digest (its PRs queue instead of failing); one whose runner is online is not, nor a public
+        project on GitHub's own runners, whatever GitHub says of a runner there."""
+        self.commit({"alpha": SELF_HOSTED, "beta": SELF_HOSTED, "delta": SELF_HOSTED, "gamma": HOSTED})
+        rows = [  # ({project: (container state, GitHub status)}, the private project flagged)
             ({"alpha": ("running", "online"), "beta": ("exited", "offline"), "delta": ("running", "online")},
-             {"beta"}),
+             "beta"),
             ({"alpha": ("exited", "offline"), "beta": ("running", "online"), "delta": ("running", "online")},
-             {"alpha"}),
+             "alpha"),
         ]
         for world, expected in rows:
             with self.subTest(world=world):
@@ -945,10 +1024,174 @@ class Flags(RunnerTest):
                 runners = {n: [runner(n, g)] for n, (_, g) in world.items()}
                 runners["gamma"] = [runner("gamma", "offline")]
                 self.github(runners)
+                for line in self.flagged({expected})[expected]:
+                    self.assertIn("offline", line)
+
+    def test_standup_and_digest_flag_an_offline_runner_without_docker(self):
+        """No docker on PATH: the project whose runner is offline gets its line and its `runner` object, whatever
+        the runner is called; the one whose runner is online gets no line."""
+        self.docker_is = None
+        self.assertIsNone(shutil.which("docker", path=self.env()["PATH"]))
+        self.commit({"alpha": SELF_HOSTED, "beta": SELF_HOSTED, "delta": SELF_HOSTED, "gamma": HOSTED})
+        rows = [  # (the offline project, its runner's name, the online projects' runner name)
+            ("beta", "harness-mac-beta", None),
+            ("alpha", "office-box", "attic-box"),
+        ]
+        for off, called, others in rows:
+            with self.subTest(offline=off, called=called):
+                self.github({n: [runner(n, "offline", called=called) if n == off else runner(n, called=others)]
+                             for n in ("alpha", "beta", "delta")})
+                for line in self.flagged({off})[off]:
+                    self.assertIn("offline", line)
                 for tool in (STANDUP, DIGEST):
-                    p = self.run_tool(tool)
-                    self.assertEqual(p.returncode, 0, f"{os.path.basename(tool)}: {p.stdout}{p.stderr}"[-3000:])
-                    self.assertEqual(self.flagged(p.stdout), expected, f"{os.path.basename(tool)}:\n{p.stdout}")
+                    found = self.checks(tool)
+                    self.assertEqual(found.get(off), {"labels": MAC, "name": called, "github": "offline",
+                                                      "container": None, "state": None, "error": None})
+                    self.assertEqual({n: info["github"] for n, info in found.items()},
+                                     {n: "offline" if n == off else "online" for n in ("alpha", "beta", "delta")})
+
+    def test_a_missing_runner_is_reported(self):
+        """A self-hosted job and an empty runner list: one line that says none is registered, not that one is
+        offline; the project beside it, whose runner is there but offline, is told so."""
+        self.docker_is = None
+        self.commit({"alpha": SELF_HOSTED, "beta": SELF_HOSTED})
+        self.github({"alpha": [], "beta": [runner("beta", "offline")]})
+        found = self.flagged({"alpha", "beta"})
+        for line in found["alpha"]:
+            self.assertRegex(line, r"(?i)regist")
+            self.assertNotRegex(line, r"(?i)offline")
+        for line in found["beta"]:
+            self.assertIn("offline", line)
+        self.assertEqual({n: i["github"] for n, i in self.checks().items()}, {"alpha": "missing", "beta": "offline"})
+
+    def test_a_hosted_project_is_never_flagged(self):
+        """GitHub's own runners only: no line, no `runner` key and no call for the project's runners, also with a
+        stopped runner-<repo> container and an offline runner left on GitHub; the same without any workflow, or
+        with `self-hosted` only in a comment. The project beside them that needs a runner costs one call a run,
+        two jobs or not."""
+        self.commit({"alpha": HOSTED, "gamma": HOSTED + "    # runs-on: [self-hosted, linux]\n",
+                     "beta": workflow(" [self-hosted, linux, harness-mac]", " self-hosted")})
+        self.seeded(dict.fromkeys(PROJECTS, "exited"))
+        self.github({n: [runner(n, "offline")] for n in PROJECTS})
+        self.flagged({"beta"})                                          # one run of each tool
+        self.assertEqual({n: len(self.list_calls(n)) for n in PROJECTS}, {"alpha": 0, "beta": 2, "gamma": 0, "delta": 0})
+        self.assertEqual(set(self.checks()), {"beta"})
+
+    def test_a_runner_must_have_every_label(self):
+        """One online runner must have all the labels of a job, compared without regard to case, and every job of
+        the project needs one."""
+        self.docker_is = None
+        mac, shouted = " [self-hosted, linux, harness-mac]", " [Self-Hosted, LINUX, Harness-Mac]"
+        bare = ("self-hosted", "linux")
+        rows = [  # {project: (its jobs' runs-on, its runners, flagged)}
+            {"alpha": ([mac], [runner("alpha", labels=bare)], True),                         # lacks harness-mac
+             "beta": ([mac, " [self-hosted, gpu]"], [runner("beta")], True),                 # only the first job's
+             "gamma": ([mac], [runner("gamma", "offline"), runner("gamma", called="b")], False),
+             "delta": ([mac], [runner("delta", labels=bare),                                 # all, but not in one
+                               runner("delta", called="b", labels=("self-hosted", "harness-mac"))], True)},
+            {"alpha": ([shouted], [runner("alpha")], False),
+             "beta": ([shouted], [runner("beta", "offline")], True),
+             "gamma": ([mac], [runner("gamma"), runner("gamma", "offline", called="b")], False),
+             "delta": ([mac], [runner("delta", labels=bare), runner("delta", "offline", called="b")], True)},
+        ]
+        for row in rows:
+            with self.subTest(jobs={n: jobs for n, (jobs, _, _) in row.items()}):
+                self.commit({n: workflow(*jobs) for n, (jobs, _, _) in row.items()})
+                self.github({n: listed for n, (_, listed, _) in row.items()})
+                self.flagged({n for n, (_, _, flag) in row.items() if flag})
+                found = self.checks()
+                self.assertEqual({n: info["github"] == "online" for n, info in found.items()},
+                                 {n: not flag for n, (_, _, flag) in row.items()})
+                if row is rows[0]:
+                    self.assertEqual(found["beta"]["labels"], ["self-hosted", "gpu"])        # the job that waits
+
+    def test_the_forms_of_runs_on(self):
+        """The labels are read from a string, a list in brackets, a list on lines and a group with labels, in a
+        .yml or a .yaml file. An expression is not judged, whatever words it holds; the job beside it is."""
+        self.docker_is = None
+        self.github({})
+        forms = [  # (the text after `runs-on:` of each job, the labels read, or None: nothing to report)
+            ([" self-hosted"], ["self-hosted"]),
+            ([" [self-hosted, linux, harness-mac]"], MAC),
+            (["\n      - self-hosted\n      - linux"], ["self-hosted", "linux"]),
+            (["\n    - self-hosted\n    - harness-mac"], ["self-hosted", "harness-mac"]),
+            (["\n      group: macs\n      labels: [self-hosted, linux]"], ["self-hosted", "linux"]),
+            (["\n      group: macs\n      labels:\n        - self-hosted\n        - gpu"], ["self-hosted", "gpu"]),
+            (["\n      group: macs\n      labels: self-hosted"], ["self-hosted"]),
+            ([" [\"self-hosted\", 'linux']  # the Mac"], ["self-hosted", "linux"]),
+            ([" ${{ matrix.os }}"], None),
+            ([" ${{ github.event.repository.private && 'self-hosted' || 'ubuntu-latest' }}"], None),
+            ([" [ubuntu-latest]"], None),
+            ([" ${{ matrix.os }}", " [self-hosted, gpu]"], ["self-hosted", "gpu"]),
+        ]
+        for start in range(0, len(forms), len(PROJECTS)):
+            row = dict(zip(PROJECTS, forms[start:start + len(PROJECTS)]))
+            with self.subTest(forms=row):
+                for name in PROJECTS:
+                    shutil.rmtree(os.path.join(self.paths[name], ".github"), True)
+                since = len(self.gh_calls())
+                self.commit({n: workflow(*jobs) for n, (jobs, _) in row.items()},
+                            file="ci.yaml" if start else "ci.yml")
+                expected = {n: labels for n, (_, labels) in row.items() if labels}
+                self.assertEqual({n: info["labels"] for n, info in self.checks().items()}, expected)
+                self.assertEqual({n for n in PROJECTS if self.list_calls(n, since)}, set(expected))
+                self.assertEqual(set(self.runner_lines(DIGEST, self.output(DIGEST))), set(expected))
+
+    def test_workflows_come_from_the_committed_main(self):
+        """What main has committed counts: not an edit or a new file in the working tree, and not the branch that
+        is checked out."""
+        self.docker_is = None
+        self.github({})
+        self.commit({"alpha": SELF_HOSTED, "beta": HOSTED, "gamma": HOSTED, "delta": SELF_HOSTED})
+        self.edit("alpha", HOSTED)
+        self.edit("beta", SELF_HOSTED)
+        self.edit("beta", SELF_HOSTED, "new.yml")
+        for name, text in (("gamma", SELF_HOSTED), ("delta", HOSTED)):
+            self.git(name, "switch", "-q", "-c", "work")
+            self.commit({name: text})
+        self.flagged({"alpha", "delta"})
+        self.assertEqual({n for n in PROJECTS if self.list_calls(n)}, {"alpha", "delta"})
+
+    def test_an_unreadable_runner_list_is_said_and_stops_no_other_project(self):
+        """GitHub refuses one project's runner list: its line says the list could not be read, not that a runner
+        is offline or missing, and the projects after it are judged as ever."""
+        self.docker_is = None
+        self.commit({"alpha": SELF_HOSTED, "beta": SELF_HOSTED, "delta": SELF_HOSTED})
+        self.github({"alpha": "gh: Must have admin rights to Repository. (HTTP 403)",
+                     "beta": [runner("beta", "offline")], "delta": [runner("delta")]})
+        lines = self.flagged({"alpha", "beta"})
+        for line in lines["alpha"]:
+            self.assertRegex(line, r"(?i)could ?n[o']t|can ?not|can't|unable|failed")
+            self.assertNotRegex(line, r"(?i)offline|none (is )?registered|not registered")
+        for line in lines["beta"]:
+            self.assertIn("offline", line)
+        found = self.checks()
+        self.assertEqual({n: i["github"] for n, i in found.items()}, {"alpha": None, "beta": "offline", "delta": "online"})
+        self.assertIn("403", found["alpha"]["error"])
+        self.assertIsNone(found["beta"]["error"])
+
+    def test_docker_only_adds_to_a_runner_that_is_not_online(self):
+        """Docker's part: the container's state on the line of a runner that is not online. A docker that does not
+        answer is mentioned then, beside that line, and never while every needed runner is online."""
+        self.commit({"alpha": SELF_HOSTED, "beta": SELF_HOSTED})
+        self.seeded({"alpha": "running", "beta": "exited"})
+        online = {"alpha": [runner("alpha")], "beta": [runner("beta")]}
+        beta_offline = {**online, "beta": [runner("beta", "offline")]}
+
+        with self.subTest("docker answers, one offline"):
+            self.github(beta_offline)
+            for line in self.flagged({"beta"})["beta"]:
+                self.assertIn("exited", line)
+            self.assertEqual(self.checks()["beta"], {"labels": MAC, "name": "harness-mac-beta", "github": "offline",
+                                                     "container": "runner-beta", "state": "exited", "error": None})
+        self.docker_is = "down"
+        for listed, flagged in ((online, set()), (beta_offline, {"beta"})):
+            with self.subTest("docker does not answer", flagged=flagged):
+                self.github(listed)
+                for tool in (STANDUP, DIGEST):
+                    text = self.output(tool)
+                    self.assertEqual(set(self.runner_lines(tool, text)), flagged, text)
+                    (self.assertRegex if flagged else self.assertNotRegex)(text, r"(?i)docker")
 
 
 # =========================================================================== templates

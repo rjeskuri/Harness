@@ -67,7 +67,7 @@ The main session runs Opus 5.6 at high effort. `harness-board tier N` picks the 
 | `/harness:work [issue#]` | One ticket to a landed PR here, at any risk, or dispatch every ready ticket |
 | `/harness:cloud N` | One ticket started in a Claude cloud session as a plain worker; review, the PR, CI and landing stay on this Mac |
 | `/harness:land [PR#]` | A parked ticket's PR: the PRs awaiting you, or one PR merged with no confirmation question |
-| `/harness:standup` | Every project: git state, board counts, PRs, needs-input tickets, stale worktrees, budgets |
+| `/harness:standup` | Every project: git state, board counts, PRs, needs-input tickets, stale worktrees, self-hosted CI without an online runner, budgets |
 | `/harness:learn` | Lessons from the session become `chore` tickets, not edits |
 | `/harness:handoff` | Writes `docs/agent/handoff.md` before `/clear` |
 | `/harness:worklog` | Hours and a client note on a billable project; each ticket's hours on its issue |
