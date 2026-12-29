@@ -1,7 +1,7 @@
 """Fixtures shared by the harness-gpt council modules (#663, #664, #665): test_gpt_council.py,
 test_gpt_council_rounds.py and test_gpt_followup.py. Not collected.
 
-The native CLIs are the role tests' synthetic ones (test_work_roles_claude's CLAUDE, test_work_roles_bundles' CODEX,
+The native CLIs are the role tests' synthetic ones (claude_support's CLAUDE, test_work_roles_bundles' CODEX,
 test_work_roles_gemini's AGY and host CHECKER), each behind WRAPPER. The wrapper records the member's model call (a
 Claude print session, a Codex tool-free app-server session or checkout exec, an agy print), can hold the model calls at
 a barrier that only concurrent starts pass, can hang with a descendant holding a lease (one that ignores hangup and
@@ -24,10 +24,10 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+from claude_support import ACCOUNT, CALLER_USER, CLAUDE, STOCK_AGENTS, STOCK_PLUGINS, VERSION
 from gitrepo_support import run_in_process
 from test_work_roles_bundles import (CODEX, sessions_of, requests, sign_in, toolfree_delivery, toolfree_record,
                                      write_toolfree_record)
-from test_work_roles_claude import ACCOUNT, CALLER_USER, CLAUDE, STOCK_AGENTS, STOCK_PLUGINS, VERSION
 from test_work_roles_gemini import AGY, CHECKER, MODELS, PLANNING_MODEL, READER_CHECKS
 from work_roles_support import PLUGIN
 from work_support import CopiedProject, WorkTest, executable, write

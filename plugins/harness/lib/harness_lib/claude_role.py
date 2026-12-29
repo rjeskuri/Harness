@@ -268,7 +268,7 @@ def completed(observed, record, applied, init):
     return done
 
 
-def exchange(argv, env, record, subscription, version, digest, *, verify_only):
+def exchange(argv, env, record, subscription, version, digest, prompt):
     with subprocess.Popen(argv, cwd=record["cwd"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, encoding="utf-8") as proc:
         try:
@@ -285,7 +285,7 @@ def exchange(argv, env, record, subscription, version, digest, *, verify_only):
             # A reply after initialization confirms the same process still accepts frames.
             with check("continuation (mcp_status)"):
                 check_mcp(proc, observed)
-            if verify_only:
+            if prompt is None:
                 with check("zero-inference shutdown"):
                     proc.stdin.close()
                     for event in observed:
@@ -295,7 +295,6 @@ def exchange(argv, env, record, subscription, version, digest, *, verify_only):
                     if proc.wait():
                         raise Problem("Claude Code exited unsuccessfully")
                 return None
-            prompt = sys.stdin.read()
             check_binary(argv[0], digest)
             send_user(proc.stdin, prompt, query=True)
             proc.stdin.close()
@@ -308,7 +307,9 @@ def exchange(argv, env, record, subscription, version, digest, *, verify_only):
                 proc.kill()
 
 
-def session(record, binary, *, verify_only=False):
+def session(record, binary, prompt):
+    """Claude's result for `prompt` in a print session of its own; with None only the checks that come before a
+    prompt, and the version and digest that passed them."""
     root = Path(record["cwd"]).parent
     env = dict(HOME=str(Path.home()), PATH=os.defpath, TMPDIR=str(root), CLAUDE_CODE_SAFE_MODE="1",
                CLAUDE_CODE_RESTRICTED="1", CLAUDE_CODE_SKIP_PROMPT_HISTORY="1",
@@ -326,7 +327,7 @@ def session(record, binary, *, verify_only=False):
             raise Problem("expected a native Claude Code version")
         version = match[1]
     identified = dict(version=version, executable_sha256=digest)
-    if not verify_only and read_json(verification_path(version)) != identified:
+    if prompt is not None and read_json(verification_path(version)) != identified:
         raise Unverified(f"{ISOLATION}: Claude Code {version} or its executable digest is unverified; "
                          "run harness-work role verify-claude")
     with check("auth status"):
@@ -344,8 +345,8 @@ def session(record, binary, *, verify_only=False):
             "--settings", json.dumps(SETTINGS), f"--model={record['model']}"]
     if record["effort"] is not None:
         argv += ["--effort", record["effort"]]
-    result = exchange(argv, env, record, subscription, version, digest, verify_only=verify_only)
-    if verify_only:
+    result = exchange(argv, env, record, subscription, version, digest, prompt)
+    if prompt is None:
         check_binary(binary, digest)
         return identified
     return result
@@ -364,7 +365,7 @@ def verify(model, binary, folder=None):
         previous = signal.signal(signal.SIGALRM, verification_timeout)
         signal.alarm(60)
         try:
-            verified = session(dict(cwd=str(cwd), model=model, effort=None), binary, verify_only=True)
+            verified = session(dict(cwd=str(cwd), model=model, effort=None), binary, None)
         finally:
             signal.alarm(0)
             signal.signal(signal.SIGALRM, previous)
@@ -374,16 +375,18 @@ def verify(model, binary, folder=None):
 
 
 def run(record, binary):
+    """Print the result of a session for the prompt on standard input, as one JSON object; the exit code."""
     try:
         binary = str(Path(binary).resolve(strict=True))
+        prompt = sys.stdin.read()
         try:
-            result = session(record, binary)
+            result = session(record, binary, prompt)
         except Unverified:
-            # The one check of this start (#856). No prompt was read yet, and the second session compares the
+            # The one check of this start (#856). Claude got no prompt yet, and the second session compares the
             # executable with the recorded pass again, so one replaced after the check is refused. The check's
             # directory lies in the run's private root, which a stop or deadline removes.
             verify(record["model"], binary, Path(record["cwd"]).parent)
-            result = session(record, binary)
+            result = session(record, binary, prompt)
         print(json.dumps(result))
     except Problem as exc:
         print(json.dumps(dict(outcome="unavailable", error=str(exc))))

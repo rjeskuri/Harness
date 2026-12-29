@@ -2,7 +2,7 @@
 
     python3 -m unittest discover -s plugins/harness/tests -p test_bugs_patterns.py
 
-START and the example answer are those of the ticket. The file is compared by its sections, each the lines at its top
+START and the example answer (bugs_support.py) are those of the ticket. The file is compared by its sections, each the lines at its top
 in order and its bug lines in any order, so blank lines and the place of a new section are free. A refusal must not be
 argparse's `invalid choice`: that would pass while the command does not exist.
 
@@ -23,74 +23,16 @@ sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from bugs_support import DAY, NEXT_DAY, BugsTest, setUpModule, tearDownModule  # noqa: E402,F401
+from bugs_support import (CHANGE, DAY, EXAMPLE, GROUPED, INTRO, LINE, NEW, NEW_CHANGE, NEW_TITLE,  # noqa: E402,F401
+                          NEXT_DAY, ONE, OPEN, PRIVATE_TEXT, START, SUMMARY, TEXT, TITLE, TWO, BugsTest, bug,
+                          grouped_line, reply, setUpModule, tearDownModule, ungrouped_file)
 
-TITLE = "A scheduled step stops and nobody is told"
-CHANGE = "Every scheduled job reports its own failure in the notification."
-NEW_TITLE = "Missing input counts as a pass"
-NEW_CHANGE = "A check that cannot read its input fails."
-OPEN = "## Not grouped"
-ONE = f"## 1. {TITLE}"
-TWO = f"## 2. {NEW_TITLE}"
-INTRO = ['# Bugs', 'One line per bug: the kind of mistake first, then what goes wrong. To add one by hand, write '
-         '`- <text>` under "Not grouped".']
-PRIVATE_TEXT = "A timer is removed by an update, so the step never runs again."
-START = f"""{INTRO[0]}
-
-{INTRO[1]}
-
-Grouped: 2026-12-27T08:31:04Z, open 5b1e77a0
-
-{ONE}
-
-Change: {CHANGE}
-
-- A nightly job points at a folder that moved, so it fails unseen. [1a2b3c01 2026-12-20 #101 review at bin/nightly:12]
-- A job ends with an error that only its log holds, so nobody looks. [1a2b3c02 2026-12-21 #102 at bin/nightly:40]
-- {PRIVATE_TEXT} [1a2b3c03 2026-12-22 #102 private]
-
-{OPEN}
-
-- A missing report counts as a pass, so a check that never ran is green. [1a2b3c04 2026-12-23 #103 review at bin/gate:8]
-- An empty list of checks counts as all green. [1a2b3c05 2026-12-23 #103 review at bin/gate:30]
-- A file that cannot be read counts as no problem. [1a2b3c06 2026-12-24 #104 review at bin/scan:5]
-- A watchdog dies and no message is sent. [1a2b3c07 2026-12-24 #105 review at bin/watch:77]
-- A date is compared as text, so the order is wrong. [1a2b3c08 2026-12-24 #106 review at bin/report:19]
-"""
-LINE = {n: next(x for x in START.splitlines() if f"[1a2b3c{n:02d} " in x) for n in range(1, 9)}
-TEXT = {n: line[2:line.index(" [1a2b3c")] for n, line in LINE.items()}
 TICKET = {1: 101, 2: 102, 3: 102, 4: 103, 5: 103, 6: 104, 7: 105, 8: 106}
 UNKNOWN = "deadbeef"
-
-EXAMPLE = [(7, 1), (4, "a"), (5, "a"), (6, "a"), (8, None)]
-NEW = [{"key": "a", "title": NEW_TITLE, "change": NEW_CHANGE}]
-SUMMARY = "4 lines grouped, 1 new pattern (2), 1 line left open"
-GROUPED = {ONE: ([f"Change: {CHANGE}"], [LINE[n] for n in (1, 2, 3, 7)]),
-           TWO: ([f"Change: {NEW_CHANGE}"], [LINE[n] for n in (4, 5, 6)]),
-           OPEN: ([], [LINE[8]])}
-
-
-def bug(n):
-    return n if isinstance(n, str) else f"1a2b3c{n:02d}"
-
-
-def reply(lines, new=NEW):
-    """The grouper's answer: `lines` as (line, pattern) pairs, a line by its number in START or its id."""
-    return {"lines": [{"id": bug(n), "pattern": pattern} for n, pattern in lines], "new": list(new)}
 
 
 def named(key="a", title=NEW_TITLE, change=NEW_CHANGE):
     return {"key": key, "title": title, "change": change}
-
-
-def grouped_line(now, *open_ids):
-    """The head's line after a grouping at `now` that left `open_ids` open."""
-    digest = hashlib.sha256("\n".join(sorted(bug(n) for n in open_ids)).encode("utf-8")).hexdigest()[:8]
-    return f"Grouped: {now}, open {digest}"
-
-
-def ungrouped_file(lines):
-    return f"{INTRO[0]}\n\n{INTRO[1]}\n\n{OPEN}\n\n" + "".join(f"{line}\n" for line in lines)
 
 
 class Patterns(BugsTest):
@@ -112,22 +54,6 @@ class Patterns(BugsTest):
         err = self.refused("group", "--answer", self.answer(reply_), *args)
         self.assertEqual(self.read(), before)
         return err
-
-    def parts(self):
-        """(the head's lines, {heading: (the lines at its top, its bug lines sorted)})."""
-        head, sections, into = [], {}, None
-        for line in self.read().decode("utf-8").splitlines():
-            if line.startswith("## "):
-                self.assertNotIn(line, sections)
-                into = sections[line] = ([], [])
-            elif line and into is None:
-                head.append(line)
-            elif line:
-                into[line.startswith("- ")].append(line)
-        return head, {heading: (top, sorted(bugs)) for heading, (top, bugs) in sections.items()}
-
-    def assertSections(self, expected):
-        self.assertEqual(self.parts()[1], {heading: (top, sorted(bugs)) for heading, (top, bugs) in expected.items()})
 
     # ------------------------------------------------------------ an answer
     def test_an_answer_groups_the_open_lines(self):
@@ -337,16 +263,6 @@ class Patterns(BugsTest):
         given = next(row["id"] for row in self.lines() if row["text"] == typed)
         self.assertSections({**GROUPED, OPEN: ([], [LINE[8], f"- {typed} [{given} 2026-12-30]"])})
         self.assertEqual(self.parts()[0][-1], grouped_line(NEXT_DAY, 8, given))
-
-    def test_group_alone_names_its_two_options(self):
-        self.write(START)
-        before = self.read()
-        for args in ((), ("--fresh",)):
-            with self.subTest(args=args):
-                err = self.refused("group", *args)
-                self.assertIn("--print", err)
-                self.assertIn("--answer", err)
-                self.assertEqual(self.read(), before)
 
     # ------------------------------------------------------------ the file with patterns
     def test_a_grouped_review_line_is_not_noted_again(self):

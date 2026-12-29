@@ -8,6 +8,7 @@ Usage:
     harness-bugs add "<text>" [--at PATH[:LINE]] [--ticket N] [--private] [--repo PATH] [--json]
     harness-bugs list [--repo PATH] [--json]      # the patterns, the largest first, then the open lines
     harness-bugs show N [--public] [--repo PATH] [--json]      # one pattern; --public without its private lines
+    harness-bugs group [--fresh] [--due] [--timeout SECONDS] [--repo PATH] [--json]      # let Claude group the lines
     harness-bugs group --print [--fresh] [--repo PATH]         # what a grouper gets, as JSON
     harness-bugs group --answer FILE [--fresh] [--repo PATH] [--json]      # check a grouper's answer and apply it
     harness-bugs path [--repo PATH]               # where the file is, or would be
@@ -15,6 +16,7 @@ Usage:
 """
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 
@@ -44,6 +46,13 @@ def cmd_add(args, path):
     emit(args.json, {"result": result, "path": path, **entry}, text)
 
 
+def seconds(text):
+    """An argparse `type=`: a time limit in whole seconds, at least 1."""
+    if not (text.isascii() and text.isdigit() and int(text)):
+        raise argparse.ArgumentTypeError(f"not a number of seconds: {text!r}")
+    return int(text)
+
+
 def size(pattern):
     return (f"{bugs.counted(pattern['count'], 'line')}, {bugs.counted(pattern['tickets'], 'ticket')}, "
             f"{pattern['private']} private")
@@ -70,12 +79,24 @@ def cmd_show(args, path):
 
 
 def cmd_group(args, path):
+    if (args.request or args.answer is not None) and (args.due or args.timeout is not None):
+        raise cli.Problem("--due and --timeout are for a run of Claude, not for --print or --answer")
     if args.request:
         emit(True, bugs.request(path, args.fresh), "")
         return
-    if args.answer is None:
-        raise cli.Problem("group needs --print or --answer FILE")
-    done = bugs.group(path, args.answer, args.fresh)
+    if args.answer is not None:
+        done = bugs.group(path, bugs.read_answer(args.answer), args.fresh)
+    else:
+        from harness_lib import bugs_group      # here, because its imports would slow every `add` down
+        done, note = bugs_group.run(path, fresh=args.fresh, due=args.due, timeout=args.timeout or bugs_group.TIMEOUT)
+        if done["result"] != "grouped":
+            if done["result"] != "failed" or args.json:
+                emit(args.json, done, note)
+            if done["result"] == "failed":
+                raise cli.Problem(done["reason"])
+            return
+        if note:
+            warn("harness-bugs", note)
     new = done["new_patterns"]
     text = [f"{bugs.counted(done['grouped'], 'line')} grouped, {bugs.counted(len(new), 'new pattern')}"
             + (f" ({', '.join(map(str, new))})" if new else "") + f", {bugs.counted(done['open'], 'line')} left open"
@@ -107,11 +128,14 @@ def main():
     show = sub.add_parser("show", help="print one pattern: its title, its change and its lines")
     show.add_argument("number", metavar="N", type=int, help="the pattern's number")
     show.add_argument("--public", action="store_true", help="leave the private lines out, for a public board")
-    group = sub.add_parser("group", help="put lines of one kind together: print the request, or apply an answer")
+    group = sub.add_parser("group", help="put lines of one kind together: ask Claude, print the request, or apply an "
+                                         "answer")
     way = group.add_mutually_exclusive_group()
     way.add_argument("--print", dest="request", action="store_true", help="print what a grouper gets, as JSON")
     way.add_argument("--answer", metavar="FILE", help="check a grouper's answer and apply it")
     group.add_argument("--fresh", action="store_true", help="offer every line again and replace all patterns")
+    group.add_argument("--due", action="store_true", help="do nothing until two days after the last success")
+    group.add_argument("--timeout", metavar="SECONDS", type=seconds, help="stop Claude after this time (default: 900)")
     where = sub.add_parser("path", help="print the file's absolute path, whether or not it exists")
     sync = sub.add_parser("sync", help="bring the reviews' lines in step with the recorded review rounds")
     sync.add_argument("--ticket", metavar="N", type=issue_number, help="only this ticket (default: every ticket)")

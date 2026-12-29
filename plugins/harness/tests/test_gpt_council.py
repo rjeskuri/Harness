@@ -1,7 +1,7 @@
 """harness-gpt council (#663): one blind, concurrent planning round over one discovery bundle, from the explicitly
 named, consented and available members: Claude Fable, Codex GPT-6 Astra and the verified Gemini planning model.
 
-The native CLIs are the role tests' synthetic ones (test_work_roles_claude's CLAUDE, test_work_roles_bundles' CODEX,
+The native CLIs are the role tests' synthetic ones (claude_support's CLAUDE, test_work_roles_bundles' CODEX,
 test_work_roles_gemini's AGY and host CHECKER), each behind WRAPPER. The wrapper records the member's model call (a
 Claude print session, a Codex tool-free app-server session (#699), an agy print), can hold the model calls at a barrier
 that only concurrent starts pass, can hang with a descendant holding a lease, and can report a signed-out Claude. A
