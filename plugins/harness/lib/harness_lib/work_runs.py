@@ -548,7 +548,7 @@ def sweep(records, agents, as_json=False, dry_run=False, protect=()):
     checked (pid_unknown, #568) stays open."""
     repos, logins = {}, {}
     own = own_session_ids()
-    protect = set(protect).union(*(h["parents"] for h in pending_handoffs()))
+    protect = set(protect).union(*(h["parents"] for _, h in pending_handoffs()))
     for record in records:
         if record.get("ended_at") or reserved(record):
             continue

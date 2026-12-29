@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import fcntl
 import json
 import os
 import plistlib
@@ -9,9 +10,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 
+import fakegh
 import launchd_support
 from gitrepo_support import run_in_process
 from work_support import (
@@ -20,6 +23,7 @@ from work_support import (
     PLUGIN_DIR,
     READY,
     TOOL,
+    ProjectsTest,
     WorkTest,
     draft,
     executable,
@@ -27,6 +31,7 @@ from work_support import (
     pid_gone,
     ready_row,
     setUpModule,
+    sha12,
     tearDownModule,
     wait_for,
     write,
@@ -743,6 +748,138 @@ class WatchdogAndLivenessTest(WorkTest):
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 with open(plist, "rb") as fh:
                     self.assertEqual(plistlib.load(fh), linked)
+
+
+class WatchdogSummaryTest(ProjectsTest):
+    """#855: the last line of a tick is true and carries its time, and a dead post-land dispatch is set aside once.
+    Two registered projects that did not opt in to autodispatch, so a tick starts only what a case puts on record."""
+
+    PROJECTS = {"alpha-app": None, "beta-app": None}
+
+    def tick(self, *flags):
+        p = self.work("watchdog", *flags, cwd=self.elsewhere, env=self.env(HARNESS_NOW=NOW))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return p
+
+    def assertSummary(self, p, text):
+        """The last line of the tick `p` says `text` at the tool's clock, and calls nothing healthy unless `text`
+        does."""
+        last = p.stdout.splitlines()[-1]
+        self.assertIn(text, last)
+        self.assertIn(NOW, last)
+        self.assertEqual("healthy" in last, "healthy" in text, last)
+
+    def assertTick(self, text, unread=(), projects=2):
+        """The last line of a live tick, then what `--json` reports (a dry run, which changes nothing)."""
+        self.assertSummary(self.tick(), text)
+        report = json.loads(self.tick("--dry-run", "--json").stdout)
+        self.assertEqual((report.get("at"), report.get("unread"), report.get("projects")),
+                         (NOW, list(unread), projects), report)
+
+    def ended_run(self, name, number):
+        """A run of project `name`'s ticket that failed two minutes before the tick."""
+        main = os.path.realpath(self.projects[name])
+        self.write_run(number, id=f"{sha12(main)}-{number}-first", repo=main, venue="bg", bg_id=f"b{number}",
+                       worktree=os.path.join(main, ".claude", "worktrees", f"t-{number}-x"), outcome="error",
+                       started_at="2026-12-21T08:50:00Z", ended_at="2026-12-21T08:58:00Z")
+
+    def unreadable_ticket(self, name, number):
+        """A ticket with an ended run whose issue gh cannot read."""
+        self.ended_run(name, number)
+        data = self.read_json(self.scenario_of(name))
+        data["calls"] = fakegh.as_rest([{"match": ["issue", "view", str(number)], "exit": 1,
+                                         "stderr": "check your internet connection\n"}]) + data["calls"]
+        write(self.scenario_of(name), json.dumps(data))
+
+    def handoff(self, repo, parent, **ago):
+        """A saved post-land dispatch of `repo` that expired `ago`, by the real clock as `save_handoff` writes it:
+        (its path, its bytes)."""
+        path = Path(self.home, ".claude", "harness", "dispatch", "handoffs", f"{sha12(repo)}-{parent}.json")
+        write(path, json.dumps({"repo": repo, "parent": parent, "ticket": 13, "parents": [], "known": [],
+                                "env_limit": None, "driver": None,
+                                "expires": time.time() - dt.timedelta(**ago).total_seconds()}))
+        return path, path.read_bytes()
+
+    def set_aside(self):
+        """{name: bytes} of the side folder."""
+        folder = Path(self.home, ".claude", "harness", "dispatch", "handoffs-dead")
+        return {p.name: p.read_bytes() for p in folder.glob("*")}
+
+    def test_an_unread_project_is_not_healthy(self):
+        def one_list():
+            self.board("beta-app", failing=True)
+
+        def two_tickets_of_one_project():
+            self.unreadable_ticket("beta-app", 31)
+            self.unreadable_ticket("beta-app", 32)
+
+        def both_lists():
+            self.board("alpha-app", failing=True)
+            self.board("beta-app", failing=True)
+
+        for broken, unread in ((one_list, ["beta-app"]), (two_tickets_of_one_project, ["beta-app"]),
+                               (both_lists, ["alpha-app", "beta-app"])):
+            with self.subTest(broken=broken.__name__):
+                self.setUp()
+                broken()
+                self.assertTick(f"could not read {len(unread)} of 2 projects", unread)
+
+    def test_the_summary_says_what_the_tick_did_and_when(self):
+        # A project with an open incident was read; #21 is a ticket the tick restarts.
+        for beta, restarts, text, unread in (
+                ({}, False, "all queues healthy", []),
+                ({"incidents": (5,)}, False, "all queues healthy", []),
+                ({}, True, "restarted 1", []),
+                ({"failing": True}, True, "restarted 1, could not read 1 of 2 projects", ["beta-app"])):
+            with self.subTest(beta=beta, restarts=restarts):
+                self.setUp()
+                self.board("beta-app", **beta)
+                if restarts:
+                    self.board("alpha-app", ready=(21,))
+                    self.ended_run("alpha-app", 21)
+                self.assertTick(text, unread)
+                self.assertEqual(self.launches(), [("alpha-app", 21)] if restarts else [])
+
+    def test_a_locked_tick_carries_its_time(self):
+        lock = write(os.path.join(self.home, ".claude", "harness", "dispatch", "watchdog.lock"), "")
+        with open(lock, encoding="utf-8") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            self.assertSummary(self.tick(), "locked")
+            report = json.loads(self.tick("--json").stdout)
+        self.assertEqual({k: report.get(k) for k in ("skipped", "at", "unread", "projects")},
+                         {"skipped": "locked", "at": NOW, "unread": [], "projects": 0})
+
+    def test_a_folder_that_is_no_project_is_skipped_silently(self):
+        self.mk("plain-folder")
+        self.projects["no-origin"] = self.mk("no-origin")
+        self.git(self.projects["no-origin"], "init", "-q", "-b", "main")
+        write(self.scenario_of("no-origin"), json.dumps(        # as gh answers in a repository without a remote
+            {"calls": [{"match": ["api"], "exit": 1, "stderr": "no git remotes found\n"}]}))
+        skipped = ("moved-away", "plain-folder", "no-origin")
+        self.register(*skipped, "alpha-app")
+        self.assertEqual(self.tick().stderr, "")
+        self.assertTick("all queues healthy", projects=1)
+        self.register(*skipped, "alpha-app", "beta-app")
+        self.board("beta-app", failing=True)            # nor do they count beside a project that was not read
+        self.assertTick("could not read 1 of 2 projects", ["beta-app"])
+
+    def test_a_dead_handoff_is_set_aside_once(self):
+        path, content = self.handoff(os.path.join(self.tmp, "moved-away"), 41, minutes=1)
+        self.tick("--dry-run")                          # moves nothing
+        self.assertEqual((path.exists(), self.set_aside()), (True, {}))
+        warnings = [line for _ in range(2) for line in self.tick().stderr.splitlines()]
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertEqual((path.exists(), self.set_aside()), (False, {path.name: content}))
+
+    def test_a_handoff_is_retried_for_seven_days(self):
+        for ago, dead in (({"days": 6, "hours": 23}, False), ({"days": 7, "hours": 1}, True)):
+            with self.subTest(ago=ago):
+                self.setUp()
+                self.board("alpha-app", ready=(13,))
+                path, content = self.handoff(os.path.realpath(self.projects["alpha-app"]), 12, **ago)
+                self.tick()
+                self.assertEqual(self.launches(), [] if dead else [("alpha-app", 13)])
+                self.assertEqual((path.exists(), self.set_aside()), (not dead, {path.name: content} if dead else {}))
 
 
 if __name__ == "__main__":

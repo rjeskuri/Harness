@@ -56,13 +56,19 @@ _WORK_STATE: contextvars.ContextVar = contextvars.ContextVar("_WORK_STATE", defa
 
 
 def _fresh_state():
-    return {"reported": set(), "rest": {}, "issues": {}, "without_pr": {}, "landing": {}, "pressure_warned": []}
+    return {"reported": set(), "rest": {}, "issues": {}, "without_pr": {}, "landing": {}, "pressure_warned": [],
+            "unread": set()}
 
 
 def repo_caches():
     state = _WORK_STATE.get() or _fresh_state()
     return (state["reported"], state["rest"], state["issues"],
             state["without_pr"], state["landing"], state["pressure_warned"])
+
+
+def unread_mains():
+    """The main checkouts a read from GitHub failed in during this command (#855)."""
+    return (_WORK_STATE.get() or _fresh_state())["unread"]
 
 
 def bind_host(fn, host_fn):
@@ -161,6 +167,7 @@ PRESSURE_LEVELS = {1: "normal", 2: "warning", 4: "critical"}
 PRESSURE_SECONDS = 2          # the planning pressure probe's bound; a slower answer is unknown
 LOCKED_PRESSURE_SECONDS = 1   # the bound of the probe at reservation, under the dispatch lock (#704)
 HANDOFF_SECONDS = 600         # how long the detached waiter polls for post-land capacity
+HANDOFF_KEEP = 7 * 86400      # seconds after its polling window that a saved dispatch is still tried (#855)
 AUTODISPATCH = "HARNESS_AUTODISPATCH"   # "1" in a project's committed settings opts it into --all-projects
 LAUNCHD_LABEL = "com.ryaneskuri.harness-dispatch"
 WATCHDOG_LAUNCHD_LABEL = "com.ryaneskuri.harness-watchdog"
@@ -429,7 +436,12 @@ def board(repo, *args):
 
 
 def board_json(repo, *args):
-    out = board(repo, *args)
+    """What a harness-board read prints as JSON; a failed one marks the project unread, as NotedRest does."""
+    try:
+        out = board(repo, *args)
+    except Problem:
+        unread_mains().add(repo.main)
+        raise
     try:
         return json.loads(out)
     except ValueError:
@@ -442,12 +454,24 @@ def gh_json(repo, args):
                          describe=lambda a: " ".join(a[:2]), texts=WORK_GH_TEXTS)
 
 
+class NotedRest(Rest):
+    """A Rest that adds its checkout to unread_mains when a read fails, so that a caller which goes on without the
+    answer can still say so at the end (the watchdog's summary, #855)."""
+
+    def json(self, args, stands_for, missing_ok=False):
+        try:
+            return super().json(args, stands_for, missing_ok)
+        except Problem:
+            unread_mains().add(self.cwd)
+            raise
+
+
 def issues(repo):
     """The repository's issues and branch pull requests through REST (harness_lib.issues), a failure worded as the
     gh command it replaces, as gh_json words it (`gh issue view failed: ...`)."""
     if repo.main not in repo._rest:
-        repo._rest[repo.main] = Issues(Rest(repo.main, pick=last_line, describe=lambda a: " ".join(a[:2]),
-                                      texts=WORK_GH_TEXTS, errors="surrogateescape", timeout=GH_TIMEOUT))
+        repo._rest[repo.main] = Issues(NotedRest(repo.main, pick=last_line, describe=lambda a: " ".join(a[:2]),
+                                                texts=WORK_GH_TEXTS, errors="surrogateescape", timeout=GH_TIMEOUT))
     return repo._rest[repo.main]
 
 
@@ -770,10 +794,11 @@ def read_handoff(path):
 
 
 def pending_handoffs():
+    """(path, request) of each saved post-land dispatch that no run has served."""
     for path in sorted(Path(harness_home("dispatch", "handoffs")).glob("*.json")):
         request = read_json(path)
         if isinstance(request, dict) and isinstance(request.get("expires"), (int, float)) and not request.get("served"):
-            yield request
+            yield path, request
 
 
 def count(groups, key, item, kind, points=0):
