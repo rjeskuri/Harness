@@ -8,7 +8,8 @@ a line that `sync_ticket` owns, one per finding of a ticket's recorded review ro
 
 A pattern (#867) is a section `## <number>. <title>`: `Change: <what removes the kind>`, any other `Key: value` lines,
 then its bug lines. A line in any other section is open. `group` moves open lines into patterns as an answer says and
-notes `Grouped: <time>, open <digest>` above the first section.
+notes `Grouped: <time>, open <digest>` above the first section; `note_failure` puts `Failed: <time> <reason>` under it,
+which the next success takes away (#868).
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -46,6 +47,8 @@ One line per bug: the kind of mistake first, then what goes wrong. To add one by
 STAMP = re.compile(r"([0-9a-f]{8}) ([0-9]{4}-[0-9]{2}-[0-9]{2})(?= |$)")
 MARKS = re.compile(r"(?: #([0-9]+))?( review)?( private)?(?: at (.+))?")
 PATTERN = re.compile(r"## ([1-9][0-9]*)\. +(\S.*)")
+NOTES = ("Grouped: ", "Failed: ")  # how the head's lines start that tell of the last grouping
+GROUPED = re.compile(r"Grouped: ([0-9]{4}-[0-9]{2}-[0-9]{2})T[0-9:]+Z, open ([0-9a-f]{8})\s*")
 KEY = re.compile(r"([A-Za-z][A-Za-z -]*):(?: (.*))?")
 UNWRITABLE = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")  # control characters, and halves that UTF-8 cannot hold
 
@@ -336,6 +339,78 @@ def counted(n, word):
     return f"{n} {word}" + ("" if n == 1 else "s")
 
 
+def _open(entries, patterns):
+    """The bug lines that are in no pattern, by their index."""
+    grouped = {i for pattern in patterns.values() for i in pattern["bugs"]}
+    return {i: entry for i, entry in entries.items() if i not in grouped}
+
+
+def _digest(ids):
+    return hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()[:8]
+
+
+def _notes(lines):
+    """(the index of the first section, those of the `Grouped:` and the `Failed:` line above it, None without one)."""
+    head = next(i for i, line in enumerate(lines) if line.startswith("## "))
+    return head, *(next((i for i in range(head) if lines[i].startswith(note)), None) for note in NOTES)
+
+
+def _set_notes(lines, new):
+    """Put the lines `new` in the place of the `Grouped:` and the `Failed:` line."""
+    head, *notes = _notes(lines)
+    old = sorted(i for i in notes if i is not None)
+    for i in reversed(old):
+        del lines[i]
+    if old:
+        lines[old[0]:old[0]] = new
+    else:
+        _insert(lines, head, [*new, ""])
+
+
+def _last_success(lines):
+    """(day, digest) of the `Grouped:` line; (None, None) without one that can be read."""
+    _head, grouped, _failed = _notes(lines)
+    noted = GROUPED.fullmatch(lines[grouped]) if grouped is not None else None
+    try:
+        return (dt.date.fromisoformat(noted[1]), noted[2]) if noted else (None, None)
+    except ValueError:      # no day of the calendar
+        return None, None
+
+
+def last_grouping(path):
+    """(the day of the last success or None, how many lines are open)."""
+    lines, entries, patterns = _load(path)
+    return _last_success(lines)[0], len(_open(entries, patterns))
+
+
+def nothing_new(path, fresh=False):
+    """Whether there is nothing to ask a grouper: no line is open, or the open ones are those that the last success
+    left; with `fresh`, there is no line at all. That is a success too and is noted, but makes no file."""
+    with _lock(path):
+        lines, entries, patterns = _load(path)
+        ids = {entry["id"] for entry in _open(entries, patterns).values()}
+        if fresh:
+            ask = bool(entries)
+        else:      # a line typed by hand has no id yet, so it is new
+            ask = bool(ids) and (None in ids or _digest(ids) != _last_success(lines)[1])
+        if ask:
+            return False
+        if os.path.exists(path):
+            _set_notes(lines, [f"Grouped: {now()}, open {_digest(ids)}"])
+            _write(path, lines)
+    return True
+
+
+def note_failure(path, reason):
+    """Write `Failed: <time> <reason>` under the `Grouped:` line and change nothing else; how many lines are open."""
+    with _lock(path):
+        lines, entries, patterns = _load(path)
+        _head, grouped, _failed = _notes(lines)
+        _set_notes(lines, ([] if grouped is None else [lines[grouped]]) + [f"Failed: {now()} {reason}"])
+        _write(path, lines)
+    return len(_open(entries, patterns))
+
+
 def request(path, fresh=False):
     """What a grouper gets: the patterns, each with up to EXAMPLES of its lines, and every open line; with `fresh` no
     pattern and every line. Lines typed by hand get their id first."""
@@ -345,21 +420,26 @@ def request(path, fresh=False):
             _write(path, lines)
     if fresh:
         patterns = {}
-    grouped = {i for pattern in patterns.values() for i in pattern["bugs"]}
     return {"patterns": [{"number": number, "title": pattern["title"], "change": pattern["change"],
                           "examples": [entries[i]["text"] for i in pattern["bugs"][:EXAMPLES]]}
                          for number, pattern in patterns.items()],
             "lines": [{key: entry[key] for key in ("id", "text", "ticket")}
-                      for i, entry in entries.items() if i not in grouped]}
+                      for entry in _open(entries, patterns).values()]}
 
 
-def _answer(file):
-    """The answer in `file`, an object with the lists `lines` and `new`; what they hold is not checked yet."""
+def read_answer(file):
+    """What `file` holds, for `group`."""
     try:
         with open(file, "rb") as fh:
-            answer = json.loads(fh.read())
+            return fh.read()
     except OSError as err:
         raise Problem(f"cannot read the answer {redact(file)}: {err.strerror or err}") from None
+
+
+def _answer(text):
+    """The answer in `text`, an object with the lists `lines` and `new`; what they hold is not checked yet."""
+    try:
+        answer = json.loads(text)
     except (ValueError, RecursionError) as err:
         raise Problem(f"the answer is not JSON: {err}") from None
     if not isinstance(answer, dict) or not all(isinstance(answer.get(key), list) for key in ("lines", "new")):
@@ -425,18 +505,20 @@ def _too_small(bugs):
     return None
 
 
-def group(path, file, fresh=False):
-    """Check the answer in `file` and move the open lines into patterns as it says, or change nothing (Problem).
+def group(path, text, fresh=False, sent=None):
+    """Check the answer in `text` and move the open lines into patterns as it says, or change nothing (Problem).
     `fresh` drops the patterns there are and places every line again. A new pattern that is too small is left out, its
-    lines stay open. {"grouped", "new_patterns": [number], "open", "skipped", "left_out": [{"title", "why"}]}."""
-    answer, stamp = _answer(file), now()
+    lines stay open. `sent` are the ids of the lines that the grouper got (None: all): no other line is placed, and
+    the noted digest leaves the others out, so that the next run asks about them.
+    {"grouped", "new_patterns": [number], "open", "skipped", "left_out": [{"title", "why"}]}."""
+    answer, stamp = _answer(text), now()
     new = _new_patterns(answer["new"])
     with _lock(path):
         lines, entries, patterns = _load(path)
         _give_ids(lines, entries)
-        grouped = {i for pattern in patterns.values() for i in pattern["bugs"]}
-        kept = {} if fresh else patterns
-        offered = {entry["id"]: i for i, entry in entries.items() if fresh or i not in grouped}
+        was_open, kept = _open(entries, patterns), {} if fresh else patterns
+        unplaced = {entry["id"]: i for i, entry in _open(entries, kept).items()}
+        offered = {bug: i for bug, i in unplaced.items() if sent is None or bug in sent}
         into, skipped = _placed(answer["lines"], offered, kept, new)
         left_out, added, number = [], {}, max(kept, default=0)
         for key, pattern in new.items():
@@ -450,16 +532,18 @@ def group(path, file, fresh=False):
         if fresh and not added:
             raise Problem("the answer has no new pattern that can be used, so --fresh would leave none")
         moved = {i for bugs in [*into.values(), *(pattern["bugs"] for pattern in added.values())] for i in bugs}
-        still_open = {bug: i for bug, i in offered.items() if i not in moved}
+        still_open = {bug: i for bug, i in unplaced.items() if i not in moved}
+        note = f"Grouped: {stamp}, open {_digest(bug for bug in still_open if bug in offered)}"
         _write(path, _regrouped(lines, moved, {kept[old]["heading"]: bugs for old, bugs in into.items()}, added,
-                                [i for i in still_open.values() if i in grouped], fresh, stamp, still_open))
+                                [i for i in still_open.values() if i not in was_open], fresh, note))
     return {"grouped": len(moved), "new_patterns": list(added), "open": len(still_open), "skipped": skipped,
             "left_out": left_out}
 
 
-def _regrouped(lines, moved, into, added, freed, fresh, stamp, still_open):
+def _regrouped(lines, moved, into, added, freed, fresh, note):
     """The file's lines after a grouping: the `moved` lines (indexes) under the headings in `into` and in the `added`
-    patterns, which stand before HEADING; with `fresh` without the old patterns, whose `freed` lines are open again."""
+    patterns, which stand before HEADING; with `fresh` without the old patterns, whose `freed` lines are open again;
+    `note` as the head's `Grouped:` line."""
     out, dropped = [], False
     for i, line in enumerate(lines):
         if line.startswith("## "):
@@ -476,13 +560,7 @@ def _regrouped(lines, moved, into, added, freed, fresh, stamp, still_open):
                   *(lines[i] for i in sorted(pattern["bugs"])), ""]
     if block:
         _insert(out, next(i for i, line in enumerate(out) if line.rstrip() == HEADING), block)
-    digest = hashlib.sha256("\n".join(sorted(still_open)).encode()).hexdigest()[:8]
-    head = next(i for i, line in enumerate(out) if line.startswith("## "))
-    old = next((i for i in range(head) if out[i].startswith("Grouped: ")), None)
-    if old is None:
-        _insert(out, head, [f"Grouped: {stamp}, open {digest}", ""])
-    else:
-        out[old] = f"Grouped: {stamp}, open {digest}"
+    _set_notes(out, [note])
     return out
 
 
