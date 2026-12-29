@@ -7,8 +7,8 @@ Claude print session, a Codex tool-free app-server session or checkout exec, an 
 a barrier that only concurrent starts pass, can hang with a descendant holding a lease (one that ignores hangup and
 termination when stubborn), and can report a signed-out Claude. A copied plugin bin (harness-gpt, harness-work and the
 synthetic harness-gemini) stands in for the installed one, and a fake cmux records each call's argv as one JSON line in
-cmux.calls and exits with the code in cmux.exit (0 without one). The harness state record verifies the tool-free launch
-of the Codex CLI (#699), as a passed live capture would.
+cmux.calls and exits with the code in cmux.exit (0 without one). The harness state records verify the tool-free launch
+of the Codex CLI (#699), as a passed live capture would, and the Claude CLI (#856), as a passed verify-claude would.
 """
 from __future__ import annotations
 
@@ -174,6 +174,7 @@ class CouncilFixture(CopiedProject, WorkTest):
         self.providers()
         sign_in(self.home)
         write_toolfree_record(self.home, toolfree_record(self.cli["codex"]))
+        self.verify_claude()
 
         # The host check's saved observation of the planning tuple, fresh at the harness clock.
         self.now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -217,6 +218,12 @@ class CouncilFixture(CopiedProject, WorkTest):
              "bundled": None, "config_override": None}))
         write(str(self.root / "agy-state.json"), json.dumps(
             dict(models=models, auth="ok", behavior="ok", reply=reply["gemini"], emit_label=None)))
+
+    def verify_claude(self):
+        """The recorded pass of verify-claude for the Claude CLI as it now stands (#856): a member's start then opens
+        its one print session and no check before it. A test that rewrites the CLI calls this again."""
+        write(os.path.join(self.home, ".claude", "harness", "claude", f"{VERSION}.json"), json.dumps(
+            {"version": VERSION, "executable_sha256": digest(self.cli["claude"].resolve().read_bytes())}))
 
     def verify_planning(self):
         """The host check's fresh, passing observation of the planning tuple as the files and agy now stand: the
