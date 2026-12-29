@@ -227,17 +227,18 @@ def evaluate(facts, settings):
 
 # --------------------------------------------------------------- checks (harness-pr checks and land read them too)
 def check_entries(rollup):
-    """[{"name", "state", "bucket": pass|fail|pending, "url"}] from a statusCheckRollup (CheckRun or StatusContext)."""
+    """[{"kind": run|status, "name", "state", "bucket": pass|fail|pending, "url"}] from a statusCheckRollup; `kind` is
+    run for a CheckRun and status for a StatusContext, a commit status."""
     out = []
     for e in as_list(rollup):
-        kind = e.get("__typename")
-        if kind == "StatusContext" or (kind != "CheckRun" and "state" in e and "status" not in e):
-            state = str(e.get("state") or "").upper()
+        typename = e.get("__typename")
+        if typename == "StatusContext" or (typename != "CheckRun" and "state" in e and "status" not in e):
+            kind, state = "status", str(e.get("state") or "").upper()
             bucket = ("pending" if state in ("PENDING", "EXPECTED") else "fail" if state in FAILED
                       else "pass" if state in PASSED else "pending")
             name, url = e.get("context") or e.get("name") or "status", e.get("targetUrl") or e.get("detailsUrl") or ""
         else:
-            status = str(e.get("status") or "").upper()
+            kind, status = "run", str(e.get("status") or "").upper()
             conclusion = str(e.get("conclusion") or "").upper()
             if status != "COMPLETED":
                 state, bucket = status or "PENDING", "pending"
@@ -245,7 +246,7 @@ def check_entries(rollup):
                 state = conclusion
                 bucket = "fail" if conclusion in FAILED else "pass" if conclusion in PASSED else "pending"
             name, url = e.get("name") or e.get("context") or "check", e.get("detailsUrl") or e.get("targetUrl") or ""
-        out.append({"name": str(name), "state": state, "bucket": bucket, "url": str(url)})
+        out.append({"kind": kind, "name": str(name), "state": state, "bucket": bucket, "url": str(url)})
     return out
 
 

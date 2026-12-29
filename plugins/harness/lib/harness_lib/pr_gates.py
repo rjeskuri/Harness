@@ -81,7 +81,8 @@ def cmd_checks(args, *, open_repo_fn=None, pr_view_fn=None):
     pending = [e for e in entries if e["bucket"] == "pending"]
     logs = failed_logs(repo, failed) if failed and not moved else []
     if args.json:
-        data = {"number": number, "state": state, "checks": entries,
+        shown = [{key: e[key] for key in ("name", "state", "bucket", "url")} for e in entries]
+        data = {"number": number, "state": state, "checks": shown,
                 "failed": [e["name"] for e in failed], "pending": [e["name"] for e in pending], "logs": logs}
         if head:
             data.update(requested_head=head, head=observed, outcome="head-changed" if moved else state)
