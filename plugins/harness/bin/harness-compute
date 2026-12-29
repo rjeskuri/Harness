@@ -44,6 +44,7 @@ _LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__))
 if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
+    from harness_lib.active_plugin import stable_plugin
     from harness_lib.azure_compute import AzureCompute, redact
     from harness_lib.cli import Parser, Problem, emit, issue_number, run_main, warn
     from harness_lib.compute import (DEFAULT_HARNESS_REF, DEFAULT_HARNESS_REPO_URL, DEFAULT_LEASE_TTL_MIN,
@@ -1017,9 +1018,10 @@ def cmd_watchdog(args):
         os.makedirs(os.path.dirname(plist_file), exist_ok=True)
         log_dir = home(".claude", "harness", "compute")
         os.makedirs(log_dir, exist_ok=True)
+        tool = "bin/harness-compute"        # through the link, which outlives the dated releases (#838)
         doc = {
             "Label": WATCHDOG_LABEL,
-            "ProgramArguments": [sys.executable, script, "idle-check"],
+            "ProgramArguments": [sys.executable, str(stable_plugin(os.path.dirname(_LIB), tool) / tool), "idle-check"],
             "StartInterval": 300,
             "StandardOutPath": os.path.join(log_dir, "watchdog.out.log"),
             "StandardErrorPath": os.path.join(log_dir, "watchdog.err.log"),

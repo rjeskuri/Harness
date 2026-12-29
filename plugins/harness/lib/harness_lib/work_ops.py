@@ -27,6 +27,7 @@ import termios
 import time
 from urllib.parse import quote
 
+from harness_lib.active_plugin import stable_plugin
 from harness_lib.work_core import *
 from harness_lib.work_budgets import *
 from harness_lib.work_runs import *
@@ -349,11 +350,17 @@ def launchctl(args):
     return done.returncode, first_line(done.stderr) or first_line(done.stdout) or f"exit {done.returncode}"
 
 
+def launchd_script():
+    """The harness-work a LaunchAgent runs, through the link that outlives the dated releases (#838)."""
+    tool = "bin/harness-work"
+    return str(stable_plugin(os.path.dirname(os.path.dirname(script_path())), tool) / tool)
+
+
 def install_launchd():
     """Write the LaunchAgent that runs `dispatch --all-projects --max 8` at minute 0 of every hour and load it.
     StartCalendarInterval, not StartInterval: launchd runs a calendar job missed while the Mac slept once on wake."""
     path = plist_path()
-    script = script_path()
+    script = launchd_script()
     job_path = ":".join(["/opt/homebrew/bin", "/usr/local/bin", os.path.join(os.path.expanduser("~"), ".local", "bin"),
                          "/usr/bin", "/bin"])
     python = shutil.which("python3", path=job_path) or sys.executable    # the python3 the job's own PATH finds
@@ -405,7 +412,7 @@ def watchdog_plist_path():
 def install_watchdog_launchd():
     """Write the LaunchAgent that runs `harness-work watchdog --max 8` every 5 minutes and load it."""
     path = watchdog_plist_path()
-    script = script_path()
+    script = launchd_script()
     job_path = ":".join(["/opt/homebrew/bin", "/usr/local/bin", os.path.join(os.path.expanduser("~"), ".local", "bin"),
                          "/usr/bin", "/bin"])
     python = shutil.which("python3", path=job_path) or sys.executable
