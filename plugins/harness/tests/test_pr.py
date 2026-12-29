@@ -567,7 +567,7 @@ class Checks(PrTest):
 
 
 # =========================================================================== ready
-class Ready(PrTest):
+class Ready(WorktreeTest):     # a real origin/main: ready reads the owner's paths committed there (#843)
     # Any ticket's issue, whatever fields are asked: open and in progress, no manual-land (#451: ready may read the
     # labels of the tickets it sets in review).
     TICKET_VIEW = {"match": ["issue", "view"],
@@ -583,8 +583,8 @@ class Ready(PrTest):
                                 "labels": [{"name": n} for n in labels]}}
 
     def scenario(self, calls, default=None):
-        super().scenario(calls + [REPO_VIEW] + gate_calls(commits=[pr_commit("a", at(9))]) + [self.TICKET_VIEW],
-                         default)
+        super().scenario(calls + [REPO_VIEW] + gate_calls(commits=[pr_commit("a", at(9))]) + [self.TICKET_VIEW]
+                         + files_calls(34, FIXTURE_A["files"]), default)
 
     def test_ready_marks_the_pr_and_the_closing_ticket_and_notifies(self):
         self.scenario([{"match": ["pr", "ready", "34"], "stdout": ""}, self.view([12])])
@@ -675,7 +675,8 @@ class Ready(PrTest):
                 self.scenario([{"match": ["pr", "ready", str(pr)], "stdout": ""},
                                self.view([12], number=pr, labels=pr_labels),
                                {"match": ["issue", "view", "12"], "stdout_json": ticket},
-                               *gate_calls(commits=[pr_commit("a", at(9))], pull=f"repos/o/r/pulls/{pr}")])
+                               *gate_calls(commits=[pr_commit("a", at(9))], pull=f"repos/o/r/pulls/{pr}"),
+                               *files_calls(pr, FIXTURE_A["files"])])
                 p = self.ok("ready", str(pr))
                 lines = p.stdout.splitlines()
                 self.assertEqual(lines[0], f"PR #{pr} ready for review: https://github.com/o/r/pull/{pr}")
@@ -692,12 +693,12 @@ class Ready(PrTest):
                     self.assertNotIn("/harness:land", " ".join(sent[0]))
 
 
-class ReadyGate(GateAsserts, PrTest):
+class ReadyGate(GateAsserts, WorktreeTest):
     """`harness-pr ready P` refuses a PR whose latest harness review has findings and no commit after it."""
 
     def run_case(self, reviews, commits, *flags):
         self.scenario([{"match": ["pr", "ready", "34"], "stdout": ""}, Ready.view(self, [12]), REPO_VIEW]
-                      + gate_calls(reviews, commits) + [Ready.TICKET_VIEW])
+                      + gate_calls(reviews, commits) + [Ready.TICKET_VIEW] + files_calls(34, FIXTURE_A["files"]))
         if os.path.exists(self.notify_log):
             os.unlink(self.notify_log)
         return self.pr("ready", "34", *flags)
@@ -800,7 +801,8 @@ class ReadyGate(GateAsserts, PrTest):
         for what, failing in GATE_READ_FAILURES.items():
             with self.subTest(what):
                 self.scenario([failing, {"match": ["pr", "ready", "34"], "stdout": ""}, Ready.view(self, [12]),
-                               REPO_VIEW] + gate_calls(reviews, commits) + [Ready.TICKET_VIEW])
+                               REPO_VIEW] + gate_calls(reviews, commits) + [Ready.TICKET_VIEW]
+                              + files_calls(34, FIXTURE_A["files"]))
                 if os.path.exists(self.notify_log):
                     os.unlink(self.notify_log)
                 p = self.pr("ready", "34")

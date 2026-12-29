@@ -126,7 +126,7 @@ class GateDismissals(LandBase):
         self.scenario(list(first) + comment_world(notes)
                       + [{"match": ["pr", "ready", "34"], "stdout": ""}, view, REPO_VIEW, LOGIN]
                       + gate_calls(reviews, [pr_commit("a", at(7))] if commits is None else commits)
-                      + snapshot_calls(reviews))
+                      + snapshot_calls(reviews) + files_calls(34, FIXTURE_A["files"]))
         if os.path.exists(self.notify_log):
             os.unlink(self.notify_log)
         return self.pr("ready", "34", *flags, cwd=self.main)

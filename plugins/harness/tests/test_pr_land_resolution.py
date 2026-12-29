@@ -39,7 +39,7 @@ class LandResolution(LandBase):
                  "labels": [{"name": "task"}, {"name": "status:in-review"}], "comments": list(comments)}
         rest = [{"body": c["body"], "user": {"login": c["author"]["login"]}, "created_at": c["createdAt"]}
                 for c in comments]
-        # the review gate's reads: no harness review, so the gate lets the land through
+        # the review gate's reads: a clean harness review of the head, so the gate lets the land through (#843)
         gate = land_gate_calls(commits=[pr_commit("a", at(9))], pull=f"repos/o/r/pulls/{pr}", head=head)
         error = "GraphQL: timeout\n" if no_sha == "fail" else None
         return gate + [

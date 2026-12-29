@@ -422,14 +422,12 @@ class FinishTest(PrTest):
         with open(self.live_path() + ".nested.json", encoding="utf-8") as fh:
             return json.load(fh)
 
-    def conversation(self, reviewed=True, extra=()):
-        """fakegh's part of the land, its logs cleared: a clean harness review of the pre-merge head (self.head0)
-        unless not `reviewed`, the account, the repository, ticket #12 and the Resolution's reads; `extra` after."""
-        reviews = []
-        if reviewed:
-            review, comments = harness_review(101, at(10))
-            reviews = [(dict(review, commit_id=self.head0), comments)]
-        issue = {"state": "OPEN", "labels": [{"name": "task"}, {"name": "status:in-review"}], "comments": []}
+    def conversation(self, reviewed=None, extra=(), kind="task"):
+        """fakegh's part of the land, its logs cleared: a clean harness review of the commit `reviewed` (the pre-merge
+        head, self.head0, by default; "" for no review), the account, the repository, ticket #12 of type `kind` and
+        the Resolution's reads; `extra` after."""
+        reviews = [] if reviewed == "" else [clean_review(reviewed or self.head0)]
+        issue = {"state": "OPEN", "labels": [{"name": kind}, {"name": "status:in-review"}], "comments": []}
         self.scenario(gate_calls(reviews) + [
             {"match": ["api", "user"], "contains": ["--jq"], "stdout": "rjeskuri\n"},
             {"match": ["api", "user"], "stdout_json": {"login": "rjeskuri", "type": "User"}},
@@ -445,9 +443,10 @@ class FinishTest(PrTest):
             *extra])
 
     def unrelated_calls(self):
-        """fakegh's part of PR 57's land: level with main, no harness review, ticket #13 and its Resolution."""
+        """fakegh's part of PR 57's land: level with main, a clean harness review of its head, ticket #13 and its
+        Resolution."""
         issue = {"state": "OPEN", "labels": [{"name": "task"}, {"name": "status:in-review"}], "comments": []}
-        return compare_calls(HEAD_57, 0) + gate_calls(pull="repos/o/r/pulls/57") + [
+        return compare_calls(HEAD_57, 0) + gate_calls([clean_review(HEAD_57)], pull="repos/o/r/pulls/57") + [
             {"match": ["issue", "view", "13", "--json", "state,labels,comments"], "stdout_json": issue},
             {"match": ["issue", "edit", "13"], "stdout": ""},
             *files_calls(57, FIXTURE_B["files"]),
@@ -542,7 +541,7 @@ class FinishLand(FinishTest):
         self.git(self.wt, "push", "-q", "origin", BRANCH)
         self.live(checks={tip: "green"}, nested=[
             [GIT, "-C", self.origin, "update-ref", f"refs/heads/{BRANCH}", replacement, tip]])
-        self.conversation(reviewed=False)
+        self.conversation(reviewed=tip)
 
         p = self.pr("land", "34")
 
@@ -650,13 +649,13 @@ class FinishLand(FinishTest):
             self.assertFalse(os.path.exists(self.wt), "the owner's land removes the worktree")
 
     def test_completed_receipt_does_not_replay_landing_effects(self):
-        """A land with no harness review and green checks: landed, its evidence saying so (reviewed head null,
-        checks success). Main moves; the same JSON land again returns the same landed evidence. With the receipt
-        unreadable, naming another merge commit, or gone, it is a post-merge handoff (exit 1) instead; put back, landed
-        again. Through all six calls: one merge, one squash on main, one canary run, one ticket close, one `Landed
-        in`, one label drop, one dispatch, and no ref on origin changed by any repeat."""
+        """The land of a small chore with no harness review (#843) and green checks: landed, its evidence saying so
+        (reviewed head null, checks success). Main moves; the same JSON land again returns the same landed evidence.
+        With the receipt unreadable, naming another merge commit, or gone, it is a post-merge handoff (exit 1) instead;
+        put back, landed again. Through all six calls: one merge, one squash on main, one canary run, one ticket close,
+        one `Landed in`, one label drop, one dispatch, and no ref on origin changed by any repeat."""
         self.live(checks={self.head0: "green"})
-        self.conversation(reviewed=False)
+        self.conversation(reviewed="", kind="chore")
         first = self.land_json(self.pr(*LAND), 0, "landed")
         squash = self.origin_rev("refs/heads/main")
         expected = {"pr": 34, "head": self.head0, "checks_state": "success", "reviewed_head": None,

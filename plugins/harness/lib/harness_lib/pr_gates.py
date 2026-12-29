@@ -14,6 +14,7 @@ import tempfile
 import time
 import uuid
 
+from harness_lib.merge_rule import owner_waits, path_facts
 from harness_lib.pr_core import *
 from harness_lib.pr_core import _host_fn
 
@@ -231,6 +232,26 @@ def unaddressed(number, review, blocking, unlisted, after="no commit after it"):
             f"{plural(len(blocking) + unlisted, 'high or medium finding')} and {after}: " + "; ".join(items))
 
 
+def label_owner_path(repo, number, tickets):
+    """Whether PR `number` touches a path only the owner lands (merge_rule.owner_waits, #843); then `manual-land` is
+    put on it and on each of `tickets`, whichever has it already: the sweep and the watchdog leave a ticket to the
+    owner by its own label alone. A failed read or label is one warning naming it, and the ready goes on."""
+    try:
+        if not owner_waits(path_facts(repo.main, repo.slug(), number)):
+            return False
+    except Problem as err:
+        warn("harness-pr", f"cannot tell whether PR #{number} touches a path only the owner lands ({err}), so no "
+                           f"{MANUAL_LAND} label was set for one; run harness-pr ready {number} again")
+        return False
+    for n in [number, *tickets]:
+        try:
+            issues(repo.main).edit_labels(n, add=[MANUAL_LAND])
+        except Problem as err:
+            warn("harness-pr", f"cannot put the {MANUAL_LAND} label on #{n} ({err}); run harness-pr ready {number} "
+                               "again")
+    return True
+
+
 def cmd_ready(args):
     repo_arg = getattr(args, "repo", None)
     repo = open_repo(repo_arg) if repo_arg else open_repo()
@@ -259,6 +280,7 @@ def cmd_ready(args):
     except Problem as err:
         gated = False
         warn("harness-pr", f"cannot tell whether PR #{number} is manual-land ({err}); no manual-land line")
+    gated = label_owner_path(repo, number, tickets) or gated
     waits = f"manual-land: waiting for /harness:land {number}" if gated else ""
     error = None
     for n in tickets:

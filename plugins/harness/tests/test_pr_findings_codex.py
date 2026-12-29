@@ -9,7 +9,7 @@ from pathlib import Path
 from gitrepo_support import run_in_process
 import pr_findings_support as support
 from pr_findings_support import BINS, MARKER, OWNER, REPO_VIEW, TOOL, PostTest, counts_line, executable, tearDownModule
-from pr_support import at, gate_calls, harness_review, pr_commit
+from pr_support import at, files_calls, gate_calls, harness_review, pr_commit
 
 MODEL = "gpt-6-astra"
 BLOCKER = {"path": "src/app.py", "line": 3, "severity": "high", "body": "The input is counted twice."}
@@ -201,7 +201,7 @@ class CodexFindings(PostTest):
             "url": "https://github.com/o/r/pull/34", "title": "Update the app", "labels": [],
             "closingIssuesReferences": [{"number": 12}]}}
         self.scenario([REPO_VIEW, view, {"match": ["pr", "ready", "34"], "stdout": ""}]
-                      + gate_calls([(review, comments)], [commit]))
+                      + gate_calls([(review, comments)], [commit]) + files_calls(34, ["src/app.py"]))
         done = self.call("ready", "34")
         self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
         self.assertTrue(any(c["argv"] == ["pr", "ready", "34"] for c in self.gh_calls()))
