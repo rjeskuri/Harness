@@ -12,7 +12,7 @@ The harness turns each project's GitHub issues into the context for every sessio
 | The board | GitHub Issues in each project's private repo: epics, task sub-issues, labels for status, size and risk | The single record of what is asked, what is in progress and what needs you. Agents read it before working and write status back |
 | The `harness` plugin | Seven agents, ten skills and seven hooks, installed once for your user | Agents do the work, skills are the procedures you start with `/harness:<name>`, hooks enforce the rules whatever the model thinks |
 | The `harness-*` tools | Nine command-line tools, on the Bash PATH in every session | The deterministic parts: board edits, worktrees, the red proof, PRs, budgets. Outside a session they live in `~/Projects/Harness/plugins/harness/bin/` |
-| The digest | A launchd job that runs `harness-digest` daily at 08:30 | One notification with PRs to review, tickets that need input and stale work (and the number of parked tickets), across every project; the digest itself lists the parked tickets |
+| The digest | A launchd job that runs `harness-digest` daily at 08:30 | One notification with PRs to review, tickets that need input and stale work (and the number of parked tickets), across every project; the digest itself lists the parked tickets. When most projects could not be read, it tries again for about 21 minutes, then the notification says how many it could not read |
 | Hourly dispatch (opt-in) | A launchd job you install yourself, `harness-work dispatch --install-launchd` | Every hour, the ready tickets of the projects you opted in start in the background, up to 8 live runs across all projects (Hourly dispatch, below) |
 | Nightly disk cleanup | One launchd job per repository at 03:30, `harness-deadcode daily --install-launchd --repo <path>` (add `--disk-only` outside Harness) | Removes ended sessions' venvs and caches, unused /tmp venvs older than 3 days and closed tickets' clean worktrees, and logs what it reclaimed to `~/.claude/harness/deadcode/launchd.log`; in Harness it then files the dead-code ticket |
 | The Harness repo, `~/Projects/Harness` | The source of all of the above, under git | Edit a skill, an agent or a hook there, run `/reload-plugins`, and every project picks it up |
@@ -37,7 +37,7 @@ In a terminal, in this order.
 
 | Step | Command | What you get |
 | --- | --- | --- |
-| Digest | arrives at 08:30; `harness-digest` runs it now | PRs to review, tickets that need input, parked tickets, stale work, failed runs, budgets |
+| Digest | arrives at 08:30 (up to about 21 minutes later when most projects could not be read); `harness-digest` runs it now | PRs to review, tickets that need input, parked tickets, stale work, failed runs, budgets |
 | Standup | `/harness:standup` | Per project: git state, board counts, PRs awaiting you, needs-input tickets, stale worktrees, next steps, hours. Then a proposed order for the day |
 | Plan | `/harness:plan <request>`, or `/harness:plan --council codex,gemini <request>` | New work on the board as an epic and tasks, with Astra's advice or the council's you named |
 | Work | `/harness:work` or `/harness:work <n>` | Ready tickets dispatched, or one run here |
