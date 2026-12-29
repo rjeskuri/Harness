@@ -321,6 +321,12 @@ class PrTest(unittest.TestCase):
         self.assertEqual(self.merges(), [(["pr", "merge", str(pr), "-R", "o/r", "--squash", "--delete-branch"], head)],
                          self.gh_argv())
 
+    def assertSaysNoCheckRan(self, text):
+        """#840: a refusal for want of a check that ran says so, and that the owner can merge by hand; the meaning,
+        not its words."""
+        self.assertRegex(text, r"(?i)\b(no|none|without)\b[^\n]{0,60}\bchecks?\b")
+        self.assertRegex(text, r"(?i)\bby hand\b|\bterminal\b")
+
     def issue_reads(self):
         """The reads of issues (#447: REST GETs of repos/{o}/{r}/issues..., or a gh issue view or list)."""
         return [a for a in self.gh_argv() if fakegh.is_world_read(a) and (a[:1] == ["issue"] or (

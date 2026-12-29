@@ -650,16 +650,16 @@ class FinishLand(FinishTest):
             self.assertFalse(os.path.exists(self.wt), "the owner's land removes the worktree")
 
     def test_completed_receipt_does_not_replay_landing_effects(self):
-        """A land with no harness review and no checks registered: landed, its evidence saying so (reviewed head
-        null, checks none). Main moves; the same JSON land again returns the same landed evidence. With the receipt
+        """A land with no harness review and green checks: landed, its evidence saying so (reviewed head null,
+        checks success). Main moves; the same JSON land again returns the same landed evidence. With the receipt
         unreadable, naming another merge commit, or gone, it is a post-merge handoff (exit 1) instead; put back, landed
         again. Through all six calls: one merge, one squash on main, one canary run, one ticket close, one `Landed
         in`, one label drop, one dispatch, and no ref on origin changed by any repeat."""
-        self.live(checks={self.head0: "none"})
+        self.live(checks={self.head0: "green"})
         self.conversation(reviewed=False)
         first = self.land_json(self.pr(*LAND), 0, "landed")
         squash = self.origin_rev("refs/heads/main")
-        expected = {"pr": 34, "head": self.head0, "checks_state": "none", "reviewed_head": None,
+        expected = {"pr": 34, "head": self.head0, "checks_state": "success", "reviewed_head": None,
                     "catch_up_head": None, "merged": True, "merge_commit": squash, "cleanup": "done",
                     "canary": "healthy"}
         self.assertEqual({k: first.get(k, "(absent)") for k in expected}, expected)

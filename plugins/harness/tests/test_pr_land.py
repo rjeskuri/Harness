@@ -1401,13 +1401,15 @@ class LandAtHead(GateAsserts, BranchHistory, RowsInProcess, CopiedWorktree, Work
         with self.subTest("every read answering"):
             self.assertLanded(self.land())
 
-    # ------------------------------------------------------------------ what stays as today (R2)
-    # The gate's _checks and _mergeable answer manual and wait for these; land keeps its own behaviour.
-    def test_no_checks_registered_still_warns_and_lands(self):
+    # ------------------------------------------------------------------ no check at the head (#840)
+    def test_no_checks_registered_is_refused_beside_a_clean_review(self):
+        """A clean harness review of the head does not stand in for a check (the rule: test_pr_land_rule.py)."""
         p = self.land(checks=[])
-        self.assertLanded(p)
-        self.assertIn(WARNING, p.stderr)
+        self.assertRefused(p)
+        self.assertSaysNoCheckRan(p.stderr)
 
+    # ------------------------------------------------------------------ what stays as today (R2)
+    # The gate's _mergeable answers wait for this; land keeps its own behaviour.
     def test_mergeability_github_has_not_worked_out_still_warns_and_lands(self):
         p = self.land(mergeable="UNKNOWN")
         self.assertLanded(p)

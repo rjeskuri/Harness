@@ -2785,7 +2785,8 @@ class ToolsRunTheLib(unittest.TestCase):
             "garbage",
         ]}
         entries = pr.check_entries(rollup)
-        self.assertEqual(entries, [
+        # An entry may say more of its check: whether it is a check run or a commit status (#840).
+        self.assertEqual([{k: e.get(k) for k in ("name", "state", "bucket", "url")} for e in entries], [
             {"name": "ci", "state": "SUCCESS", "bucket": "pass", "url": "u1"},
             {"name": "lint", "state": "FAILURE", "bucket": "fail", "url": "u2"},
             {"name": "slow", "state": "IN_PROGRESS", "bucket": "pending", "url": ""},
