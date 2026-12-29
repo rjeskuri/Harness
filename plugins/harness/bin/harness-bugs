@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""
+Note a bug in one line, the kind of mistake first, in the project's own list: <git common dir>/harness-bugs/bugs.md,
+one file for the main checkout and every linked worktree, never in git status. Contract: docs/contracts/bin-tools.md,
+harness-bugs.
+
+Usage:
+    harness-bugs add "<text>" [--at PATH[:LINE]] [--ticket N] [--private] [--repo PATH] [--json]
+    harness-bugs list [--repo PATH] [--json]      # every line with its id, date, ticket and place
+    harness-bugs path [--repo PATH]               # where the file is, or would be
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+_LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+try:
+    from harness_lib import bugs, cli
+    from harness_lib.cli import emit, issue_number, run_main
+    from harness_lib.text import one_line
+except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
+    sys.exit(f"harness-bugs: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
+
+
+class Parser(cli.Parser):
+    """The shared parser, with no secret in its errors, which quote the arguments: a text given without its quotes
+    is a bad invocation too."""
+
+    def error(self, message):
+        super().error(one_line(bugs.redact(message)))
+
+
+def cmd_add(args, path):
+    result, entry = bugs.add(path, args.text, at=args.at, ticket=args.ticket, private=args.private)
+    text = {"added": f"added {entry['id']}: {entry['text']}", "already noted": f"already noted as {entry['id']}",
+            "now private": f"now private: {entry['id']}"}[result]
+    emit(args.json, {"result": result, "path": path, **entry}, text)
+
+
+def cmd_list(args, path):
+    entries = bugs.read(path)
+    text = "\n".join(bugs.render(entry) for entry in entries) or "no bugs noted yet"
+    emit(args.json, {"path": path, "lines": entries}, text)
+
+
+def cmd_path(_args, path):
+    print(path)
+
+
+def main():
+    parser = Parser(prog="harness-bugs", description="Note a bug in one line, the kind of mistake first.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    add = sub.add_parser("add", help="note a bug: the same call twice on one day is one line")
+    add.add_argument("text", help=f"the kind of mistake, then what goes wrong; at most {bugs.LIMIT} characters")
+    add.add_argument("--at", metavar="PATH[:LINE]", help="where the bug is")
+    add.add_argument("--ticket", metavar="N", type=issue_number, help="the ticket it was found on")
+    add.add_argument("--private", action="store_true", help="mark the line private")
+    listing = sub.add_parser("list", help="print every noted bug")
+    where = sub.add_parser("path", help="print the file's absolute path, whether or not it exists")
+    for p, fn in ((add, cmd_add), (listing, cmd_list), (where, cmd_path)):
+        p.add_argument("--repo", metavar="PATH", default=".", help="the project (default: the current directory)")
+        p.set_defaults(func=fn)
+    for p in (add, listing):
+        p.add_argument("--json", action="store_true", help="print JSON")
+    args = parser.parse_args()
+    args.func(args, bugs.bugs_path(args.repo))
+
+
+if __name__ == "__main__":
+    run_main("harness-bugs", main)
