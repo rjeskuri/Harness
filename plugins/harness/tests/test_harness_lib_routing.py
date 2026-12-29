@@ -98,13 +98,13 @@ def expected_label_tier(kind, size, risk):
 
 
 def expected_label_effort(kind, size, risk):
-    """#239: the labels' code effort: `xhigh` for `size:L` or `risk:high`, else none."""
-    return "xhigh" if size == "L" or risk == "high" else None
+    """#239: the labels' code effort: `xhigh` for `size:L` or `risk:high`, else `high` (#848)."""
+    return "xhigh" if size == "L" or risk == "high" else "high"
 
 
 def expected_review_effort(risk):
-    """#239: the labels' review effort: `xhigh` for `risk:high`, else none (the tier is always opus)."""
-    return "xhigh" if risk == "high" else None
+    """#239: the labels' review effort: `xhigh` for `risk:high`, else `high` (#848; the tier is always opus)."""
+    return "xhigh" if risk == "high" else "high"
 
 
 class RoutingCase(unittest.TestCase):
@@ -622,7 +622,7 @@ class Routes(RoutingCase):
         )
         self.assertEqual(
             self.routing.review_route("low", d),
-            {"tier": "opus", "effort": None, "from": "labels", "labels_tier": "opus"},
+            {"tier": "opus", "effort": "high", "from": "labels", "labels_tier": "opus"},
         )
 
     def test_okinawa_routes_match_the_ticket_examples(self):
@@ -635,16 +635,16 @@ class Routes(RoutingCase):
         # HARNESS_REVIEW_TIER replaces the labels' review rule, their xhigh included
         self.assertEqual(
             self.routing.review_route("high", r),
-            {"tier": "opus", "effort": None, "from": "HARNESS_REVIEW_TIER", "labels_tier": "opus"},
+            {"tier": "opus", "effort": "high", "from": "HARNESS_REVIEW_TIER", "labels_tier": "opus"},
         )
 
     def test_code_route_with_and_without_the_override(self):
         # without: the rubric, over a spread of labels, from labels; xhigh for size:L or risk:high only
         table = [
-            ("task", "S", "low", "sonnet", None),
-            ("bug", "S", "low", "opus", None),
-            ("task", "M", "low", "opus", None),
-            ("task", None, None, "opus", None),
+            ("task", "S", "low", "sonnet", "high"),
+            ("bug", "S", "low", "opus", "high"),
+            ("task", "M", "low", "opus", "high"),
+            ("task", None, None, "opus", "high"),
             ("task", "L", "low", "opus", "xhigh"),
             ("chore", "S", "high", "opus", "xhigh"),
             ("bug", "M", "high", "opus", "xhigh"),
@@ -663,7 +663,7 @@ class Routes(RoutingCase):
                     routing = dict(DEFAULTS, code_tier=override)
                     self.assertEqual(
                         self.routing.code_route(kind, size, risk, routing),
-                        {"tier": override, "effort": None, "from": "HARNESS_CODE_TIER", "labels_tier": labels},
+                        {"tier": override, "effort": "high", "from": "HARNESS_CODE_TIER", "labels_tier": labels},
                     )
 
     def test_code_route_effort_is_independent_of_the_tier_override(self):
@@ -693,13 +693,13 @@ class Routes(RoutingCase):
         routing = dict(DEFAULTS, review_tier="sonnet", wave_tier="fable", wave_effort="xhigh")
         self.assertEqual(
             self.routing.code_route("task", "M", "low", routing),
-            {"tier": "opus", "effort": None, "from": "labels", "labels_tier": "opus"},
+            {"tier": "opus", "effort": "high", "from": "labels", "labels_tier": "opus"},
         )
 
     def test_review_route_effort_is_xhigh_on_risk_high_by_the_labels_or_on_fable(self):
         # without an override: always opus; risk:high carries xhigh (#239: no longer fable)
-        for risk, tier, effort in (("high", "opus", "xhigh"), ("low", "opus", None), (None, "opus", None),
-                                   ("medium", "opus", None)):
+        for risk, tier, effort in (("high", "opus", "xhigh"), ("low", "opus", "high"), (None, "opus", "high"),
+                                   ("medium", "opus", "high")):
             with self.subTest(risk=risk, override=None):
                 self.assertEqual(
                     self.routing.review_route(risk, dict(DEFAULTS)),
@@ -714,7 +714,7 @@ class Routes(RoutingCase):
                         self.routing.review_route(risk, routing),
                         {
                             "tier": override,
-                            "effort": "xhigh" if override == "fable" else None,
+                            "effort": "xhigh" if override == "fable" else "high",
                             "from": "HARNESS_REVIEW_TIER",
                             "labels_tier": labels,
                         },
@@ -728,7 +728,7 @@ class Routes(RoutingCase):
         )
         self.assertEqual(
             self.routing.review_route("low", routing),
-            {"tier": "opus", "effort": None, "from": "labels", "labels_tier": "opus"},
+            {"tier": "opus", "effort": "high", "from": "labels", "labels_tier": "opus"},
         )
 
     def test_routes_from_load_routing_end_to_end(self):
@@ -754,7 +754,7 @@ class Routes(RoutingCase):
 class NoAutomaticFable(RoutingCase):
     """Ticket #239: no route picks Fable on its own. size:L and risk:high give Opus at effort xhigh for the
     coding stages; risk:high gives an Opus review at xhigh; S+low non-bug is still sonnet; everything else opus with
-    no effort. Fable comes only from a setting that names it (HARNESS_CODE_TIER / HARNESS_REVIEW_TIER = fable)."""
+    effort high (#848). Fable comes only from a setting that names it (HARNESS_CODE_TIER / HARNESS_REVIEW_TIER = fable)."""
 
     KINDS = ("task", "bug", "chore", "refactor", "docs", "")
     SIZES = ("S", "M", "L", None)
@@ -770,7 +770,7 @@ class NoAutomaticFable(RoutingCase):
                 self.assertEqual(got, {"tier": tier, "effort": effort, "from": "labels", "labels_tier": tier})
                 self.assertNotEqual(got["tier"], "fable")
                 efforts.add(effort)
-        self.assertEqual(efforts, {None, "xhigh"})  # both outcomes exercised
+        self.assertEqual(efforts, {"high", "xhigh"})  # both outcomes exercised
 
     def test_review_route_by_the_labels_for_every_risk(self):
         for risk in self.RISKS + ("",):
@@ -783,15 +783,15 @@ class NoAutomaticFable(RoutingCase):
     def test_the_labels_xhigh_is_exactly_size_l_or_risk_high(self):
         # Each dimension on its own flips the effort: size L with a quiet risk, risk high with a quiet size.
         cases = [
-            (("task", "M", "low"), None),
+            (("task", "M", "low"), "high"),
             (("task", "L", "low"), "xhigh"),
             (("task", "M", "high"), "xhigh"),
-            (("task", "S", "low"), None),
+            (("task", "S", "low"), "high"),
             (("task", "S", "high"), "xhigh"),
-            (("bug", "S", "low"), None),
+            (("bug", "S", "low"), "high"),
             (("bug", "L", None), "xhigh"),
             (("chore", None, "high"), "xhigh"),
-            (("chore", None, None), None),
+            (("chore", None, None), "high"),
         ]
         for (kind, size, risk), effort in cases:
             with self.subTest(kind=kind, size=size, risk=risk):
@@ -918,6 +918,59 @@ class CodexRoutes(RoutingCase):
                 self.assertIsNone(self.routing.codex_next_route(model, effort))
 
 
+class DefaultEffort(RoutingCase):
+    """#848: a Claude route always names its effort: high unless a label rule or a setting says otherwise."""
+
+    STAGES = ("tests", "breaker", "code", "review")
+
+    def test_every_claude_route_names_an_effort(self):
+        kinds, sizes, risks = ("task", "bug", "refactor"), ("S", "M", "L", None), ("low", "medium", "high", None)
+        settings = [{}] + [{key: tier} for key in ("code_tier", "review_tier") for tier in TIERS]
+        for setting in settings:
+            with self.subTest(setting=setting):
+                routing = dict(DEFAULTS, **setting)
+                for stage, kind, size, risk, attempt in itertools.product(self.STAGES, kinds, sizes, risks, (1, 2, 3)):
+                    got = self.routing.stage_route(stage, kind, size, risk, routing, driver="claude", attempt=attempt)
+                    where = (stage, kind, size, risk, attempt, got)
+                    self.assertIn(got["tier"], TIERS, where)
+                    self.assertIn(got["effort"], ("high", "xhigh"), where)
+                    if risk == "low" and size != "L" and attempt < 3 and got["tier"] != "fable":
+                        self.assertEqual(got["effort"], "high", where)
+                for cached in TIERS:  # a cache with a tier and no labels
+                    want = "xhigh" if cached == "fable" and "code_tier" not in setting else "high"
+                    self.assertEqual(self.routing.cached_code_route(cached, routing)["effort"], want, cached)
+        with self.subTest("the ladder from sonnet"):  # opus at high, opus at xhigh, then park
+            for effort in (None,) + tuple(EFFORTS):
+                self.assertEqual(self.routing.next_route("sonnet", effort), ("opus", "high"), effort)
+            self.assertEqual(self.routing.next_route("opus", "high"), ("opus", "xhigh"))
+            self.assertIsNone(self.routing.next_route("opus", "xhigh"))
+        with self.subTest("a Gemini route still names none"):
+            got = self.routing.stage_route("code", "task", "S", "low", DEFAULTS, driver="gemini")
+            self.assertIsNone(got["effort"])
+
+    def test_the_effort_setting_and_the_xhigh_rules_still_win(self):
+        for effort in EFFORTS:
+            for tier in (None,) + tuple(TIERS):
+                routing = dict(DEFAULTS, code_effort=effort, code_tier=tier)
+                for stage, size, risk in itertools.product(("tests", "breaker", "code"), ("S", "L"), ("low", "high")):
+                    with self.subTest(effort=effort, tier=tier, stage=stage, size=size, risk=risk):
+                        got = self.routing.stage_route(stage, "task", size, risk, routing)
+                        self.assertEqual(got["effort"], effort)
+                self.assertEqual(self.routing.cached_code_route("opus", routing)["effort"], effort)
+            with self.subTest(effort=effort, stage="review"):  # the setting is the coding stages' alone
+                got = self.routing.stage_route("review", "task", "S", "low", dict(DEFAULTS, code_effort=effort))
+                self.assertEqual(got["effort"], "high")
+        for stage, size, risk, want in (("code", "L", "low", "xhigh"), ("code", "S", "high", "xhigh"),
+                                        ("tests", "L", "low", "xhigh"), ("breaker", "M", "high", "xhigh"),
+                                        ("review", "S", "high", "xhigh"), ("review", "L", "low", "high")):
+            with self.subTest(stage=stage, size=size, risk=risk):
+                self.assertEqual(self.routing.stage_route(stage, "task", size, risk, DEFAULTS)["effort"], want)
+        for effort in (None, "low", "medium", "high"):  # None: a record written before #848
+            self.assertEqual(self.routing.next_route("opus", effort), ("opus", "xhigh"), effort)
+        for tier, effort in (("opus", "xhigh"), ("opus", "max"), ("fable", "high"), ("fable", "xhigh")):
+            self.assertIsNone(self.routing.next_route(tier, effort), (tier, effort))
+
+
 class AsymmetricStageRoute(RoutingCase):
     def test_claude_asymmetric_stage_routing_and_escalations(self):
         """#783: Attempt-1 tests/code on size:S and size:M risk:low (tasks, bugs, refactors) use sonnet;
@@ -927,9 +980,9 @@ class AsymmetricStageRoute(RoutingCase):
                 for size in ("S", "M"):
                     with self.subTest(stage=stage, kind=kind, size=size):
                         r1 = self.routing.stage_route(stage, kind, size, "low", DEFAULTS, driver="claude", attempt=1)
-                        self.assertEqual((r1["tier"], r1["effort"]), ("sonnet", None))
+                        self.assertEqual((r1["tier"], r1["effort"]), ("sonnet", "high"))
                         r2 = self.routing.stage_route(stage, kind, size, "low", DEFAULTS, driver="claude", attempt=2)
-                        self.assertEqual((r2["tier"], r2["effort"]), ("opus", None))
+                        self.assertEqual((r2["tier"], r2["effort"]), ("opus", "high"))
                         r3 = self.routing.stage_route(stage, kind, size, "low", DEFAULTS, driver="claude", attempt=3)
                         self.assertEqual((r3["tier"], r3["effort"]), ("opus", "xhigh"))
             # size:L and risk:high stay on opus xhigh even on Attempt 1.

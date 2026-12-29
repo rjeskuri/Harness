@@ -560,8 +560,8 @@ os.execv(str(native), [str(native), *sys.argv[1:]])
 
     def test_fable_requires_explicit_selection(self):
         receipt = self.discover()
-        for risk, override, expected in (("high", None, ("opus", "xhigh")), ("low", None, ("opus", None)),
-                                         ("high", "sonnet", ("sonnet", None)), ("low", "fable", ("fable", "xhigh"))):
+        for risk, override, expected in (("high", None, ("opus", "xhigh")), ("low", None, ("opus", "high")),
+                                         ("high", "sonnet", ("sonnet", "high")), ("low", "fable", ("fable", "xhigh"))):
             with self.subTest(risk=risk, review_tier=override):
                 self.ticket(risk)
                 settings = {"HARNESS_CODE_TIER": "fable"}
@@ -585,6 +585,21 @@ os.execv(str(native), [str(native), *sys.argv[1:]])
         self.assertIsNone(record.get("observed_effort"))
         self.assertIsNone(record.get("observed_session_id", record.get("session_id")))
         self.assertEqual(Path(record["output"]).read_text().strip(), invented)
+
+    def test_a_role_off_its_route_still_names_an_effort(self):
+        """#848: a `--model` other than the review route's, and a role without a route of its own, run at high (fable
+        at xhigh). The ticket is risk:high, so its route's own effort, xhigh, must not leak to another model."""
+        receipt = self.discover()
+        for role, extra, expected in (("reviewer", ("--model", "sonnet"), ("sonnet", "high")),
+                                      ("researcher", (), ("opus", "high")),
+                                      ("researcher", ("--model", "sonnet"), ("sonnet", "high")),
+                                      ("researcher", ("--model", "fable"), ("fable", "xhigh"))):
+            with self.subTest(role=role, extra=extra):
+                if role == "researcher":
+                    receipt = self.discover(reviewer=False)
+                self.provider()
+                run = self.started(self.launch(receipt, *extra, role=role))
+                self.assert_requested(run, self.wait(run), expected)
 
     def test_claude_role_disables_ambient_tools_and_credentials(self):
         receipt = self.discover()
