@@ -144,15 +144,15 @@ class ProviderRouting(RowsInProcess, CopiedProject, WorkTest):
         # (row, driver settings, project routing settings, labels, code route, review route)
         for row, drivers, routing, labels, code, review in (
             ("claude host, codex builder, claude reviewer", MIXED, {}, ("task", "S", "low"),
-             ("codex", SOL, "high"), ("claude", "opus", None)),
+             ("codex", SOL, "high"), ("claude", "opus", "high")),
             ("claude code settings never reach the codex builder", MIXED,
              {"HARNESS_CODE_TIER": "sonnet", "HARNESS_CODE_EFFORT": "low"}, ("task", "S", "high"),
              ("codex", SOL, "xhigh"), ("claude", "opus", "xhigh")),
             ("the claude reviewer keeps HARNESS_REVIEW_TIER", MIXED, {"HARNESS_REVIEW_TIER": "sonnet"},
-             ("bug", "M", "low"), ("codex", SOL, "high"), ("claude", "sonnet", None)),
+             ("bug", "M", "low"), ("codex", SOL, "high"), ("claude", "sonnet", "high")),
             ("codex host, claude builder: the host does not route", {"HARNESS_DRIVER": "codex",
                                                                      "HARNESS_BUILD_DRIVER": "claude"}, {},
-             ("task", "S", "low"), ("claude", "sonnet", None), ("claude", "opus", None)),
+             ("task", "S", "low"), ("claude", "sonnet", "high"), ("claude", "opus", "high")),
         ):
             with self.subTest(row=row):
                 self.settings(routing)
@@ -199,7 +199,7 @@ class ProviderRouting(RowsInProcess, CopiedProject, WorkTest):
             ("small low-risk task", {}, ("task", "S", "low"), None),
             ("small low-risk bug", {}, ("bug", "S", "low"), None),
             ("large task", {}, ("task", "L", "low"), None),
-            ("the owner's opus preference", opus_pref, ("task", "S", "low"), ("opus", None, "HARNESS_CODE_TIER")),
+            ("the owner's opus preference", opus_pref, ("task", "S", "low"), ("opus", "high", "HARNESS_CODE_TIER")),
             ("opus xhigh by the project", okinawa, ("task", "S", "low"), ("opus", "xhigh", "HARNESS_CODE_TIER")),
         ):
             with self.subTest(row=row):
@@ -228,13 +228,13 @@ class ProviderRouting(RowsInProcess, CopiedProject, WorkTest):
         to_codex = self.env(HARNESS_BUILD_DRIVER="codex")
         self.put_ticket("task", "S", "low")
         claude = self.answer("attempt", "12", "code", "fail", env=env)
-        self.assertEqual((route(claude), claude["action"]), (("claude", "sonnet", None), "retry"))
+        self.assertEqual((route(claude), claude["action"]), (("claude", "sonnet", "high"), "retry"))
         # the run's identity, and its ladder, decide the second failure; the count runs on across the provider change
         codex = self.answer("stage", "12", "code", "fail", "--run", self.role_run("a1"), env=to_codex)
         self.assertEqual((route(codex), codex["failures"], codex["action"], codex["next_tier"], codex["next_effort"],
                           codex["next"]), (("codex", SOL, "high"), 2, "escalate", SOL, "xhigh", "code"))
         entries = self.attempts()
-        self.assertEqual([route(e) for e in entries], [("claude", "sonnet", None), ("codex", SOL, "high")])
+        self.assertEqual([route(e) for e in entries], [("claude", "sonnet", "high"), ("codex", SOL, "high")])
         for entry in entries:
             self.assertDriverMark(entry)
 
@@ -310,5 +310,5 @@ class ProviderRouting(RowsInProcess, CopiedProject, WorkTest):
                 self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
                 self.assertEqual(self.attempts(), [])
         with self.subTest(row="control: a claude builder"):
-            self.assertEqual(route(self.answer("attempt", "12", "code", "pass")), ("claude", "sonnet", None))
+            self.assertEqual(route(self.answer("attempt", "12", "code", "pass")), ("claude", "sonnet", "high"))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "providers.log")), "a provider got a prompt")

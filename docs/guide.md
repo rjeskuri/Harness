@@ -295,7 +295,7 @@ The sandbox stays out of `projects.json`.
 | Skill | A procedure in a SKILL.md, started with `/name`. The harness ones are `/harness:<name>` |
 | Subagent | A separate Claude with its own context, model and tools, given one task |
 | Plugin | A package of agents, skills and hooks installed as one unit. `ryan` is your marketplace |
-| Effort | How much reasoning a model spends per turn. Set per model under `modelSettings`; a project's `HARNESS_CODE_EFFORT` sets it for the test-author, breaker and coder and for the sessions dispatch launches; without it they take the route's effort: `xhigh` for a size:L or risk:high ticket, a risk:high review and a stage after `escalate opus xhigh`, else none. A Fable review, set by `HARNESS_REVIEW_TIER`, gets `xhigh` too |
+| Effort | How much reasoning a model spends per turn. Set per model under `modelSettings`; a project's `HARNESS_CODE_EFFORT` sets it for the test-author, breaker and coder and for the sessions dispatch launches; without it they take the route's effort: `xhigh` for a size:L or risk:high ticket, a risk:high review and a stage after `escalate opus xhigh`, else `high`. A Fable review, set by `HARNESS_REVIEW_TIER`, gets `xhigh` too |
 | Fleet, console | `claude agents`: every session on the machine |
 | Handoff | `docs/agent/handoff.md`, the note a session writes so the next one can continue |
 

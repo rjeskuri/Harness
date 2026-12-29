@@ -1901,7 +1901,7 @@ class Tier(BoardTest):
                         "stdout_json": {"labels": [{"name": "refactor"}, {"name": "size:S"}, {"name": "risk:low"}]}}])
         p = self.ok("tier", "12", "--json")
         self.assertEqual(json.loads(p.stdout), {"number": 12, "tier": "sonnet", "source": "github", "stage": "code",
-                                                "from": "labels", "labels_tier": "sonnet", "effort": None,
+                                                "from": "labels", "labels_tier": "sonnet", "effort": "high",
                                                 "provider": "claude"})
 
 
@@ -2000,7 +2000,7 @@ class TierReviewStage(BoardTest):
         self.assertEqual(len(self.calls()), 1)
         p = self.ok("tier", "12", "--stage", "review", "--json")
         self.assertEqual(json.loads(p.stdout), {"number": 12, "tier": "opus", "source": "github", "stage": "review",
-                                                "from": "labels", "labels_tier": "opus", "effort": None,
+                                                "from": "labels", "labels_tier": "opus", "effort": "high",
                                                 "provider": "claude"})
         before = len(self.calls())
         p = self.ok("tier", "12", "--json")
@@ -2047,8 +2047,8 @@ def rubric(kind, size, risk):
 
 
 def rubric_effort(kind, size, risk):
-    """#239: the labels' code effort: xhigh for size:L or risk:high, else none."""
-    return "xhigh" if size == "L" or risk == "high" else None
+    """#239: the labels' code effort: xhigh for size:L or risk:high, else high (#848)."""
+    return "xhigh" if size == "L" or risk == "high" else "high"
 
 
 def review_rubric(risk):
@@ -2057,8 +2057,8 @@ def review_rubric(risk):
 
 
 def review_effort(risk):
-    """#239: the labels' review effort: xhigh for risk:high, else none."""
-    return "xhigh" if risk == "high" else None
+    """#239: the labels' review effort: xhigh for risk:high, else high (#848)."""
+    return "xhigh" if risk == "high" else "high"
 
 
 def ticket_labels(kind, size, risk, *extra):
@@ -2098,11 +2098,11 @@ class TierRouting(BoardTest):
         self.assertEqual(p.stderr, "", p.stderr)
         return json.loads(p.stdout)
 
-    def code(self, number, tier, labels_tier, source="cache", frm="labels", effort=None):
+    def code(self, number, tier, labels_tier, source="cache", frm="labels", effort="high"):
         return {"number": number, "tier": tier, "source": source, "stage": "code", "from": frm,
                 "labels_tier": labels_tier, "effort": effort, "provider": "claude"}
 
-    def review(self, number, tier, labels_tier, source="cache", frm="labels", effort=None):
+    def review(self, number, tier, labels_tier, source="cache", frm="labels", effort="high"):
         return {"number": number, "tier": tier, "source": source, "stage": "review", "from": frm,
                 "labels_tier": labels_tier, "effort": effort, "provider": "claude"}
 
@@ -2178,7 +2178,7 @@ class TierRouting(BoardTest):
                     self.assertEqual(self.tier_out(12, "--stage", "review"), tier + "\n")
                     self.assertEqual(self.tier_json(12, "--stage", "review"),
                                      self.review(12, tier, review_rubric(risk), frm="HARNESS_REVIEW_TIER",
-                                                 effort="xhigh" if tier == "fable" else None))
+                                                 effort="xhigh" if tier == "fable" else "high"))
                     # the code stage keeps the labels, their effort included
                     labels_tier = rubric(kind, size, risk)
                     self.assertEqual(self.tier_json(12), self.code(12, labels_tier, labels_tier,
@@ -2429,7 +2429,7 @@ class TierRouting(BoardTest):
                                      self.code(12, rubric(kind, size, risk), rubric(kind, size, risk), effort=effort))
                     self.assertEqual(self.tier_json(12, "--stage", "review"),
                                      self.review(12, review_rubric(risk), review_rubric(risk),
-                                                 effort="xhigh" if risk == "high" else None))
+                                                 effort="xhigh" if risk == "high" else "high"))
         self.assertEqual(self.calls(), [])
 
     def test_settings_come_from_the_main_checkout_not_the_worktree(self):
@@ -2450,7 +2450,7 @@ class TierRouting(BoardTest):
 
 # ======================================================================= tier: no automatic Fable (#239)
 # size:L and risk:high route to opus at effort xhigh for the coding stages; a risk:high review routes to opus at xhigh;
-# S+low non-bug is still sonnet; everything else opus with no effort. Fable only when a setting names it. `tier N`
+# S+low non-bug is still sonnet; everything else opus at high (#848). Fable only when a setting names it. `tier N`
 # prints the tier alone; `--json` carries the effort. Expected values come from rubric()/rubric_effort() above.
 class TierEffort(BoardTest):
     KINDS = ("task", "bug", "chore", "refactor")
@@ -2483,7 +2483,7 @@ class TierEffort(BoardTest):
                         review = self.review(12, "opus", "opus", effort=review_effort(risk))
                         self.assertEqual(routing.review_route(risk, settings), {k: review[k] for k in route_keys})
                         efforts.add(effort)
-        self.assertEqual(efforts, {None, "xhigh"})
+        self.assertEqual(efforts, {"high", "xhigh"})
         for kind, size, risk in (("task", "S", "low"), ("refactor", "L", "high")):
             with self.subTest(cli="tier", kind=kind, size=size, risk=risk):
                 tier, effort = rubric(kind, size, risk), rubric_effort(kind, size, risk)
@@ -2512,8 +2512,8 @@ class TierEffort(BoardTest):
 
     def test_a_cache_without_labels_answers_from_its_tier(self):
         # The cached tier stands in for the labels' tier. A cached fable is the pre-#239 rubric's answer for size:L
-        # or risk:high, so it now means opus at xhigh; sonnet and opus carry no effort.
-        for cached, tier, effort in (("sonnet", "sonnet", None), ("opus", "opus", None), ("fable", "opus", "xhigh")):
+        # or risk:high, so it now means opus at xhigh; sonnet and opus are at high (#848).
+        for cached, tier, effort in (("sonnet", "sonnet", "high"), ("opus", "opus", "high"), ("fable", "opus", "xhigh")):
             with self.subTest(cached=cached):
                 self.put_cache(13, {"number": 13, "tier": cached})
                 self.assertEqual(self.tier_out(13), tier + "\n")
@@ -2552,11 +2552,11 @@ class TierEffort(BoardTest):
         """#783: --role tests|code|breaker|review and --attempt N apply asymmetric stage tier routing."""
         self.put_cache(42, {"number": 42, "labels": ["bug", "size:M", "risk:low"]})
         t_tests = self.tier_json(42, "--role", "tests")
-        self.assertEqual((t_tests["tier"], t_tests["effort"], t_tests["stage"]), ("sonnet", None, "tests"))
+        self.assertEqual((t_tests["tier"], t_tests["effort"], t_tests["stage"]), ("sonnet", "high", "tests"))
         t_code = self.tier_json(42, "--role", "code")
-        self.assertEqual((t_code["tier"], t_code["effort"], t_code["stage"]), ("sonnet", None, "code"))
+        self.assertEqual((t_code["tier"], t_code["effort"], t_code["stage"]), ("sonnet", "high", "code"))
         t_code_retry = self.tier_json(42, "--role", "code", "--attempt", "2")
-        self.assertEqual((t_code_retry["tier"], t_code_retry["effort"]), ("opus", None))
+        self.assertEqual((t_code_retry["tier"], t_code_retry["effort"]), ("opus", "high"))
         t_breaker = self.tier_json(42, "--role", "breaker")
         self.assertEqual((t_breaker["tier"], t_breaker["stage"]), ("opus", "breaker"))
         t_review = self.tier_json(42, "--role", "review")

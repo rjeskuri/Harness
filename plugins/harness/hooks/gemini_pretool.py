@@ -554,7 +554,8 @@ def main() -> None:
         agy_allow(verdict[1])
         return
 
-    if is_shell and bypass:
+    # This row counts as a person being asked, so a session where nobody can be asked writes none.
+    if is_shell and bypass and not is_headless:
         _log_gemini_decision(data, "ask", "BypassSandbox approval requested", source="sandbox_bypass")
 
 
