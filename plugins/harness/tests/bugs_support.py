@@ -67,6 +67,8 @@ TEXT = {n: line[2:line.index(" [1a2b3c")] for n, line in LINE.items()}
 
 EXAMPLE = [(7, 1), (4, "a"), (5, "a"), (6, "a"), (8, None)]
 NEW = [{"key": "a", "title": NEW_TITLE, "change": NEW_CHANGE}]
+# What `list --json` says of a pattern that was neither checked nor marked fixed (#869).
+UNCHECKED = {"check": None, "needs_check": True, "since_fixed": None}
 SUMMARY = "4 lines grouped, 1 new pattern (2), 1 line left open"
 GROUPED = {ONE: ([f"Change: {CHANGE}"], [LINE[n] for n in (1, 2, 3, 7)]),
            TWO: ([f"Change: {NEW_CHANGE}"], [LINE[n] for n in (4, 5, 6)]),
@@ -162,6 +164,21 @@ class BugsTest(unittest.TestCase):
         self.assertIsNotNone(m, out)
         self.assertEqual(m.group(2), args[0])
         return m.group(1)
+
+    def answer(self, reply_):
+        """The path of a file that holds the answer, a text as it is and anything else as JSON."""
+        path = os.path.join(self.tmp, "answer.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(reply_ if isinstance(reply_, str) else json.dumps(reply_))
+        return path
+
+    def group(self, reply_, *args, **kw):
+        """`group --answer --json`, which must be accepted; what it prints."""
+        return json.loads(self.ok("group", "--answer", self.answer(reply_), "--json", *args, **kw))
+
+    def request(self, *args, **kw):
+        """`group --print`'s JSON."""
+        return json.loads(self.ok("group", "--print", *args, **kw))
 
     def lines(self, *args, **kw):
         """`list --json`'s lines, once no two share an id."""

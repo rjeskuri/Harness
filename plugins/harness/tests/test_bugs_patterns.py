@@ -24,8 +24,8 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from bugs_support import (CHANGE, DAY, EXAMPLE, GROUPED, INTRO, LINE, NEW, NEW_CHANGE, NEW_TITLE,  # noqa: E402,F401
-                          NEXT_DAY, ONE, OPEN, PRIVATE_TEXT, START, SUMMARY, TEXT, TITLE, TWO, BugsTest, bug,
-                          grouped_line, reply, setUpModule, tearDownModule, ungrouped_file)
+                          NEXT_DAY, ONE, OPEN, PRIVATE_TEXT, START, SUMMARY, TEXT, TITLE, TWO, UNCHECKED, BugsTest,
+                          bug, grouped_line, reply, setUpModule, tearDownModule, ungrouped_file)
 
 TICKET = {1: 101, 2: 102, 3: 102, 4: 103, 5: 103, 6: 104, 7: 105, 8: 106}
 UNKNOWN = "deadbeef"
@@ -37,17 +37,6 @@ def named(key="a", title=NEW_TITLE, change=NEW_CHANGE):
 
 class Patterns(BugsTest):
     # ------------------------------------------------------------ helpers
-    def answer(self, reply_):
-        """The path of a file that holds the answer, a text as it is and anything else as JSON."""
-        path = os.path.join(self.tmp, "answer.json")
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(reply_ if isinstance(reply_, str) else json.dumps(reply_))
-        return path
-
-    def group(self, reply_, *args, **kw):
-        """`group --answer --json`, which must be accepted; what it prints."""
-        return json.loads(self.ok("group", "--answer", self.answer(reply_), "--json", *args, **kw))
-
     def assertRefused(self, reply_, *args):
         """The answer is refused in one line, returned, and the file keeps its bytes."""
         before = self.read()
@@ -218,10 +207,6 @@ class Patterns(BugsTest):
                           nobody["title"]: ([f"Change: {nobody['change']}"], sorted(LINE[n] for n in (1, 2, 7)))})
 
     # ------------------------------------------------------------ the request
-    def request(self, *args, **kw):
-        """`group --print`'s JSON."""
-        return json.loads(self.ok("group", "--print", *args, **kw))
-
     def test_print_gives_the_existing_patterns_and_the_open_lines(self):
         def offered(*numbers):
             return [{"id": bug(n), "text": TEXT[n], "ticket": TICKET[n]} for n in numbers]
@@ -329,8 +314,10 @@ class Patterns(BugsTest):
 
         data = json.loads(self.ok("list", "--json"))
         self.assertCountEqual(data["patterns"], [
-            {"number": 1, "title": TITLE, "change": CHANGE, "count": 3, "tickets": 2, "private": 1},
-            {"number": 2, "title": NEW_TITLE, "change": NEW_CHANGE, "count": 4, "tickets": 3, "private": 0}])
+            {"number": 1, "title": TITLE, "change": CHANGE, "count": 3, "tickets": 2, "private": 1,
+             **UNCHECKED},
+            {"number": 2, "title": NEW_TITLE, "change": NEW_CHANGE, "count": 4, "tickets": 3, "private": 0,
+             **UNCHECKED}])
         self.assertEqual({row["id"]: row["pattern"] for row in data["lines"]},
                          {bug(n): 1 if n < 4 else 2 if n < 8 else None for n in LINE})
 
@@ -345,7 +332,8 @@ class Patterns(BugsTest):
             self.assertIn(text, shown)
         self.assertNotIn(PRIVATE_TEXT, shown)
 
-        entry = {"number": 1, "title": TITLE, "change": CHANGE, "count": 3, "tickets": 2, "private": 1}
+        entry = {"number": 1, "title": TITLE, "change": CHANGE, "count": 3, "tickets": 2, "private": 1, **UNCHECKED,
+                 "places": [], "covered_by": []}
         data = json.loads(self.ok("show", "1", "--json"))
         self.assertCountEqual([row["text"] for row in data.pop("lines")], [TEXT[1], TEXT[2], TEXT[3]])
         self.assertEqual(data, entry)
