@@ -111,6 +111,16 @@ class CodexTool(CodexToolTestCase):
         self.write_stamp()
         self.assertFalse(self.check(False)["adapter"]["ok"])
 
+    def test_the_self_test_logs_no_prompt(self):
+        self.install()
+        self.write_stamp()
+        log = self.home / ".claude/harness/prompts/events.jsonl"
+        log.parent.mkdir(parents=True)
+        log.write_text('{"cli": "claude", "source": "notification"}\n')
+        before = log.read_text()
+        self.check(True)
+        self.assertEqual(log.read_text(), before)
+
     def test_fixture_is_independent_of_caller_git_environment(self):
         self.install()
         self.write_stamp()

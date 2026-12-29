@@ -207,10 +207,12 @@ class TestGeminiWriterE2E812(unittest.TestCase):
         self.assertIs(chk["trusted"], True)
         self.assertNotIn("writer_hooks_not_installed", chk["missing"], chk)
 
-        # Fail-closed check: modifying a byte in the snapshot adapter must immediately invalidate hooks_installed.
+        # Fail-closed check: install registered the snapshot's adapter through the link (#833), so modifying a byte
+        # in it must immediately invalidate hooks_installed for the checkout, whose own adapter no longer equals it.
+        self.assertTrue(gemini_readiness.hooks_installed(PLUGIN, self.gemini_dir))
         adapter = snap_plugin / "hooks" / "gemini_pretool.py"
         adapter.write_text(adapter.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
-        self.assertFalse(gemini_readiness.hooks_installed(snap_plugin, self.gemini_dir))
+        self.assertFalse(gemini_readiness.hooks_installed(PLUGIN, self.gemini_dir))
 
     def test_verify_writer_records_observations_and_unlocks_tier_and_dispatch(self):
         from harness_lib import active_plugin

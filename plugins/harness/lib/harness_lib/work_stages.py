@@ -1,4 +1,4 @@
-"""Ticket start, stage/attempt recording, advance, loop runner, cloud, and cost commands (#787)."""
+"""Ticket start, stage/attempt recording, advance, cloud, and cost commands (#787)."""
 from __future__ import annotations
 
 import argparse
@@ -415,8 +415,8 @@ def _advance_route(repo, cache, to_stage, *, dry_run=False):
     if provider == "gemini":
         route = gemini_ticket_route(cache, to_stage)
         return provider, route["tier"], route["effort"]
-    route_tier, route_effort, default_tier = stage_route(repo, cache, to_stage)
-    return provider, default_tier, route_effort if default_tier == route_tier else None
+    _, effort, tier = stage_route(repo, cache, to_stage)     # a kept cached tier runs at the route's effort too
+    return provider, tier, effort
 
 
 def cmd_advance(repo, args):
@@ -507,21 +507,6 @@ def cmd_advance(repo, args):
     text = (f"#{n} {result['from_stage']} -> {result['to_stage']} ({result['role']}, {status}): "
             f"run={result['run_id']} head={result['head'][:7]} brief={result['brief_file']}")
     emit(wants_json(args), result, text)
-
-
-def cmd_run(repo, args):
-    deps = loop_runner.CliLoopDeps(repo.main, here_dir(), driver=args.driver)
-    result = loop_runner.run_ticket_loop(
-        args.number,
-        deps=deps,
-        state_dir=harness_home("repos", repo.key),
-        driver=args.driver,
-    )
-    text = f"#{args.number}: {result['outcome']}" + (f" (PR #{result['pr']})" if result.get("pr") else "")
-    emit(wants_json(args), result, text)
-    code = int(result.get("exit_code") or 0)
-    if code:
-        sys.exit(code)
 
 
 def gh_part(repo, args, shape, fetch=None):
