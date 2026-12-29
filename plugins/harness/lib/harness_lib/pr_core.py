@@ -136,7 +136,7 @@ from harness_lib.drivers import FAMILIES, PREFER_INDEPENDENT, REVIEW_CHOICES, re
 from harness_lib.independence import UNAVAILABLE as NO_INDEPENDENT, builder_families, gap as independence_gap
 from harness_lib.roles import OUTPUT_LIMIT, load_role
 from harness_lib.snapshot import CATALOG_LIMIT, digest, json_bytes, read_regular
-from harness_lib.gpt import gpt_status, UNAVAILABLE
+from harness_lib.gpt import gpt_status, sol_check_off, SOL_CHECK_OFF, UNAVAILABLE
 from harness_lib.settings import setting, settings_env
 
 HERE = Path(__file__).resolve().parent.parent.parent / "bin"

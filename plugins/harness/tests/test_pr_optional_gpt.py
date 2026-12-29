@@ -2,15 +2,22 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 from gitrepo_support import run_in_process
 from pr_findings_support import BINS, TOOL, PostTest, executable, setUpModule, tearDownModule  # noqa: F401
 
+SOL = "gpt-6.2-sol"
+BLOCKER = {"path": "src/app.py", "line": 3, "body": "Returns stale data.", "severity": "high"}
+SWITCH = r"HARNESS_SOL_CHECK|sol-check-off"          # either form's name shows that the switch is the reason
+NOBODY = r"(?i)no reviewer ran"
+
 
 class OptionalGPT(PostTest):
     mode = None
     invoked = False
+    sol_check = None                    # HARNESS_SOL_CHECK; the switch's file form sits under the scratch HOME
 
     def env(self):
         env = super().env()
@@ -18,6 +25,8 @@ class OptionalGPT(PostTest):
             env.pop("HARNESS_GPT")
         else:
             env["HARNESS_GPT"] = self.mode
+        if self.sol_check is not None:
+            env["HARNESS_SOL_CHECK"] = self.sol_check
         return env
 
     def call(self, *args):
@@ -123,3 +132,111 @@ class OptionalGPT(PostTest):
         self.assertEqual(recorded["record"], {"stage": "fix", "result": "fail"})
         self.assertEqual(recorded["blocking"][0]["body"], blocker[0]["body"])
         self.assertIn("Codex unavailable after one retry", Path(recorded["files"]["notes"]).read_text())
+
+    # ------------------------------------------------------ the owner's switch for the check (#839)
+    # Switched off, the tests leave the real harness-gpt in place: it answers for a check that never ran, which a
+    # fake could hide. A check that does run is a fake one, for no test may reach Codex.
+    def check_answers(self, head):
+        self.fake("harness-gpt", "echo '" + json.dumps({"head": head, "model": SOL, "findings": [],
+                                                       "prior_fixed": []}) + "'")
+
+    def latest(self):
+        return self.result("findings", "12", "--latest")
+
+    def last_body(self):
+        return json.loads(self.posts()[-1]["stdin"])["body"]
+
+    def switched_off_after_a_checked_round(self, findings):
+        """A first round that both reviewers made, a fix commit, then the switch. Returns both heads."""
+        self.sol_check = None
+        shutil.rmtree(self.reviews_dir(), ignore_errors=True)
+        head = self.head()
+        self.open_pr(34)
+        self.check_answers(head)
+        self.result("findings", "12", "--head", head, "--gpt-check", "--review", self.review_file(findings),
+                    "--model", "opus")
+        self.assertEqual(self.latest()["reviewers"], ["opus", SOL])
+        (Path(BINS["fakebin"]) / "harness-gpt").unlink()
+        fix = self.commit("src/app.py", f"fixed = '{head}'\n")
+        self.open_pr(34)
+        self.sol_check = "off"
+        return head, fix
+
+    def test_switched_off_check_is_not_a_reviewer(self):
+        self.fake("codex", 'test "$1 $2" = "login status"')
+        self.open_pr(34)
+        head = self.head()
+        switch_file = Path(self.home) / ".claude/harness/sol-check-off"
+        for label, mode, value in (("environment", "auto", "off"), ("environment, strict GPT", "on", " OFF "),
+                                   ("file", "auto", None)):
+            with self.subTest(label):
+                shutil.rmtree(self.reviews_dir(), ignore_errors=True)
+                self.mode, self.sol_check = mode, value
+                if value is None:
+                    switch_file.parent.mkdir(parents=True, exist_ok=True)
+                    switch_file.touch()
+                before = len(self.posts())
+                first = self.result("findings", "12", "--head", head, "--gpt-check", "--review",
+                                    self.review_file([BLOCKER]), "--model", "opus")
+                latest = self.latest()
+                self.assertEqual((latest["head"], latest["reviewers"]), (head, ["opus"]))
+                self.assertEqual([f["body"] for f in first["blocking"]], [BLOCKER["body"]])
+                self.assertNotIn(SOL, json.dumps(first))
+                self.assertEqual(len(self.posts()), before + 1)
+                self.assertIn("opus", self.last_body())
+                self.assertNotIn(SOL, self.last_body())
+                notes = Path(first["files"]["notes"]).read_text()
+                self.assertRegex(notes, SWITCH)
+                self.assertNotRegex(notes, NOBODY)               # Claude did
+
+    def test_switched_off_fix_round_asks_for_claude(self):
+        self.fake("codex", 'test "$1 $2" = "login status"')
+        for label, mode, findings in (("an open finding", "auto", [BLOCKER]), ("nothing open", "auto", []),
+                                      ("strict GPT", "on", [BLOCKER])):
+            with self.subTest(label):
+                self.mode = mode
+                head, fix = self.switched_off_after_a_checked_round(findings)
+                rounds, before = self.load_rounds(), len(self.posts())
+                answer = self.result("findings", "12", "--head", fix, "--gpt-check")
+                self.assertEqual((answer.get("result"), answer["head"]), ("claude-review", fix))
+                self.assertRegex(json.dumps(answer), SWITCH)
+                self.assertRegex(json.dumps(answer), NOBODY)
+                self.assertEqual(len(self.posts()), before)
+                self.assertEqual(self.load_rounds(), rounds)
+                latest = self.latest()
+                self.assertEqual(latest["head"], head)
+                self.assertEqual([f["body"] for f in latest["blocking"]], [f["body"] for f in findings])
+
+    def test_claude_review_after_the_switch_is_recorded(self):
+        self.fake("codex", 'test "$1 $2" = "login status"')
+        for mode, findings, result in (("auto", [BLOCKER], "fail"), ("on", [], "pass")):
+            with self.subTest(mode=mode, result=result):
+                self.mode = mode
+                _, fix = self.switched_off_after_a_checked_round([BLOCKER])
+                rounds = self.load_rounds()
+                self.result("findings", "12", "--head", fix, "--gpt-check")
+                recorded = self.result("findings", "12", "--head", fix, "--review", self.review_file(findings),
+                                       "--model", "opus")
+                self.assertEqual(recorded["record"], {"stage": "fix", "result": result})
+                latest = self.latest()
+                self.assertEqual((latest["head"], latest.get("reviewers")), (fix, ["opus"]))
+                self.assertEqual([f["body"] for f in latest["blocking"]], [f["body"] for f in findings])
+                self.assertIn("opus", self.last_body())
+                self.assertNotIn(SOL, self.last_body())
+                self.assertNotRegex(Path(recorded["files"]["notes"]).read_text(), NOBODY)
+                self.assertEqual(self.load_rounds()[:-1], rounds)        # the paired round stays as it was recorded
+
+    def test_a_check_that_ran_keeps_both_names(self):
+        self.fake("codex", 'test "$1 $2" = "login status"')
+        self.open_pr(34)
+        head = self.head()
+        self.check_answers(head)
+        for value in (None, "on"):
+            with self.subTest(HARNESS_SOL_CHECK=value):
+                shutil.rmtree(self.reviews_dir(), ignore_errors=True)
+                self.sol_check = value
+                self.result("findings", "12", "--head", head, "--gpt-check", "--review", self.review_file([]),
+                            "--model", "opus")
+                latest = self.latest()
+                self.assertEqual((latest["head"], latest["reviewers"]), (head, ["opus", SOL]))
+                self.assertIn(f"opus + {SOL}", self.last_body())
