@@ -256,6 +256,31 @@ class TestPromptLog(unittest.TestCase):
         self.assertIn("HorseTrackBetting", text_res.stdout)
         self.assertIn("vm_ssh_remote", text_res.stdout)
 
+    def test_report_never_advises_a_rule_for_a_command_with_a_default_ask(self):
+        # The owner is always asked before `allow`, by either name. `forget` and `init` have no such rule, so the
+        # tool's name alone must not decide; being asked for them is no reason to allow them either.
+        rows = (
+            ("claude", "pretool_ask", 'harness-perms allow "make lint"', True),
+            ("codex", "codex_exec_approval", 'plugins/harness/bin/harness-perms allow "make lint"', True),
+            ("gemini", "pretool_ask", 'harness-perms forget "make lint"', False),
+            ("claude", "notification", "harness-perms init", False),
+        )
+        self.seed(*((cli, source, "Harness", "Bash", command, "Approval requested") for cli, source, command, _ in rows))
+        text, raw = self.perms_report()
+        clusters = {c["sample_command"]: c for c in json.loads(raw)["clusters"]}
+        advice = r"(?i)consider adding|DEFAULT_ALLOW|allow[-_ ]?(?:rule|list)|harness-perms (?:allow|sync)"
+        for _, _, command, always_asks in rows:
+            with self.subTest(command):
+                self.assertIn(command, text)
+                item = clusters[command]
+                self.assertEqual(item["cause"] == "ask_first_boundary", always_asks, item)
+                said = {key: value for key, value in item.items() if key not in ("sample_command", "prefix")}
+                self.assertNotRegex(str(said), advice)
+        # The plain text too, once the logged commands and their prefixes, which may name `allow`, are out of it.
+        for item in clusters.values():
+            text = text.replace(item["sample_command"], "").replace(f"`{item['prefix']}`", "", 1)
+        self.assertNotRegex(text, advice)
+
     def test_filters_canary_fixtures_auto_allowed_sandbox_bypass_and_file_edit_recommendations(self):
         from harness_lib import prompt_log
 

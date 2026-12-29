@@ -545,6 +545,51 @@ class GeminiInstallAndCanaryTest(unittest.TestCase):
         self.assertEqual(bad.returncode, 1)
         self.assertEqual(hooks_file.read_text(encoding="utf-8"), "{corrupt")
 
+    def test_install_reports_the_rest_when_the_permission_sync_stops(self):
+        manifest = self.harness_root / "permissions.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps({"allow": ["make lint"], "ask": [], "deny": ["tf wipe*"]}), encoding="utf-8")
+        gemini_md = self.gemini_home / "config" / "GEMINI.md"
+        local_bin = self.home / ".local" / "bin"
+
+        def permission_files():
+            found = [self.home / ".claude" / "settings.json", *self.home.glob(".codex/rules/*")]
+            found += [*manifest.parent.glob("permissions.json*"), *self.gemini_home.glob("antigravity-cli/settings.json*")]
+            return {path: path.read_bytes() for path in found if path.is_file()}
+
+        before = permission_files()
+        res = self.run_tool("install", "--json")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("tf wipe*", res.stderr)
+        self.assertEqual(permission_files(), before)
+        payload = json.loads(res.stdout)
+        self.assertNotIn("permissions", payload)
+        # The rest is reported as installed, and it is.
+        self.assertEqual(payload["status"], "installed")
+        self.assertEqual(set(self.registered()), set(HOOK_SCRIPTS))
+        self.assertCountEqual(payload["skills"]["installed"], SUPPORTED_SKILLS)
+        for name in SUPPORTED_SKILLS:
+            self.assertTrue((self.gemini_home / "config" / "skills" / f"harness-{name}" / "SKILL.md").is_file(), name)
+        self.assertEqual(payload["instructions"]["status"], "installed")
+        self.assertIn("Fixture rule alpha-751", gemini_md.read_text(encoding="utf-8"))
+        self.assertIn("harness-perms", payload["local_bin"]["linked"])
+        self.assertTrue((local_bin / "harness-perms").is_symlink())
+
+        text = self.run_row("install")
+        self.assertEqual(text.returncode, 1, text.stdout + text.stderr)
+        self.assertIn("tf wipe*", text.stderr)
+        for path in (self.hooks_file, self.gemini_home / "config" / "skills", gemini_md, local_bin):
+            self.assertIn(str(path), text.stdout)
+        self.assertEqual(permission_files(), before)
+
+        # With the entry corrected, the same install syncs the permissions too.
+        manifest.write_text(manifest.read_text(encoding="utf-8").replace("tf wipe*", "tf wipe"), encoding="utf-8")
+        res = self.run_row("install", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("permissions", json.loads(res.stdout))
+        for name in (".claude/settings.json", ".codex/rules/harness.rules", ".gemini/antigravity-cli/settings.json"):
+            self.assertIn("wipe", (self.home / name).read_text(encoding="utf-8"), name)
+
     def test_install_renders_skills_with_markers_and_preserves_unmarked(self):
         skills_dir = self.gemini_home / "config" / "skills"
         unmarked = skills_dir / "harness-standup"
