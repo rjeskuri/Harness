@@ -11,6 +11,8 @@ Usage:
     harness-bugs group [--fresh] [--due] [--timeout SECONDS] [--repo PATH] [--json]      # let Claude group the lines
     harness-bugs group --print [--fresh] [--repo PATH]         # what a grouper gets, as JSON
     harness-bugs group --answer FILE [--fresh] [--repo PATH] [--json]      # check a grouper's answer and apply it
+    harness-bugs check N --answer FILE [--repo PATH] [--json]      # store what a look into the code found
+    harness-bugs fixed N [--repo PATH] [--json]   # note that the pattern was fixed today
     harness-bugs path [--repo PATH]               # where the file is, or would be
     harness-bugs sync [--ticket N] [--repo PATH] [--json]      # the reviews' lines, from the recorded rounds
 """
@@ -54,8 +56,18 @@ def seconds(text):
 
 
 def size(pattern):
+    """The pattern's counts, then its state."""
+    check, since = pattern["check"], pattern["since_fixed"]
+    if check is None:
+        state = "not checked yet"
+    elif check["verdict"] == "topic":
+        state = "only a topic"
+    else:
+        state = "checked as real" + (", needs a new check" if pattern["needs_check"] else "")
+    if since is not None:
+        state += f", {bugs.counted(since, 'line')} since it was fixed" if since else ", fixed"
     return (f"{bugs.counted(pattern['count'], 'line')}, {bugs.counted(pattern['tickets'], 'ticket')}, "
-            f"{pattern['private']} private")
+            f"{pattern['private']} private, {state}")
 
 
 def cmd_list(args, path):
@@ -72,9 +84,14 @@ def cmd_list(args, path):
 
 def cmd_show(args, path):
     pattern = bugs.show(path, args.number, args.public)
-    text = [f"{pattern['number']}. {pattern['title']}", f"Change: {pattern['change'] or 'none given'}", "",
-            *(bugs.render(entry) for entry in pattern["lines"]), "",
-            size(pattern) + (", kept off a public board" if pattern["private"] else "")]
+    text = [f"{pattern['number']}. {pattern['title']}", f"Change: {pattern['change'] or 'none given'}",
+            *(f"Also at: {place['at']} | {place['why']}" for place in pattern["places"])]
+    if "other_places" in pattern:
+        text.append(f"{bugs.counted(pattern['other_places'], 'other place')}, kept off a public board")
+    if pattern["covered_by"]:
+        text.append("Covered by: " + ", ".join(f"#{n}" for n in pattern["covered_by"]))
+    text += ["", *(bugs.render(entry) for entry in pattern["lines"]), "",
+             size(pattern) + ("; the private lines are kept off a public board" if pattern["private"] else "")]
     emit(args.json, pattern, "\n".join(text))
 
 
@@ -105,6 +122,26 @@ def cmd_group(args, path):
     emit(args.json, done, "\n".join(text))
 
 
+def cmd_check(args, path):
+    done = bugs.check(path, args.number, bugs.read_answer(args.answer))
+    text = (f"pattern {done['number']}: {done['verdict']}" + (f" ({done['why']})" if done["why"] else "")
+            + f", {bugs.counted(done['stay'], 'line')} {'stays' if done['stay'] == 1 else 'stay'}")
+    if done["back"]:
+        text += f", {done['back']} {'goes' if done['back'] == 1 else 'go'} back"
+    if done["places"]:
+        text += f", {bugs.counted(done['places'], 'other place')}"
+    if done["left_out"]:
+        text += f", {bugs.counted(done['left_out'], 'place')} left out"
+    if done["over_limit"]:
+        text += f", {done['over_limit']} more than the limit of {bugs.PLACES}"
+    emit(args.json, done, text)
+
+
+def cmd_fixed(args, path):
+    done = bugs.fixed(path, args.number)
+    emit(args.json, done, f"pattern {done['number']}: fixed on {done['date']}, {bugs.counted(done['count'], 'line')}")
+
+
 def cmd_path(_args, path):
     print(path)
 
@@ -125,8 +162,7 @@ def main():
     add.add_argument("--ticket", metavar="N", type=issue_number, help="the ticket it was found on")
     add.add_argument("--private", action="store_true", help="mark the line private")
     listing = sub.add_parser("list", help="print the patterns, the largest first, and every noted bug")
-    show = sub.add_parser("show", help="print one pattern: its title, its change and its lines")
-    show.add_argument("number", metavar="N", type=int, help="the pattern's number")
+    show = sub.add_parser("show", help="print one pattern: its title, its change, its lines and its state")
     show.add_argument("--public", action="store_true", help="leave the private lines out, for a public board")
     group = sub.add_parser("group", help="put lines of one kind together: ask Claude, print the request, or apply an "
                                          "answer")
@@ -136,14 +172,19 @@ def main():
     group.add_argument("--fresh", action="store_true", help="offer every line again and replace all patterns")
     group.add_argument("--due", action="store_true", help="do nothing until two days after the last success")
     group.add_argument("--timeout", metavar="SECONDS", type=seconds, help="stop Claude after this time (default: 900)")
+    check = sub.add_parser("check", help="store what a look into the code found about a pattern")
+    check.add_argument("--answer", metavar="FILE", required=True, help="the result, as JSON")
+    fixed = sub.add_parser("fixed", help="note that a pattern was fixed today; a later line means it came back")
+    for p in (show, check, fixed):
+        p.add_argument("number", metavar="N", type=int, help="the pattern's number")
     where = sub.add_parser("path", help="print the file's absolute path, whether or not it exists")
     sync = sub.add_parser("sync", help="bring the reviews' lines in step with the recorded review rounds")
     sync.add_argument("--ticket", metavar="N", type=issue_number, help="only this ticket (default: every ticket)")
-    for p, fn in ((add, cmd_add), (listing, cmd_list), (show, cmd_show), (group, cmd_group), (where, cmd_path),
-                  (sync, cmd_sync)):
+    for p, fn in ((add, cmd_add), (listing, cmd_list), (show, cmd_show), (group, cmd_group), (check, cmd_check),
+                  (fixed, cmd_fixed), (where, cmd_path), (sync, cmd_sync)):
         p.add_argument("--repo", metavar="PATH", default=".", help="the project (default: the current directory)")
         p.set_defaults(func=fn)
-    for p in (add, listing, show, group, sync):
+    for p in (add, listing, show, group, check, fixed, sync):
         p.add_argument("--json", action="store_true", help="print JSON")
     args = parser.parse_args()
     args.func(args, bugs.bugs_path(args.repo))
