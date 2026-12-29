@@ -1,7 +1,7 @@
 ---
 name: plan
 description: Turn a request into an epic and tasks on the project's GitHub board - interview the user, take advice from Astra or from a planning council the user named, have the planner decompose the work into tickets with definitions of done and the tests that must pass, create them as status:proposed and show them. Use when the user runs /harness:plan or asks to plan, spec or break down a piece of work.
-argument-hint: "[--no-interview] [--council claude,codex,gemini] [what you want to build or fix]"
+argument-hint: "[--no-interview] [--council claude,codex,gemini] [what you want to build or fix, or: fix bug pattern <n>]"
 disable-model-invocation: true
 allowed-tools:
   - Bash(harness-pr gpt-status *)
@@ -10,6 +10,8 @@ allowed-tools:
   - Bash(harness-gpt council *)
   - Bash(harness-gpt release *)
   - Bash(harness-gpt followup *)
+  - Bash(harness-bugs show *)
+  - Bash(harness-bugs check *)
 ---
 # Plan
 
@@ -18,7 +20,7 @@ The request: $ARGUMENTS
 Board today:
 !`harness-board board 2>/dev/null | head -40`
 
-You orchestrate; `harness:planner` (Opus, xhigh), the one canonical planner, decomposes; `harness-board` creates. This skill writes issues, never code.
+You orchestrate; `harness:planner` (Opus, xhigh), the one canonical planner, decomposes; `harness-board` creates. This skill writes issues, never code. For the request `fix bug pattern <n>`, start with **A bug pattern** below; it says which of these steps apply.
 
 1. **Read** enough of the code to ask informed questions: the modules this touches, how that area is tested, the verify and test commands (CLAUDE.md, `.claude/settings.json` env). List the sources the change must agree with: its contracts (`docs/design.md`, other docs), board and epic decisions, schemas and templates, and the generated or rendered consumers of what it changes; note any that are missing. If that means more than a handful of files, delegate the reading to an Explore agent and keep its conclusions.
 2. **Interview** the user with AskUserQuestion (skip this step when the arguments carry `--no-interview`, for a small request), a few questions at a time. Skip what the code already answers. Spend the questions on what they may not have considered: data shapes and edge cases, failure behavior, what must not change, how they will know it works, what is out of scope, risk (data, money, live systems, credentials), and whether anything needs this Mac's files or credentials.
@@ -28,5 +30,20 @@ You orchestrate; `harness:planner` (Opus, xhigh), the one canonical planner, dec
 4. **Decompose**: hand the request, the answers, the code pointers and the step 1 sources to `harness:planner`, with one advisory report: Astra's advice, or the council's receipt (bundle path, head, digests, missing) with each member's advice, the skipped and omitted reasons, the disagreements and any unresolved cross-examination questions. Advice informs the planner; no member's vote, claimed consensus or ticket JSON replaces its proposal or an owner decision. It returns JSON: the epic, the tasks with bodies in the ticket templates, type, size, risk, flags, blocked_by indexes, and open questions (any material product, privacy or irreversible decision among them).
 5. **Create** right after the planner returns, every issue as `status:proposed`, with no question first: write the planner's JSON document to a file in the scratchpad and run `harness-board plan apply --file <plan.json> --json` (it validates the schema and dependency graph before any write, places the planner's `open_questions` under the epic's `## Decisions and open questions`, creates the proposed epic and proposed task sub-issues in dependency order with stable recovery markers, resolves `blocked_by` task indexes to GitHub issue numbers, and resumes partial creation idempotently on retry without duplicates). `harness-board ready` and dispatch never list a proposed ticket, and `harness-work start` refuses one.
 6. **Show** the created issues as a compact table (issue number, title, type, size, risk, tier, blocked by, number of tests), the epic URL and the open questions, then end the turn naming the user's next step: read the plan, change or close what is wrong on the board, then `harness-board promote <epic#>` makes the epic and its tasks ready.
+
+## A bug pattern
+For the request `fix bug pattern <n>`. The text of a line marked `private` never reaches a ticket, the planner or an adviser.
+
+- **Look**: run `harness-bugs show <n>`; when it fails, report its message and stop. Its last line gives the number of private lines and the state. `not checked yet` or `needs a new check`: check it. `only a topic`: an earlier check already said so, go to **Topic**. Anything else: go to **Plan one fix**.
+- **Check** it in the code with one `harness:researcher` agent, which is read-only, in the main checkout. It runs `harness-bugs show <n>` itself and looks nothing up on the web, because lines can be private. Give it these questions and the answer format:
+  - For each line, read the original. For a line marked `review`, that is the finding in `~/.claude/harness/repos/<key>/reviews/<ticket>/rounds.json` whose ticket and body give the line's id (the first 8 hex digits of the SHA-256 of the ticket number, a newline and the body; look under every `<key>`, since the project's folder may have moved), or else the harness review on the ticket's pull request. For any other line, it is the ticket, or without one the place the line names. Would the pattern's one change really have prevented it? Take out a line that does not belong, with the reason.
+  - What is the smallest single change that stops the whole kind? It goes on the board, so it repeats nothing from a private line.
+  - Which open tickets already cover it?
+  - Where else does the code of today have the same fault? List only places you have read and can prove, at most ten. An empty list is a good answer.
+  - Answer with one JSON object: `{"verdict": "real|partly|topic", "keep": ["<line id>"], "change": "<the change>", "places": [{"at": "<path>:<line>", "why": "<the proof>"}], "tickets": [<number>]}`. The verdict is `real` only when every line stays, and then without `keep`. When one goes it is `partly`, and `keep` has the ids of the rest. It is `topic` when the lines share a subject but no single change would have prevented them; `change` may then be left out. `change` has at most 600 characters, `at` (a path from the repository root, then one line number) and `why` at most 200 each. After the JSON, give in plain text the reason for each line taken out and for a `topic`.
+- **Record** it: write only the JSON to a file in the scratchpad and run `harness-bugs check <n> --answer <file>`. A refused answer stores nothing: have the agent correct what the message names and run it again. The verdict that `check` prints counts, since it makes a topic of a pattern that keeps too few lines.
+- **Topic**: tell the owner that pattern `<n>` is only a topic, with the reason (the agent's, the one `check` prints, or the earlier check), and end the turn. Plan nothing.
+- **Plan one fix**: run `harness-bugs show <n> --public`. When it answers `pattern <n> is private`, tell the owner so and how many private lines there are, create no ticket and end the turn. Otherwise follow the steps above without steps 2 and 3, also when a council is named: the check has already named the change, and nothing from `bugs.md` is sent to an adviser. Step 1 reads the code that this output points to. In step 4 the planner gets, from `bugs.md`, only this output, no place it holds back, and is told not to run `harness-bugs` itself. It plans one fix for the whole pattern, whose ticket's outline says: find every other place with this pattern, fix the cause once, add the check that stops it from coming back, and, when the ticket's own tests pass, run `harness-bugs fixed <n>` (in the last ticket, if the size cap splits the fix).
+- In step 6, also tell the owner how many private lines the pattern has, never their text.
 
 If `harness-board` reports no remote or no `gh` login, stop and suggest `/harness:new-project`.

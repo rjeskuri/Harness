@@ -16,6 +16,7 @@
 - Outside a ticket run, when you can reproduce a fault and the right behavior is already written down, start the fix at once, in any project. Promote its ticket yourself if it has one, write a failing test, use a `t/` branch and open a pull request. Leave the merge to me when it touches money, credentials, someone else's data or live site, or the harness's guards.
 - A ticket still stuck after its capped rounds is parked (`harness-board park`: `status:blocked`, a proposed follow-up, a notification), and the loop moves on.
 - Claude may file follow-up tickets, always `status:proposed` under the relevant epic and never blocking the current ticket. I decide what runs next with `harness-board promote N` (except the ticket of a fix you start at once outside a ticket run), and unpark a ticket with `harness-board status`.
+- When you meet a bug outside a ticket's review, a repository review included, note its kind in one line, cause first: `harness-bugs add "<line>" --at <path:line>`, with `--ticket N` when there is one, and `--private` when the line names a client, personal data or a gap in a guard.
 
 ## Tests first
 
