@@ -18,6 +18,7 @@ import time
 import uuid
 
 from harness_lib.active_plugin import publish_snapshot as publish_active_plugin
+from harness_lib.merge_rule import check_ran
 from harness_lib.pr_core import *
 from harness_lib.pr_gates import *
 from harness_lib.pr_review import *
@@ -394,8 +395,9 @@ class Landing:
 
 
 def merge_preconditions(repo, number, view, landing):
-    """Refuse a draft, a conflict or checks that are not green; the view, fetched again while GitHub has not
-    worked out mergeability."""
+    """Refuse a draft, a conflict, checks that are red or still running, or a head where no check ran
+    (merge_rule.check_ran), whatever the flags; the view, fetched again while GitHub has not worked out
+    mergeability. The checks judged are the returned view's own, at the headRefOid that is merged."""
     main = repo.main
     if view.get("isDraft"):
         raise Problem(f"PR #{number} is a draft; harness-pr ready {number} first")
@@ -420,8 +422,10 @@ def merge_preconditions(repo, number, view, landing):
         raise LandStop(f"checks are still running on PR #{number}: " + ", ".join(
             e["name"] for e in entries if e["bucket"] == "pending") + f"; harness-pr checks {number} --wait",
                        "pending")
-    if checks == "none":
-        warn("harness-pr", f"no checks registered on PR #{number}")
+    ran, why = check_ran(entries)
+    if not ran:
+        raise Problem(f"PR #{number}: {why} at its head; a land needs a check run that succeeded, whatever the flags; "
+                      "nothing merged; the owner can still merge it by hand in their own terminal")
     return view
 
 
@@ -571,11 +575,13 @@ def catch_up_command(args):
 def catch_up(repo, number, view, args, landing):
     """land --catch-up, before the land's preconditions, from the PR view `view`. Each round, while the head is
     behind main and --rounds allows: merge origin/main into the branch and push it (merge_main_into). Then the
-    checks at the head, read only from a view whose headRefOid is the pushed merge, polled as checks --wait polls
-    (no checks yet at a pushed merge waits NO_CHECKS_POLLS polls); main moving in the meantime takes another round.
-    Red checks at a pushed merge, or at a head that is not behind, refuse naming them; behind with no round left
-    refuses naming the rounds. The latest view once the head is not behind and its checks are done; None, the way
-    forward printed, when --timeout seconds (one deadline for every round's waits) run out first."""
+    checks at the head, after a push read only from a view whose headRefOid is the pushed merge, polled as checks
+    --wait polls; main moving in the meantime takes another round. While nothing is pending and no check ran
+    (merge_rule.check_ran), at a pushed merge or not, a check run may still register: NO_CHECKS_POLLS polls of that,
+    and the view goes to merge_preconditions, which refuses it. Red checks at a pushed merge, or at a head that is
+    not behind, refuse naming them; behind with no round left refuses naming the rounds. The latest view once the
+    head is not behind and its checks are done; None, the way forward printed, when --timeout seconds (one deadline
+    for every round's waits) run out first."""
     main, slug = repo.main, repo.slug()
     interval, started = poll_interval(), time.monotonic()
     deadline = started + args.timeout
@@ -608,10 +614,12 @@ def catch_up(repo, number, view, args, landing):
                 landing.note(catch_up_head=want)
             elif checks == "failure":
                 raise LandStop(red, "ci-failure")
+            elif checks == "pending":
+                empty = 0
             else:
-                empty = empty + 1 if checks == "none" else 0
-                if checks == "success" or (checks == "none" and (want is None or empty >= NO_CHECKS_POLLS)):
-                    if checks == "success" and want:
+                ran, empty = check_ran(entries)[0], empty + 1
+                if ran or empty >= NO_CHECKS_POLLS:
+                    if ran and want:
                         print(f"checks green at {head[:7]}")
                         sys.stdout.flush()
                     return view
@@ -620,7 +628,7 @@ def catch_up(repo, number, view, args, landing):
             if want and head != want:
                 said = f"PR #{number}: GitHub does not show the pushed merge {want[:7]} as its head yet {waited}"
             else:
-                pending = ", ".join(e["name"] for e in entries if e["bucket"] == "pending") or "none registered yet"
+                pending = ", ".join(e["name"] for e in entries if e["bucket"] == "pending") or "no check ran yet"
                 said = f"PR #{number}: checks pending at {head[:7]} {waited}: {pending}"
             print(said)
             print(f"Run the same command again: {catch_up_command(args)}")

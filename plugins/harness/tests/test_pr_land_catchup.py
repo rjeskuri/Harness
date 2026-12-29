@@ -417,6 +417,28 @@ class CatchUpTest(PrTest):
         [merge] = self.assertCatchUpMerges([tip])
         self.assertEqual(self.git(self.wt, "rev-parse", "HEAD"), merge)
 
+    def test_a_pushed_merge_needs_a_check_of_its_own(self):
+        """Behind by 1, the checks of the pre-merge head green (#840). The pushed merge's check registers two views
+        late: it lands. No check ever at the merge, or only a green commit status: exit 1 saying that no check ran,
+        nothing landed, the merge kept for the next try."""
+        status = [status_context("build", "SUCCESS")]
+        rows = [("registered two views late", [[], [], [check_run("build")]], True), ("no check ever", [[]], False),
+                ("only a green status", [status], False)]
+        for i, (name, views, lands) in enumerate(rows):
+            with self.subTest(name):
+                if i:
+                    self.new_repos()
+                tip = self.advance_main(1)
+                self.live(new_heads=[views])
+                self.conversation()
+                p = self.pr("land", "34", "--catch-up", "--timeout", "60")
+                if lands:
+                    self.assertLanded(p)
+                else:
+                    self.assertNotLanded(p, 1)
+                    self.assertSaysNoCheckRan(p.stderr)
+                self.assertCatchUpMerges([tip])
+
     def test_pending_at_timeout_exits_8_then_resumes(self):
         """Behind by 1, the checks at the pushed merge never finish: with no poll interval and --timeout 1 the land
         exits 8, the merge pushed, saying to run the same command again. Run again once those checks are green: no
