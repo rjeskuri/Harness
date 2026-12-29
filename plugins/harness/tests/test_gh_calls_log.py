@@ -479,19 +479,20 @@ class ToolCallsAreLogged(Case):
         ended = self.window()
         argv = self.fakegh_argv()                      # both tools' calls (the log is kept between the runs)
         self.assertEqual(len(standup_argv), 8, standup_argv)
-        self.assertEqual(len(argv), 16, argv)
+        self.assertEqual(len(argv), 18, argv)          # four calls a project for standup, five for the digest
         lines = self.logged()
-        self.assertEqual(len(lines), 16, lines)
+        self.assertEqual(len(lines), 18, lines)
         for tool, part in (("harness-standup", argv[:8]), ("harness-digest", argv[8:])):
             mine = [x for x in lines if x["tool"] == tool]
             with self.subTest(tool=tool):
                 self.assertEqual(sorted(x["cmd"] for x in mine), sorted(" ".join(a[:2]) for a in part))
-                self.assertEqual(sorted(x["repo"] for x in mine), sorted([MAIN_NAME] * 4 + [BETA_NAME] * 4))
+                each = len(part) // 2
+                self.assertEqual(sorted(x["repo"] for x in mine), sorted([MAIN_NAME] * each + [BETA_NAME] * each))
                 for line in mine:
                     self.assertLine(line, started, ended, kind="graphql", exit=0, ticket=None)
 
         # the deadline: harness-digest's batch for one project, its last two calls still running when the time is up.
-        # The 3 s budget also covers the git calls and the two calls that are not slowed (two Pythons each), so a
+        # The 3 s budget also covers the git calls and the three calls that are not slowed (two Pythons each), so a
         # loaded machine still finishes those inside it; the slowed ones sleep 30 s, far past it.
         home = self.new_home()
         self.in_process("/opt/harness/bin/harness-digest", home=home,
@@ -501,12 +502,13 @@ class ToolCallsAreLogged(Case):
         out = digest.project_digest({"name": "w", "path": W["wt40"]}, W["gh"], time.time())
         self.assertIn("timed out", out["error"] or "", out)
         lines = self.logged(home)
-        self.assertEqual(len(lines), 4, lines)
+        self.assertEqual(len(lines), 5, lines)
         for line in lines:
             self.assertLine(line, tool="harness-digest", kind="graphql", repo=MAIN_NAME, ticket=40)
         self.assertEqual(sorted((x["cmd"], x["exit"] is None) for x in lines),
-                         [("issue list", False), ("issue list", True), ("pr list", False), ("pr list", True)])
-        self.assertEqual(sorted(x["exit"] for x in lines if x["exit"] is not None), [0, 0])
+                         [("api graphql", False), ("issue list", False), ("issue list", True), ("pr list", False),
+                          ("pr list", True)])
+        self.assertEqual(sorted(x["exit"] for x in lines if x["exit"] is not None), [0, 0, 0])
         for line in lines:
             if line["exit"] is None:
                 self.assertGreaterEqual(line["ms"], 2000, line)   # it ran until the 3 s deadline stopped it

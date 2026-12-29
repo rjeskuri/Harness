@@ -305,6 +305,32 @@ class GeminiPreToolTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertNotIn("Traceback", proc.stderr)
 
+    def test_a_sandbox_bypass_counts_as_a_prompt_only_where_a_person_can_be_asked(self):
+        agy_settings = self.home / ".gemini" / "antigravity-cli" / "settings.json"
+        agy_settings.parent.mkdir(parents=True)
+        agy_settings.write_text(json.dumps({"permissions": {"allow": ["command(git status)"]}}), encoding="utf-8")
+        log = self.home / ".claude" / "harness" / "prompts" / "events.jsonl"
+        for session, extra_env, prompts in (
+            ("headless", {"HARNESS_HEADLESS": "1"}, 0),
+            ("role", {"HARNESS_ROLE": "coder"}, 0),
+            ("interactive", {}, 1),
+        ):
+            with self.subTest(session=session):
+                log.unlink(missing_ok=True)
+                decision, _ = self.run_hook(
+                    "run_command",
+                    {"CommandLine": "cd src && git status", "BypassSandbox": True},
+                    **extra_env,
+                )
+                self.assertEqual(decision, {})
+                report = subprocess.run(
+                    [sys.executable, str(PLUGIN / "bin" / "harness-perms"), "report", "--json"],
+                    env=self.env(), capture_output=True, text=True, timeout=30, check=True,
+                )
+                counts = json.loads(report.stdout)
+                # The call went through, so it is no guard refusal either.
+                self.assertEqual((counts["total_events"], counts["guard_refusals"]), (prompts, 0))
+
     def test_backup_gate_allow_forwarded_for_safe_worktree_rm_and_never_overrides_denials(self):
         # Set up a linked worktree under .claude/worktrees/t-81-test (the exact layout where agy's
         # macOS sandbox rejects rm and headless print mode retries with BypassSandbox=true).
