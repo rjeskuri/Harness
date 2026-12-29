@@ -489,6 +489,24 @@ class TestPromptLog(unittest.TestCase):
             self.assertNotRegex(output, r"(?i)consider adding|DEFAULT_ALLOW|allow[-_ ]?(?:rule|list)"
                                         r"|safe_to_auto_allow|harness-perms sync")
 
+    def test_harness_bugs_commands_are_told_apart(self):
+        from harness_lib import prompt_log
+
+        log_file = self.home / ".claude" / "harness" / "prompts" / "events.jsonl"
+        for command, prefix in (
+            ('harness-bugs add "x"', "harness-bugs add"),
+            ("harness-bugs list", "harness-bugs list"),
+            ('harness-bugs add "the parser drops a line" --ticket 5', "harness-bugs add"),
+        ):
+            entry = prompt_log.record_prompt(
+                "claude", repo="shop", cwd=str(self.repo), session_id="s", source="notification",
+                command=command, reason="Claude needs your permission to use Bash", path=log_file,
+            )
+            self.assertEqual(entry["prefix"], prefix, command)
+        report = json.loads(self.perms_report()[1])
+        self.assertEqual({c["prefix"]: c["count"] for c in report["clusters"]},
+                         {"harness-bugs add": 2, "harness-bugs list": 1})
+
     def test_abs_bin_path_is_not_auto_allowed_and_gcloud_mutations_are_ask_first(self):
         from harness_lib import prompt_log
 

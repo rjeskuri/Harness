@@ -374,6 +374,15 @@ class PermsSyncTest(PermsHome):
         self.assertTrue(payload["in_sync"], payload)
         self.assertEqual(payload["targets"]["gemini"]["status"], "in_sync")
 
+    def test_harness_bugs_is_allowed_in_all_three(self):
+        self.ok("sync", "--json")
+        self.assertIn("Bash(harness-bugs:*)", self.entries("claude", "allow"))
+        self.assertIn("command(harness-bugs)", self.entries("gemini", "allow"))
+        self.assertIn(
+            'prefix_rule(pattern=["harness-bugs"], decision="allow")',
+            self.codex_rules.read_text(encoding="utf-8").splitlines(),
+        )
+
     def test_a_forgotten_rule_stays_gone(self):
         self.share("just", "make lint", "make linter")
         for rule in ("just", "make lint"):  # one word and two: Claude spells them differently

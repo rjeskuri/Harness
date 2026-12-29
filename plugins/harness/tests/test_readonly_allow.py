@@ -10,7 +10,7 @@ stdout, exit 0) otherwise. It never answers deny or ask, so a deny from another 
   tail (not -f or -F), sort (not -o), uniq (at most one operand) and sed -n whose only script is <n>p, <n>,<m>p or
   <n>,$p; git status, log, diff, show, rev-parse, rev-list, merge-base, ls-files, ls-tree, blame, grep, stash list,
   worktree list and a branch listing, with no -c, --git-dir, --work-tree or assignment in front and no --output,
-  -o or --ext-diff; the nine harness bin tools.
+  -o or --ext-diff; the ten harness bin tools.
 - The whole command: output redirections only to /dev/null or a descriptor; no heredoc, sh -c, eval, xargs or
   assignment prefix; no $ or backtick in a reader's or git's operands (a harness tool's "$PWD" is fine).
 - A reader's file operand and a git pathspec resolve inside the session's project (the main checkout of
@@ -126,8 +126,11 @@ ALLOWED = (
     ("git branch --list 't/*'", "main"),
     ("git -C {side} log --oneline -3", "main"),
     ("git status --short", "side"),
-    # the nine harness tools
+    # the ten harness tools
     ("harness-board show 392 --markdown", "main"),
+    ("harness-bugs list", "main"),
+    ("harness-bugs add 'the parser drops a line {tok}'", "wt"),
+    ("harness-bugs list | head -5", "wt"),
     ("harness-digest", "main"),
     ("harness-pr status 57", "wt"),
     ("harness-projects", "main"),
@@ -177,6 +180,8 @@ NO_DECISION = (
     ("make", "main"),
     ("harness-deploy now", "wt"),
     ("cat README.md && rm src/app.py", "wt"),
+    ("harness-bugs list && rm -r src", "wt"),
+    ("harness-bugs list > bugs.txt", "main"),
     ("echo $(rm -rf build)", "main"),
     # redirects to a file
     ("cat README.md > copy.txt", "wt"),
