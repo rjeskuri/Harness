@@ -18,8 +18,8 @@ from harness_lib import snapshot
 from harness_lib.cli import Problem
 from harness_lib.text import harness_home, read_json, write_json, write_text
 
-# The local shouldQuery:false exchange and control response schemas are CLI internals.
-VERSION = "2.1.339"
+# The local shouldQuery:false exchange and control response schemas are CLI internals, so no version is taken on
+# trust: a role runs only on an executable that passed `verify` (#856).
 SETTINGS = {"disableAllHooks": True, "disableClaudeAiConnectors": True, "fastMode": False,
             "enabledPlugins": dict.fromkeys(("cc-plugin-easel@builtin", "cc-plugin-agents-md@builtin",
                                              "cc-plugin-privacy@builtin", "cc-plugin-plugin-authoring@builtin",
@@ -27,6 +27,10 @@ SETTINGS = {"disableAllHooks": True, "disableClaudeAiConnectors": True, "fastMod
                                              "cc-plugin-flag@builtin"), False)}
 STOCK_AGENTS = ("claude", "Explore", "general-purpose", "Plan")
 ISOLATION = "cannot verify Claude bundle isolation"
+
+
+class Unverified(Problem):
+    """No recorded pass names the CLI's version and executable digest; `run` answers it with one check."""
 
 
 def verification_path(version):
@@ -292,8 +296,7 @@ def exchange(argv, env, record, subscription, version, digest, *, verify_only):
                         raise Problem("Claude Code exited unsuccessfully")
                 return None
             prompt = sys.stdin.read()
-            if digest is not None:
-                check_binary(argv[0], digest)
+            check_binary(argv[0], digest)
             send_user(proc.stdin, prompt, query=True)
             proc.stdin.close()
             result = completed(observed, record, applied, init)
@@ -314,22 +317,18 @@ def session(record, binary, *, verify_only=False):
     if "USER" in os.environ:
         env["USER"] = os.environ["USER"]    # the macOS CLI finds its keychain login by USER (#733)
     options = dict(cwd=record["cwd"], env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8")
-    digest = None
-    if verify_only:
-        with check("executable digest"):
-            digest = binary_digest(binary)
+    with check("executable digest"):
+        digest = binary_digest(binary)
     with check("version"):
         reported = subprocess.run([binary, "--version"], **options)
         match = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+) \(Claude Code\)", reported.stdout.strip())
         if reported.returncode or not match:
             raise Problem("expected a native Claude Code version")
         version = match[1]
-    if not verify_only and version != VERSION:
-        with check("executable digest"):
-            digest = binary_digest(binary)
-            if read_json(verification_path(version)) != dict(version=version, executable_sha256=digest):
-                raise Problem(f"Claude Code {version} or its executable digest is unverified; "
-                              "run harness-work role verify-claude")
+    identified = dict(version=version, executable_sha256=digest)
+    if not verify_only and read_json(verification_path(version)) != identified:
+        raise Unverified(f"{ISOLATION}: Claude Code {version} or its executable digest is unverified; "
+                         "run harness-work role verify-claude")
     with check("auth status"):
         auth = subprocess.run([binary, "auth", "status", "--json"], **options)
         account = json.loads(auth.stdout) if auth.returncode == 0 else {}
@@ -348,7 +347,7 @@ def session(record, binary, *, verify_only=False):
     result = exchange(argv, env, record, subscription, version, digest, verify_only=verify_only)
     if verify_only:
         check_binary(binary, digest)
-        return dict(version=version, executable_sha256=digest)
+        return identified
     return result
 
 
@@ -356,9 +355,10 @@ def verification_timeout(*_):
     raise Problem("Claude verification timed out")
 
 
-def verify(model):
-    binary = executable()
-    with tempfile.TemporaryDirectory(prefix="harness-claude-") as root:
+def verify(model, binary, folder=None):
+    """Check `binary` without inference from an empty directory made in `folder` (default the system's temporary
+    one) and record its version and digest. A failed check is a Problem naming it, and records nothing."""
+    with tempfile.TemporaryDirectory(prefix="harness-claude-", dir=folder) as root:
         cwd = Path(root).resolve() / "session"
         cwd.mkdir(mode=0o700)
         previous = signal.signal(signal.SIGALRM, verification_timeout)
@@ -376,7 +376,15 @@ def verify(model):
 def run(record, binary):
     try:
         binary = str(Path(binary).resolve(strict=True))
-        print(json.dumps(session(record, binary)))
+        try:
+            result = session(record, binary)
+        except Unverified:
+            # The one check of this start (#856). No prompt was read yet, and the second session compares the
+            # executable with the recorded pass again, so one replaced after the check is refused. The check's
+            # directory lies in the run's private root, which a stop or deadline removes.
+            verify(record["model"], binary, Path(record["cwd"]).parent)
+            result = session(record, binary)
+        print(json.dumps(result))
     except Problem as exc:
         print(json.dumps(dict(outcome="unavailable", error=str(exc))))
         return 1

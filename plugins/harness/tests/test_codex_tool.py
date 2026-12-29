@@ -84,26 +84,29 @@ class CodexTool(CodexToolTestCase):
                 item = self.check(False)[failure]
                 self.assertFalse(item["ok"])
                 self.assertTrue(item["detail"])
+                if failure == "canary":
+                    self.assertIn("run harness-codex canary", item["detail"])
                 if case == "missing-stamp":
-                    self.assertEqual(item["detail"], "never run")
+                    self.assertIn("never run", item["detail"])
 
-    def test_version_item_requires_the_exact_pin(self):
-        """#602: only the pinned version passes, older or newer fails, and a failure names what to install."""
+    def test_version_item_passes_for_any_version_it_can_read(self):
+        """#856: the canary stamp decides, not a pinned number; a version that cannot be read still fails."""
         self.install()
-        hint = f"npm install -g @openai/codex@{PIN}"
-        for reported in (PIN, "0.172.0", "0.175.0", None):
+        for reported in (PIN, "0.172.0", "0.181.0"):
             with self.subTest(reported=reported):
-                ok = reported == PIN
-                if reported is None:
+                (self.bin / "version").write_text(reported)
+                self.write_stamp(codex_version=reported)
+                self.assertIn(reported, self.check(True)["version"]["detail"])
+        for case in ("no version line", "no executable"):
+            with self.subTest(case=case):
+                (self.bin / "version").write_text("0.181.0 (unknown build)")
+                if case == "no executable":
                     self.env["HARNESS_CODEX"] = str(self.root / "missing")
-                else:
-                    self.env.pop("HARNESS_CODEX", None)
-                    (self.bin / "version").write_text(reported)
-                self.write_stamp(codex_version=reported or PIN)
-                version = self.check(ok)["version"]
-                self.assertIs(version["ok"], ok, version)
-                if not ok:
-                    self.assertIn(hint, version["detail"])
+                self.write_stamp(codex_version=None)
+                items = self.check(False)
+                self.assertFalse(items["version"]["ok"], items["version"])
+                self.assertTrue(items["version"]["detail"])
+                self.assertFalse(items["canary"]["ok"], "a stamp without a version proved an unreadable one")
 
     def test_check_fails_on_an_adapter_that_never_denies(self):
         self.adapter.write_text("pass\n")
