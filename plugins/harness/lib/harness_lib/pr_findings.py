@@ -629,13 +629,15 @@ def record_findings(args, repo=None, fallback=None, fallback_pr=None):
     if state and (state["mode"] == "off" or (state["mode"] == "auto" and not state["available"]
                                             and not args.gpt_triage)):
         fallback = state["reason"]
+    elif state and not args.gpt_triage and sol_check_off():     # a triage's check already ran, so Sol did look
+        fallback = SOL_CHECK_OFF
     if fallback:
         branch = TICKET_BRANCH.match(current_branch(repo.root) or "")
         if not args.head or not branch or int(branch.group(1)) != number:
             raise Problem("a Claude-only round requires the pinned head of this ticket's branch")
         if not args.review:
-            emit(args.json, {"result": "claude-review", "head": head, "reason": fallback},
-                 f"GPT review: off ({fallback}); submit fresh Claude findings for this head")
+            emit(args.json, {"result": "claude-review", "head": head, "reason": f"{fallback}; no reviewer ran"},
+                 f"GPT review: off ({fallback}); no reviewer ran; submit fresh Claude findings for this head")
             return 0
         args.gpt_check = False
         reviewers = [model]
