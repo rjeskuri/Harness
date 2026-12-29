@@ -16,11 +16,14 @@ are (none when the first three are 0). An overdue grouping is enough to send it,
 `, bugs not grouped in <n> projects`. When more than half of the projects could not be read, it reads those
 again after 1, 5 and 15 minutes (a line on stderr before each wait); when some still could not be, the
 notification says `could not read <n> of <m> projects`, after the counts when there are any.
+With --scheduled, as the LaunchAgent runs it, `harness-bugs group --due` then groups each project's bug lines, one
+project after the other, and one more notification says in how many projects that failed, if in any.
 
 Usage:
     harness-digest                       # write, print, notify
     harness-digest --json                # the same, printing the structure instead of the Markdown
-    harness-digest --install-launchd     # run it daily at 08:30 (a LaunchAgent)
+    harness-digest --scheduled           # the same, then group the bug lines that are due (this asks Claude)
+    harness-digest --install-launchd     # run it with --scheduled daily at 08:30 (a LaunchAgent)
     harness-digest --uninstall-launchd
 
 gh is HARNESS_GH when set, else `gh` on PATH; launchctl is HARNESS_LAUNCHCTL when set.
@@ -46,6 +49,7 @@ if _LIB not in sys.path:
 try:
     from harness_lib import bugs
     from harness_lib.active_plugin import stable_plugin
+    from harness_lib.backups import stop_group
     from harness_lib.cli import Parser, Problem, run_main
     from harness_lib.compute import local_summary as compute_summary
     from harness_lib.gh import GhBatch, describe_list_call, gh_binary, gh_exe, repo_slug
@@ -54,12 +58,14 @@ try:
     from harness_lib.registry import load_registry
     from harness_lib.repo import worktree_entries
     from harness_lib.runners import DOCKER_DOWN, not_online, runner_checks, runner_problem
-    from harness_lib.text import (age_text, first_line, harness_home, home, parse_iso_seconds, read_json,
+    from harness_lib.text import (age_text, first_line, harness_home, home, one_line, parse_iso_seconds, read_json,
                                   same_path)
 except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
     sys.exit(f"harness-digest: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
 
 GH_BUDGET = 6             # seconds for one project's gh and git calls (the gh calls run side by side)
+GROUP_BUDGET = 1200       # seconds for one project's `harness-bugs group`, which gives Claude 900 of them
+STOP_GRACE = 5            # seconds a grouping past its budget gets to end its Claude process before it is killed
 WAITS = "60,300,900"      # seconds before each new try when most projects are unread (HARNESS_DIGEST_WAITS)
 STALE_DAYS = 7            # a ticket worktree with no commit for this long and no open PR is stale
 IN_PROGRESS_DAYS = 3      # an in-progress ticket older than this without a PR is listed
@@ -530,6 +536,57 @@ def digest(now):
     return data, text
 
 
+# --------------------------------------------------------------- the grouping after it
+def has_bug_list(path):
+    """Whether the project has a bugs.md, also one that cannot be read; a folder that is gone or is no repository has
+    none. A Problem when git does not answer."""
+    deadline = time.monotonic() + GH_BUDGET
+    return (os.path.isdir(path) and git(path, ["rev-parse", "--git-dir"], deadline).returncode == 0
+            and bug_patterns(path, time.time(), deadline) is not None)
+
+
+def group_project(path):
+    """The result of `harness-bugs group --due` in one project; a Problem says why it failed. Past GROUP_BUDGET it is
+    stopped, with SIGTERM first: its Claude process has a session of its own, which only harness-bugs can end."""
+    tool = os.path.join(os.path.dirname(os.path.realpath(__file__)), "harness-bugs")
+    proc = subprocess.Popen([sys.executable, tool, "group", "--due", "--json", "--repo", path],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            encoding="utf-8", errors="replace", start_new_session=True)
+    try:
+        out, errs = proc.communicate(timeout=GROUP_BUDGET)
+    except BaseException as err:
+        stop_group(proc, STOP_GRACE)
+        if isinstance(err, subprocess.TimeoutExpired):
+            raise Problem(f"timed out after {GROUP_BUDGET} s") from None
+        raise
+    try:
+        done = json.loads(out)
+        result, reason = done["result"], done["reason"]
+    except (ValueError, KeyError, TypeError):
+        result = reason = None
+    if proc.returncode != 0 or result not in ("grouped", "nothing-new", "not-due"):
+        raise Problem(reason or first_line(errs) or f"no result from harness-bugs (exit {proc.returncode})")
+    return result
+
+
+def group_bugs(projects, log):
+    """Group the bug lines of each project that has a bugs.md, with one line each on `log`; one notification when any
+    failed. A failure costs only its own project, never the digest."""
+    tried = failed = 0
+    for project in projects:
+        try:
+            if not has_bug_list(project["path"]):
+                continue
+            result = group_project(project["path"])
+        except Exception as err:
+            failed += 1
+            result = f"failed: {err if isinstance(err, Problem) else f'{type(err).__name__}: {err}'}"
+        tried += 1
+        print(one_line(f"harness-digest: bug lines of {project['name']}: {result}"), file=log, flush=True)
+    if failed:      # with a group of its own, or it would replace the digest's notification
+        notify(f"Harness bugs: grouping failed in {failed} of {tried} projects", "harness-bugs")
+
+
 # --------------------------------------------------------------- launchd
 def plist_path():
     return home("Library", "LaunchAgents", f"{LABEL}.plist")
@@ -553,7 +610,7 @@ def install_launchd():
     job_path = ":".join(["/opt/homebrew/bin", "/usr/local/bin", home(".local", "bin"), "/usr/bin", "/bin"])
     python = shutil.which("python3", path=job_path) or sys.executable    # the python3 the job's own PATH finds
     log = harness_home("digest", "launchd.log")
-    job = {"Label": LABEL, "ProgramArguments": [python, script],
+    job = {"Label": LABEL, "ProgramArguments": [python, script, "--scheduled"],
            "StartCalendarInterval": {"Hour": 8, "Minute": 30}, "EnvironmentVariables": {"PATH": job_path},
            "StandardOutPath": log, "StandardErrorPath": log, "RunAtLoad": False}
     try:
@@ -597,6 +654,8 @@ def main():
                                                    "your input, stale work, budgets and failed runs.")
     ap.add_argument("--json", action="store_true", help="print the structure behind the Markdown")
     job = ap.add_mutually_exclusive_group()
+    job.add_argument("--scheduled", action="store_true", help="after the digest, group the bug lines that are due "
+                                                              "(asks Claude); what the LaunchAgent runs")
     job.add_argument("--install-launchd", action="store_true", help="run the digest daily at 08:30 (a LaunchAgent)")
     job.add_argument("--uninstall-launchd", action="store_true", help="remove the LaunchAgent")
     args = ap.parse_args()
@@ -610,6 +669,9 @@ def main():
             print(json.dumps(data, indent=2, ensure_ascii=False))
         else:
             sys.stdout.write(text)
+        if args.scheduled:
+            sys.stdout.flush()      # the digest is in the log before the first grouping
+            group_bugs(data["projects"] + data["skipped"], sys.stderr if args.json else sys.stdout)
 
 
 if __name__ == "__main__":

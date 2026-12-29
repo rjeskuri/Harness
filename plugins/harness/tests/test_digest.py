@@ -6,21 +6,24 @@ The repositories are built once for the module: alpha has an `origin` on github.
 ticket worktrees under .claude/worktrees/ (one stale, one old but with an open PR, one fresh) plus an old
 worktree elsewhere; beta has no remote; gamma and delta have an origin and nothing waiting. Every test has its own
 temporary HOME with the registry, budgets.json and run records. A `fakebin` first on PATH holds gh (a
-wrapper around fakegh.py) and recorders for terminal-notifier, osascript, claude and launchctl, so nothing here
-reads the real ~/.claude, shows a notification, starts a model, loads a LaunchAgent or needs the network. The fake
+wrapper around fakegh.py) and recorders for terminal-notifier, osascript, claude and launchctl, and the tests of the
+grouping (#872) set HARNESS_CLAUDE to the scripted claude of claude_support.py, so nothing here reads the real ~/.claude, shows a notification, starts a model, loads a LaunchAgent or needs the network. The fake
 executables are written once: macOS checks a new executable on its first run, which costs time.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import importlib.util
+import io
 import itertools
 import json
 import os
 import plistlib
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -31,8 +34,10 @@ from collections import Counter
 from importlib.machinery import SourceFileLoader
 from unittest import mock
 
+import claude_support
 import launchd_support
 from gitrepo_support import run_in_process
+from work_support import wait_for
 
 sys.dont_write_bytecode = True      # importing the bin script must not leave a __pycache__ in bin/
 
@@ -72,6 +77,28 @@ esac
 exec "{py}" "{fakegh}" "$@"
 """
 ALWAYS = 99                 # more failures than any digest has tries
+
+# What happens while the scripted claude works on a grouping (#872). WATCH notes what the digest had written and sent
+# when Claude got the lines, and when Claude was done with them. HANG hangs the first time only; it ends by itself after
+# 20 seconds, so a test that finds it gone sooner knows that it was stopped.
+WATCH = """import json, os, sys, time
+digest, sent, out = sys.argv[1:]
+def note(*row):
+    with open(out, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row) + "\\n")
+def read(path):
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+note("start", read(digest), read(sent))
+time.sleep(0.3)
+note("end")
+"""
+HANG = """import os, sys, time
+if not os.path.exists(sys.argv[1]):
+    open(sys.argv[1], "w").close()
+    time.sleep(20)
+"""
 
 
 def write(path, text, mtime=None):
@@ -150,6 +177,11 @@ def setUpModule():
              githome=os.path.join(root, "githome"))
     try:
         os.makedirs(W["githome"])
+        W["native"] = os.path.join(root, "native")
+        os.makedirs(W["native"])
+        W["claude"] = claude_support.install(W["native"])
+        claude_support.provide(W["native"], [])
+        subprocess.run([W["claude"], "--version"], capture_output=True, check=True)      # its slow first run, see above
         py = sys.executable
         recorder = write(os.path.join(root, "recorder.py"), RECORDER)
         executable(os.path.join(W["fakebin"], "gh"), f'#!/bin/sh\nexec "{py}" "{FAKEGH}" "$@"\n')
@@ -335,6 +367,14 @@ def bugs_md(*patterns, grouped=2, failed=None, still_open=()):
     head = [] if grouped is None else [f"Grouped: @{grouped}@T08:31:04Z, open 5b1e77a0"]
     head += [] if failed is None else [f"Failed: @0@T00:00:00Z {failed}"]
     return "\n".join(["# Bugs", "", "One line per bug.", "", *head, "", *patterns, "## Not grouped", "", *still_open, ""])
+
+
+# A bugs.md that was never grouped, with three lines of one kind from two tickets, enough for a new pattern (#872).
+TO_GROUP_IDS = ("4d5e6f01", "4d5e6f02", "4d5e6f03")
+TO_GROUP_LINES = [f"- A missing report counts as a pass, case {n}. [{id_} @1@ #{101 + n % 2} at bin/gate:{n + 1}]"
+                  for n, id_ in enumerate(TO_GROUP_IDS)]
+TO_GROUP = bugs_md(grouped=None, still_open=TO_GROUP_LINES)
+SHORT = 2                   # seconds for one project's grouping in the test of a hanging one; one takes about 0.3
 
 
 class Digest(unittest.TestCase):
@@ -911,6 +951,15 @@ class Digest(unittest.TestCase):
                 self.assertEqual(self.readings(), {"gamma": 1 + len(expected)})
 
     # ------------------------------------------------------------ bug patterns (#870)
+    def bug_files(self, files, today):
+        """Each project of `files` has that text as its bugs.md, or no file for None."""
+        for name, text in files.items():
+            folder = os.path.join(W[name], ".git", "harness-bugs")
+            self.addCleanup(shutil.rmtree, folder, True)
+            shutil.rmtree(folder, True)
+            if text is not None:
+                write(os.path.join(folder, "bugs.md"), dated(text, today))
+
     def bug_digest(self, files, real=False, **extra):
         """(the digest's JSON, the Markdown it wrote, the UTC day it ran on) with the projects of `files` registered,
         each with that text as its bugs.md, or without the file for None. When midnight UTC passes during the run, the
@@ -921,12 +970,7 @@ class Digest(unittest.TestCase):
         today = None
         while today != utc_day():
             today = utc_day()
-            for name, text in files.items():
-                folder = os.path.join(W[name], ".git", "harness-bugs")
-                self.addCleanup(shutil.rmtree, folder, True)
-                shutil.rmtree(folder, True)
-                if text is not None:
-                    write(os.path.join(folder, "bugs.md"), dated(text, today))
+            self.bug_files(files, today)
             if os.path.exists(self.notifylog):
                 os.unlink(self.notifylog)
             p = (self.run_here if self.started and not real else self.run_tool)("--json", **extra)
@@ -1138,6 +1182,150 @@ class Digest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(W["delta"], ".git", "harness-bugs")))
         self.assertEqual([x[0] for x in self.lines(self.notifylog)], ["terminal-notifier"])      # and no claude
 
+    # ------------------------------------------------------------ the grouping after the digest (#872)
+    def grouping(self, *registered, scenario=None, during=None, **files):
+        """Register the projects, those in `files` with that text as their bugs.md, and script Claude's answer: the
+        three TO_GROUP lines are one new pattern. `during`: a Python script, and its arguments, that runs while Claude
+        works. The environment for the digest; harness-bugs' clock stands at noon of today, UTC."""
+        today = utc_day()
+        self.registry(*registered)
+        self.gh(scenario or {"calls": [], "default": {"stdout": "[]"}})
+        self.bug_files(files, today)
+        answer = {"lines": [{"id": id_, "pattern": "a"} for id_ in TO_GROUP_IDS],
+                  "new": [{"key": "a", "title": INPUT, "change": FAIL}]}
+        claude_support.provide(W["native"], [""], reply=json.dumps(answer), during=during and {
+            "args": [sys.executable, "-c", *during], "env": base_env(self.home)})
+        self.addCleanup(self.stop_leftovers)
+        self.noon = f"{today}T12:00:00Z"
+        return {"HARNESS_CLAUDE": W["claude"], "USER": claude_support.CALLER_USER, "HARNESS_NOW": self.noon}
+
+    def leftovers(self):
+        """The processes a grouping left running, {pid: command}. harness-bugs has a project's path in its command,
+        Claude and what it starts have another path in this module's folder."""
+        p = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True, check=True,
+                           timeout=20)
+        rows = (line.split(None, 1) for line in p.stdout.splitlines() if W["root"] in line)
+        return {int(pid): command for pid, command in rows}
+
+    def stop_leftovers(self):
+        for pid in self.leftovers():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+    def bugs_file(self, name):
+        with open(os.path.join(W[name], ".git", "harness-bugs", "bugs.md"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def digest_file(self):
+        return os.path.join(self.state, "digest", f"{dt.date.today().isoformat()}.md")
+
+    def digest_text(self):
+        with open(self.digest_file(), encoding="utf-8") as fh:
+            return fh.read()
+
+    def by_hand(self, env):
+        """The text of the digest that a run by hand writes; its file and its notification are taken away again."""
+        p = self.run_here(**env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        text = self.digest_text()
+        for path in (self.digest_file(), self.notifylog):
+            if os.path.exists(path):
+                os.unlink(path)
+        return text
+
+    def assertGrouped(self, name):
+        text = self.bugs_file(name)
+        self.assertIn(f"\nGrouped: {self.noon}", text)
+        self.assertIn(f"\n## 1. {INPUT}\n", text)
+        in_pattern = text.split(f"\n## 1. {INPUT}\n", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual([id_ for id_ in TO_GROUP_IDS if id_ not in in_pattern], [], text)
+
+    def assertLogged(self, out, err, **expected):
+        """The job's log (its stdout and stderr) has the digest and exactly one line about each project in `expected`,
+        which matches that pattern."""
+        text = self.digest_text()
+        self.assertTrue(out.startswith(text), f"the digest is not printed first:\n{out}")
+        log = out[len(text):].splitlines() + err.splitlines()
+        for name, regex in expected.items():
+            about = [line for line in log if re.search(rf"\b{name}\b", line)]
+            self.assertEqual(len(about), 1, f"lines about {name} in {log}")
+            self.assertRegex(about[0], regex)
+
+    def test_the_scheduled_digest_groups_the_bugs(self):
+        # beta has no remote, so the digest does not show it, but it is registered and has a bugs.md.
+        seen = os.path.join(self.tmp, "seen")
+        env = self.grouping("alpha", "gamma", "gone", "beta", scenario=alpha_scenario(), alpha=TO_GROUP, beta=TO_GROUP,
+                            gamma=None, during=[WATCH, self.digest_file(), self.notifylog, seen])
+        text = self.by_hand(env)
+        p = self.run_tool("--scheduled", **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.digest_text(), text)
+        for name in ("alpha", "beta"):
+            with self.subTest(name):
+                self.assertGrouped(name)
+        self.assertLogged(p.stdout, p.stderr, alpha=r"\bgrouped\b", beta=r"\bgrouped\b")
+        self.assertFalse(os.path.exists(os.path.join(W["gamma"], ".git", "harness-bugs")))
+        self.assertEqual(self.messages(), ["Harness digest: 1 PRs to review, 2 need input, 2 stale"])
+
+        # Claude got the lines of one project after the other, with the digest written and its notification sent.
+        rows = self.lines(seen)
+        self.assertEqual([row[0] for row in rows], ["start", "end", "start", "end"])
+        for _, written, sent in rows[::2]:
+            self.assertEqual(written, text)
+            self.assertIn("Harness digest: 1 PRs to review", sent or "nothing sent")
+
+    def test_a_digest_by_hand_starts_no_model(self):
+        env = self.grouping("alpha", "beta", scenario=alpha_scenario(), alpha=TO_GROUP, beta=TO_GROUP)
+        before = [self.bugs_file(name) for name in ("alpha", "beta")]
+        for run, args in ((self.run_tool, []), (self.run_here, ["--json"])):
+            with self.subTest(args=args):
+                p = run(*args, **env)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(claude_support.invocations(W["native"]), [])
+                self.assertEqual([self.bugs_file(name) for name in ("alpha", "beta")], before)
+        self.assertEqual(self.messages(), ["Harness digest: 1 PRs to review, 2 need input, 2 stale"] * 2)
+
+    def test_a_failed_grouping_is_told_once(self):
+        env = self.grouping("alpha", "gamma", "gone", "beta", scenario=alpha_scenario(), alpha=TO_GROUP, beta=TO_GROUP)
+        env["HARNESS_CLAUDE"] = os.path.join(self.tmp, "no-such-claude")
+        text = self.by_hand(env)
+        p = self.run_tool("--scheduled", **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.digest_text(), text)
+        self.assertEqual(self.messages(), ["Harness digest: 1 PRs to review, 2 need input, 2 stale",
+                                           "Harness bugs: grouping failed in 2 of 2 projects"])
+        reason = "Claude Code executable not found"
+        self.assertLogged(p.stdout, p.stderr, alpha=reason, beta=reason)
+
+    def test_a_hanging_grouping_does_not_stop_the_next(self):
+        hung = os.path.join(self.tmp, "hung")
+        env = self.env(**self.grouping("alpha", "beta", alpha=TO_GROUP, beta=TO_GROUP, during=[HANG, hung]))
+        tool = load_tool()
+        self.assertEqual(getattr(tool, "GROUP_BUDGET", "no limit"), 1200)
+        tool.GROUP_BUDGET = SHORT
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "argv", [TOOL, "--scheduled"]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            tool.main()                                                  # it returns, so the exit code is 0
+        self.assertTrue(os.path.exists(hung), "Claude never got the first project's lines")
+        # Claude runs in a session of its own under harness-bugs: killing only harness-bugs' group leaves it running.
+        self.assertTrue(wait_for(lambda: not self.leftovers(), timeout=3), f"still running: {self.leftovers()}")
+        self.assertNotIn(INPUT, self.bugs_file("alpha"))
+        self.assertGrouped("beta")
+        self.assertEqual(self.messages(), ["Harness digest: 0 PRs to review, 0 need input, 2 stale",
+                                           "Harness bugs: grouping failed in 1 of 2 projects"])
+        self.assertLogged(out.getvalue(), err.getvalue(), alpha=r"(?i)time|limit", beta=r"\bgrouped\b")
+
+    def test_a_project_that_is_not_due_is_quiet(self):
+        env = self.grouping("gamma", gamma=bugs_md(grouped=1, still_open=TO_GROUP_LINES))
+        before = self.bugs_file("gamma")
+        p = self.run_tool("--scheduled", **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(claude_support.invocations(W["native"]), [])
+        self.assertEqual(self.bugs_file("gamma"), before)
+        self.assertEqual(self.lines(self.notifylog), [])
+        self.assertLogged(p.stdout, p.stderr, gamma=r"(?i)\bnot.due\b")
+
     # ------------------------------------------------------------ launchd
     def test_install_and_uninstall_launchd(self):
         plist = os.path.join(self.home, "Library", "LaunchAgents", f"{LABEL}.plist")
@@ -1150,7 +1338,8 @@ class Digest(unittest.TestCase):
             job = plistlib.load(fh)
         self.assertEqual(job, {
             "Label": LABEL,
-            "ProgramArguments": [shutil.which("python3", path=job_path) or sys.executable, os.path.realpath(TOOL)],
+            "ProgramArguments": [shutil.which("python3", path=job_path) or sys.executable, os.path.realpath(TOOL),
+                                 "--scheduled"],
             "StartCalendarInterval": {"Hour": 8, "Minute": 30},
             "EnvironmentVariables": {"PATH": job_path},
             "StandardOutPath": log, "StandardErrorPath": log, "RunAtLoad": False})
@@ -1180,7 +1369,8 @@ class Digest(unittest.TestCase):
 
         # #838: once a release is published the program is the link's, whichever file ran; the rest stays
         linked = dict(job, ProgramArguments=[job["ProgramArguments"][0],
-                                             launchd_support.linked(self.home, "harness-digest")])
+                                             launchd_support.linked(self.home, "harness-digest"),
+                                             "--scheduled"])
         for how, script in launchd_support.starts(self.home, "harness-digest"):
             with self.subTest(started_from=how):
                 p = run_in_process(script, ["--install-launchd"], cwd=self.tmp, env=self.env())
