@@ -6,6 +6,10 @@ bracket is the one that the line's last character closes, so a text may hold any
 `- <text>` without such a bracket was typed by hand: the next `add` gives it an id and the day's date. `review` marks
 a line that `sync_ticket` owns, one per finding of a ticket's recorded review rounds (#866).
 
+A pattern (#867) is a section `## <number>. <title>`: `Change: <what removes the kind>`, any other `Key: value` lines,
+then its bug lines. A line in any other section is open. `group` moves open lines into patterns as an answer says and
+notes `Grouped: <time>, open <digest>` above the first section.
+
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
 
@@ -13,6 +17,8 @@ from __future__ import annotations
 
 import datetime as dt
 import fcntl
+import hashlib
+import json
 import os
 import re
 import secrets
@@ -24,9 +30,12 @@ from harness_lib.repo import RepoError, repo_facts
 from harness_lib.reviews import (dismissed, finding_key, finding_pattern, first_sentence, listed, load_rounds,
                                  reviewed_tickets, shortened, text_sha256)
 from harness_lib.secret_patterns import COMPILED
-from harness_lib.text import first_line, one_line, write_text
+from harness_lib.text import first_line, now_iso, one_line, write_text
 
 LIMIT = 140  # characters in a text given to `add` or taken from a finding; a line typed by hand may be longer
+TITLE_LIMIT, CHANGE_LIMIT = 80, 600  # characters in a new pattern's title and in its change
+MIN_LINES, MIN_TICKETS = 3, 2  # what a new pattern needs
+EXAMPLES = 8  # lines of a pattern that a grouper gets
 HEADING = "## Not grouped"
 NEW_FILE = f"""# Bugs
 
@@ -36,6 +45,9 @@ One line per bug: the kind of mistake first, then what goes wrong. To add one by
 """
 STAMP = re.compile(r"([0-9a-f]{8}) ([0-9]{4}-[0-9]{2}-[0-9]{2})(?= |$)")
 MARKS = re.compile(r"(?: #([0-9]+))?( review)?( private)?(?: at (.+))?")
+PATTERN = re.compile(r"## ([1-9][0-9]*)\. +(\S.*)")
+KEY = re.compile(r"([A-Za-z][A-Za-z -]*):(?: (.*))?")
+UNWRITABLE = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")  # control characters, and halves that UTF-8 cannot hold
 
 
 def _git(path, *args):
@@ -66,15 +78,20 @@ def bugs_path(repo):
     return _list_path(_facts(repo)[0])
 
 
-def today():
-    """The UTC day; HARNESS_NOW (a UTC stamp) pins it."""
-    pinned = os.environ.get("HARNESS_NOW", "")
+def now():
+    """The UTC second, as 2026-10-16T12:34:56Z; HARNESS_NOW (such a stamp) pins it."""
+    pinned, stamp = os.environ.get("HARNESS_NOW", ""), "%Y-%m-%dT%H:%M:%SZ"
     if not pinned:
-        return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        return now_iso()
     try:
-        return dt.datetime.strptime(pinned, "%Y-%m-%dT%H:%M:%SZ").strftime("%Y-%m-%d")
+        return dt.datetime.strptime(pinned, stamp).strftime(stamp)
     except ValueError:
         raise Problem(f"HARNESS_NOW must be a UTC stamp YYYY-MM-DDTHH:MM:SSZ, not {pinned!r}") from None
+
+
+def today():
+    """The UTC day of `now`."""
+    return now()[:10]
 
 
 def redact(text):
@@ -134,9 +151,10 @@ def _unreadable(path, index, why):
 
 
 def _load(path):
-    """(lines, entries): the file's lines as they are (a new file's when it is missing or empty) and the parsed bug
-    lines, those of every `## ` section, by their index. Problem with the line's number for the first line that
-    cannot be read."""
+    """(lines, entries, patterns): the file's lines as they are (a new file's when it is missing or empty), the parsed
+    bug lines, those of every `## ` section, by their index, and the patterns by number, each with its `heading`,
+    `title`, `change` ("" without one) and `bugs`, the indexes of its lines. Problem with the line's number for the
+    first line that cannot be read."""
     try:
         with open(path, "rb") as fh:
             data = fh.read()
@@ -145,6 +163,7 @@ def _load(path):
     except OSError as err:
         raise Problem(f"cannot open {path}: {err.strerror or err}") from None
     lines, entries, ids, section, ungrouped = [], {}, set(), False, False
+    patterns, pattern = {}, None      # `pattern` is the one whose section the line is in
     for index, raw in enumerate((data if data.strip() else NEW_FILE.encode()).split(b"\n")):
         try:
             line = raw.decode("utf-8")
@@ -153,7 +172,12 @@ def _load(path):
         lines.append(line)
         is_ungrouped = line.rstrip() == HEADING
         if line.startswith("## ") and not (is_ungrouped and ungrouped):     # that heading stands once
-            section, ungrouped = True, ungrouped or is_ungrouped
+            section, ungrouped, pattern = True, ungrouped or is_ungrouped, None
+            heading = PATTERN.fullmatch(line.rstrip())
+            if heading:
+                pattern = {"heading": heading[0], "title": heading[2], "change": "", "bugs": []}
+                if patterns.setdefault(int(heading[1]), pattern) is not pattern:
+                    raise _unreadable(path, index, f"repeats the pattern number {heading[1]}")
         elif section and line.startswith("- "):
             entry = parse(line)
             if entry is None:
@@ -163,16 +187,49 @@ def _load(path):
             if entry["id"]:
                 ids.add(entry["id"])
             entries[index] = entry
+            if pattern:
+                pattern["bugs"].append(index)
+        elif pattern and not pattern["bugs"] and KEY.fullmatch(line.rstrip()):
+            key, value = KEY.fullmatch(line.rstrip()).groups()
+            if key == "Change":
+                pattern["change"] = pattern["change"] or (value or "").strip()
         elif line.strip() and (section or line.startswith("- ")):
             raise _unreadable(path, index, f"cannot be read: a bug is `- <text>` under `{HEADING}`")
     if not ungrouped:
         raise Problem(f"{path} has no line `{HEADING}`; nothing was changed")
-    return lines, entries
+    return lines, entries, patterns
+
+
+def _tickets(bugs):
+    """How many tickets the lines come from; those without a ticket count as one ticket per day."""
+    return len({entry["date"] if entry["ticket"] is None else entry["ticket"] for entry in bugs})
 
 
 def read(path):
-    """Every bug line in file order; [] without a file."""
-    return list(_load(path)[1].values())
+    """{"patterns", "lines"}: every pattern with its counts, the largest first, and every bug line in file order with
+    its pattern's number, None while it is open; both empty without a file."""
+    _lines, entries, patterns = _load(path)
+    counts, home = [], {}
+    for number, pattern in patterns.items():
+        bugs = [entries[i] for i in pattern["bugs"]]
+        home.update(dict.fromkeys(pattern["bugs"], number))
+        counts.append({"number": number, "title": pattern["title"], "change": pattern["change"], "count": len(bugs),
+                       "tickets": _tickets(bugs), "private": sum(entry["private"] for entry in bugs)})
+    return {"patterns": sorted(counts, key=lambda p: (-p["count"], p["number"])),
+            "lines": [{**entry, "pattern": home.get(i)} for i, entry in entries.items()]}
+
+
+def show(path, number, public=False):
+    """Pattern `number` as `read` gives it, with its `lines`; `public` leaves out the private ones, and is a Problem
+    when all of them are private, because the title and the change would tell what they hide."""
+    data = read(path)
+    pattern = next((p for p in data["patterns"] if p["number"] == number), None)
+    if pattern is None:
+        raise Problem(f"there is no pattern {number}")
+    if public and pattern["private"] and pattern["private"] == pattern["count"]:
+        raise Problem(f"pattern {number} is private")
+    return {**pattern, "lines": [entry for entry in data["lines"]
+                                 if entry["pattern"] == number and not (public and entry["private"])]}
 
 
 @contextmanager
@@ -191,13 +248,35 @@ def _lock(path):
         os.close(lock)
 
 
-def _append(lines, noted):
-    """Put the `noted` lines at the end of HEADING's section."""
-    start = next(i for i, line in enumerate(lines) if line.rstrip() == HEADING) + 1
+def _append(lines, noted, heading=HEADING):
+    """Put the `noted` lines at the end of the section under `heading`."""
+    start = next(i for i, line in enumerate(lines) if line.rstrip() == heading) + 1
     end = next((i for i in range(start, len(lines)) if lines[i].startswith("## ")), len(lines))
     while not lines[end - 1].strip():
         end -= 1
-    lines[end:end] = ([""] if end == start else []) + noted
+    lines[end:end] = ([] if lines[end - 1].startswith("- ") else [""]) + noted
+
+
+def _insert(lines, at, block):
+    """Put the `block` before the line at index `at`, a blank line above it."""
+    lines[at:at] = ([""] if at and lines[at - 1].strip() else []) + block
+
+
+def _new_id(entries):
+    ids = {entry["id"] for entry in entries.values()}
+    while True:
+        fresh = secrets.token_hex(4)
+        if fresh not in ids:
+            return fresh
+
+
+def _give_ids(lines, entries):
+    """Give every line typed by hand its id and date; whether there was one."""
+    typed = [index for index, entry in entries.items() if entry["id"] is None]
+    for index in typed:
+        entries[index].update(id=_new_id(entries), date=today())
+        lines[index] = f"- {render(entries[index])}"
+    return bool(typed)
 
 
 def _write(path, lines):
@@ -233,36 +312,178 @@ def add(path, text, *, at=None, ticket=None, private=False):
     text, at = _checked(text, at)
     day = today()
     with _lock(path):
-        lines, entries = _load(path)
-        ids = {entry["id"] for entry in entries.values()}
-
-        def new_id():
-            fresh = secrets.token_hex(4)
-            while fresh in ids:
-                fresh = secrets.token_hex(4)
-            ids.add(fresh)
-            return fresh
-
-        changed = {index for index, entry in entries.items() if entry["id"] is None}
-        for index in changed:
-            entries[index].update(id=new_id(), date=day)
+        lines, entries, _patterns = _load(path)
+        typed = _give_ids(lines, entries)
         wanted = {"date": day, "ticket": ticket, "at": at, "review": False, "text": text}
         index = next((i for i, entry in entries.items() if wanted.items() <= entry.items()), None)
         if index is None:
-            entry, result = {"id": new_id(), "private": private, **wanted}, "added"
+            entry, result = {"id": _new_id(entries), "private": private, **wanted}, "added"
+            _append(lines, [f"- {render(entry)}"])
         elif private and not entries[index]["private"]:
             entry, result = entries[index], "now private"
             entry["private"] = True
-            changed.add(index)
+            lines[index] = f"- {render(entry)}"
         else:
             entry, result = entries[index], "already noted"
-        for i in changed:
-            lines[i] = f"- {render(entries[i])}"
-        if result == "added":
-            _append(lines, [f"- {render(entry)}"])
-        if changed or result == "added":
+        if typed or result != "already noted":
             _write(path, lines)
     return result, entry
+
+
+# --------------------------------------------------------------- the patterns
+def counted(n, word):
+    """`1 line`, `2 lines`."""
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+def request(path, fresh=False):
+    """What a grouper gets: the patterns, each with up to EXAMPLES of its lines, and every open line; with `fresh` no
+    pattern and every line. Lines typed by hand get their id first."""
+    with _lock(path):
+        lines, entries, patterns = _load(path)
+        if _give_ids(lines, entries):
+            _write(path, lines)
+    if fresh:
+        patterns = {}
+    grouped = {i for pattern in patterns.values() for i in pattern["bugs"]}
+    return {"patterns": [{"number": number, "title": pattern["title"], "change": pattern["change"],
+                          "examples": [entries[i]["text"] for i in pattern["bugs"][:EXAMPLES]]}
+                         for number, pattern in patterns.items()],
+            "lines": [{key: entry[key] for key in ("id", "text", "ticket")}
+                      for i, entry in entries.items() if i not in grouped]}
+
+
+def _answer(file):
+    """The answer in `file`, an object with the lists `lines` and `new`; what they hold is not checked yet."""
+    try:
+        with open(file, "rb") as fh:
+            answer = json.loads(fh.read())
+    except OSError as err:
+        raise Problem(f"cannot read the answer {redact(file)}: {err.strerror or err}") from None
+    except (ValueError, RecursionError) as err:
+        raise Problem(f"the answer is not JSON: {err}") from None
+    if not isinstance(answer, dict) or not all(isinstance(answer.get(key), list) for key in ("lines", "new")):
+        raise Problem("the answer is not an object with the lists `lines` and `new`")
+    return answer
+
+
+def _new_patterns(items):
+    """{key: {"title", "change"}} of an answer's `new`, the texts as they are written; Problem, without the value, for
+    the first that must not be."""
+    found = {}
+    for place, item in enumerate(items, 1):
+        key = item.get("key") if isinstance(item, dict) else None
+        if not isinstance(key, str) or key in found:
+            raise Problem(f"new pattern {place} has no key of its own")
+        found[key] = {}
+        for field, limit in (("title", TITLE_LIMIT), ("change", CHANGE_LIMIT)):
+            text = one_line(item[field]) if isinstance(item.get(field), str) else ""
+            if not text:
+                raise Problem(f"new pattern {place} has no {field}")
+            if len(text) > limit:
+                raise Problem(f"the {field} of new pattern {place} has {len(text)} characters, more than {limit}")
+            if redact(text) != text:
+                raise Problem(f"the {field} of new pattern {place} holds a secret-shaped value")
+            if UNWRITABLE.search(text):
+                raise Problem(f"the {field} of new pattern {place} holds a control character")
+            found[key][field] = text
+    return found
+
+
+def _placed(items, offered, numbers, new):
+    """({pattern: [line index]}, how many were skipped) of an answer's `lines`, a pattern by its number or by its key
+    in `new`. Skipped are an id that was not `offered` and one named before; Problem for a pattern that does not
+    exist, and when every entry is skipped."""
+    into, named, skipped = {}, set(), 0
+    for item in items:
+        if not isinstance(item, dict) or "pattern" not in item:
+            raise Problem("an entry of the answer's `lines` is not an object with an id and a pattern")
+        bug, pattern = item.get("id"), item["pattern"]
+        if pattern is not None:
+            if type(pattern) not in (int, str):      # not isinstance: true would be the number 1
+                raise Problem("the answer names a pattern by something that is no number, key or null")
+            if pattern not in (new if isinstance(pattern, str) else numbers):
+                name = shortened(one_line(redact(str(pattern))), 40)
+                raise Problem(f"the answer names pattern {name!r}, which does not exist")
+        if not isinstance(bug, str) or bug not in offered or bug in named:
+            skipped += 1
+            continue
+        named.add(bug)
+        if pattern is not None:
+            into.setdefault(pattern, []).append(offered[bug])
+    if skipped and not named:
+        raise Problem("no entry of the answer names an open line")
+    return into, skipped
+
+
+def _too_small(bugs):
+    """Why the lines are no pattern of their own; None when they are."""
+    if len(bugs) < MIN_LINES:
+        return f"{counted(len(bugs), 'line')}, at least {MIN_LINES} needed"
+    if _tickets(bugs) < MIN_TICKETS:
+        return f"lines of {counted(_tickets(bugs), 'ticket')}, at least {MIN_TICKETS} needed"
+    return None
+
+
+def group(path, file, fresh=False):
+    """Check the answer in `file` and move the open lines into patterns as it says, or change nothing (Problem).
+    `fresh` drops the patterns there are and places every line again. A new pattern that is too small is left out, its
+    lines stay open. {"grouped", "new_patterns": [number], "open", "skipped", "left_out": [{"title", "why"}]}."""
+    answer, stamp = _answer(file), now()
+    new = _new_patterns(answer["new"])
+    with _lock(path):
+        lines, entries, patterns = _load(path)
+        _give_ids(lines, entries)
+        grouped = {i for pattern in patterns.values() for i in pattern["bugs"]}
+        kept = {} if fresh else patterns
+        offered = {entry["id"]: i for i, entry in entries.items() if fresh or i not in grouped}
+        into, skipped = _placed(answer["lines"], offered, kept, new)
+        left_out, added, number = [], {}, max(kept, default=0)
+        for key, pattern in new.items():
+            bugs = into.pop(key, [])
+            why = _too_small([entries[i] for i in bugs])
+            if why:
+                left_out.append({"title": pattern["title"], "why": why})
+            else:
+                number += 1
+                added[number] = {**pattern, "bugs": bugs}
+        if fresh and not added:
+            raise Problem("the answer has no new pattern that can be used, so --fresh would leave none")
+        moved = {i for bugs in [*into.values(), *(pattern["bugs"] for pattern in added.values())] for i in bugs}
+        still_open = {bug: i for bug, i in offered.items() if i not in moved}
+        _write(path, _regrouped(lines, moved, {kept[old]["heading"]: bugs for old, bugs in into.items()}, added,
+                                [i for i in still_open.values() if i in grouped], fresh, stamp, still_open))
+    return {"grouped": len(moved), "new_patterns": list(added), "open": len(still_open), "skipped": skipped,
+            "left_out": left_out}
+
+
+def _regrouped(lines, moved, into, added, freed, fresh, stamp, still_open):
+    """The file's lines after a grouping: the `moved` lines (indexes) under the headings in `into` and in the `added`
+    patterns, which stand before HEADING; with `fresh` without the old patterns, whose `freed` lines are open again."""
+    out, dropped = [], False
+    for i, line in enumerate(lines):
+        if line.startswith("## "):
+            dropped = fresh and PATTERN.fullmatch(line.rstrip()) is not None
+        if not dropped and i not in moved:
+            out.append(line)
+    for heading, bugs in into.items():
+        _append(out, [lines[i] for i in sorted(bugs)], heading)
+    if freed:
+        _append(out, [lines[i] for i in freed])
+    block = []
+    for number, pattern in added.items():
+        block += [f"## {number}. {pattern['title']}", "", f"Change: {pattern['change']}", "",
+                  *(lines[i] for i in sorted(pattern["bugs"])), ""]
+    if block:
+        _insert(out, next(i for i, line in enumerate(out) if line.rstrip() == HEADING), block)
+    digest = hashlib.sha256("\n".join(sorted(still_open)).encode()).hexdigest()[:8]
+    head = next(i for i, line in enumerate(out) if line.startswith("## "))
+    old = next((i for i in range(head) if out[i].startswith("Grouped: ")), None)
+    if old is None:
+        _insert(out, head, [f"Grouped: {stamp}, open {digest}", ""])
+    else:
+        out[old] = f"Grouped: {stamp}, open {digest}"
+    return out
 
 
 # --------------------------------------------------------------- the reviews' lines
@@ -296,7 +517,7 @@ def sync_ticket(common_dir, ticket, rounds):
                 found.setdefault(text_sha256(f"{ticket}\n{body}")[:8], (f, rnd))
     path = _list_path(common_dir)
     with _lock(path):
-        lines, entries = _load(path)
+        lines, entries, _patterns = _load(path)
         noted, new = {entry["id"] for entry in entries.values()}, []
         for bug, (f, rnd) in found.items():
             if bug in noted:
