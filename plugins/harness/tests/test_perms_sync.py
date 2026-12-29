@@ -14,12 +14,17 @@ from pathlib import Path
 TESTS = Path(__file__).resolve().parent
 PLUGIN = TESTS.parent
 TOOL = PLUGIN / "bin" / "harness-perms"
-
+sys.path.insert(0, str(TESTS))
+from gitrepo_support import run_in_process
 
 EVERYWHERE = {"manifest", "claude", "codex", "gemini"}
 DECISIONS = {"allow": "allow", "ask": "prompt", "deny": "forbidden"}
+# The harness's rules for its own command. The second ask is the tool's path inside the Harness checkout.
+OWN_ASKS = ("harness-perms allow", "plugins/harness/bin/harness-perms allow")
+OWN_ALLOWS = ("harness-perms report", "harness-perms status", "harness-perms sync")
 # Entries that only their own tool can hold: a star glued to a word, a path glob, an absolute path, a word that needs
-# quotes. The tool, the list and the entry as its owner wrote it; for Codex, the words of the pattern.
+# quotes, a shell operator or a parenthesis (so also a wrapper typed twice). The tool, the list and the entry as its
+# owner wrote it; for Codex, the words of the pattern.
 ONE_TOOL_ONLY = (
     ("claude", "deny", "Bash(tf destroy*)"),
     ("claude", "deny", "Bash(tf wipe /data *)"),
@@ -33,6 +38,10 @@ ONE_TOOL_ONLY = (
     ("gemini", "deny", "command(tools/*)"),
     ("gemini", "ask", 'command(say "g h")'),
     ("gemini", "allow", "command(kit/*)"),
+    ("claude", "ask", "Bash(cd web && tf apply *)"),
+    ("claude", "deny", "Bash(cat x | sh *)"),
+    ("codex", "deny", ["tf", "drop;"]),
+    ("gemini", "deny", "command(Bash(tf publish))"),
 )
 
 
@@ -50,27 +59,31 @@ class PermsHome(unittest.TestCase):
         self.gemini_settings = self.home / ".gemini" / "antigravity-cli" / "settings.json"
         self.manifest = self.home / ".claude" / "harness" / "permissions.json"
 
-    def run_tool(self, *args):
+    def run_tool(self, *args, row=False):
+        """The command in a process of its own, or in this one for a further row of a test."""
         env = {
             "HOME": str(self.home),
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "PYTHONDONTWRITEBYTECODE": "1",
         }
-        res = subprocess.run(
-            [sys.executable, str(TOOL), *args],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
+        if row:
+            res = run_in_process(TOOL, args, env=env)
+        else:
+            res = subprocess.run(
+                [sys.executable, str(TOOL), *args],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
         self.assertNotIn("Traceback", res.stderr, res.stderr)
         # An exception nobody expected is printed as its type: a crash, even though it exits 1 like a refusal.
         self.assertNotRegex(res.stderr, r"^harness-perms: \w+(Error|Exception): ", f"{args} crashed")
         return res
 
-    def ok(self, *args):
-        res = self.run_tool(*args)
+    def ok(self, *args, row=False):
+        res = self.run_tool(*args, row=row)
         self.assertEqual(res.returncode, 0, f"{args}: {res.stdout}{res.stderr}")
         return res.stdout
 
@@ -283,16 +296,21 @@ class PermsSyncTest(PermsHome):
         self.assertEqual(self.gemini_settings.read_text(encoding="utf-8"), "{broken")
 
     def test_gemini_omits_empty_ask_bucket_to_match_agy_omitempty(self):
-        # Default canonical rules have empty `ask`; syncing Gemini must omit `"ask"` rather than writing `"ask": []`,
-        # which agy's Go omitempty strips on next launch (causing config_sha256 drift during verify-writer).
-        res = self.run_tool("sync", "--json")
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        gemini = json.loads(self.gemini_settings.read_text(encoding="utf-8"))
-        self.assertNotIn("ask", gemini["permissions"])
-        # Re-syncing is a true no-op (`unchanged`).
-        res2 = self.run_tool("sync", "--json")
-        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
-        self.assertEqual(json.loads(res2.stdout)["targets"]["gemini"]["status"], "unchanged")
+        # With an empty `ask`, syncing Gemini must omit `"ask"` rather than writing `"ask": []`, which agy's Go
+        # omitempty strips on next launch (causing config_sha256 drift during verify-writer). The default asks fill
+        # the list, and it is empty once the owner denies them all.
+        for denied in ((), OWN_ASKS):
+            with self.subTest(denied=denied):
+                for rule in denied:
+                    self.hold("gemini", "deny", f"command({rule})")
+                self.ok("sync", "--json")
+                gemini = json.loads(self.gemini_settings.read_text(encoding="utf-8"))
+                self.assertEqual("ask" in gemini["permissions"], not denied, gemini["permissions"].get("ask"))
+                # Re-syncing is a true no-op (`unchanged`).
+                before = self.files()
+                again = json.loads(self.ok("sync", "--json"))
+                self.assertEqual(again["targets"]["gemini"]["status"], "unchanged")
+                self.assert_unchanged(before, "second sync")
 
     def test_default_allow_covers_recurring_prompt_log_tools_and_syncs_all_clis(self):
         expected = (
@@ -396,12 +414,22 @@ class PermsSyncTest(PermsHome):
         self.ok("allow", "make lint")
         self.ok("sync")
         self.assertEqual(self.places("make lint"), EVERYWHERE)
+        self.ok("allow", "deploy $STAGE", row=True)  # a dollar sign is a plain character
+        self.assertEqual(self.places("deploy $STAGE"), EVERYWHERE)
         before = self.files()
-        # The first two would allow every command; a word that needs quotes cannot be a rule of all three tools.
-        for rule in ("*", "", 'say "a b"', 'say "it\'s"'):
-            res = self.run_tool("allow", rule)
-            self.assertEqual(res.returncode, 1, f"{rule!r}: {res.stdout}{res.stderr}")
-            self.assertEqual(self.files(), before, repr(rule))
+        for rule in (
+            "*", "",  # either would allow every command
+            'say "a b"', 'say "it\'s"',  # a word that needs quotes cannot be a rule of all three tools
+            # A shell operator or a parenthesis, wherever it stands: that is not one command, so no tool ever matches it.
+            "cd web && npm test", "cat x | sh", "a; b", "echo x > y", "sort < x", "(cd web)", "echo `id`", "make fmt&",
+            'grep "a|b"',
+        ):
+            with self.subTest(refused=rule):
+                self.restore(before)
+                res = self.run_tool("allow", rule, row=True)
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn(rule, res.stderr)
+                self.assert_unchanged(before)
 
     def test_an_allow_in_one_tool_is_not_copied(self):
         self.write_json(self.claude_settings, {"permissions": {"allow": ["Bash(make lint *)"]}})
@@ -578,12 +606,148 @@ class PermsSyncTest(PermsHome):
         for bucket, entry in (
             ("deny", "Bash(tf destroy:*)"), ("deny", "tf wipe*"), ("deny", "/opt/tf nuke"),
             ("ask", "tf apply*"), ("ask", 'say "a b"'), ("allow", 'say "it\'s"'), ("allow", "tools/*"),
+            ("allow", "cd web && npm test"), ("deny", "tf (wipe)"),
         ):
             with self.subTest(bucket=bucket, entry=entry):
                 assert_stops(bucket, entry, "sync")
         for command in (("init",), ("status",), ("allow", "make fmt"), ("forget", "make lint")):
             with self.subTest(command=command):
                 assert_stops("deny", "tf wipe*", *command)
+
+
+class OwnCommandRulesTest(PermsHome):
+    """The harness's rules for `harness-perms` itself: its `allow` widens all three tools, so it always asks first."""
+
+    def rules(self, bucket):
+        """What each of the four files holds in `bucket`, in the file's own spelling and sorted."""
+        codex = self.codex_rules.read_text(encoding="utf-8").splitlines()
+        return {
+            "manifest": sorted(json.loads(self.manifest.read_text(encoding="utf-8"))[bucket]),
+            "claude": sorted(self.entries("claude", bucket)),
+            "codex": sorted(x for x in codex if x.endswith(f'decision="{DECISIONS[bucket]}")')),
+            "gemini": sorted(self.entries("gemini", bucket)),
+        }
+
+    def test_allow_asks_in_every_tool_and_only_three_commands_run_unasked(self):
+        self.ok("sync")
+        for bucket, rules in (("ask", OWN_ASKS), ("allow", OWN_ALLOWS)):
+            with self.subTest(bucket):
+                own = {name: [r for r in held if "harness-perms" in r] for name, held in self.rules(bucket).items()}
+                self.assertEqual(own, {
+                    "manifest": list(rules),
+                    "claude": [f"Bash({r} *)" for r in rules],
+                    "codex": [
+                        f'prefix_rule(pattern={json.dumps(r.split())}, decision="{DECISIONS[bucket]}")' for r in rules
+                    ],
+                    "gemini": [f"command({r})" for r in rules],
+                })
+
+    def test_the_ask_stands_beside_the_owners_allow_of_the_whole_path(self):
+        path = "plugins/harness/bin/harness-perms"
+        self.share(path)
+        before = self.files()
+        self.ok("sync", row=True)
+        self.assert_unchanged(before, "second sync")
+        self.assertEqual(self.places(path), EVERYWHERE)
+        self.assertEqual(self.places(f"{path} allow", "ask"), EVERYWHERE)
+
+    def test_an_allow_against_the_ask_is_gone_after_the_next_sync(self):
+        self.ok("sync")
+        clean = self.files()
+        for tool, entry in (
+            ("claude", "Bash(harness-perms allow:*)"),  # Claude writes it for "don't ask again"
+            ("claude", "Bash(plugins/harness/bin/harness-perms allow *)"),
+            ("gemini", "command(harness-perms allow)"),
+        ):
+            with self.subTest(tool=tool, entry=entry):
+                self.restore(clean)
+                self.hold(tool, "allow", entry)
+                self.ok("sync", row=True)
+                self.assertNotIn(entry, self.entries(tool, "allow"))
+                after = self.files()
+                self.assertEqual([name for name in clean if after.get(name) != clean[name]], [])
+
+    def test_an_owners_deny_beats_the_default_ask(self):
+        self.ok("sync")
+        clean = self.files()
+        denied, other = OWN_ASKS
+        for tool, entry in (
+            ("claude", f"Bash({denied} *)"), ("codex", denied.split()), ("gemini", f"command({denied})"),
+        ):
+            with self.subTest(tool=tool):
+                self.restore(clean)
+                self.hold(tool, "deny", entry)
+                self.ok("sync", row=True)
+                self.assertEqual(self.places(denied, "deny"), EVERYWHERE)
+                # Claude's file may keep the older ask: a deny beats it there.
+                self.assertLessEqual(self.places(denied, "ask"), {"claude"})
+                self.assertEqual(self.places(denied), set())
+                self.assertEqual(self.places(other, "ask"), EVERYWHERE)
+
+    def test_sync_retires_the_allow_of_the_whole_command(self):
+        self.hold("claude", "ask", "Bash(npm publish *)")
+        self.share("make lint")
+        now = {bucket: self.rules(bucket) for bucket in DECISIONS}
+        # The four files as the previous version left them: the bare allow, and none of the rules that replace it.
+        shared = json.loads(self.manifest.read_text(encoding="utf-8"))
+        claude, gemini = (json.loads(p.read_text(encoding="utf-8")) for p in (self.claude_settings, self.gemini_settings))
+        for lists in (shared, claude["permissions"], gemini["permissions"]):
+            for bucket in ("allow", "ask"):
+                lists[bucket] = [r for r in lists[bucket] if "harness-perms" not in r]
+        shared["allow"] = sorted([*shared["allow"], "harness-perms"])
+        claude["permissions"]["allow"].append("Bash(harness-perms:*)")
+        gemini["permissions"]["allow"].append("command(harness-perms)")
+        self.write_json(self.manifest, shared)
+        self.write_json(self.claude_settings, claude)
+        self.write_json(self.gemini_settings, gemini)
+        lines = self.codex_rules.read_text(encoding="utf-8").splitlines()
+        lines = [x for x in lines if not (x.startswith("prefix_rule(") and "harness-perms" in x)]
+        after = lines.index('prefix_rule(pattern=["harness-pr"], decision="allow")')  # the block is sorted
+        lines.insert(after, 'prefix_rule(pattern=["harness-perms"], decision="allow")')
+        self.codex_rules.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.assertEqual(self.places("harness-perms"), EVERYWHERE)
+
+        data = json.loads(self.ok("status", "--json"))
+        self.assertIs(data["in_sync"], False)
+        self.assertEqual(data["unshared_allow"], {"claude": [], "codex": [], "gemini": []})
+
+        self.ok("sync")
+        self.assertEqual(self.places("harness-perms"), set())
+        self.assertEqual({bucket: self.rules(bucket) for bucket in DECISIONS}, now)
+        before = self.files()
+        self.ok("sync")
+        self.assert_unchanged(before, "second sync")
+
+    def test_an_owners_ask_or_deny_of_the_whole_command_stays(self):
+        self.ok("sync")
+        clean = self.files()
+        for tool, bucket, entry in (
+            ("claude", "ask", "Bash(harness-perms *)"), ("gemini", "deny", "command(harness-perms)"),
+        ):
+            with self.subTest(bucket):
+                self.restore(clean)
+                self.hold(tool, bucket, entry)
+                self.ok("sync", row=True)
+                self.assertEqual(self.places("harness-perms", bucket), EVERYWHERE)
+                self.assertEqual(self.places("harness-perms"), set())
+
+    def test_allow_and_forget_refuse_the_commands_own_rules(self):
+        self.ok("sync")
+        before = self.files()
+        for command, rule in (
+            ("allow", "harness-perms"),  # the next sync would take it out again
+            ("allow", "harness-perms allow"),
+            ("allow", "harness-perms allow make"),
+            ("allow", "plugins/harness/bin/harness-perms allow"),
+            ("forget", "harness-perms allow"),
+            ("forget", "harness-perms status"),
+        ):
+            with self.subTest(command=command, rule=rule):
+                self.restore(before)
+                res = self.run_tool(command, rule, row=True)
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn(rule, res.stderr.replace("harness-perms: ", "", 1))  # not only the tool's own name
+                self.assert_unchanged(before)
 
 
 class OneToolEntriesTest(PermsHome):
@@ -597,7 +761,7 @@ class OneToolEntriesTest(PermsHome):
                 self.restore(clean)
                 self.hold(*row)
                 before = self.files()
-                self.ok("sync")
+                self.ok("sync", row=True)
                 self.assert_unchanged(before, "the entry was rewritten, or another rule was made of it")
         with self.subTest("all of them, with every command"):
             self.restore(clean)
@@ -649,6 +813,9 @@ class OneToolEntriesTest(PermsHome):
         for tool, bucket, entry, prefixes in (
             ("claude", "deny", "Bash(tf destroy*)", ("tf destroy", "tf destroy all", "tf")),
             ("claude", "deny", "Bash(tf wipe /data *)", ("tf wipe",)),
+            ("claude", "deny", "Bash(docker*)", ("docker",)),
+            ("claude", "deny", "Bash(dock*)", ("docker",)),  # its star stands inside the word
+            ("claude", "deny", "Bash(docker comp*)", ("docker", "docker compose")),
             ("claude", "ask", "Bash(* --force *)", ("tf plan",)),  # nothing before its star: it may cover any command
             ("claude", "ask", 'Bash(say "a b" *)', ("say",)),
             ("codex", "deny", ["tf", "wipe", "/data"], ("tf wipe",)),
@@ -660,7 +827,7 @@ class OneToolEntriesTest(PermsHome):
                     self.restore(clean)
                     self.hold(tool, bucket, entry)
                     before = self.files()
-                    res = self.run_tool("allow", prefix)
+                    res = self.run_tool("allow", prefix, row=True)
                     self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
                     for named in (*(entry if tool == "codex" else [entry]), files[tool]):
                         self.assertIn(named, res.stderr)
@@ -671,8 +838,9 @@ class OneToolEntriesTest(PermsHome):
         self.hold("claude", "deny", "Read(./kit/**)")  # not a command
         self.hold("claude", "ask", "Bash(kit push *)")  # every tool can hold it, so it still wins over `kit`
         self.hold("claude", "allow", "Bash(kit run*)")
+        self.hold("claude", "deny", "Bash(docker-compose down*)")  # another command than `docker`
         self.hold("gemini", "deny", "command(tools/*)")
-        for prefix in ("tf plan", "kit"):
+        for prefix in ("tf plan", "kit", "docker"):
             self.ok("allow", prefix)
             self.assertEqual(self.places(prefix), EVERYWHERE, prefix)
         self.assertEqual(self.places("kit push", "ask"), EVERYWHERE)
@@ -692,7 +860,7 @@ class OneToolEntriesTest(PermsHome):
                 self.restore(clean)
                 self.hold(tool, bucket, entry)
                 before = self.files()
-                out = self.ok("status")
+                out = self.ok("status", row=True)
                 self.assert_unchanged(before, "status changed a file")
                 named = [x for x in out.splitlines() if all(word in x for word in words(tool, entry))]
                 self.assertTrue([x for x in named if tool in x.lower() and re.search(rf"\b{bucket}\b", x)], out)

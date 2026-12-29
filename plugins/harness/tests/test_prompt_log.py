@@ -259,6 +259,39 @@ class TestPromptLog(unittest.TestCase):
         self.assertIn("HorseTrackBetting", text_res.stdout)
         self.assertIn("vm_ssh_remote", text_res.stdout)
 
+    def test_report_never_advises_a_rule_for_a_command_with_a_default_ask(self):
+        from harness_lib import prompt_log
+
+        log_file = self.home / ".claude" / "harness" / "prompts" / "events.jsonl"
+        # One tool each, so that every command keeps a row of its own in the report. The owner is always asked before
+        # `allow`, by either name; `forget` has no such rule, so the tool's name alone must not decide.
+        rows = (
+            ("claude", 'harness-perms allow "make lint"', True),
+            ("codex", 'plugins/harness/bin/harness-perms allow "make lint"', True),
+            ("gemini", 'harness-perms forget "make lint"', False),
+        )
+        for cli, command, _ in rows:
+            prompt_log.record_prompt(
+                cli, repo="Harness", command=command, reason="Approval requested", source="pretool_ask", path=log_file
+            )
+        res = subprocess.run(
+            [sys.executable, str(BIN / "harness-perms"), "report", "--days", "7", "--json"],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        clusters = {c["sample_command"]: c for c in json.loads(res.stdout)["clusters"]}
+        for _, command, always_asks in rows:
+            with self.subTest(command):
+                item = clusters[command]
+                self.assertEqual(item["cause"] == "ask_first_boundary", always_asks, item)
+                if always_asks:
+                    self.assertFalse(item["safe_to_auto_allow"])
+                    self.assertNotIn("DEFAULT_ALLOW", item["suggestion"])
+
     def test_filters_canary_fixtures_auto_allowed_sandbox_bypass_and_file_edit_recommendations(self):
         from harness_lib import prompt_log
 

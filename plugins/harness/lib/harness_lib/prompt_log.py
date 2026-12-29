@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from harness_lib.azure_compute import redact as redact_azure
-from harness_lib.perms_sync import DEFAULT_ALLOW, DEFAULT_DENY
+from harness_lib.perms_sync import DEFAULT_ALLOW, DEFAULT_ASK, DEFAULT_DENY, RETIRED_ALLOW, covers
 from harness_lib.text import harness_home, now_iso, parse_iso
 
 MAX_LOG_BYTES = 2 * 1024 * 1024  # 2 MiB rotation threshold
@@ -81,8 +81,6 @@ _ASK_FIRST_PATTERNS = (
     re.compile(r"\bgcloud\s+(?:projects\s+(?:create|delete)|billing\s+projects\s+(?:link|unlink)|iam\b|auth\s+login\b|secrets\b)", re.IGNORECASE),
 )
 
-_ALLOW_PREFIXES = tuple(sorted(DEFAULT_ALLOW, key=len, reverse=True))
-_DENY_PREFIXES = tuple(sorted(DEFAULT_DENY, key=len, reverse=True))
 _SHELL_TOOLS = frozenset({"bash", "run_command", "exec_command", "shell", "command"})
 _CANARY_PATH_MARKERS = ("/harness-gemini-canary-", "/harness-codex-canary-")
 _CANARY_FIXTURE_REPOS = frozenset({"fixture", "worktree"})
@@ -201,24 +199,18 @@ def analyze_command(command: str) -> tuple[str, list[str]]:
 
 
 def is_ask_first(command: str, prefix: str = "") -> bool:
-    """True iff the command falls under one of the 3 owner-only ask-first safety boundaries."""
+    """True iff the command falls under a default ask or deny, or one of the 3 owner-only ask-first safety boundaries."""
     text = f"{command} {prefix}".strip()
     if not text:
         return False
-    for deny_rule in _DENY_PREFIXES:
-        if prefix == deny_rule or prefix.startswith(deny_rule + " "):
-            return True
+    prefix = prefix or analyze_command(command)[0]
+    if any(covers(rule, prefix) for rule in (*DEFAULT_ASK, *DEFAULT_DENY)):
+        return True
     return any(pat.search(text) for pat in _ASK_FIRST_PATTERNS)
 
 
 def _prefix_in_default_allow(prefix: str) -> bool:
-    if not prefix:
-        return False
-    base = prefix.split()[0]
-    for rule in _ALLOW_PREFIXES:
-        if prefix == rule or prefix.startswith(rule + " ") or base == rule:
-            return True
-    return False
+    return any(covers(rule, prefix) for rule in DEFAULT_ALLOW)
 
 
 def _user_allow_prefixes() -> tuple[str, ...]:
@@ -241,13 +233,7 @@ def is_auto_allowed(command: str) -> bool:
         return False
     if set(flags) & (_METACHAR_FLAGS | {"ssh_vm", "abs_bin_path"}):
         return False
-    if _prefix_in_default_allow(prefix):
-        return True
-    base = prefix.split()[0]
-    for rule in _user_allow_prefixes():
-        if prefix == rule or prefix.startswith(rule + " ") or base == rule:
-            return True
-    return False
+    return _prefix_in_default_allow(prefix) or any(covers(rule, prefix) for rule in _user_allow_prefixes())
 
 
 def _logging_disabled(cwd: str = "") -> bool:
@@ -672,7 +658,7 @@ def classify_event(ev: dict[str, Any]) -> tuple[str, bool, str]:
         return (
             "ask_first_boundary",
             False,
-            "Intentional ask-first safety boundary (backups/history, money/external, or secrets/auth); do not auto-allow.",
+            "Intentional ask-first safety boundary (backups/history, money/external, secrets/auth, or the shared permissions); do not auto-allow.",
         )
     if "ssh_vm" in flags:
         return (
@@ -693,7 +679,7 @@ def classify_event(ev: dict[str, Any]) -> tuple[str, bool, str]:
             False,
             f"Absolute binary path broke prefix matching for `{prefix}`; use bare `{prefix}` or `uv --directory <repo> run {prefix}` instead.",
         )
-    if prefix and tool in _SHELL_TOOLS and not _prefix_in_default_allow(prefix):
+    if prefix and tool in _SHELL_TOOLS and prefix not in RETIRED_ALLOW and not _prefix_in_default_allow(prefix):
         return (
             "missing_allow_rule",
             True,

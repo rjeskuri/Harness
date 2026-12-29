@@ -105,7 +105,9 @@ DEFAULT_ALLOW = (
     "harness-codex",
     "harness-gemini",
     "harness-mcp",
-    "harness-perms",
+    "harness-perms report",
+    "harness-perms status",
+    "harness-perms sync",
     "harness-agents",
     "harness-compute",
     "harness-deadcode",
@@ -125,7 +127,12 @@ DEFAULT_ALLOW = (
     "ssh",
     "rsync",
 )
-DEFAULT_ASK = ()
+# `harness-perms allow` widens all three tools, so the owner is always asked first. The second rule is the same command
+# by its path inside the Harness checkout.
+DEFAULT_ASK = (
+    "harness-perms allow",
+    "plugins/harness/bin/harness-perms allow",
+)
 DEFAULT_DENY = (
     "git push --force",
     "git push -f",
@@ -137,6 +144,11 @@ DEFAULT_DENY = (
     "security add-generic-password",
     "security delete-generic-password",
 )
+# Rules the harness no longer gives: `sync` takes them out again. Each list covers its own kind only, so an ask or deny
+# with the words of a retired allow stays.
+RETIRED_ALLOW = frozenset({
+    "harness-perms",
+})
 RETIRED_ASK = frozenset({"harness-pr land", "harness-pr autoland", "gh pr merge"})
 # Gemini-only allow entries whose safety is enforced per-call by gemini_pretool.py + backup_gate.py
 # (agy print mode ignores PreToolUse decision="allow" for BypassSandbox:true unless permissions.allow
@@ -154,8 +166,9 @@ BUCKETS = ("allow", "ask", "deny")
 # Per tool, the name around a command entry and the endings of a prefix rule (Gemini's ` *` is the form before #771).
 FORMS = {"claude": ("Bash", (" *", ":*")), "gemini": ("command", (" *", ""))}
 ONE_TOOL_FORM_RE = re.compile(r"\s*(?:Bash|command)\(")
-# A word every tool reads alike: no star, no absolute path, no blank, quote or backslash inside it.
-PLAIN_WORD_RE = re.compile(r"(?!/)[^\s*'\"\\\0]+")
+# A word every tool reads alike: no star, no absolute path, and no blank, quote, backslash, shell operator or
+# parenthesis inside it.
+PLAIN_WORD_RE = re.compile(r"(?!/)[^\s*'\"\\\0&|;<>()`]+")
 
 
 class Entry(NamedTuple):
@@ -169,6 +182,11 @@ class Entry(NamedTuple):
     start: str  # what every command it matches starts with, see `_start`
     exact: bool  # it matches its own words alone, with nothing after them
     plain: bool  # its text is the plain form of `rule`, so it stands in for that rule
+
+    @property
+    def retired(self) -> bool:
+        """The harness's own copy of a rule it no longer gives, which `sync` takes out."""
+        return self.plain and self.rule in {"allow": RETIRED_ALLOW, "ask": RETIRED_ASK}.get(self.bucket, ())
 
     def allows(self, rule: str) -> bool:
         return self.start.strip() == rule if self.exact else _falls_under(rule, self.start)
@@ -217,6 +235,11 @@ def _start(text: str) -> str:
 
 def _falls_under(rule: str, start: str) -> bool:
     return f"{rule} ".startswith(start)
+
+
+def covers(rule: str, prefix: str) -> bool:
+    """Whether the prefix rule `rule` covers `prefix`, by whole words: `make` covers `make check`, never `makefile`."""
+    return _falls_under(prefix, f"{rule} ")
 
 
 def _read_entry(tool: str, bucket: str, text: object, path: Path) -> Entry | None:
@@ -374,7 +397,7 @@ def _load_manifest(path: Path) -> dict[str, list[str]]:
         if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
             raise Problem(f"permissions manifest ({path}): {bucket} must be a list of strings")
         for text in raw:
-            rule = None if ONE_TOOL_FORM_RE.match(text) else _parse_rule(re.sub(r"[ :]\*$", "", text))
+            rule = _parse_rule(re.sub(r"[ :]\*$", "", text))
             if rule is None:
                 unreadable.append(f"{bucket} `{text}`")
             else:
@@ -396,6 +419,7 @@ def merge_rules(*sources: dict[str, list[str]]) -> dict[str, list[str]]:
         deny.update(src.get("deny", ()))
         ask.update(src.get("ask", ()))
         allow.update(src.get("allow", ()))
+    allow -= RETIRED_ALLOW
     ask -= RETIRED_ASK
     ask -= deny
     allow -= deny
@@ -435,9 +459,7 @@ def _plan_claude(
                 kept.append(entry)  # it stays as written and never stands in for a rule
                 continue
             norm = read.rule
-            if bucket == "allow" and (norm in deny_set or norm in ask_set or norm == forget):
-                continue
-            if bucket == "ask" and norm in RETIRED_ASK:
+            if read.retired or (bucket == "allow" and (norm in deny_set or norm in ask_set or norm == forget)):
                 continue
             if norm in seen_norms:
                 continue
@@ -495,9 +517,9 @@ def _plan_gemini(
                 kept.append(entry)  # it stays as written and never stands in for a rule
                 continue
             norm = read.rule
-            if bucket == "allow" and (norm in deny_set or norm in ask_set or norm == forget):
+            if read.retired or (bucket == "allow" and (norm in deny_set or norm in ask_set or norm == forget)):
                 continue
-            if bucket == "ask" and (norm in deny_set or norm in RETIRED_ASK):
+            if bucket == "ask" and norm in deny_set:
                 continue
             if norm in seen_norms:
                 continue
@@ -607,6 +629,7 @@ def status() -> dict:
         for e in entries
         if e.bucket == "allow"
         and e.rule not in canonical["allow"]
+        and not e.retired
         and not (e.tool == "gemini" and e.rule in GEMINI_HOOK_GUARDED_ALLOW_SET)
     ]
     return {
@@ -666,7 +689,8 @@ def _command_prefix(raw: str) -> str:
     rule = _parse_rule(raw)
     if rule is None:
         raise Problem(
-            f"`{raw}` is not a command prefix: give whole words, no wildcard, absolute path or word that needs quotes"
+            f"`{raw}` is not a command prefix: give the whole words of one command, no wildcard, absolute path, "
+            "shell operator, parenthesis or word that needs quotes"
         )
     return rule
 
@@ -674,18 +698,20 @@ def _command_prefix(raw: str) -> str:
 def _refuse_ask_or_deny(rule: str, canonical: dict[str, list[str]], command: str) -> None:
     for bucket in ("deny", "ask"):
         for strict in canonical[bucket]:
-            if rule == strict or (command == "allow" and rule.startswith(strict + " ")):
+            if rule == strict or (command == "allow" and covers(strict, rule)):
                 raise Problem(f"`{rule}` falls under the {bucket} rule `{strict}`, which {command} never changes")
 
 
 def allow(raw: str) -> dict:
     """Add a prefix to the shared list and sync it to the three tools."""
     rule = _command_prefix(raw)
+    if rule in RETIRED_ALLOW:
+        raise Problem(f"`{rule}` is a retired rule of the harness (RETIRED_ALLOW): every sync takes it out again")
     manifest = _load_manifest(manifest_path())
     canonical = compute_canonical(manifest)
     _refuse_ask_or_deny(rule, canonical, "allow")
     for e in _tool_entries():
-        if e.bucket != "allow" and e.rule is None and (_falls_under(rule, e.start) or e.start.startswith(rule)):
+        if e.bucket != "allow" and e.rule is None and (_falls_under(rule, e.start) or covers(rule, e.start)):
             raise Problem(
                 f"`{rule}` may cover commands of the {e.bucket} entry `{e.text}` in {e.path}, "
                 "which the other tools cannot hold; nothing was changed"
@@ -717,11 +743,11 @@ def forget(raw: str) -> dict:
         for e in _tool_entries()
         if e.bucket == "allow" and e.allows(rule) and not (e.plain and e.rule in copies[e.tool])
     ]
-    wider = [r for r in canonical["allow"] if _falls_under(rule, f"{r} ")]
+    wider = [r for r in canonical["allow"] if covers(r, rule)]
     result["still_allowed"] = {
         "shared": [r for r in wider if r not in DEFAULT_ALLOW],
         "default": [r for r in wider if r in DEFAULT_ALLOW],
         **_by_tool(own),
     }
-    result["gemini_hook_guarded"] = [r for r in guarded if _falls_under(rule, f"{r} ")]
+    result["gemini_hook_guarded"] = [r for r in guarded if covers(r, rule)]
     return result
