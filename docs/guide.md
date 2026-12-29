@@ -37,8 +37,8 @@ In a terminal, in this order.
 
 | Step | Command | What you get |
 | --- | --- | --- |
-| Digest | arrives at 08:30 (up to about 21 minutes later when most projects could not be read); `harness-digest` runs it now | PRs to review, tickets that need input, parked tickets, stale work, failed runs, budgets |
-| Standup | `/harness:standup` | Per project: git state, board counts, PRs awaiting you, needs-input tickets, stale worktrees, next steps, hours. Then a proposed order for the day |
+| Digest | arrives at 08:30 (up to about 21 minutes later when most projects could not be read); `harness-digest` runs it now | PRs to review, tickets that need input, parked tickets, stale work, self-hosted CI without an online runner, failed runs, budgets |
+| Standup | `/harness:standup` | Per project: git state, board counts, PRs awaiting you, needs-input tickets, stale worktrees, self-hosted CI without an online runner, next steps, hours. Then a proposed order for the day |
 | Plan | `/harness:plan <request>`, or `/harness:plan --council codex,gemini <request>` | New work on the board as an epic and tasks, with Astra's advice or the council's you named |
 | Work | `/harness:work` or `/harness:work <n>` | Ready tickets dispatched, or one run here |
 | Land | `/harness:land`, then `/harness:land <P>` | Only for a parked ticket's PR you choose to land: merged with no question, worktree and branch cleaned up, ticket closed. Every other PR lands at the end of its run, at any risk |

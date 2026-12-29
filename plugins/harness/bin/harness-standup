@@ -7,8 +7,9 @@ remote is on github.com, when gh is found (HARNESS_GH, else gh on PATH): the boa
 requests awaiting review, the tickets that need your input and the stale ticket worktrees; and, gh or not, a
 `- learn:` reminder when the last /harness:learn run (repos/<key>/learn.json) is older than 7 days or none. Then the
 fleet of every running Claude Code session, waiting ones first; the exhausted budgets; and the headless
-and background runs alive or ended in the last 24 hours. A project whose runner-<repo> container (harness-runner)
-GitHub does not report online gets a `- runner:` line; a `## Runners` section says when docker does not answer.
+and background runs alive or ended in the last 24 hours. A project with a `self-hosted` job in the workflows
+committed on its main gets a `- runner:` line when no online runner has the job's labels or GitHub's runner list
+could not be read; a `## Runners` section says when a runner is not online and docker does not answer.
 Markdown, or --json for the structure behind it.
 
 Usage:
@@ -644,7 +645,7 @@ def main():
                          learn=None)
     runners, runners_error = runner_job.result()
     side.shutdown()
-    for r in reports:                       # only a project with a runner container gets the key
+    for r in reports:                       # only a project with a self-hosted job gets the key
         if not r["error"] and r["path"] in runners:
             r["runner"] = runners[r["path"]]
     budgets, runs = exhausted_budgets(now), recent_runs(registered, now)

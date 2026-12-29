@@ -5,10 +5,11 @@ The daily digest: what is waiting on you across the registered projects. For eac
 tickets labeled status:needs-input (with the first line of the question), parked tickets (status:blocked,
 the longest parked first, five shown; a line saying so when only they could not be read), tickets in progress
 for more than 3 days without a pull request, ticket worktrees (.claude/worktrees/) with no commit for 7 days
-and no open pull request, and a runner-<repo> container (harness-runner) that GitHub does not report online,
-since its pull requests' CI queues instead of failing (`## Runners` when docker does not answer). Then exhausted budgets and the runs that failed (billing, auth, error) or ended
-early (no PR) since the previous digest. Writes ~/.claude/harness/digest/<yyyy-mm-dd>.md, prints it, and sends one
-notification `Harness digest: <p> PRs to review, <q> need input, <s> stale`, then `, <k> parked` when any
+and no open pull request, and a `self-hosted` job in the workflows committed on main without an online runner that
+has its labels, since its pull requests' CI queues instead of failing (or that GitHub's runner list could not be
+read; `## Runners` when a runner is not online and docker does not answer). Then exhausted budgets and the runs
+that failed (billing, auth, error) or ended early (no PR) since the previous digest. Writes
+~/.claude/harness/digest/<yyyy-mm-dd>.md, prints it, and sends one notification `Harness digest: <p> PRs to review, <q> need input, <s> stale`, then `, <k> parked` when any
 are (none when the first three are 0). When more than half of the projects could not be read, it reads those
 again after 1, 5 and 15 minutes (a line on stderr before each wait); when some still could not be, the
 notification says `could not read <n> of <m> projects`, after the counts when there are any.
@@ -48,7 +49,7 @@ try:
     from harness_lib.paths import canonical_path, path_key, repo_key, same_entry
     from harness_lib.registry import load_registry
     from harness_lib.repo import worktree_entries
-    from harness_lib.runners import DOCKER_DOWN, runner_checks, runner_problem
+    from harness_lib.runners import DOCKER_DOWN, not_online, runner_checks, runner_problem
     from harness_lib.text import (age_text, first_line, harness_home, home, parse_iso_seconds, read_json,
                                   same_path)
 except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
@@ -423,12 +424,14 @@ def digest(now):
               file=sys.stderr)
         time.sleep(seconds)
         now += seconds                      # so that ages and `generated` are as of the last try
-        again, found, runners_error = read_projects([projects[i] for i in unread], gh, now)
+        again, found, docker_error = read_projects([projects[i] for i in unread], gh, now)
         for i, p in zip(unread, again):
             read[i] = p
         runners.update(found)
+        # Docker is asked only about a runner that is not online: a try that did not ask keeps the earlier answer.
+        runners_error = docker_error or (runners_error if any(map(not_online, runners.values())) else None)
         unread = [i for i in unread if read[i]["error"]]
-    for p in read:                         # only a project with a runner container gets the key
+    for p in read:                         # only a project with a self-hosted job gets the key
         if not p["error"] and p["path"] in runners:
             p["runner"] = runners[p["path"]]
     data = {"date": date, "generated": iso(now), "since": iso(since), "file": os.path.join(folder, f"{date}.md"),
