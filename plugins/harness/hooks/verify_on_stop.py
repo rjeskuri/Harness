@@ -97,6 +97,8 @@ GUIDANCE = (
 )
 
 _child: subprocess.Popen | None = None
+_starting = False  # inside Popen: the command may already run, and _child does not hold it yet
+_cancelled = False
 
 
 def git(root: Path, *args: str, timeout: float = 20) -> subprocess.CompletedProcess:
@@ -276,6 +278,10 @@ def kill_group(proc: subprocess.Popen) -> None:
 
 def on_signal(signum, frame) -> None:
     """Claude Code cancelled the hook: take the verify command down with it."""
+    global _cancelled
+    _cancelled = True
+    if _starting:
+        return  # run_command comes back here once it holds the command
     if _child is not None and _child.poll() is None:
         kill_group(_child)
     os._exit(0)
@@ -283,19 +289,25 @@ def on_signal(signum, frame) -> None:
 
 def run_command(cmd: str, root: Path, timeout: float) -> tuple[int, str]:
     """(exit status, combined output). Raises TimeoutExpired or OSError."""
-    global _child
+    global _child, _starting
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-    # A session of its own, so a timeout can stop the shell and everything it started.
-    _child = subprocess.Popen(
-        cmd,
-        shell=True,
-        cwd=str(root),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        env=env,
-        start_new_session=True,
-    )
+    _starting = True
+    try:
+        # A session of its own, so a timeout can stop the shell and everything it started.
+        _child = subprocess.Popen(
+            cmd,
+            shell=True,
+            cwd=str(root),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+    finally:
+        _starting = False
+        if _cancelled:
+            on_signal(signal.SIGTERM, None)
     try:
         out, _ = _child.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
