@@ -88,8 +88,9 @@ def parser():
     select_provider = rstart.add_mutually_exclusive_group()
     select_provider.add_argument("--driver", dest="provider", choices=("codex", "claude", "gemini"),
                                  default=argparse.SUPPRESS,
-                                 help=f"driver for supervised roles. Use Claude Code {claude_role.VERSION} "
-                                      "or a build verified by role verify-claude for bundle reviewer or researcher. "
+                                 help="driver for supervised roles. claude runs a bundle reviewer or researcher on a "
+                                      "Claude Code that passed the check of role verify-claude, which a start runs "
+                                      "once itself for an unverified version or executable. "
                                       "Claude requires a first-party subscription login and a zero-inference tool and "
                                       "connector check in the receiving process. HARNESS_CLAUDE overrides native "
                                       "executable selection. "
@@ -356,7 +357,7 @@ def main(*, save_run_fn=None, **_bindings):
         elif args.cmd == "finish":
             cmd_finish(args)
         elif args.cmd == "role" and args.action == "verify-claude":
-            verified = claude_role.verify(DEFAULT_TIER)
+            verified = claude_role.verify(DEFAULT_TIER, claude_role.executable())
             emit(args.json, verified, f"Verified Claude Code {verified['version']} at {verified['executable']} "
                                       f"(saved {verified['record']})")
         else:

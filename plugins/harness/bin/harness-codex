@@ -41,7 +41,6 @@ EVENT_ENTRIES = (
     ("PostToolUse", "Bash|apply_patch",
      {"type": "command", "command": shlex.join(["python3", str(EVENTS_ADAPTER)]), "timeout": 60}),
 )
-PIN = "0.177.4"   # the verified Codex CLI pin (updated from 0.174.0)
 # The owner's instructions go in a marked block of <codex home>/AGENTS.md, and the whole file must stay within
 # Codex's project-doc limit (project_doc_max_bytes). Each generated skill folder holds the marker (#571).
 BEGIN, END = b"<!-- harness:begin -->", b"<!-- harness:end -->"
@@ -407,7 +406,8 @@ def canary_state(version):
     digest = adapter_digest()
     valid = (bool(digest and version) and isinstance(stamp, dict) and stamp.get("ok") is True
              and stamp.get("codex_version") == version and stamp.get("adapter_sha256") == digest)
-    return valid, "current" if valid else ("missing or stale result" if stamp_path.exists() else "never run")
+    return valid, "current" if valid else (
+        f"{'missing or stale result' if stamp_path.exists() else 'never run'}; run harness-codex canary")
 
 
 def self_test(scratch, commands, env, adapter=ENTRY["command"]):
@@ -507,8 +507,8 @@ def check(repo, as_json, *, role_target=None, role="coder", model="gpt-6.2-sol",
     binary = codex_binary()
     item("codex", binary, binary or "executable unavailable")
     version = codex_version(binary)
-    item("version", version == PIN, version if version == PIN else
-         f"{version or 'could not read Codex version'}; expected {PIN}: npm install -g @openai/codex@{PIN}")
+    # Any version that can be read (#856): the canary item is the proof for exactly this one.
+    item("version", version, version or "could not read Codex version")
     reason = codex_login(binary) if binary else "executable unavailable"
     item("login", reason is None, reason or "Codex logged in")
     path = hooks_path()
@@ -532,7 +532,7 @@ def check(repo, as_json, *, role_target=None, role="coder", model="gpt-6.2-sol",
         env["HARNESS_PROMPT_LOG"] = "off"
         config = hooks = None
         error = "Codex configuration unavailable"
-        if binary and version == PIN and (repo is None or refusal is None):
+        if version and (repo is None or refusal is None):
             try:
                 config, hooks = read_config(binary, target, env)
             except Problem as err:

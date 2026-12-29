@@ -27,7 +27,7 @@ STOCK_PLUGINS = ("cc-plugin-agents-md@builtin", "cc-plugin-privacy@builtin",
                  "cc-plugin-plugin-authoring@builtin", "cc-plugin-verbs@builtin",
                  "cc-plugin-flag-gate@builtin", "cc-plugin-flag@builtin")
 VERSION = "2.1.339"                 # the Claude Code release verified live for #733
-UPDATE = "2.1.340"                  # an auto-update past the shipped pin, admitted only by local verification (#737)
+UPDATE = "2.1.340"                  # an auto-update past the shipped pin, admitted only by a passing check (#737)
 CALLER_USER = "role-fixture-user"   # the caller's USER, which the macOS CLI needs to find its keychain login
 # The print process's initialize account as 2.1.339 reports a subscription login: the plan's display name, no
 # tokenSource and no apiKeySource (while `auth status` reports the class, "max").
@@ -155,6 +155,12 @@ if option("--input-format") == "stream-json":
             continue
         request = msg["request"]["subtype"]
         record(line, control=request)
+        if request == "initialize" and fixture.get("rewrite"):
+            # The auto-updater replaces the executable during the print session with this number (#856).
+            rows = (root / "native.calls").read_text(encoding="utf-8").splitlines()
+            if [json.loads(row).get("control") for row in rows].count("initialize") == fixture["rewrite"]:
+                with open(__file__, "a", encoding="utf-8") as own:
+                    own.write("# updated in place\n")
         account = fixture["account"] if login else {"apiProvider": "firstParty"}
         flag_settings = cli_config["settings"]
         response = {
@@ -260,10 +266,11 @@ class ClaudeRoles(RowsInProcess, RoleFixture):
                                             "labels": ["task", "size:S", "risk:" + risk]}))
 
     def provider(self, *, mode="ok", unsafe=None, reply=REVIEW, model=MODEL, effort=None, session_id=SESSION,
-                 stock=True, version=VERSION, account=ACCOUNT, reinit=None):
+                 stock=True, version=VERSION, account=ACCOUNT, reinit=None, rewrite=None):
         write(self.root / "native.json", json.dumps(dict(mode=mode, unsafe=unsafe, reply=reply, model=model,
                                                         effort=effort, session_id=session_id, stock=stock,
                                                         version=version, account=account, reinit=reinit or {},
+                                                        rewrite=rewrite,
                                                         stock_agents=STOCK_AGENTS, stock_plugins=STOCK_PLUGINS,
                                                         payload=[QUESTION, SOURCE, EVIDENCE])))
         self.native_calls.unlink(missing_ok=True)
@@ -314,20 +321,33 @@ class ClaudeRoles(RowsInProcess, RoleFixture):
         """#737: the local, no-inference verification of the Claude Code that HARNESS_CLAUDE resolves to."""
         return self.work("role", "verify-claude", "--json", env=self.environment)
 
-    def assert_refused(self, receipt):
-        """A bundle launch is refused (at start, or by its supervisor) before Claude gets any prompt frame."""
+    def print_sessions(self):
+        """Whether each print process got a query, in the order they opened. The check of a start (#856) opens one
+        that never does, so [False, True] is one check and then the role."""
+        calls = self.invocations()
+        queried = {call["pid"] for call in calls if call.get("query") is True}
+        return [call["pid"] in queried for call in calls if call.get("control") == "initialize"]
+
+    def assert_refused(self, receipt, sessions, reason):
+        """A bundle launch is refused for `reason` (at start, or by its supervisor) before Claude gets a query or any
+        bundle content, after exactly these print `sessions`. The check's inert inventory frame is no query."""
         result = self.launch(receipt)
         if result.returncode == 0:
-            record = self.wait(self.started(result), code=1)
+            record = self.wait(self.started(result), code=1, seconds=20)
             self.assertNotEqual(record["outcome"], "ok")
             self.assertFalse(Path(record["output"]).exists())
+            error = record["error"]
         else:
             self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertEqual([call for call in self.invocations() if "query" in call], [], "a prompt was sent")
+            error = result.stderr
+        self.assertTrue(self.invocations(), "the fake CLI never ran")
+        self.assertEqual([call for call in self.invocations() if call.get("query") is True], [], "a prompt was sent")
         self.assert_no_bundle_input()
+        self.assertEqual(self.print_sessions(), sessions, error)
+        self.assertRegex(error.lower(), reason)
 
     def assert_launches(self, receipt):
-        record = self.wait(self.started(self.launch(receipt)))
+        record = self.wait(self.started(self.launch(receipt)), seconds=20)
         self.assertEqual(record["outcome"], "ok", record.get("error"))
         self.assertEqual(Path(record["output"]).read_text().strip(), REVIEW)
         self.assertIn(SOURCE, self.input_to(self.received()))
@@ -457,17 +477,54 @@ os.execv(str(native), [str(native), *sys.argv[1:]])
                     self.assertFalse(Path(record["output"]).exists())
                     self.assert_no_bundle_input()
 
-    def test_claude_refuses_other_cli_versions_before_any_prompt(self):
+    def test_unverified_claude_starts_after_one_passing_check(self):
+        # #856: the start runs verify-claude's check itself, once, and the pass is kept for the next start.
         receipt = self.discover()
-        for version in ("2.1.337", "2.1.340"):
+        for version in ("2.1.337", UPDATE):
             with self.subTest(version=version):
                 self.provider(version=version)
-                record = self.wait(self.started(self.launch(receipt)), code=1)
-                self.assertNotEqual(record["outcome"], "ok")
-                self.assertFalse(Path(record["output"]).exists())
-                self.assertTrue(self.invocations(), "the fake CLI never ran")
-                self.assertEqual([call for call in self.invocations() if "query" in call], [], "a prompt was sent")
-                self.assert_no_bundle_input()
+                self.assert_launches(receipt)
+                self.assertEqual(self.print_sessions(), [False, True], "expected one check, then the role's session")
+                calls = self.invocations()
+                checker = next(call["pid"] for call in calls if call.get("control") == "initialize")
+                check = [call for call in calls if call["pid"] == checker]
+                self.assertTrue(any(call.get("query") is False for call in check), "the check read no tool inventory")
+                self.assertLess(calls.index(check[-1]), calls.index(self.received()),
+                                "the prompt did not wait for the check")
+                self.provider(version=version)
+                self.assert_launches(receipt)
+                self.assertEqual(self.print_sessions(), [True], "a proven version was checked again")
+
+    def test_unverified_claude_is_refused_after_one_failed_check(self):
+        receipt = self.discover()
+        for case, fixture, sessions, reason in (
+            ("a late MCP server", dict(unsafe="late-mcp"), [False], r"continuation"),
+            ("inference in the local check", dict(unsafe="local-result"), [False], r"zero.inference"),
+            ("an update during the check", dict(rewrite=1), [False], r"digest|changed"),
+            # The check passed for bytes that are gone when the role's own session is about to get its prompt.
+            ("an update after the check", dict(rewrite=2), [False, False], r"digest|changed"),
+        ):
+            with self.subTest(case=case):
+                self.provider(version=UPDATE, **fixture)
+                self.assert_refused(receipt, sessions, reason)
+
+    def test_claude_refusal_for_another_reason_runs_no_check(self):
+        receipt = self.discover()
+        self.provider(version=UPDATE)
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # The start asks each row's `question` once; a check on top of the role's own steps would ask it again.
+        for case, fixture, sessions, reason, question in (
+            ("verified, no login", dict(version=UPDATE, unsafe="subscription-status"), [], r"login", "auth"),
+            ("verified, wrong model", dict(version=UPDATE, model="claude-fable-5-1"), [False], r"fable", "auth"),
+            ("unreadable version", dict(version="nightly"), [], r"version", "--version"),
+            # Its one check ends at the login, so the refusal names the login and not the unverified version.
+            ("unverified, no login", dict(version="2.1.341", unsafe="subscription-status"), [], r"login", "auth"),
+        ):
+            with self.subTest(case=case):
+                self.provider(**fixture)
+                self.assert_refused(receipt, sessions, reason)
+                self.assertEqual([call["args"][0] for call in self.invocations()].count(question), 1)
 
     def test_verified_claude_update_runs_bundle_roles_without_a_code_change(self):
         # #737: one verification command admits the update; it sends no query and no bundle content.
@@ -493,32 +550,34 @@ os.execv(str(native), [str(native), *sys.argv[1:]])
                         "the verified version is not recorded under ~/.claude/harness")
         self.assert_launches(receipt)
 
-    def test_claude_refuses_a_verified_version_whose_binary_changed(self):
-        # The auto-updater rewrites the binary in place: refused until it is verified again.
+    def test_verified_claude_version_whose_binary_changed_needs_a_new_check(self):
+        # The auto-updater rewrites the binary in place: the old pass admits nothing (#737), only a new one does (#856).
         receipt = self.discover()
         self.provider(version=UPDATE)
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         with Path(self.environment["HARNESS_CLAUDE"]).open("a", encoding="utf-8") as fake:
             fake.write("# rewritten after verification\n")
+        self.provider(version=UPDATE, rewrite=1)
+        self.assert_refused(receipt, [False], r"digest|changed")
         self.provider(version=UPDATE)
-        self.assert_refused(receipt)
-        result = self.verify()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_launches(receipt)
+        self.assertEqual(self.print_sessions(), [False, True], "expected one check of the new executable")
 
     def test_failed_claude_verification_names_its_check_and_records_nothing(self):
         receipt = self.discover()
-        for unsafe, check in (("late-mcp", r"continuation"), ("local-result", r"zero.inference")):
+        for version, unsafe, check in ((UPDATE, "late-mcp", r"continuation"),
+                                       ("2.1.341", "local-result", r"zero.inference")):
             with self.subTest(unsafe=unsafe):
-                self.provider(version=UPDATE, unsafe=unsafe)
+                self.provider(version=version, unsafe=unsafe)
                 result = self.verify()
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertRegex((result.stdout + result.stderr).lower(), check)
                 self.assertEqual([call for call in self.invocations() if call.get("query") is True], [])
-                # The same binary, now safe: only a record of the failed verification could admit it.
-                self.provider(version=UPDATE)
-                self.assert_refused(receipt)
+                # The same binary, now safe: only a record of the failed verification could spare it a check.
+                self.provider(version=version)
+                self.assert_launches(receipt)
+                self.assertEqual(self.print_sessions(), [False, True], "the failed verification was recorded")
 
     def test_claude_publishes_nothing_when_the_query_turn_changes_its_init(self):
         # #733: 2.1.339 re-emits the verified init on the query turn; only its uuid and written_at may differ.

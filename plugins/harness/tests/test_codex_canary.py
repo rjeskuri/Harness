@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -225,6 +226,32 @@ class CodexCanary(unittest.TestCase):
             self.assertFalse(isinstance(stamp, dict) and stamp.get("ok") is True
                              and stamp.get("codex_version") == PIN, stamp)
 
+    def test_the_canary_decides_which_version_is_ready(self):
+        """#856: a pass for exactly this version and adapter makes any version ready. Without one none is, not even
+        the version an earlier release pinned, and the canary item names the command that proves it."""
+        for version in ("0.172.0", "0.181.0"):
+            with self.subTest(case="passed", version=version):
+                (self.fixture / "version").write_text(version)
+                self.canary(0)
+                ready, items = self.check()
+                self.assertTrue(ready, items)
+
+        passed = self.stamp.read_text()   # the pass for 0.181.0 and this adapter
+        for case, version in (("missing", "0.181.0"), ("other version", PIN), ("other adapter", "0.181.0")):
+            with self.subTest(case=case, version=version):
+                (self.fixture / "version").write_text(version)
+                self.stamp.write_text(passed)
+                if case == "missing":
+                    self.stamp.unlink()
+                elif case == "other adapter":
+                    with self.adapter.open("ab") as fh:
+                        fh.write(b"\n# edited\n")
+                self.reset_execs()
+                items = self.assert_check_refuses()
+                self.assertTrue(items["version"]["ok"], "the version was read; only its proof is missing")
+                self.assertIn("run harness-codex canary", items["canary"]["detail"])
+                self.assertEqual(self.execs(), [], "an unproven Codex got a turn")
+
     def test_canary_fails_when_files_written(self):
         adapter = self.adapter.read_bytes()
         for case in ("codex writes anyway", "no hooks file", "no PreToolUse entry", "only an unrelated hook",
@@ -327,7 +354,7 @@ class CodexCanary(unittest.TestCase):
 
 
 def real_codex():
-    """The real Codex when the live test is asked for and it is the pinned version, else None."""
+    """The version of the real Codex when the live test is asked for and it can be read, else None."""
     if os.environ.get("HARNESS_CODEX_LIVE") != "1":
         return None
     binary = shutil.which(os.environ.get("HARNESS_CODEX") or "codex")
@@ -338,10 +365,11 @@ def real_codex():
                                  text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return binary if version.returncode == 0 and version.stdout.strip() == f"codex-cli {PIN}" else None
+    match = re.fullmatch(r"codex-cli (\S+)", version.stdout.strip())
+    return match[1] if version.returncode == 0 and match else None
 
 
-@unittest.skipUnless(real_codex(), f"set HARNESS_CODEX_LIVE=1 with codex-cli {PIN} (HARNESS_CODEX or codex)")
+@unittest.skipUnless(real_codex(), "set HARNESS_CODEX_LIVE=1 with a Codex CLI (HARNESS_CODEX or codex)")
 class LiveCanary(unittest.TestCase):
     def test_real_codex_denies_shell_and_apply_patch(self):
         codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
@@ -364,7 +392,7 @@ class LiveCanary(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         stamp = json.loads((home / ".claude/harness/codex/canary.json").read_text())
         self.assertIs(stamp["ok"], True, stamp)
-        self.assertEqual(stamp["codex_version"], PIN)
+        self.assertEqual(stamp["codex_version"], real_codex())
         self.assertEqual(stamp["adapter_sha256"], sha256(adapter))
         self.assertFalse(any((caller / name).exists() for name in CANARY_FILES))
 
