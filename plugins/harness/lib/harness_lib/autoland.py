@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
 
 from harness_lib.cli import Problem
 from harness_lib.gh import describe, gh, gh_json, gh_run
@@ -43,6 +44,7 @@ PASSED = ("SUCCESS", "SKIPPED", "NEUTRAL")
 PR_FIELDS = ("number,state,isDraft,headRefName,headRefOid,author,closingIssuesReferences,labels,mergeable,"
              "statusCheckRollup")
 GIT_TIMEOUT = 120  # seconds any one git call of the gate may take
+GH_TIMEOUT = 60    # and any one gh call (gh.py's own default)
 # Review threads, reviews and PR comments; harness-pr comments reads it too. __typename tells a bot (GraphQL
 # gives a bot's login without the [bot] suffix). One page per connection: totalCount and pageInfo say when a page
 # left some out (truncated()).
@@ -271,37 +273,52 @@ class GatherError(Problem):
         self.facts = facts
 
 
-def git_call(main, *args, ok=(0,)):
-    """git -C `main` `args`; the CompletedProcess when its exit is in `ok`, else Problem naming the call (its
-    words without flags) and git's first stderr line."""
+def time_left(deadline, cap):
+    """The seconds one call may take: `cap`, or less when `deadline` (a time.monotonic() value; None for none) comes
+    sooner. Problem once it has passed."""
+    if deadline is None:
+        return cap
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise Problem("the time to read it ran out")
+    return min(cap, round(left, 1))
+
+
+def git_call(main, *args, ok=(0,), deadline=None):
+    """git -C `main` `args`, at most GIT_TIMEOUT seconds and not past `deadline` (time_left); the CompletedProcess
+    when its exit is in `ok`, else Problem naming the call (its words without flags) and git's first stderr line."""
     call = "git " + " ".join(a for a in args if not a.startswith("-"))
+    timeout = time_left(deadline, GIT_TIMEOUT)
     try:
         done = subprocess.run(["git", "-C", main] + list(args), capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT)
+                              errors="replace", stdin=subprocess.DEVNULL, timeout=timeout)
     except FileNotFoundError:
         raise Problem("git not found on PATH") from None
     except OSError as err:
         raise Problem(f"cannot run git: {err.strerror or err}") from None
     except subprocess.TimeoutExpired:
-        raise Problem(f"{call} timed out after {GIT_TIMEOUT} s") from None
+        raise Problem(f"{call} timed out after {timeout} s") from None
     if done.returncode not in ok:
         raise Problem(f"{call} failed: {first_line(done.stderr) or f'exit {done.returncode}'}")
     return done
 
 
-def fetch_origin(main, ref=None):
+def fetch_origin(main, ref=None, deadline=None):
     """git fetch --quiet origin [ref] in the main checkout; Problem when it fails."""
-    git_call(main, "fetch", "--quiet", "origin", *([ref] if ref else []))
+    git_call(main, "fetch", "--quiet", "origin", *([ref] if ref else []), deadline=deadline)
 
 
-def committed_test_patterns(main, ref="origin/main"):
-    """The committed HARNESS_TEST_PATTERNS at `ref`, else settings.py's DEFAULT_TEST_PATTERNS."""
-    return patterns(_committed("HARNESS_TEST_PATTERNS", committed_env(main, ref)) or DEFAULT_TEST_PATTERNS)
+def committed_test_patterns(main, ref="origin/main", env=None):
+    """The committed HARNESS_TEST_PATTERNS at `ref` (in `env`, when the caller has read that commit's already), else
+    settings.py's DEFAULT_TEST_PATTERNS."""
+    env = committed_env(main, ref) if env is None else env
+    return patterns(_committed("HARNESS_TEST_PATTERNS", env) or DEFAULT_TEST_PATTERNS)
 
 
-def _pages(args, cwd):
+def _pages(args, cwd, deadline=None):
     """Every item of a paginated REST list (`gh api --paginate` prints one JSON array per page)."""
-    text, decoder, items, at = gh(args, cwd).strip(), json.JSONDecoder(), [], 0
+    text = gh(args, cwd, timeout=time_left(deadline, GH_TIMEOUT)).strip()
+    decoder, items, at = json.JSONDecoder(), [], 0
     while at < len(text):
         try:
             page, at = decoder.raw_decode(text, at)
@@ -339,11 +356,11 @@ def _deploy(main):
     return runs[0] if runs else None
 
 
-def _files(main, slug, pr, tests):
+def _files(main, slug, pr, tests, deadline=None):
     """(paths with a rename's old path, non-test files, non-test lines) from the paginated files endpoint; a file
     counts once, by its new path, and its lines are additions plus deletions."""
     endpoint = f"repos/{slug}/pulls/{pr}/files?per_page=100"
-    pages = gh_json(["api", endpoint, "--paginate", "--slurp"], main)
+    pages = gh_json(["api", endpoint, "--paginate", "--slurp"], main, timeout=time_left(deadline, GH_TIMEOUT))
     if not isinstance(pages, list):
         raise Problem(f"gh api {endpoint} printed no list of files")
     paths, files, lines = [], 0, 0
@@ -362,13 +379,18 @@ def _files(main, slug, pr, tests):
     return paths, files, lines
 
 
-def latest_review(reviews, login):
-    """The review by `login` (the authenticated account) with the newest submitted_at whose body carries
-    REVIEW_MARKER, or None: anyone can type the marker, so another account's review never counts."""
+def newest_review(reviews):
+    """The review with the newest submitted_at whose body carries REVIEW_MARKER, whoever posted it, or None."""
     found = [(parse_iso(r.get("submitted_at")), r) for r in reviews
-             if login and isinstance(r.get("user"), dict) and r["user"].get("login") == login
-             and REVIEW_MARKER in (r.get("body") or "") and parse_iso(r.get("submitted_at"))]
+             if REVIEW_MARKER in (r.get("body") or "") and parse_iso(r.get("submitted_at"))]
     return max(found, key=lambda pair: pair[0])[1] if found else None
+
+
+def latest_review(reviews, login):
+    """The newest_review by `login` (the authenticated account), or None: anyone can type the marker, so another
+    account's review never counts."""
+    return newest_review([r for r in reviews if login and isinstance(r.get("user"), dict)
+                          and r["user"].get("login") == login])
 
 
 def review_counts(body):
@@ -383,21 +405,23 @@ def review_counts(body):
     return {"high": int(m.group(2)), "medium": int(m.group(3)), "low": int(m.group(4))}
 
 
-def _clean_merge_of_main(main, sha, first, second):
+def _clean_merge_of_main(main, sha, first, second, deadline=None):
     """Is `sha` (parents `first`, `second`) a merge of main that changed nothing else: `second` an ancestor of
     origin/main and the tree what git merge-tree makes of the two, without conflicts?"""
-    if git_call(main, "merge-base", "--is-ancestor", second, "origin/main", ok=(0, 1)).returncode != 0:
+    if git_call(main, "merge-base", "--is-ancestor", second, "origin/main", ok=(0, 1),
+                deadline=deadline).returncode != 0:
         return False
-    merged = git_call(main, "merge-tree", "--write-tree", first, second, ok=(0, 1))
+    merged = git_call(main, "merge-tree", "--write-tree", first, second, ok=(0, 1), deadline=deadline)
     if merged.returncode != 0:                      # conflicts: the merge on the branch resolved them by hand
         return False
-    return first_line(merged.stdout) == git_call(main, "rev-parse", f"{sha}^{{tree}}").stdout.strip()
+    tree = git_call(main, "rev-parse", f"{sha}^{{tree}}", deadline=deadline).stdout.strip()
+    return first_line(merged.stdout) == tree
 
 
-def at_head(main, reviewed, head, head_ref, commits):
+def at_head(main, reviewed, head, head_ref, commits, deadline=None):
     """Does the review of `reviewed` cover `head`: the same commit, or, walking first parents back from the
     head through the PR's `commits`, only clean merges of main until the reviewed commit, which must be one of
-    them? Fetches origin `head_ref` before reading trees."""
+    them? Fetches origin `head_ref` before reading trees; no git call runs past `deadline`."""
     if not reviewed:
         return False
     if reviewed == head:
@@ -406,13 +430,13 @@ def at_head(main, reviewed, head, head_ref, commits):
                if isinstance(c.get("sha"), str)}
     if reviewed not in parents or head not in parents:
         return False
-    fetch_origin(main, head_ref)
+    fetch_origin(main, head_ref, deadline)
     sha, seen = head, set()
     while sha != reviewed:
         pair = parents.get(sha)
         if sha in seen or pair is None or len(pair) != 2 or not all(isinstance(p, str) for p in pair):
             return False
-        if not _clean_merge_of_main(main, sha, pair[0], pair[1]):
+        if not _clean_merge_of_main(main, sha, pair[0], pair[1], deadline):
             return False
         seen.add(sha)
         sha = pair[0]

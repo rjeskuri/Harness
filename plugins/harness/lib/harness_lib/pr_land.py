@@ -18,7 +18,8 @@ import time
 import uuid
 
 from harness_lib.active_plugin import publish_snapshot as publish_active_plugin
-from harness_lib.merge_rule import check_ran
+from harness_lib.merge_rule import BY_HAND, OWNER, REFUSE, RETRY, check_ran, gather_facts as rule_facts, judge, \
+    owner_waits, path_facts
 from harness_lib.pr_core import *
 from harness_lib.pr_gates import *
 from harness_lib.pr_review import *
@@ -435,19 +436,17 @@ def merge_preconditions(repo, number, view, landing):
     ran, why = check_ran(entries)
     if not ran:
         raise Problem(f"PR #{number}: {why} at its head; a land needs a check run that succeeded, whatever the flags; "
-                      "nothing merged; the owner can still merge it by hand in their own terminal")
+                      f"nothing merged; {BY_HAND}")
     return view
 
 
 def land_gate(repo, number, view, accept, landing):
-    """The head checks, autoland's rules that hold for any land, at the view's headRefOid: not behind main; the
-    latest harness review at the head (of the head itself, or of a commit the head adds only clean merges of main
-    to: autoland.at_head, after a fetch of origin in the main checkout); and that review's high or medium findings,
-    judged at the head whatever the commit dates (review_gate's date rule is ready's only), less those the owner
-    dismissed (undismissed: the tickets the PR closes and the PR itself). No harness review proceeds; low findings
-    never refuse. A failed read the head checks need refuses whatever the flags; --accept-findings turns only the
-    findings refusal, or a failed read of the review's inline comments, into a warning naming every listed high or
-    medium finding, and reads no dismissal (they cannot change whether it lands)."""
+    """The head checks that hold for any land, at the view's headRefOid: not behind main; the merge rule
+    (merge_rule.judge, #843) over facts read now: above a small chore the latest harness review covers the head, of
+    the head itself or of a commit the head adds only clean merges of main to (autoland.at_head); the independent
+    review a project configures; and that review's findings (findings_gate). A failed read any of them needs refuses
+    whatever the flags. Why only the owner lands the PR (an owner path), "" when anyone may: --loop leaves it to
+    him, and without --loop it lands, as a manual-land PR does."""
     main, head, branch = repo.main, str(view.get("headRefOid") or ""), str(view.get("headRefName") or "")
     try:
         if not head:
@@ -461,31 +460,30 @@ def land_gate(repo, number, view, accept, landing):
                       f"into {branch or 'its branch'} and push, then harness-pr land {number} once the checks at "
                       "the new head are green")
     try:
-        reviews = api_list(repo, f"repos/{slug}/pulls/{number}/reviews")
-        review = latest_harness_review(reviews)
-        reviewed = str(review.get("commit_id") or "") if review else ""
-        landing.note(reviewed_head=reviewed or None)
-        covered = review is None or reviewed == head
-        if not covered:
-            commits = [c for c in api_list(repo, f"repos/{slug}/pulls/{number}/commits") if isinstance(c, dict)]
-            fetch_origin(main)                    # at_head reads origin/main
-            covered = at_head(main, reviewed, head, branch, commits)
+        facts = rule_facts(main, slug, number, view)
     except Problem as err:
-        raise Problem(f"cannot check whether the latest harness review of PR #{number} covers its head "
-                      f"{head[:7]}: {err}") from None
+        raise Problem(f"cannot check whether a harness review of PR #{number} covers its head {head[:7]}, or whether "
+                      f"it needs one: {err}; nothing merged; {RETRY}") from None
+    review, reviewed = facts["review"], facts["reviewed"]
+    landing.note(reviewed_head=reviewed or None)
     gap = independence_gap(main, repo.key, lambda: closing_numbers(view), reviewed)
     if gap and gap[0] == NO_INDEPENDENT:      # the configured independent review (#658), whatever the flags
-        raise Problem(f"PR #{number}: {gap[1]}; nothing landed")
-    if not covered:
-        raise LandStop(f"PR #{number}: the latest harness review ({review.get('submitted_at')}) is of "
-                       f"{reviewed[:7] or 'no commit'}, and the head {head[:7]} is not that commit with only clean "
-                       f"merges of main after it; review the head again, then harness-pr land {number}",
-                       "uncovered-review")
-    if gap:
-        raise LandStop(f"PR #{number}: {gap[1]}; review the head again, then harness-pr land {number}",
-                       "uncovered-review")
-    if review is None:
-        return
+        raise Problem(f"PR #{number}: {gap[1]}; nothing landed; {BY_HAND}")
+    verdict, why = judge(facts)               # its check rule passed: merge_preconditions judged this same view
+    if verdict == REFUSE or gap:
+        raise LandStop(f"PR #{number}: {why if verdict == REFUSE else gap[1]}; review the head"
+                       f"{' again' if review else ''}, then harness-pr land {number}; {BY_HAND}", "uncovered-review")
+    if review is not None:
+        findings_gate(repo, slug, number, view, review, facts["reviews"], accept)
+    return why if verdict == OWNER else ""
+
+
+def findings_gate(repo, slug, number, view, review, reviews, accept):
+    """Refuse the high or medium findings of `review`, the latest harness review, which covers the view's head,
+    whatever the commit dates (review_gate's date rule is ready's only), less those the owner dismissed (undismissed:
+    the tickets the PR closes and the PR itself; `reviews` are the PR's); low findings never refuse.
+    --accept-findings turns only this refusal, or a failed read of the review's inline comments, into a warning
+    naming every listed high or medium finding, and reads no dismissal (they cannot change whether it lands)."""
     try:
         found, unlisted = review_findings(repo, slug, number, review)
     except Problem as err:
@@ -500,7 +498,8 @@ def land_gate(repo, number, view, accept, landing):
     if not blocking and not unlisted:
         return
     said = unaddressed(number, review, [f["text"] for f in blocking], unlisted,
-                       "no commit after it" if reviewed == head else "only clean merges of main after it")
+                       "no commit after it" if review.get("commit_id") == view.get("headRefOid")
+                       else "only clean merges of main after it")
     if not accept:
         raise Problem(said + f"; fix them and push, or harness-pr land {number} --accept-findings to land it anyway")
     warn("harness-pr", said + "; landing it (--accept-findings)")
@@ -789,6 +788,18 @@ def merge_at(repo, number, slug, head, landing):
                   f"nothing merged: review the head again, then harness-pr land {number}") from None
 
 
+def owner_path_said(number, waits):
+    """What land --loop says of a PR left to the owner for a path, `waits` being merge_rule.owner_waits' reason."""
+    return f"PR #{number}: {waits}, with /harness:land {number}; {BY_HAND}"
+
+
+def leave_to_owner(said, landing):
+    """land --loop on a PR only the owner lands: say so, nothing merged; the exit."""
+    print(f"harness-pr: {said}", file=sys.stderr)
+    landing.note(outcome="manual-land", reason=said)
+    return OWNER_LANDS
+
+
 def cmd_land(args, repo, landing, *, worktree_for_fn=None):
     """Merge and clean up; on a PR that is already merged (an earlier land stopped during cleanup, or it
     was merged on GitHub), skip the preconditions and the merge and finish the cleanup. Under --json a merged PR
@@ -797,17 +808,23 @@ def cmd_land(args, repo, landing, *, worktree_for_fn=None):
     number = args.number
     view = pr_view(repo, number, LAND_FIELDS, main)
     landing.judged(view)
+    state = str(view.get("state") or "OPEN").upper()
     if args.loop:                             # only the owner lands a manual-land PR (#451): before anything merges
         try:
             gated = manual_land(view, closing_numbers(view), main)
         except Problem as err:
-            raise Problem(f"cannot tell whether PR #{number} is manual-land: {err}; nothing landed") from None
+            raise Problem(f"cannot tell whether PR #{number} is manual-land: {err}; nothing landed; {RETRY}") from None
         if gated:
-            said = f"PR #{number} is manual-land: the owner lands it with /harness:land {number}"
-            print(f"harness-pr: {said}", file=sys.stderr)
-            landing.note(outcome="manual-land", reason=said)
-            return OWNER_LANDS
-    state = str(view.get("state") or "OPEN").upper()
+            return leave_to_owner(f"PR #{number} is manual-land: the owner lands it with /harness:land {number}",
+                                  landing)
+        if state == "OPEN":                   # nor one that touches an owner path (#843); a merged one is finished
+            try:
+                waits = owner_waits(path_facts(main, repo.slug(), number))
+            except Problem as err:
+                raise Problem(f"cannot tell whether PR #{number} touches a path only the owner lands: {err}; nothing "
+                              f"landed; {RETRY}") from None
+            if waits:
+                return leave_to_owner(owner_path_said(number, waits), landing)
     if args.catch_up and state == "OPEN":
         view = catch_up(repo, number, view, args, landing)
         if view is None:
@@ -827,7 +844,9 @@ def cmd_land(args, repo, landing, *, worktree_for_fn=None):
         raise Problem(f"PR #{number} is {state.lower()}, not open")
     else:
         view = merge_preconditions(repo, number, view, landing)
-        land_gate(repo, number, view, args.accept_findings, landing)
+        waits = land_gate(repo, number, view, args.accept_findings, landing)
+        if args.loop and waits:               # the head or main's list changed since the first look
+            return leave_to_owner(owner_path_said(number, waits), landing)
     tickets = closing_numbers(view)
     if not tickets:
         warn("harness-pr", f"PR #{number} closes no issue (no Closes #N in its body); no ticket to close")

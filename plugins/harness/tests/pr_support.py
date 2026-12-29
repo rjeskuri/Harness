@@ -348,6 +348,10 @@ class PrTest(unittest.TestCase):
         """#840: a refusal for want of a check that ran says so, and that the owner can merge by hand; the meaning,
         not its words."""
         self.assertRegex(text, r"(?i)\b(no|none|without)\b[^\n]{0,60}\bchecks?\b")
+        self.assertSaysByHand(text)
+
+    def assertSaysByHand(self, text):
+        """A refusal of the merge rule says that the owner can merge by hand in their own terminal (#840, #843)."""
         self.assertRegex(text, r"(?i)\bby hand\b|\bterminal\b")
 
     def issue_reads(self):
@@ -375,13 +379,16 @@ class PrTest(unittest.TestCase):
                 return i
         self.fail(f"no call starting with {prefix!r} in:\n" + "\n".join(lines))
 
-    def position_of_rest(self, kind, number, label=None):
+    def position_of_rest(self, kind, number, label=None, after=None):
         """The order-log line of the first `gh api` call that reads issue `number` (kind "read": GET
         repos/{o}/{r}/issues/N) or drops `label` from it (kind "drop": a DELETE of that label, or a PUT or PATCH of
-        labels without it), #447: land's ticket read and status-label edit through REST, whatever the argv form."""
+        labels without it), #447: land's ticket read and status-label edit through REST, whatever the argv form. With
+        `after`, the first that follows the first call starting with it: the merge rule may read the ticket before the
+        merge too (#843)."""
         lines = self.order()
+        start = self.position(after) if after else 0
         for i, line in enumerate(lines):
-            argv = line.split(" ")
+            argv = line.split(" ") if i >= start else []
             req = fakegh.parse_api(argv[1:]) if argv[:1] == ["gh"] else None
             if req is None:
                 continue
@@ -827,6 +834,12 @@ def reviews_at_head(reviews, head):
     return [(dict(review, commit_id=head), comments) for review, comments in reviews]
 
 
+def clean_review(head):
+    """A harness review without findings of the commit `head`, which a land above a small chore needs (#843)."""
+    review, comments = harness_review(101, at(10))
+    return dict(review, commit_id=head), comments
+
+
 def compare_calls(head, behind):
     """fakegh entries for `gh api repos/o/r/compare/main...<head>`: `behind` commits of main the head lacks. Only the
     head's sha is answered (asked by the branch name, the fake has no answer), through `--jq .behind_by` or as the
@@ -837,9 +850,11 @@ def compare_calls(head, behind):
                                                             "status": "diverged" if behind else "ahead"}}]
 
 
-def land_gate_calls(reviews=(), commits=(), pull=PULL, head=HEAD_SHA, behind=0):
+def land_gate_calls(reviews=None, commits=(), pull=PULL, head=HEAD_SHA, behind=0):
     """What `land` reads before the gate's reads (gate_calls): the compare of main with `head` and the authenticated
-    account (the one the harness reviews are by, should the land judge reviews by it as `harness-pr gate` does)."""
+    account (the one the harness reviews are by, should the land judge reviews by it as `harness-pr gate` does).
+    `reviews` None: a clean harness review of `head` (#843); () for no review."""
+    reviews = [clean_review(head)] if reviews is None else reviews
     return compare_calls(head, behind) + [
         {"match": ["api", "user"], "contains": ["--jq"], "stdout": "rjeskuri\n"},
         {"match": ["api", "user"], "stdout_json": {"login": "rjeskuri", "type": "User"}},
@@ -882,15 +897,21 @@ def pr_data(fx):
 FILES_PAGE = 30          # GitHub's page size for GET repos/O/R/pulls/N/files when none is asked for
 
 
+def changed_file(path, additions=3, deletions=1, was=None):
+    """One file as GitHub's pulls/N/files lists it; `was`: the path it was renamed from."""
+    return {"filename": path, "additions": additions, "deletions": deletions, "changes": additions + deletions,
+            "status": "renamed" if was else "modified", **({"previous_filename": was} if was else {})}
+
+
 def files_calls(pr, paths):
     """`gh api repos/o/r/pulls/N/files`, which lists every changed file (`gh pr view --json files` stops at
     100): GitHub's pages of 30 objects with a `filename`. With --paginate gh prints one JSON array per page,
     back to back; with --paginate --slurp one array of the pages; without --paginate only the first page. The
-    endpoint is one argv token, `repos/o/r/pulls/N/files` with or without `?per_page=100`."""
-    objects = [{"sha": hashlib.sha1(path.encode()).hexdigest(), "filename": path, "status": "modified",
-                "additions": 3, "deletions": 1, "changes": 4,
-                "blob_url": f"https://github.com/o/r/blob/{SHA}/{path}", "patch": "@@ -1 +1 @@\n-old\n+new"}
-               for path in paths]
+    endpoint is one argv token, `repos/o/r/pulls/N/files` with or without `?per_page=100`. Each of `paths` is a path
+    (3 lines added, 1 deleted) or a changed_file."""
+    objects = [{"sha": hashlib.sha1(f["filename"].encode()).hexdigest(), **f,
+                "blob_url": f"https://github.com/o/r/blob/{SHA}/{f['filename']}", "patch": "@@ -1 +1 @@\n-old\n+new"}
+               for f in (changed_file(p) if isinstance(p, str) else p for p in paths)]
     pages = [objects[i:i + FILES_PAGE] for i in range(0, len(objects), FILES_PAGE)] or [[]]
     back_to_back = "".join(json.dumps(page, indent=2) for page in pages)
     calls = []
@@ -1090,15 +1111,15 @@ class LandBase(RowsInProcess, CopiedWorktree, WorktreeTest):
     """The land conversation and the ticket's cache, without tests of its own: Land and LandResolution each run only
     their own tests on it (LandResolution once inherited Land's and ran each of them a second time, unchanged)."""
 
-    def land_calls(self, views=None, issue_state="OPEN", comments=(), reviews=(), commits=None, head=None,
+    def land_calls(self, views=None, issue_state="OPEN", comments=(), reviews=None, commits=None, head=None,
                    behind=0, fx=None, pr_labels=(), ticket_labels=(), *, merge_sha=SHA):
-        """The land conversation: the review gate's reads first (no harness review by default, so the gate
-        passes; `head` defaults to the fixture branch tip, and `behind` is the compare of main with that head), then
-        the land. The last entries answer the PR's body and files, the ticket's other fields and a comment posted
-        straight through gh, so the land may read and post the Resolution either way. `fx` (FIXTURE_A unless given)
-        supplies the landed PR's number and files. `pr_labels` are the labels of the PR's land view. `ticket_labels`
-        are added to ticket #12's labels in every answer gh gives about it (#451). The gh issue entries reach the land
-        through scenario()'s REST layer (#447)."""
+        """The land conversation: the review gate's reads first (a clean harness review of `head` by default, so the
+        gate passes, #843, and () for none; `head` defaults to the fixture branch tip, and `behind` is the compare of
+        main with that head), then the land. The last entries answer the PR's body and files, the ticket's other fields
+        and a comment posted straight through gh, so the land may read and post the Resolution either way. `fx`
+        (FIXTURE_A unless given) supplies the landed PR's number and files. `pr_labels` are the labels of the PR's land
+        view. `ticket_labels` are added to ticket #12's labels in every answer gh gives about it (#451). The gh issue
+        entries reach the land through scenario()'s REST layer (#447)."""
         fx = FIXTURE_A if fx is None else fx
         pr = str(fx["pr"])
         head = self.fixture_branch_head if head is None else head

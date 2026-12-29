@@ -150,7 +150,7 @@ def parser():
                     help=f"with --catch-up: for all its check waits together, then exit 8 ({CATCH_UP_TIMEOUT:g})")
     ld.add_argument("--loop", action="store_true",
                     help="the /harness:work loop is landing it: the Cost block records `Landed by: loop`, else hand; "
-                         "a manual-land PR exits 9, nothing merged")
+                         "a manual-land PR, or one that touches an owner path, exits 9, nothing merged")
     ld.add_argument("--json", action="store_true",
                     help='print {"pr", "outcome", "head", ...} on stdout, progress on stderr; keep a receipt and '
                          "never replay a merged PR's land")

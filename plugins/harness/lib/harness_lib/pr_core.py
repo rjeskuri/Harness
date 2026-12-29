@@ -127,7 +127,7 @@ from harness_lib.canary import SMOKE, run_canary
 from harness_lib.dismissals import (apply as apply_dismissals, github_snapshots, read as read_dismissals,
                                     resolve as resolve_dismissals, review_comments as lib_review_comments,
                                     review_findings as lib_review_findings)
-from harness_lib.autoland import (CONVERSATION, at_head, behind_main, check_entries as lib_check_entries,
+from harness_lib.autoland import (CONVERSATION, behind_main, check_entries as lib_check_entries,
                                   evaluate, fetch_origin, gate_settings, gather_facts, overall, review_counts)
 from harness_lib.owner_comments import answer_rounds, fetch as fetch_owner_comments
 from harness_lib.reviews import (add_rulings, add_ticket, dismissed as round_dismissed, finding_key, latest_round,

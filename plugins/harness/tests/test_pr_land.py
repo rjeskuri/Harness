@@ -196,7 +196,7 @@ class Land(LandBase):
                  self.position(f"git -C {m} branch -D {BRANCH}"),
                  self.position(f"git -C {m} fetch --prune"),
                  self.position(f"git -C {m} pull --ff-only"),
-                 self.position_of_rest("read", 12),                          # #447: the ticket's read, REST
+                 self.position_of_rest("read", 12, after="gh pr merge 34 "),  # #447: the ticket's read, REST
                  self.position(f"harness-board close 12 --repo {m}"),
                  self.position_of_rest("drop", 12, "status:in-review"),      # #447: its status label, REST
                  self.position(f"harness-board comment 12 --body Landed in {SHA} --repo {m}"),
@@ -421,8 +421,8 @@ class Land(LandBase):
 
     def test_land_reads_and_edits_its_ticket_through_rest(self):
         """#447: land's own read of each ticket it closes and the edit that drops its status labels go through REST
-        (gh api): no gh issue command in the call log, the ticket read once, the labels dropped as before. The PR
-        calls (pr view, pr merge) may stay GraphQL."""
+        (gh api): no gh issue command in the call log, the ticket read once after the merge (the merge rule may read its
+        labels before it, #843), the labels dropped as before. The PR calls (pr view, pr merge) may stay GraphQL."""
         for issue_state, closed in (("OPEN", True), ("CLOSED", False)):
             with self.subTest(issue_state=issue_state):
                 self.scenario(self.land_calls(issue_state=issue_state))
@@ -431,7 +431,9 @@ class Land(LandBase):
                 p = self.ok("land", "34", cwd=self.main)
                 self.assertIn("status labels removed", p.stdout)
                 self.assertIn(["issue", "edit", "12", "--remove-label", "status:in-review"], self.gh_argv())
-                self.assertEqual(fakegh.issue_gets(self.gh_calls(), 12), 1, self.gh_argv())
+                calls = self.gh_calls()
+                merge = next(i for i, c in enumerate(calls) if c["argv"][:2] == ["pr", "merge"])
+                self.assertEqual(fakegh.issue_gets(calls[merge:], 12), 1, self.gh_argv())
                 self.assertEqual(any(a[:2] == ["close", "12"] for a in self.stub_calls("harness-board")), closed)
                 log = []
                 for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
@@ -962,7 +964,8 @@ class LandRefusals(RowsInProcess, CopiedWorktree, WorktreeTest):
             with self.subTest(name):
                 self.scenario(land_gate_calls(commits=[pr_commit("a", at(9))])
                               + [{"match": ["pr", "view", "34"], "stdout_json": view}, REPO_VIEW,
-                                 {"match": ["pr", "merge"], "stdout": ""}])
+                                 {"match": ["pr", "merge"], "stdout": ""}, *files_calls(34, FIXTURE_A["files"]),
+                                 fakegh.issue_entry(12, state="OPEN", labels=["task", "status:in-review"])])
                 self.assertOneLineError(self.pr("land", "34"), needle)
                 self.assertFalse(any(a[:2] == ["pr", "merge"] for a in self.gh_argv()))
                 self.assertEqual(self.dispatches(), [])          # a refusal before the merge dispatches nothing (#390)
@@ -1043,8 +1046,8 @@ class LandManual(LandBase):
 
 class LandGate(GateAsserts, RowsInProcess, CopiedWorktree, WorktreeTest):
     """`harness-pr land P` refuses a PR whose latest harness review, at the head, has high or medium
-    findings, unless --accept-findings; it lands the PR when that review is clean or has only low findings, or there
-    is no harness review. A review of another commit than the head: LandAtHead."""
+    findings, unless --accept-findings; it lands the PR when that review is clean or has only low findings. A PR
+    without a harness review: test_pr_land_rule.py (#843). A review of another commit than the head: LandAtHead."""
 
     def setUp(self):
         super().setUp()
@@ -1060,6 +1063,8 @@ class LandGate(GateAsserts, RowsInProcess, CopiedWorktree, WorktreeTest):
 
     def branch_exists(self):
         return Land.branch_exists(self)
+
+    fresh_repos = LandBase.fresh_repos
 
     def assertLanded(self, p):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -1116,8 +1121,16 @@ class LandGate(GateAsserts, RowsInProcess, CopiedWorktree, WorktreeTest):
         self.assertTwins("an older clean review, the latest with findings (listed newest first)",
                          "an older review with findings, the latest clean")
 
-    def test_land_proceeds_without_a_harness_review(self):
-        self.assertTwins("the owner reviewed after the harness findings", "no harness review, only the owner's")
+    def test_land_does_not_take_the_owners_review_for_a_harness_review(self):
+        """#843: the owner's own review after harness findings does not clear them, and alone it is no harness review:
+        both are refused (the PR closes a task). The same PR with a clean harness review lands."""
+        self.assertTwins("the owner reviewed after the harness findings",
+                         "an older review with findings, the latest clean")
+        self.fresh_repos()
+        p, _, _ = self.land_case("no harness review, only the owner's")
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse([a for a in self.gh_argv() if a[:2] == ["pr", "merge"]], self.gh_argv())
+        self.assertTrue(os.path.isdir(self.wt))
 
     def test_accept_findings_overrides_the_refusal(self):
         p, _, _ = self.land_case("two reviews with findings, a commit between them")

@@ -117,7 +117,7 @@ class LandCanary(WorktreeTest):
                  "title": "Add the widget", "body": TICKET_12_BODY, "url": "https://github.com/o/r/issues/12"}
         merged = dict(pr_data(FIXTURE_A), mergeCommit={"oid": sha}, state="MERGED")
         head = self.git(self.main, "rev-parse", f"refs/heads/{BRANCH}")
-        # The PR is level with main and has no harness review, so the land proceeds.
+        # The PR is level with main and has a clean harness review of its head (#843), so the land proceeds.
         return land_gate_calls(commits=[pr_commit("a", at(9))], head=head) + [
             *land_merge_view_calls("34", sha, head),
             {"match": ["pr", "view", "34", "--json", LAND_FIELDS], "stdout_json": land_view(headRefOid=head)},
