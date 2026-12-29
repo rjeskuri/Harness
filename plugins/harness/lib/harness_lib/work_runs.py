@@ -1435,28 +1435,44 @@ def ask_before_landing(repo, n, branch):
     return dict(issue, ready_pr=ready[0]) if ready else None
 
 
+def latest_runs(records):
+    """{ticket: its latest started record} among one repository's `records`."""
+    latest = {}
+    for record in records:
+        n = record.get("ticket")
+        if isinstance(n, int) and (n not in latest
+                                   or str(record.get("started_at")) > str(latest[n].get("started_at"))):
+            latest[n] = record
+    return latest
+
+
+def counted_tries(records):
+    """{ticket: its tries that count toward REDISPATCH_MAX} among one repository's `records`: the runs that ended
+    within the window. One that ended UNCOUNTED (billing, auth and usage-limit: the budget's failure, not the
+    ticket's) does not count, unless the watchdog started it: each of its starts counts, whatever became of it (#836)."""
+    cutoff, tries = now() - REDISPATCH_WINDOW, {}
+    for record in records:
+        n, ended = record.get("ticket"), parse_iso(record.get("ended_at"))
+        if not isinstance(n, int) or ended is None or ended < cutoff:
+            continue
+        if record.get("started_by") == WATCHDOG or record.get("outcome") not in UNCOUNTED:
+            tries[n] = tries.get(n, 0) + 1
+    return tries
+
+
 def redispatch_candidates(repo, records, live, *, capped_only=False, only=None):
     """Tickets whose last run ended (within the window) before the work did: in progress without a ready pull request
     (without_pr), or in review before the land of its ready one (before_landing, #422). Dispatched again, by either
-    driver, unless REDISPATCH_MAX runs of the ticket of both drivers ended within the window, UNCOUNTED (billing, auth
-    and usage-limit) runs not counting (the budget's failure, not the ticket's). (candidates, skipped, the id of the
-    record each skipped ticket's cap rests on: its latest started). `capped_only` skips the gh check for tickets under
-    the cap, whose answer the caller would discard. `only` (a set of ticket numbers) considers just those tickets."""
+    driver, unless REDISPATCH_MAX tries of the ticket, of both drivers, count within the window (counted_tries).
+    (candidates, skipped, the id of the record each skipped ticket's cap rests on: its latest started). `capped_only`
+    skips the gh check for tickets under the cap, whose answer the caller would discard. `only` (a set of ticket
+    numbers) considers just those tickets."""
     cutoff = now() - REDISPATCH_WINDOW
-    latest, ended_runs = {}, {}
-    for record in records:
-        n = record.get("ticket")
-        if not isinstance(n, int):
-            continue
+    ended_runs = counted_tries(records)
+    out, skipped, capped_ids = [], [], {}
+    for n, record in sorted(latest_runs(records).items()):
         if only is not None and n not in only:
             continue
-        if n not in latest or str(record.get("started_at")) > str(latest[n].get("started_at")):
-            latest[n] = record
-        ended = parse_iso(record.get("ended_at"))
-        if ended is not None and ended >= cutoff and record.get("outcome") not in UNCOUNTED:
-            ended_runs[n] = ended_runs.get(n, 0) + 1
-    out, skipped, capped_ids = [], [], {}
-    for n, record in sorted(latest.items()):
         ended = parse_iso(record.get("ended_at"))
         if n in live or ended is None or ended < cutoff:
             continue
