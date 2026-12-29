@@ -1,8 +1,10 @@
 #!/bin/sh
 # Install (or re-install) the harness on this machine: the marketplace, the plugin at user
-# scope, the personal CLAUDE.md, the model settings (merged into ~/.claude/settings.json) and the
-# daily digest's LaunchAgent. Safe to run again; each step says what it did. With --codex it runs
-# `harness-codex install`; with --gemini it runs `harness-gemini install`; with --all it runs both.
+# scope, the personal CLAUDE.md, the model settings (merged into ~/.claude/settings.json), the
+# published release and the daily digest's LaunchAgent. Harness LaunchAgents that are already
+# installed are moved to the release's stable link. Safe to run again; each step says what it did.
+# With --codex it runs `harness-codex install`; with --gemini it runs `harness-gemini install`;
+# with --all it runs both.
 set -u
 CODEX=0
 GEMINI=0
@@ -219,9 +221,29 @@ link_local_bin(harness_root / "active-plugin" / "bin")
 print("~/.local/bin: linked harness-* tools")
 EOF
 
-# The daily digest at 08:30 (a LaunchAgent); a failure here never fails the install.
-"$HERE/plugins/harness/bin/harness-digest" --install-launchd ||
-  echo "harness-digest: the LaunchAgent is not loaded; run $HERE/plugins/harness/bin/harness-digest --install-launchd again later"
+# The installed harness LaunchAgents run through active-plugin (#838); a failure here never fails the install.
+python3 -B - "$HERE" <<'EOF' || echo "LaunchAgents: could not check the installed ones (see above)"
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(sys.argv[1]) / "plugins/harness/lib"))
+from harness_lib.launch_agents import refresh_agents
+
+refresh_agents()
+EOF
+
+# The daily digest at 08:30 (a LaunchAgent), only when it is not installed yet; a failure here never fails the
+# install. The marker is launch_agents.py's: with it, the next run loads an agent that this one could not load.
+digest_label=com.ryaneskuri.harness-digest
+if [ ! -e "$HOME/Library/LaunchAgents/$digest_label.plist" ]; then
+  reload="$HOME/.claude/harness/launchd-reload"
+  mkdir -p "$reload" && : >"$reload/$digest_label"
+  if "$HERE/plugins/harness/bin/harness-digest" --install-launchd; then
+    rm -f "$reload/$digest_label"
+  else
+    echo "harness-digest: the LaunchAgent is not loaded; run $HERE/plugins/harness/bin/harness-digest --install-launchd again later"
+  fi
+fi
 
 # --codex: the Codex side, after every Claude step; a failure here fails the install once the rest is done.
 codex_status=0

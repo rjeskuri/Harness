@@ -47,6 +47,7 @@ import sys
 import tempfile
 import unittest
 
+import launchd_support
 from gitrepo_support import GIT, copy_repo, run_in_process
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -560,11 +561,12 @@ class Launchd(DailyCase):
         write(os.path.join(root, "README.md"), "a project of its own\n")
         return root
 
-    def assertAgent(self, home, repo, job, disk_only):
+    def assertAgent(self, home, repo, job, disk_only, program=None):
+        """`job` is `repo`'s LaunchAgent and runs `program` (default: this checkout's tool)."""
         log = os.path.join(home, ".claude", "harness", "deadcode", "launchd.log")
         self.assertEqual(job["Label"], self.label(repo))
         args = job["ProgramArguments"]
-        self.assertEqual(args[1:3], [os.path.realpath(TOOL), "daily"], args)
+        self.assertEqual(args[1:3], [program or os.path.realpath(TOOL), "daily"], args)
         self.assertTrue(os.access(args[0], os.X_OK), args)
         self.assertTrue(os.path.realpath(repo) in args[3:] or job.get("WorkingDirectory") == os.path.realpath(repo),
                         job)
@@ -604,6 +606,25 @@ class Launchd(DailyCase):
         self.run_tool(home, "daily", "--uninstall-launchd", "--repo", harness)
         self.assertEqual(self.agents(home), {})
         self.assertIn(["launchctl", "bootout", f"gui/{uid}/{self.label(harness)}"], self.lines(self.launchlog))
+
+    def test_install_launchd_uses_the_active_plugin_link(self):
+        """#838: without a release the program is the tool itself; with one it is the link's, whichever file ran."""
+        repo, home = self.plain_repo(), self.new_home()
+        name = f"{self.label(repo)}.plist"
+        install = ("daily", "--install-launchd", "--repo", repo, "--disk-only")
+        self.gh()
+        self.run_tool(home, *install)
+        own = self.agents(home)
+        self.assertEqual(set(own), {name})
+        self.assertAgent(home, repo, own[name], disk_only=True)
+        linked = launchd_support.linked(home, "harness-deadcode")
+        for how, script in launchd_support.starts(home, "harness-deadcode"):
+            with self.subTest(started_from=how):
+                p = run_in_process(script, args=install, env=self.env(home), cwd=self.tmp)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                agents = self.agents(home)
+                self.assertEqual(set(agents), {name})
+                self.assertAgent(home, repo, agents[name], disk_only=True, program=linked)
 
     def test_the_single_legacy_plist_migrates(self):
         """The one com.ryaneskuri.harness-deadcode plist becomes its repository's own, on any install, never twice."""

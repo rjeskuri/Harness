@@ -30,6 +30,7 @@ from collections import Counter
 from importlib.machinery import SourceFileLoader
 from unittest import mock
 
+import launchd_support
 from gitrepo_support import run_in_process
 
 sys.dont_write_bytecode = True      # importing the bin script must not leave a __pycache__ in bin/
@@ -905,6 +906,22 @@ class Digest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("was not loaded", p.stdout)
         self.assertIn(f"no {plist} to remove", p.stdout)
+
+        # #838: once a release is published the program is the link's, whichever file ran; the rest stays
+        linked = dict(job, ProgramArguments=[job["ProgramArguments"][0],
+                                             launchd_support.linked(self.home, "harness-digest")])
+        for how, script in launchd_support.starts(self.home, "harness-digest"):
+            with self.subTest(started_from=how):
+                p = run_in_process(script, ["--install-launchd"], cwd=self.tmp, env=self.env())
+                self.assertEqual(p.returncode, 0, p.stderr)
+                with open(plist, "rb") as fh:
+                    self.assertEqual(plistlib.load(fh), linked)
+        with self.subTest("a link that leads nowhere"):
+            shutil.rmtree(os.path.join(self.state, "releases"))
+            p = self.run_here("--install-launchd")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            with open(plist, "rb") as fh:
+                self.assertEqual(plistlib.load(fh), job)
 
 
 if __name__ == "__main__":

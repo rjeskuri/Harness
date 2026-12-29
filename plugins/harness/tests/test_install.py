@@ -1,5 +1,5 @@
-"""Tests for scripts/install.sh: the plugin steps, the CLAUDE.md copy, the settings merge and the digest's
-LaunchAgent.
+"""Tests for scripts/install.sh: the plugin steps, the CLAUDE.md copy, the settings merge, the digest's LaunchAgent
+and the repair of the installed ones.
 
     python3 -m unittest discover -s plugins/harness/tests -v
 
@@ -23,6 +23,7 @@ repository's, so the merge runs on lists and labels the real snippet does not ha
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -34,6 +35,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+import launchd_support
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
@@ -346,9 +349,10 @@ class Install(unittest.TestCase):
         self.assert_line_counts(line, removed={}, replaced={})                       # nothing retired or stale
 
         plist = os.path.join(self.home, "Library", "LaunchAgents", f"{LABEL}.plist")
+        self.assertEqual(os.listdir(os.path.dirname(plist)), [os.path.basename(plist)])    # the only agent it adds
         with open(plist, "rb") as fh:
             job = plistlib.load(fh)
-        self.assertEqual(job["ProgramArguments"][1], os.path.realpath(DIGEST))
+        self.assertEqual(job["ProgramArguments"][1:], [launchd_support.linked(self.home, "harness-digest")])   # #838
         self.assertEqual(job["StartCalendarInterval"], {"Hour": 8, "Minute": 30})
         self.assertIn(["bootstrap", f"gui/{os.getuid()}", plist], self.lines(self.launch_log))
         self.assertIn("harness-digest: wrote", p.stdout)
@@ -1315,6 +1319,130 @@ class Install(unittest.TestCase):
         self.assertTrue(active.is_symlink(), f"expected active-plugin symlink; stdout:\n{p.stdout}")
         self.assertTrue((active / "bin" / "harness-work").is_file())
         self.assertTrue((active / "hooks" / "gemini_pretool.py").is_file())
+
+    # ------------------------------------------------------------ the installed LaunchAgents (#838)
+    def agent(self, label, args, fmt=plistlib.FMT_XML, **changes):
+        """An installed LaunchAgent, with a schedule and logs no tool writes by default; its (path, job)."""
+        job = {"Label": label, "ProgramArguments": [sys.executable, *args],
+               "StartCalendarInterval": {"Hour": 5, "Minute": 17},
+               "EnvironmentVariables": {"PATH": "/opt/own/bin:/usr/bin:/bin"},
+               "StandardOutPath": os.path.join(self.tmp, "own", f"{label}.out"),
+               "StandardErrorPath": os.path.join(self.tmp, "own", f"{label}.err"), "RunAtLoad": False, **changes}
+        path = os.path.join(self.home, "Library", "LaunchAgents", f"{label}.plist")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            plistlib.dump(job, fh, fmt=fmt, sort_keys=False)
+        return path, job
+
+    def deadcode_agent(self, folder, program, *flags, **how):
+        """The dead-code LaunchAgent of the project at `folder`, whether or not it is there; (label, path, job)."""
+        label = f"com.ryaneskuri.harness-deadcode.{hashlib.sha1(folder.encode('utf-8')).hexdigest()[:12]}"
+        return (label, *self.agent(label, [program, "daily", "--repo", folder, *flags], **how))
+
+    def project(self, name):
+        folder = os.path.join(self.tmp, "projects", name)
+        os.makedirs(folder)
+        subprocess.run(["git", "init", "-q", folder], check=True, capture_output=True,
+                       env={"HOME": self.home, "PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1"})
+        return folder
+
+    def pruned(self, tool):
+        """A tool in a dated release that is gone."""
+        return os.path.join(self.home, ".claude", "harness", "releases", "20260101T000000Z-gone-00000000", "bin", tool)
+
+    def agent_files(self):
+        folder = os.path.join(self.home, "Library", "LaunchAgents")
+        return {name: Path(folder, name).read_bytes() for name in os.listdir(folder)}
+
+    def launches_of(self, label):
+        """The launchctl calls naming the agent `label`, by its label or its plist."""
+        return [call for call in self.lines(self.launch_log)
+                if any(arg.endswith((f"/{label}", f"/{label}.plist")) for arg in call)]
+
+    def assertMovedToTheLink(self, label, path, job, tool):
+        """The agent runs `tool` through the link, is otherwise as it was, and was loaded again once."""
+        python, _, *rest = job["ProgramArguments"]
+        with open(path, "rb") as fh:
+            self.assertEqual(plistlib.load(fh),
+                             dict(job, ProgramArguments=[python, launchd_support.linked(self.home, tool), *rest]))
+        domain = f"gui/{os.getuid()}"
+        self.assertEqual(self.launches_of(label), [["bootout", f"{domain}/{label}"], ["bootstrap", domain, path]])
+
+    def test_install_repairs_an_agent_with_a_missing_program(self):
+        bins = os.path.join(REPO, "plugins", "harness", "bin")
+        kept_release = os.path.join(launchd_support.publish(self.home), "bin", "harness-work")     # there, yet dated
+        nightly = self.deadcode_agent(self.project("orchard"), self.pruned("harness-deadcode"), "--disk-only")
+        self.assertEqual(nightly[2]["ProgramArguments"][2:],
+                         ["daily", "--repo", os.path.join(self.tmp, "projects", "orchard"), "--disk-only"])
+        broken = [(nightly, "harness-deadcode")]
+        for label, tool, args, changes in (
+                (LABEL, "harness-digest", [DIGEST], {}),                                        # in the checkout
+                ("com.ryaneskuri.harness-dispatch", "harness-work",
+                 [os.path.join(bins, "harness-work"), "dispatch", "--all-projects", "--max", "3"], {}),
+                ("com.ryaneskuri.harness-watchdog", "harness-work",
+                 [kept_release, "watchdog", "--max", "8"], {"StartInterval": 420, "RunAtLoad": True}),
+                ("com.ryaneskuri.harness-compute-watchdog", "harness-compute",
+                 [self.pruned("harness-compute"), "idle-check"], {})):
+            broken.append(((label, *self.agent(label, args, **changes)), tool))
+        # Already right, though not as any tool would write it: neither rewritten nor loaded again.
+        right = self.deadcode_agent(self.project("vineyard"), launchd_support.linked(self.home, "harness-deadcode"),
+                                    fmt=plistlib.FMT_BINARY)[0]
+        # Not the harness's: a missing program, one of the checkout's own files, and a file that is no plist.
+        others = ["com.example.backup", "com.example.harness-deadcode", "com.example.garbled"]
+        self.agent(others[0], [os.path.join(self.tmp, "gone", "backup.py")])
+        self.agent(others[1], [os.path.join(bins, "harness-deadcode"), "daily"])
+        write(os.path.join(self.home, "Library", "LaunchAgents", f"{others[2]}.plist"), "not a plist\n")
+        before = self.agent_files()
+
+        p = self.install()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for (label, path, job), tool in broken:
+            with self.subTest(repaired=label):
+                self.assertMovedToTheLink(label, path, job, tool)
+        after = self.agent_files()
+        self.assertEqual(set(after), set(before))                                    # none added, none removed
+        for label in (right, *others):
+            with self.subTest(left_alone=label):
+                self.assertEqual(after[f"{label}.plist"], before[f"{label}.plist"])
+                self.assertEqual(self.launches_of(label), [])
+
+    def test_a_second_install_leaves_the_agents_alone(self):
+        self.deadcode_agent(self.project("orchard"), self.pruned("harness-deadcode"), "--disk-only")
+        self.agent("com.ryaneskuri.harness-watchdog",
+                   [os.path.join(REPO, "plugins", "harness", "bin", "harness-work"), "watchdog", "--max", "8"])
+        p = self.install()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        first = self.agent_files()
+        self.assertEqual(len(first), 3)                                              # the two and the digest's
+        for name, content in first.items():                                          # all right after one run
+            program = plistlib.loads(content)["ProgramArguments"][1]
+            self.assertEqual(os.path.dirname(program), os.path.dirname(launchd_support.linked(self.home, "any")), name)
+        os.remove(self.launch_log)
+
+        p = self.install()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.agent_files(), first)
+        self.assertEqual(self.lines(self.launch_log), [])
+
+    def test_an_agent_of_a_moved_project_is_reported(self):
+        gone = os.path.join(self.tmp, "projects")
+        moved = [self.deadcode_agent(os.path.join(gone, "meadow"), self.pruned("harness-deadcode"), "--disk-only"),
+                 self.deadcode_agent(os.path.join(gone, "quarry"),                   # its program is right
+                                     launchd_support.linked(self.home, "harness-deadcode"))]
+        nearby = self.deadcode_agent(self.project("orchard"), self.pruned("harness-deadcode"))
+        before = self.agent_files()
+
+        p = self.install()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("harness-projects discover", p.stdout)                         # it went on to its last lines
+        after = self.agent_files()
+        for label, path, _ in moved:
+            with self.subTest(moved=label):
+                self.assertEqual(len([ln for ln in (p.stdout + p.stderr).splitlines() if label in ln]), 1,
+                                 p.stdout + p.stderr)
+                self.assertEqual(after[os.path.basename(path)], before[os.path.basename(path)])
+                self.assertEqual(self.launches_of(label), [])
+        self.assertMovedToTheLink(*nearby, "harness-deadcode")                       # the others are still repaired
 
 
 if __name__ == "__main__":

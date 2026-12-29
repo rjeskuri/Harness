@@ -12,6 +12,7 @@ from __future__ import annotations
 import plistlib
 import unittest
 
+import launchd_support
 import work_support
 from work_support import *  # noqa: F401,F403
 
@@ -466,6 +467,24 @@ class DispatchLaunchd(ProjectsTest):
                                                           ["launchctl", "bootstrap", f"gui/{uid}", self.plist()]])
                 self.assertEqual(self.claude_calls(), [])           # installing dispatches nothing
                 self.assertEqual(self.gh_calls(), [])
+
+    def test_install_launchd_uses_the_active_plugin_link(self):
+        """#838: without a release the program is the tool itself; with one it is the link's, whichever file ran."""
+        def installed(p):
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            with open(self.plist(), "rb") as fh:
+                return plistlib.load(fh)
+
+        own = installed(self.install())
+        self.assertEqual(own["ProgramArguments"][1:],
+                         [os.path.realpath(TOOL), "dispatch", "--all-projects", "--max", "8"])
+        linked = dict(own, ProgramArguments=[own["ProgramArguments"][0],
+                                             launchd_support.linked(self.home, "harness-work"),
+                                             "dispatch", "--all-projects", "--max", "8"])
+        for how, script in launchd_support.starts(self.home, "harness-work"):
+            with self.subTest(started_from=how):
+                self.assertEqual(installed(run_in_process(script, ["dispatch", "--install-launchd"],
+                                                          cwd=self.elsewhere, env=self.env())), linked)
 
     # ---- DoD 7: uninstall boots it out and removes it
     def test_uninstall_boots_it_out_and_removes_the_plist(self):

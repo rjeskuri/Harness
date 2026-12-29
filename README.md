@@ -26,7 +26,7 @@ Built 2026-10-13 against Claude Code 2.1.296 and gh 2.99.0. New to the CLI? Star
 sh scripts/install.sh
 ```
 
-It adds the marketplace, installs the plugin, copies `user/CLAUDE.md` to `~/.claude/CLAUDE.md` with a dated backup, merges the model settings into `~/.claude/settings.json` with a dated backup, and installs the daily digest with `harness-digest --install-launchd`. Safe to run again. The marketplace loads from this folder in place, so an edit here applies at the next session or after `/reload-plugins`.
+It adds the marketplace, installs the plugin, copies `user/CLAUDE.md` to `~/.claude/CLAUDE.md` with a dated backup, merges the model settings into `~/.claude/settings.json` with a dated backup, installs the daily digest with `harness-digest --install-launchd` when it is not installed yet, and moves the harness LaunchAgents already installed to the published release. Safe to run again. The marketplace loads from this folder in place, so an edit here applies at the next session or after `/reload-plugins`.
 
 Once, store the API key that `/harness:work --api` runs bill to. The command prompts for the key, so it never touches a command line:
 
@@ -96,13 +96,14 @@ Hooks run outside the sandbox with your permissions. Point `CLAUDE_VERIFY_CMD` a
 | Tool | What it does |
 |---|---|
 | `harness-board` | The board: labels, epics, tasks, `plan apply`, status, comments, needs-input, tier |
-| `harness-work` | Start a ticket's branch and worktree, record attempts, finish a reviewed PR, dispatch runs, budgets, worktrees |
+| `harness-work` | Start a ticket's branch and worktree, record attempts, finish a reviewed PR, dispatch runs, restart failed runs with the watchdog (at most 3 counted tries per ticket in 7 days), budgets, worktrees |
 | `harness-red` | Prove the branch's tests fail before the implementation; the breaker's scratch copy |
 | `harness-codex` | Install Codex guard hooks and check whether a project is ready for a writable Codex run |
 | `harness-pr` | Open, review, check, mark ready and land pull requests |
 | `harness-gpt` | Prepare source bundles with `discover` and `release`, run read-only GPT consultations, run one blind planning `council` round, or open one member's `followup` |
 | `harness-scaffold` | Set up a new or existing repo for the harness |
 | `harness-digest` | The daily digest across projects; installs its launchd job |
+| `harness-perms` | The shared command permissions of the three CLIs: `allow PREFIX` and `forget PREFIX` change them everywhere, `sync` writes them, `status` names a rule only one tool holds |
 | `harness-projects` | The project registry |
 | `harness-standup` | The cross-project standup behind `/harness:standup` |
 | `harness-worklog` | Hours from session transcripts for invoicing |
