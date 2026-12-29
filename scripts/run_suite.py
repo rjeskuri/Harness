@@ -343,7 +343,18 @@ def _reset_between_modules(tests_real: str, pycache_dir: str) -> None:
     sys.dont_write_bytecode = False
 
 
-def worker_loop(pycache_dir: str) -> int:
+def leave_with_the_runner(runner: int, me: int, getppid=os.getppid, killpg=os.killpg, sleep=time.sleep) -> None:
+    """A worker's watch, in a thread of its own: a runner killed outright ends no worker, and a module can take minutes.
+    The functions are bound here because a test may replace them in their modules."""
+    signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())  # signals are for the thread that runs the module
+    while getppid() == runner:
+        sleep(1)
+    killpg(me, signal.SIGTERM)
+    sleep(2)
+    killpg(me, signal.SIGKILL)
+
+
+def worker_loop(pycache_dir: str, runner: int) -> int:
     """Persistent warm worker reading JSON requests on duplicated fd 0 and writing JSON results on duplicated fd 1."""
     in_fd = os.dup(0)
     out_fd = os.dup(1)
@@ -353,6 +364,7 @@ def worker_loop(pycache_dir: str) -> int:
     os.dup2(devnull, 0)
     proto_in = os.fdopen(in_fd, "r", encoding="utf-8")
     proto_out = os.fdopen(out_fd, "w", encoding="utf-8", buffering=1)
+    threading.Thread(target=leave_with_the_runner, args=(runner, os.getpid()), daemon=True).start()
 
     tests_real = os.path.realpath(TESTS)
     os.chdir(TESTS)
@@ -472,35 +484,43 @@ class WarmWorker:
     def __init__(self, pycache_dir: str) -> None:
         self.pycache_dir = pycache_dir
         self.proc: subprocess.Popen | None = None
+        self.stopped = False
+        self.lock = threading.RLock()  # a signal can stop the workers while a pool thread starts one
         self._spawn()
 
     def _spawn(self) -> None:
-        self.proc = subprocess.Popen(
-            [sys.executable, os.path.realpath(__file__), "--worker", self.pycache_dir],
-            cwd=TESTS,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            start_new_session=True,
-            env=_worker_env(self.pycache_dir),
-        )
+        with self.lock:
+            if self.stopped:
+                return
+            self.proc = subprocess.Popen(
+                [sys.executable, os.path.realpath(__file__), "--worker", self.pycache_dir, str(os.getpid())],
+                cwd=TESTS,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                start_new_session=True,
+                env=_worker_env(self.pycache_dir),
+            )
 
     def run(self, module: str, verbose: bool) -> dict:
         started = time.monotonic()
-        if self.proc is None or self.proc.poll() is not None:
+        if not self.stopped and (self.proc is None or self.proc.poll() is not None):
             self.close()
             self._spawn()
-        assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
-        try:
-            self.proc.stdin.write(json.dumps({"module": module, "verbose": verbose}) + "\n")
-            self.proc.stdin.flush()
-            line = self.proc.stdout.readline()
-        except OSError:
-            line = ""
+        proc = None if self.stopped else self.proc
+        line = ""
+        if proc is not None:
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                proc.stdin.write(json.dumps({"module": module, "verbose": verbose}) + "\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+            except (OSError, ValueError):  # ValueError: stop_workers() has closed the pipe
+                line = ""
         if line:
             try:
                 return json.loads(line)
@@ -508,17 +528,17 @@ class WarmWorker:
                 pass
         # Worker crashed or exited (e.g. os._exit or SIGKILL inside module): harvest stderr & respawn for future tasks.
         err_tail = ""
-        if self.proc is not None:
+        if proc is not None:
             try:
-                self.proc.wait(timeout=2)
+                proc.wait(timeout=2)
             except subprocess.SubprocessError:
                 pass
-            if self.proc.stderr is not None:
+            if proc.stderr is not None:
                 try:
-                    err_tail = self.proc.stderr.read()
-                except OSError:
+                    err_tail = proc.stderr.read()
+                except (OSError, ValueError):
                     pass
-            rc = self.proc.returncode
+            rc = proc.returncode
         else:
             rc = -1
         self.close()
@@ -532,27 +552,52 @@ class WarmWorker:
         }
 
     def close(self) -> None:
-        if self.proc is None:
-            return
-        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+        end_processes([self])
+        self.proc = None
+
+
+def signal_group(proc: subprocess.Popen, signum: int) -> None:
+    """To the worker and what its module started in its process group, or else to the worker alone."""
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signum)
+        except OSError:
+            try:
+                proc.send_signal(signum)
+            except OSError:
+                pass
+
+
+def end_processes(workers: list[WarmWorker]) -> None:
+    """End the workers' processes: SIGTERM to all of them, one wait for all, then SIGKILL to what is left."""
+    procs = []
+    for w in workers:
+        with w.lock:  # held while a pool thread starts the process
+            proc = w.proc  # read once: a pool thread may take it away
+        if proc is not None:
+            procs.append(proc)
+            signal_group(proc, signal.SIGTERM)
+    deadline = time.monotonic() + 2
+    for proc in procs:
+        try:
+            proc.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            signal_group(proc, signal.SIGKILL)
+    # The pipes come last: closing one that a pool thread is reading waits for that read, which ends with the worker.
+    for proc in procs:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 try:
                     stream.close()
                 except OSError:
                     pass
-        if self.proc.poll() is None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
-                self.proc.wait(timeout=2)
-            except (OSError, subprocess.SubprocessError):
-                try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                except OSError:
-                    try:
-                        self.proc.kill()
-                    except OSError:
-                        pass
-        self.proc = None
+
+
+def stop_workers(workers: list[WarmWorker]) -> None:
+    """End the workers for good: a module that still waits for one of them is not run."""
+    for w in workers:
+        w.stopped = True
+    end_processes(workers)
 
 
 def run_warm_pool(todo: list[str], jobs: int, verbose: bool, pycache_dir: str):
@@ -560,21 +605,20 @@ def run_warm_pool(todo: list[str], jobs: int, verbose: bool, pycache_dir: str):
         return
     n_workers = min(len(todo), max(1, jobs))
     workers = [WarmWorker(pycache_dir) for _ in range(n_workers)]
-
-    def _cleanup_workers() -> None:
-        for w in workers:
-            w.close()
-
-    prev_term = signal.getsignal(signal.SIGTERM)
-    prev_hup = signal.getsignal(signal.SIGHUP) if hasattr(signal, "SIGHUP") else None
+    stops = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGINT") if hasattr(signal, name)]
+    previous = {sig: signal.getsignal(sig) for sig in stops}
+    stopping = False
 
     def _on_signal(signum, _frame):
-        _cleanup_workers()
+        nonlocal stopping
+        if stopping:
+            return  # a second Ctrl-C must not cut the clean-up short
+        stopping = True
+        stop_workers(workers)
         raise SystemExit(128 + signum)
 
-    signal.signal(signal.SIGTERM, _on_signal)
-    if hasattr(signal, "SIGHUP"):
-        signal.signal(signal.SIGHUP, _on_signal)
+    for sig in stops:
+        signal.signal(sig, _on_signal)
     available: queue.Queue[WarmWorker] = queue.Queue()
     for w in workers:
         available.put(w)
@@ -604,15 +648,15 @@ def run_warm_pool(todo: list[str], jobs: int, verbose: bool, pycache_dir: str):
                     yield pending_by_idx.pop(next_idx)
                     next_idx += 1
     finally:
-        _cleanup_workers()
-        signal.signal(signal.SIGTERM, prev_term)
-        if hasattr(signal, "SIGHUP") and prev_hup is not None:
-            signal.signal(signal.SIGHUP, prev_hup)
+        stop_workers(workers)
+        for sig, handler in previous.items():
+            if handler is not None:
+                signal.signal(sig, handler)
 
 
 def main() -> int:
-    if len(sys.argv) >= 3 and sys.argv[1] == "--worker":
-        return worker_loop(sys.argv[2])
+    if len(sys.argv) >= 4 and sys.argv[1] == "--worker":
+        return worker_loop(sys.argv[2], int(sys.argv[3]))
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("modules", nargs="*", help="test modules to run (default: every test_*.py)")

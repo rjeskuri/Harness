@@ -60,8 +60,77 @@ def load_runs(ticket=None, *, strict=False):
     return records
 
 
+def run_path(record):
+    return os.path.join(runs_dir(), f"{record['id']}.json")
+
+
+@contextmanager
+def runs_lock():
+    """One writer of run records at a time (a lock on their folder), so that no save undoes the owner's stop (#842)."""
+    folder = runs_dir()
+    try:
+        os.makedirs(folder, exist_ok=True)
+        lock = os.open(folder, os.O_RDONLY)
+    except OSError as err:
+        raise Problem(f"cannot open {folder}: {err.strerror or err}") from None
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(lock)
+
+
 def save_run(record):
-    write_json(os.path.join(runs_dir(), f"{record['id']}.json"), record)
+    """Write a run record. Only save_stop changes the owner's stop (#842): the one on disk replaces the one in
+    `record`, which may have been read before the stop, and so does the outcome `stopped` the run ended with."""
+    with runs_lock():
+        saved = read_json(run_path(record))
+        stop = saved.get("owner_stop") if isinstance(saved, dict) else None
+        record.pop("owner_stop", None)
+        if stop:
+            record["owner_stop"] = stop
+            if saved.get("outcome") == "stopped":
+                record.update(ended_at=saved.get("ended_at"), outcome="stopped")
+        write_json(run_path(record), record)
+
+
+def save_stop(record, stop, **fields):
+    """Set the owner's stop of a run (`{"at", "released_at"}`, or None to take it away) and `fields` on the record as
+    it is on disk now; `record` becomes that."""
+    with runs_lock():
+        saved = read_json(run_path(record))
+        if not isinstance(saved, dict):
+            raise Problem(f"cannot read dispatch record {record['id']}")
+        saved.pop("owner_stop", None)
+        if stop:
+            saved["owner_stop"] = stop
+        saved.update(fields)
+        write_json(run_path(saved), saved)
+    record.clear()
+    record.update(saved)
+
+
+def owner_held(record):
+    """Whether the ticket whose latest run is `record` waits for the owner's release (#842): `harness-work stop`
+    marked the run, or it ended `stopped` (`claude stop`), and he has not released it since."""
+    stop = record.get("owner_stop") or {}
+    return bool(stop.get("at") or record.get("outcome") == "stopped") and not stop.get("released_at")
+
+
+def held_tickets(records):
+    """{ticket: its latest run} of the held tickets (owner_held) among one repository's `records`."""
+    return {n: record for n, record in latest_runs(records).items() if owner_held(record)}
+
+
+def stopped_why(n):
+    return f"stopped by the owner; harness-work stop {n} --release"
+
+
+def in_window(record):
+    """Whether a ticket's latest run ended within REDISPATCH_WINDOW, or the owner released it within it (#842)."""
+    ended = parse_iso(record.get("ended_at"))
+    released = parse_iso((record.get("owner_stop") or {}).get("released_at"))
+    return ended is not None and max(ended, released or ended) >= now() - REDISPATCH_WINDOW
 
 
 def run_id(repo, number, started):
@@ -1150,6 +1219,21 @@ def stop_launched(record):
     return f"stopped pid {pid}"
 
 
+def end_run(record):
+    """End a live run for the owner (#842): `claude stop`, or SIGTERM and a wait until its process group is gone, so
+    that it starts nothing more. A Problem when it did not end."""
+    what = stop_launched(record)
+    if what.startswith("stopped pid"):
+        pid, deadline = record["pid"], clock().monotonic() + STOP_GRACE
+        while roles.group_live(pid):
+            if clock().monotonic() >= deadline:
+                what = f"could not stop pid {pid}: still running {STOP_GRACE} s after SIGTERM"
+                break
+            clock().sleep(0.05)
+    if what.startswith("could not"):
+        raise Problem(f"run {record['id']} of #{record['ticket']}: {what}; the ticket was not marked as stopped")
+
+
 def confirm_started(repo, pending):
     """Wait together, up to HARNESS_START_WAIT seconds (default 60; 180 for Gemini) in all, for each launched session's
     own `harness-work start` to comment "Started on" (more such comments than `before`, counted ahead of its launch).
@@ -1164,6 +1248,11 @@ def confirm_started(repo, pending):
         for item in list(waiting):
             record, before = item
             n = record["ticket"]
+            saved = read_json(run_path(record))
+            if isinstance(saved, dict) and owner_held(saved):       # harness-work stop during this wait (#842)
+                waiting.remove(item)
+                bad[n] = "stopped by the owner"
+                continue
             gone = not is_bg(record) and not pid_alive(record.get("pid"), parse_iso(record.get("started_at")))
             try:
                 seen = started_comments(repo, n) > before   # read after `gone`: a comment just before exit counts
@@ -1466,15 +1555,13 @@ def redispatch_candidates(repo, records, live, *, capped_only=False, only=None):
     driver, unless REDISPATCH_MAX tries of the ticket, of both drivers, count within the window (counted_tries).
     (candidates, skipped, the id of the record each skipped ticket's cap rests on: its latest started). `capped_only`
     skips the gh check for tickets under the cap, whose answer the caller would discard. `only` (a set of ticket
-    numbers) considers just those tickets."""
-    cutoff = now() - REDISPATCH_WINDOW
+    numbers) considers just those tickets. One the owner stopped (owner_held, #842) is skipped before the cap counts."""
     ended_runs = counted_tries(records)
     out, skipped, capped_ids = [], [], {}
     for n, record in sorted(latest_runs(records).items()):
         if only is not None and n not in only:
             continue
-        ended = parse_iso(record.get("ended_at"))
-        if n in live or ended is None or ended < cutoff:
+        if n in live or not in_window(record):
             continue
         if capped_only and ended_runs.get(n, 0) < REDISPATCH_MAX:
             continue
@@ -1485,6 +1572,9 @@ def redispatch_candidates(repo, records, live, *, capped_only=False, only=None):
             warn(f"#{n}: cannot check whether its ended run needs another: {err}")
             continue
         if issue is None:
+            continue
+        if owner_held(record):
+            skipped.append({"number": n, "why": stopped_why(n)})
             continue
         again = record.get("outcome") or "ended"
         if ended_runs.get(n, 0) >= REDISPATCH_MAX:

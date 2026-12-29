@@ -56,7 +56,7 @@ def parser():
     nested_json.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print JSON")
     ap = Parser(prog="harness-work", description="Ticket worktrees, attempts, dispatch, runs and budgets.")
     sub = ap.add_subparsers(dest="cmd",
-                            metavar="{start,attempt,stage,advance,cost,finish,driver,role,dispatch,cloud,runs,"
+                            metavar="{start,attempt,stage,advance,cost,finish,driver,role,dispatch,stop,cloud,runs,"
                                     "waves,wave,budget,worktrees,branches,worktree,backup}")
     sub.required = True
 
@@ -221,6 +221,12 @@ def parser():
                         help=f"run watchdog --max {ALL_PROJECTS_MAX} every {WATCHDOG_INTERVAL // 60} min (a LaunchAgent)")
     wd_job.add_argument("--uninstall-launchd", action="store_true", help="remove the watchdog LaunchAgent")
 
+    stop = sub.add_parser("stop", parents=[with_repo, with_json],
+                          help="end a ticket's live run and roles in any driver and hold the ticket: the watchdog and "
+                               "dispatch start nothing for it until --release or your own dispatch --only N")
+    stop.add_argument("number", type=issue_number, metavar="N")
+    stop.add_argument("--release", action="store_true", help="let a held ticket start again; stops nothing")
+
     cloud = sub.add_parser("cloud", parents=[with_repo, with_json],
                            help="start a ticket, push its branch and launch a Claude cloud session on it")
     cloud.add_argument("number", type=issue_number, metavar="N")
@@ -325,7 +331,7 @@ def main(*, save_run_fn=None, **_bindings):
             args.max = ALL_PROJECTS_MAX if args.all_projects else DISPATCH_MAX
     try:
         now()  # an unreadable HARNESS_NOW stops here, before any command has written anything
-        if args.cmd in ("role", "dispatch", "finish", "advance", "watchdog") and roles.bound_role():
+        if args.cmd in ("role", "dispatch", "stop", "finish", "advance", "watchdog") and roles.bound_role():
             raise Problem(f"only the main session may run harness-work {args.cmd}")
         if args.cmd == "runs":
             cmd_runs(args)
@@ -355,7 +361,7 @@ def main(*, save_run_fn=None, **_bindings):
                                       f"(saved {verified['record']})")
         else:
             command = {"start": cmd_start, "attempt": cmd_attempt, "stage": cmd_stage, "advance": cmd_advance,
-                       "cost": cmd_cost, "dispatch": cmd_dispatch,
+                       "cost": cmd_cost, "dispatch": cmd_dispatch, "stop": cmd_stop,
                        "role": cmd_role, "driver": cmd_driver, "provider-status": cmd_provider_status, "cloud": cmd_cloud, "waves": cmd_waves, "wave": cmd_wave_drop, "worktrees": cmd_worktrees,
                        "branches": cmd_branches, "worktree": cmd_worktree_remove}[args.cmd]
             if args.cmd == "dispatch":

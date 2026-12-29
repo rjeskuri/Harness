@@ -537,7 +537,7 @@ class RedispatchCap(WorkTest):
     def test_billing_runs_do_not_cap_a_ticket_after_the_budget_is_reset_and_it_relaunches_headless(self):
         self.write_budget("api", 12, "billing: credit balance is too low")
         last = self.ended(12, ["billing", "billing", "billing"], [30, 20, 10])[-1]
-        control = self.ended(15, ["unknown", "error", "stopped"], [31, 21, 11])
+        control = self.ended(15, ["stopped", "unknown", "error"], [31, 21, 11])     # last `stopped` would hold it (#842)
         self.scenario(issues=[issue(12, labels=IN_PROGRESS, title="Credits added"),
                               issue(15, labels=IN_PROGRESS, title="Control")])
         self.ok("budget", "reset", "api")                                   # credits added

@@ -39,16 +39,25 @@ COMMITTING_ROLES = ("test-author", "coder")   # the breaker's scratch is never c
 GIT_LOCATION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE")
 
-def after_tickets(n, ready, live):
-    """--after N: (the tickets to dispatch as --only would, the `after` record). The ready tickets whose blockers
-    include N, else the first ready ticket in ready's order without a live run, else none."""
+def after_tickets(n, ready, live, held):
+    """--after N: (the tickets to dispatch as --only would, the `after` record, the `held` tickets passed over). The
+    ready tickets whose blockers include N, else the first ready ticket in ready's order without a live run, else
+    none; a ticket the owner stopped (`held`, #842) is never one of them."""
     unblocked = [r["number"] for r in ready if isinstance(r.get("number"), int)
                  and n in (r.get("blocked_by") if isinstance(r.get("blocked_by"), list) else [])]
+    passed = [m for m in unblocked if m in held]
+    unblocked = [m for m in unblocked if m not in held]
     nxt = None
     if not unblocked:
-        nxt = next((r["number"] for r in ready if isinstance(r.get("number"), int) and r["number"] not in live),
-                   None)
-    return (unblocked or ([nxt] if nxt is not None else [])), {"ticket": n, "unblocked": unblocked, "next": nxt}
+        for m in (r["number"] for r in ready if isinstance(r.get("number"), int)):
+            if m in held:
+                if m not in passed:
+                    passed.append(m)
+            elif m not in live:
+                nxt = m
+                break
+    return (unblocked or ([nxt] if nxt is not None else []),
+            {"ticket": n, "unblocked": unblocked, "next": nxt}, passed)
 
 
 def after_text(after):
@@ -601,6 +610,38 @@ def print_role_start(record):
     print(json.dumps({key: record[key] for key in ("id", "role", "model", "effort", "pid", "log", "output")}))
 
 
+def stop_role_run(repo, role_id, *, any_host=False):
+    """End one role run and settle it, so that a stopped writer no longer holds its ticket. The settled record."""
+    record = roles.stop_role(repo.key, role_id, any_host=any_host)
+    if record["outcome"] is None:
+        raise Problem(f"role {role_id} still has live or uncertain descendants")
+
+    def settle(found):
+        if found["outcome"] == "usage-limit":
+            return mark_role_budget(found)
+        if "writer_owner" in found and found["outcome"] == "ok":
+            return {"outcome": "stopped", "error": "role stopped"}
+        return None
+
+    return roles.settle(repo.key, record["id"], settle, any_host=any_host)
+
+
+def stop_ticket_roles(repo, n):
+    """End ticket n's live role runs, whichever host launched them, and settle its writers, one that ended without a
+    `role wait` too (#842). The ids of the runs that were live."""
+    ended = []
+    try:
+        for record in roles.roles_of(repo.key, n):
+            live = not record.get("ended_at") and roles.role_live(record)
+            if live or ("writer_owner" in record and not record.get("released_at")):
+                stop_role_run(repo, record["id"], any_host=True)
+            if live:
+                ended.append(record["id"])
+    except (OSError, KeyError, TypeError, ValueError) as err:
+        raise Problem(f"cannot stop the role runs of #{n}: {one_line(str(err))}") from None
+    return ended
+
+
 def cmd_role(repo, args):
     if args.action == "start":
         provider = args.provider
@@ -686,34 +727,23 @@ def cmd_role(repo, args):
             roles.launch(repo.key, record, argv, env, prompt)
         print_role_start(record)
         return
-    stop = args.action == "stop"
-    if stop:
-        record = roles.stop_role(repo.key, args.id)
-        if record["outcome"] is None:
-            raise Problem(f"role {args.id} still has live or uncertain descendants")
+    if args.action == "stop":
+        record = stop_role_run(repo, args.id)
+        emit(args.json, record, record["outcome"])
+        return
+    if getattr(args, "no_timeout", False):
+        wait_timeout = None
     else:
-        if getattr(args, "no_timeout", False):
-            wait_timeout = None
-        else:
-            if not math.isfinite(args.timeout) or args.timeout < 0:
-                raise Problem("--timeout must be a finite nonnegative number of seconds")
-            wait_timeout = args.timeout
-        record = roles.wait_role(repo.key, args.id, wait_timeout)
+        if not math.isfinite(args.timeout) or args.timeout < 0:
+            raise Problem("--timeout must be a finite nonnegative number of seconds")
+        wait_timeout = args.timeout
+    record = roles.wait_role(repo.key, args.id, wait_timeout)
 
     def settle(found):
-        if found["outcome"] == "usage-limit":
-            return mark_role_budget(found)
-        if stop:
-            if "writer_owner" in found and found["outcome"] == "ok":
-                return {"outcome": "stopped", "error": "role stopped"}
-            return None
-        return writer_commit(repo, found)
+        return mark_role_budget(found) if found["outcome"] == "usage-limit" else writer_commit(repo, found)
 
     if record["outcome"]:
         record = roles.settle(repo.key, record["id"], settle)
-    if stop:
-        emit(args.json, record, record["outcome"])
-        return
     if args.json:
         print(json.dumps(record))
     if record["outcome"] == "ok":
