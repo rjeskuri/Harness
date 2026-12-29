@@ -21,7 +21,7 @@ sys.path.insert(0, str(LIB))
 from harness_lib import gemini_role, roles
 from harness_lib.cli import Parser, Problem
 from harness_lib.codex import exec_prefix
-from harness_lib.gpt import UNAVAILABLE, gpt_status
+from harness_lib.gpt import UNAVAILABLE, gpt_status, sol_check_off
 from harness_lib.backups import SETTING, sensitive_patterns
 from harness_lib.paths import path_key
 from harness_lib.repo import main_checkout
@@ -126,12 +126,6 @@ FINDING = {"type": "object", "additionalProperties": False, "required": ["path",
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["findings", "prior_fixed"],
           "properties": {"findings": {"type": "array", "items": FINDING},
                          "prior_fixed": {"type": "array", "items": {"type": "boolean"}}}}
-
-
-def sol_check_off():
-    """The owner's switch for Sol's ticket check: HARNESS_SOL_CHECK=off, or the file ~/.claude/harness/sol-check-off."""
-    return (os.environ.get("HARNESS_SOL_CHECK", "").strip().lower() == "off"
-            or Path(os.path.expanduser("~/.claude/harness/sol-check-off")).exists())
 
 
 def changed_inputs(repo, base, head, allowed, patterns, folder):

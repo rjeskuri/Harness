@@ -9,6 +9,13 @@ from harness_lib.repo import main_checkout
 from harness_lib.settings import committed_env, setting, setting_from, settings_env
 
 UNAVAILABLE = 75
+SOL_CHECK_OFF = "Sol check switched off by HARNESS_SOL_CHECK=off or ~/.claude/harness/sol-check-off"
+
+
+def sol_check_off():
+    """The owner's switch for Sol's ticket check: HARNESS_SOL_CHECK=off, or the file ~/.claude/harness/sol-check-off."""
+    return (os.environ.get("HARNESS_SOL_CHECK", "").strip().lower() == "off"
+            or os.path.exists(os.path.expanduser("~/.claude/harness/sol-check-off")))
 
 
 @lru_cache(maxsize=None)
