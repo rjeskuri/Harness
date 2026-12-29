@@ -4,17 +4,15 @@ import subprocess
 
 from codex_support import CodexTestCase
 from guards_support import HOOKS
+from land_support import add_origin, gh_env, setUpModule, tearDownModule, write_scenario
 import test_land_owner as owner
-from test_land_owner import setUpModule, tearDownModule
 
 
 class CodexPretoolRules(CodexTestCase):
     def setUp(self):
         super().setUp()
-        scenario = self.tmp / "gh.json"
-        self.write(scenario, json.dumps({"calls": owner.gh_answers()}))
-        self.env.update(HARNESS_GH=str(owner._GH["gh"]), FAKEGH_SCENARIO=str(scenario),
-                        FAKEGH_LOG=str(self.tmp / "gh.log"))
+        add_origin(self.repo, self.env)
+        self.env.update(gh_env(write_scenario(self.tmp / "gh.json", owner.gh_answers())))
 
     def shell(self, command, **kwargs):
         return self.judge(command, tool="Bash", cwd=self.ticket, **kwargs)
@@ -37,6 +35,7 @@ class CodexPretoolRules(CodexTestCase):
         self.assertEqual(len(json.loads(result.stdout)), 1)
 
     def test_manual_land_denied_from_codex(self):
+        """Of three pull requests with a green check and a review, the two that are `manual-land` are denied."""
         for pr in (57, 312, 58):
             transcript = owner.write_transcript(self.tmp / f"{pr}.jsonl", owner.owner_landing(pr), self.repo)
             for cmd in (f"harness-pr land {pr}", f"gh api repos/o/proj/pulls/{pr}/merge -X PUT",

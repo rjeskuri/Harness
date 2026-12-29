@@ -1,40 +1,46 @@
 #!/usr/bin/env python3
-"""PreToolUse hook (matcher: Bash; #452, epic #439): only the owner's own `/harness:land P` lands a `manual-land`
-pull request.
+"""PreToolUse hook (matcher: Bash; #452, epic #439; #845, epic #832): a session's own merge is held to the land rule
+(lib/harness_lib/merge_rule.py, by which `harness-pr land` refuses), and only the owner's own `/harness:land P` lands a
+pull request that waits for the owner.
 
-`harness-pr land --loop` refuses a manual-land PR (#451), but --loop is a flag the caller sets itself, and any
-session may run `harness-pr land P` (`Bash(harness-pr:*)` is allowed). So this hook walks the command with
-branch_guard.py's walker (each simple command in the directory it runs in, after cd and pushd, and inside sh -c,
+`harness-pr land --loop` leaves such a PR to the owner (#451, #843), but --loop is a flag the caller sets itself, and
+any session may run `harness-pr land P` (`Bash(harness-pr:*)` is allowed) or `gh pr merge P`. So this hook walks the
+command with branch_guard.py's walker (each simple command in the directory it runs in, after cd and pushd, and inside sh -c,
 eval, a heredoc a shell reads and substitutions) and judges each part whose command word lands a pull request:
-  - `harness-pr land P`, its options anywhere;
-  - `gh pr merge [P | URL | branch]`, none naming the current branch's PR in the part's directory, -R/--repo kept;
-  - `gh api ... pulls/P/merge` with -X PUT or --method PUT (any other method merges nothing), a literal
-    repos/OWNER/REPO/ in the path read as -R OWNER/REPO.
-For each it reads `gh pr view <selector> --json number,labels,closingIssuesReferences` in that directory and, as
-harness-pr's manual_land does (gh's closingIssuesReferences carries no labels), `gh issue view N --json labels` for
-each ticket the PR closes until one has `manual-land`. A PR with the label on it or on such a ticket gets through
-(no decision) only when the event has no agent_id (the main session, not a subagent) and the newest transcript entry
-whose origin is {"kind": "human"} is the /harness:land command whose <command-args> start with P (the first
-whitespace-separated word, read as harness-pr reads P, so `570` is not 57); else it is denied, the reason naming
-`/harness:land P`. A PR without the label gets no decision.
+  - `harness-pr land P`, its options anywhere, in the project --repo or --worktree names;
+  - a plain merge: `gh pr merge [P | URL | branch]`, none naming the current branch's PR in the part's directory, and
+    `gh api ... pulls/P/merge` with the method PUT (any other method merges nothing).
+
+A PR waits for the owner when `manual-land` is on it or on a ticket it closes (gh's closingIssuesReferences carries no
+labels, so `gh issue view N --json labels` reads each), or when it touches an owner path (merge_rule.owner_waits). It
+gets through (no decision) only when the event has no agent_id (the main session, not a subagent) and the newest
+transcript entry whose origin is {"kind": "human"} is the /harness:land command whose <command-args> start with P (the
+first whitespace-separated word, read as harness-pr reads P, so `570` is not 57); else it is denied, the reason naming
+`/harness:land P`.
+
+That question is all `harness-pr land P` is asked: the tool checks the rest itself. A plain merge gets the whole rule,
+whoever asked for it: no check at the head failed or still running (autoland.overall), then merge_rule.judge. The facts
+are those of the checkout the part runs in; a merge that names another repository is denied, and so is a part whose PR,
+repository or directory only the shell knows (`$PR`, `$(...)`, what xargs adds). Any other PR gets no decision.
 
 `harness-work finish N --pr P` (#635; `--repo PATH` reads labels in that project) readies PR P and runs
 `harness-pr land P --loop`. Bound roles and native subagents are refused before label checks, as they are for role
-management, dispatch, stop (#842) and provider launches. The main Claude and Codex sessions can finish a manual-land PR
-at ready. Unreadable labels deny finish. A direct land of a manual-land PR from `codex-main` is denied regardless of
-transcript.
+management, dispatch, stop (#842) and provider launches. The main Claude, Codex and Gemini sessions can finish a PR that
+waits for the owner at ready. Unreadable labels deny finish. A direct land or merge of such a PR from `codex-main` or
+`gemini-main` is denied regardless of transcript.
 
 A part that starts a session (`claude` with --bg, -p or --print) whose prompt starts with /harness:land is denied,
 on any PR and in any session: dispatch only ever sends /harness:work N. Any of its arguments counts as the prompt,
 and so does what a heredoc, a here-string or the command piped into it puts on its stdin.
 
 A part whose command word is anything else (git commit -m "...", echo, gh pr create --body "...") lands nothing,
-whatever its text holds. The walker runs for text naming a relevant tool, and gh runs only for a landing part.
+whatever its text holds. The walker runs for text naming a relevant tool; gh, git and merge_rule.py only for a landing
+part.
 
-When the labels or the transcript cannot be read, a `harness-pr land ... --loop` (which refuses a manual-land PR
-anyway) is denied and anything else gets no decision, with one stderr line saying so, as the other hooks fail open.
-A deny is hookio's PreToolUse deny, exit 0; letting a call through is no decision, never allow or ask, so the
-permission rules still apply. See docs/design.md (Hooks).
+What cannot be read (gh, git or the transcript, or no time left of BUDGET, one deadline for all parts of the command)
+is a denial that says to retry, never a yes. So is any other error while a plain merge is judged. Every other error
+fails open, as in the other hooks: one stderr line and no decision. A deny is hookio's PreToolUse deny, exit 0; letting
+a call through is no decision, never allow or ask, so the permission rules still apply. See docs/design.md (Hooks).
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
 
@@ -45,6 +51,7 @@ import os
 import re
 import sys
 import time
+from typing import NamedTuple
 
 _LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 if _LIB not in sys.path:
@@ -52,7 +59,7 @@ if _LIB not in sys.path:
 try:
     from harness_lib import roles
     from harness_lib.cli import Problem
-    from harness_lib.gh import gh_json
+    from harness_lib.gh import gh_json, repo_slug
     from harness_lib.hookio import deny, hook_cwd, read_input, run_fail_open
 except Exception as exc:  # fail open, like the __main__ wrapper below: one line, exit 0
     sys.stderr.write(f"land_owner.py: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}\n")
@@ -62,13 +69,14 @@ MANUAL_LAND = "manual-land"
 LAND_COMMAND = "/harness:land"
 CODEX_MAIN = "codex-main"  # codex_pretool.py's agent_id for the main Codex session (a role is codex-<role>)
 GEMINI_MAIN = "gemini-main"  # gemini_pretool.py's agent_id for the main Gemini session (a role is gemini-<role>)
-MAIN_AGENTS = {CODEX_MAIN, GEMINI_MAIN}
+MAIN_AGENTS = {CODEX_MAIN: "Codex", GEMINI_MAIN: "Gemini"}
 LANDING_WORD = re.compile(r"(?<![\w-])(?:harness-pr|harness-work|gh|claude|codex|agy|gemini)(?![\w-])")
 FINISH_VALUES = {"--pr", "--repo"}  # harness-work finish's options that take a value
-BUDGET = 25.0  # seconds for every gh call together; hooks.json gives the hook 30
+BUDGET = 25.0  # seconds for every gh and git call of all parts together; hooks.json gives the hook 30
 GH_TIMEOUT = 10.0
-PR_FIELDS = "number,labels,closingIssuesReferences"
-LAND_VALUES = {"--rounds", "--timeout"}  # harness-pr land's options that take a value
+PR_FIELDS = "number,state,labels,closingIssuesReferences"
+RULE_FIELDS = f"{PR_FIELDS},headRefName,headRefOid,statusCheckRollup"  # and what merge_rule.gather_facts reads
+LAND_VALUES = {"--repo", "--worktree", "--rounds", "--timeout"}  # harness-pr land's options that take a value
 MERGE_VALUES = set("-b --body -F --body-file -t --subject -A --author-email --match-head-commit -R --repo".split())
 API_VALUES = set(
     "-X --method -f --raw-field -F --field -H --header --input -q --jq -t --template --cache -p --preview "
@@ -76,19 +84,32 @@ API_VALUES = set(
 )
 LAUNCH_FLAGS = {"--bg", "-p", "--print"}
 PR_NUMBER = re.compile(r"#?(\d+)$")  # harness-pr's P: 57 or #57
-MERGE_PATH = re.compile(r"(?:^|/)pulls/(\d+)/merge/?(?:[?#]|$)")
-REPO_PATH = re.compile(r"/?repos/([^/{}]+)/([^/{}]+)/pulls/")
+PR_URL = re.compile(r"https?://([^/]+/[^/]+/[^/]+)/pull/(\d+)", re.I)  # HOST/OWNER/REPO and the number
+MERGE_PATH = re.compile(r"(?:(.*)/)?pulls/(.+)/merge/?(?:[?#].*)?$", re.S)  # what names the repository, the number
+API_ROOT = re.compile(r"(?:https?://api\.github\.com)?/*(?:repos/)?", re.I)
+OWN_REPO = {"", "{owner}/{repo}", ":owner/:repo"}  # gh api fills these from the checkout
+SHELL_ONLY = re.compile(r"[$`]")
 COMMAND_NAME = re.compile(r"<command-name>\s*(.*?)\s*</command-name>", re.S)
 COMMAND_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
+BY_HAND = "The owner can merge it from their own terminal, where no hook runs."  # how each denial of a land ends
 LAUNCH_REASON = (
     "A session started with a /harness:land prompt would land a pull request without the owner: only the owner's "
     "own /harness:land P, typed in the main session, lands a manual-land PR, and dispatch launches /harness:work N "
-    "only. Leave the PR in review for the owner."
+    f"only. Leave the PR in review for the owner. {BY_HAND}"
 )
 
 
-class Unread(Exception):
-    """The labels or the transcript could not be read, so the land cannot be judged."""
+class Unread(Problem):
+    """gh, git or the transcript could not be read, so the land cannot be judged."""
+
+
+class Land(NamedTuple):
+    """A part that lands a pull request."""
+
+    tool: str  # "gh" (a plain merge), "harness-pr" or "harness-work" (finish)
+    selector: str | None  # its number, a branch, "" for the current branch's PR, None when only the shell knows it
+    repo: str | None = None  # the repository gh is told, None for the checkout's own
+    path: str | None = None  # the checkout harness-pr or harness-work is told, None for the part's directory
 
 
 def branch_guard():
@@ -104,60 +125,85 @@ def branch_guard():
 # ---------- which parts land a pull request ----------
 
 
-def api_method(args: list[str]) -> str:
-    """gh api's method as given (-X PUT, -XPUT, --method PUT, --method=PUT), upper-cased; "" when none is."""
-    method = ""
-    for k, a in enumerate(args):
-        if a == "--":
-            break
-        if a in ("-X", "--method") and k + 1 < len(args):
-            method = args[k + 1]
-        elif a.startswith("--method="):
-            method = a[len("--method=") :]
-        elif a.startswith("-X") and len(a) > 2:
-            method = a[2:]
-    return method.upper()
+def parsed(args: list[str], values: set) -> tuple[list[str], list[tuple[str, str]]]:
+    """(the words, [(option, its value or "")]) of `args` as gh and argparse read them: an option in `values` takes
+    what follows its `=` or the rest of its own word (-Rx, also behind short flags, -sdRx), else the next word."""
+    words, options, rest = [], [], list(args)
+    while rest:
+        word = rest.pop(0)
+        if word == "--":
+            return words + rest, options
+        if word == "-" or not word.startswith("-"):
+            words.append(word)
+            continue
+        if word.startswith("--"):
+            option, given, value = word.partition("=")
+        else:
+            at = next((k for k in range(1, len(word)) if "-" + word[k] in values), len(word) - 1)
+            options += [("-" + letter, "") for letter in word[1:at]]
+            option, given = "-" + word[at], word[at + 1 :]
+            value = given[1:] if given.startswith("=") else given
+        if option in values and not given and rest:
+            value = rest.pop(0)
+        options.append((option, value))
+    return words, options
 
 
-def landing(guard, name: str, args: list[str]):
-    """(selector, repo, loop) when the part lands a pull request, else None: the selector is the PR's number,
-    gh pr merge's URL or branch as given, or "" for the current branch's PR; repo a -R value or None; loop
-    whether it is `harness-pr land --loop`."""
+def last(options: list[tuple[str, str]], *names: str) -> str | None:
+    """The value of the last of `options` called one of `names`: the one gh and argparse keep."""
+    return next((value for option, value in reversed(options) if option in names), None)
+
+
+def landing(guard, name: str, args: list[str]) -> Land | None:
+    """The land a part makes with `harness-pr land`, `gh pr merge` or a PUT to pulls/P/merge, else None. A number it
+    cannot read is a Land too: codex_pretool.py and gemini_pretool.py refuse a role every Land."""
     if name == "harness-pr":
-        words = guard.plain_args(args, LAND_VALUES)
-        number = PR_NUMBER.match(words[1]) if words[:1] == ["land"] and len(words) > 1 else None
-        return (number.group(1), None, "--loop" in args) if number else None
+        words, options = parsed(args, LAND_VALUES)
+        if words[:1] != ["land"] or len(words) < 2:
+            return None
+        number = PR_NUMBER.match(words[1]) if len(words) == 2 else None
+        return Land(name, number.group(1) if number else None, path=last(options, "--repo", "--worktree"))
     if name != "gh":
         return None
-    if args[:1] == ["api"]:
-        words = guard.plain_args(args[1:], API_VALUES)
-        merge = MERGE_PATH.search(words[0]) if words else None
-        if merge is None or api_method(args[1:]) != "PUT":
+    words, options = parsed(args, API_VALUES if args[:1] == ["api"] else MERGE_VALUES)
+    if ("--help", "") in options or ("-h", "") in options:
+        return None
+    if words[:1] == ["api"]:
+        merge = next(filter(None, map(MERGE_PATH.match, words[1:])), None)
+        if merge is None or (last(options, "-X", "--method") or "").upper() != "PUT":
             return None
-        repo = REPO_PATH.match(words[0])
-        return merge.group(1), f"{repo.group(1)}/{repo.group(2)}" if repo else None, False
-    words = guard.plain_args(args, MERGE_VALUES)
+        number, repo = PR_NUMBER.match(merge.group(2)), API_ROOT.sub("", merge.group(1) or "", count=1)
+        host = last(options, "--hostname") or "github.com"
+        repo = f"{host}/{repo}" if host.lower() != "github.com" else None if repo in OWN_REPO else repo
+        return Land(name, number.group(1) if number else None, repo)
     if words[:2] != ["pr", "merge"]:
         return None
-    selector = words[2] if len(words) > 2 else ""
-    number = PR_NUMBER.match(selector)
-    return number.group(1) if number else selector, guard.option_value(args, ("-R", "--repo")), False
+    selector, repo = "".join(words[2:3]), last(options, "-R", "--repo")
+    number, url = PR_NUMBER.match(selector), PR_URL.match(selector)
+    if len(words) > 3 or SHELL_ONLY.search(selector):
+        selector = None
+    elif url:
+        repo, selector = url.groups()
+    elif number:
+        selector = number.group(1)
+    return Land(name, selector, repo)
 
 
-def finishing(guard, name: str, args: list[str]):
-    """(P, its --repo or None) when the part is `harness-work finish N --pr P` (#635), which readies PR P and runs
-    `harness-pr land P --loop` in a process no hook sees; else None."""
+def finishing(guard, name: str, args: list[str]) -> Land | None:
+    """The land of `harness-work finish N --pr P` (#635), which readies PR P and runs `harness-pr land P --loop` in a
+    process no hook sees; else None."""
     if name != "harness-work" or guard.plain_args(args, FINISH_VALUES)[:1] != ["finish"]:
         return None
     number = PR_NUMBER.match(guard.option_value(args, ("--pr",)) or "")
-    return (number.group(1), guard.option_value(args, ("--repo",))) if number else None
+    return Land(name, number.group(1), path=guard.option_value(args, ("--repo",))) if number else None
 
 
 def role_refusal(guard, name, args):
     if name == "harness-work":
         words = guard.plain_args(args, FINISH_VALUES)
         if words and words[0] in ("role", "dispatch", "stop", "finish"):
-            return f"Only the main session may run harness-work {words[0]}."
+            why = f"Only the main session may run harness-work {words[0]}."
+            return f"{why} {BY_HAND}" if words[0] == "finish" else why
     if name in ("claude", "codex", "agy", "gemini"):
         return f"A subrole cannot launch another provider through {name}."
     return None
@@ -178,7 +224,7 @@ def land_launch(args: list[str], part, before) -> bool:
     return any(starts_land(text) for text in texts)
 
 
-# ---------- the labels ----------
+# ---------- the pull request and its labels ----------
 
 
 def gh_object(args: list[str], cwd: str, deadline: float) -> dict:
@@ -194,28 +240,30 @@ def gh_object(args: list[str], cwd: str, deadline: float) -> dict:
     return data
 
 
-def labelled(labels) -> bool:
-    return isinstance(labels, list) and any(isinstance(x, dict) and x.get("name") == MANUAL_LAND for x in labels)
+def labelled(data: dict) -> bool:
+    labels = data.get("labels")
+    if not isinstance(labels, list):
+        raise Unread("gh printed no list of labels")
+    return any(isinstance(x, dict) and x.get("name") == MANUAL_LAND for x in labels)
 
 
-def gated(selector: str, repo, cwd: str, deadline: float) -> tuple[int, bool]:
-    """(the PR's number, whether `manual-land` is on it or on a ticket it closes), read from gh in `cwd`; Unread
-    when gh cannot tell."""
-    where = ["-R", repo] if repo else []
-    view = gh_object(["pr", "view", *([selector] if selector else []), "--json", PR_FIELDS, *where], cwd, deadline)
+def gated(land: Land, cwd: str, deadline: float) -> tuple[int, bool, dict]:
+    """(the PR's number, whether `manual-land` is on it or on a ticket it closes, its view), read from gh in `cwd`;
+    Unread when gh cannot tell."""
+    selector, fields = land.selector, RULE_FIELDS if land.tool == "gh" else PR_FIELDS
+    view = gh_object(["pr", "view", *([selector] if selector else []), "--json", fields], cwd, deadline)
     number = int(selector) if selector.isdigit() else view.get("number")
     if not isinstance(number, int):
         raise Unread(f"gh pr view {selector or '(the current branch)'} named no pull request")
-    if labelled(view.get("labels")):
-        return number, True
+    if labelled(view):
+        return number, True, view
     refs = view.get("closingIssuesReferences")
     for ref in refs if isinstance(refs, list) else []:
         ticket = ref.get("number") if isinstance(ref, dict) else None
         if isinstance(ticket, int):
-            issue = gh_object(["issue", "view", str(ticket), "--json", "labels", *where], cwd, deadline)
-            if labelled(issue.get("labels")):
-                return number, True
-    return number, False
+            if labelled(gh_object(["issue", "view", str(ticket), "--json", "labels"], cwd, deadline)):
+                return number, True, view
+    return number, False, view
 
 
 # ---------- the owner's prompt ----------
@@ -266,15 +314,57 @@ def lands(text: str, number: int) -> bool:
 # ---------- the decision ----------
 
 
-def refused(number: int, why: str) -> str:
+def refused(number: int, waits: str, why: str) -> str:
     return (
-        f"PR #{number} is manual-land: only the owner's own /harness:land {number}, typed in the main session, "
-        f"lands it, and {why}. Leave it ready in review and report that it waits for /harness:land {number}."
+        f"PR #{number} waits for the owner: {waits}. Only the owner's own /harness:land {number}, typed in the main "
+        f"session, lands it, and {why}. Leave it ready in review and report that it waits for /harness:land {number}. "
+        f"{BY_HAND}"
     )
 
 
+def judged(land: Land, shown: str, here: str, deadline: float, not_the_owner) -> str | None:
+    """Why `land`, the part `shown` that runs in `here`, is denied, or None. not_the_owner(P) says why this call is
+    not the owner's own /harness:land P, "" when it is. Problem when what decides cannot be read."""
+    if land.tool == "harness-work":  # finish leaves a PR that waits for the owner at ready
+        gated(land, here, deadline)
+        return None
+    from harness_lib import autoland, merge_rule  # here, so that a failed import denies a plain merge
+
+    top = autoland.git_call(here, "rev-parse", "--show-toplevel", deadline=deadline).stdout.strip()
+    slug = gh_object(["repo", "view", "--json", "nameWithOwner"], top, deadline).get("nameWithOwner")
+    if not isinstance(slug, str) or "/" not in slug:
+        raise Unread("gh repo view did not name the repository")
+    named = (repo_slug(land.repo or "") or land.repo or slug).lower()
+    if named not in (slug.lower(), f"github.com/{slug.lower()}"):
+        return (
+            f"`{shown}` merges a pull request of {land.repo}, and here only those of {slug} can be judged. Run it "
+            f"from that project's checkout. {BY_HAND}"
+        )
+    number, manual, view = gated(land, here, deadline)
+    why = not_the_owner(number) if manual else ""
+    if why:
+        return refused(number, "it is manual-land", why)
+    if land.tool == "gh":
+        entries = autoland.check_entries(view.get("statusCheckRollup"))
+        checks = autoland.overall(entries)
+        if checks in ("failure", "pending"):
+            bucket, said = ("fail", "failed") if checks == "failure" else ("pending", "are still running")
+            names = ", ".join(e["name"] for e in entries if e["bucket"] == bucket)
+            return f"PR #{number}: checks {said} at its head ({names}), so it may not be merged. {BY_HAND}"
+        verdict, waits = merge_rule.judge(merge_rule.gather_facts(top, slug, number, view, deadline))
+        if verdict == merge_rule.REFUSE:
+            return f"PR #{number}: {waits}. A plain merge needs what harness-pr land needs. {BY_HAND}"
+        waits = "" if verdict == merge_rule.ALLOW else waits
+    elif manual or view.get("state") == "MERGED":  # the owner asked for it, or the land only finishes the cleanup
+        return None
+    else:
+        waits = merge_rule.owner_waits(merge_rule.path_facts(top, slug, number, deadline))
+    why = not_the_owner(number) if waits else ""
+    return refused(number, waits, why) if why else None
+
+
 def refusal(data: dict, command: str, notes: list) -> str | None:
-    """The deny reason for `command`, or None; a land let through unjudged adds its line to `notes`."""
+    """The deny reason for `command`, or None; a land let through on an error adds its line to `notes`."""
     guard = branch_guard()
     cwd = hook_cwd(data)
     state = {"cwd": cwd}
@@ -282,56 +372,52 @@ def refusal(data: dict, command: str, notes: list) -> str | None:
     agent, agent_type = data.get("agent_id"), data.get("agent_type")
     subrole = bool(agent_type or (agent and agent not in MAIN_AGENTS) or roles.bound_role())
     prompt, before = [], None  # prompt: the newest human entry's text, once read
+
+    def not_the_owner(number: int) -> str:
+        if subrole:
+            return f"this call comes from a subagent ({agent_type or 'unnamed'})"
+        if agent in MAIN_AGENTS:
+            return f"this call comes from the main {MAIN_AGENTS[agent]} session, which may only finish it"
+        if not prompt:
+            prompt.append(newest_human(data.get("transcript_path")))
+        return "" if lands(prompt[0], number) else f"the newest prompt the owner typed is not /harness:land {number}"
+
     for part, name, args in guard.walk(state, command):
         if subrole:
             why = role_refusal(guard, name, args)
             if why:
                 return why
-        here = state["cwd"] if state["cwd"] and os.path.isdir(state["cwd"]) else cwd
         if name == "claude" and land_launch(args, part, before):
             return LAUNCH_REASON
         before = part
-        finish = finishing(guard, name, args)
-        found = (finish[0], None, True) if finish else landing(guard, name, args)
-        if found is None:
+        front = part.words[: -len(args) - 1]  # the assignments and wrappers before the command word
+        if any(os.path.basename(word) == "xargs" for word in front):
+            args = [*args, "$(xargs)"]  # it adds words only the shell knows
+        land = finishing(guard, name, args) or landing(guard, name, args)
+        if land is None:
             continue
-        selector, repo, loop = found
-        if finish and finish[1]:  # finish --repo PATH: the PR is that project's
-            target = guard.absolute(finish[1], here)
-            here = target if target and os.path.isdir(target) else here
-        what = f"PR #{selector}" if selector.isdigit() else f"the PR `{guard.shown(part.text)}` merges"
+        if land.tool == "gh" and not land.repo:
+            land = land._replace(repo=next((w[len("GH_REPO=") :] for w in front if w.startswith("GH_REPO=")), None))
+        shown = guard.shown(part.text)
+        here = guard.absolute(land.path, state["cwd"]) if land.path else state["cwd"]
+        if land.tool == "harness-work" and not (here and os.path.isdir(here)):
+            here = cwd
+        if land.selector is None or here is None or SHELL_ONLY.search(land.repo or ""):
+            return (
+                f"Only the shell knows which pull request, repository or directory `{shown}` means, so it is refused, "
+                f"not judged. Retry it with the number and the names written out. {BY_HAND}"
+            )
         try:
-            number, manual = gated(selector, repo, here, deadline)
-            if not manual:
+            why = judged(land, shown, here, deadline, not_the_owner)
+        except Exception as err:
+            unread = isinstance(err, Problem)
+            said = f"`{shown}` cannot be judged ({err if unread else repr(err)})"
+            if land.tool != "gh" and not unread:
+                notes.append(f"{said}; it was let through")
                 continue
-            what = f"PR #{number}"
-            if subrole:
-                return refused(number, f"this call comes from a subagent ({agent_type or 'unnamed'})")
-            if finish:  # the main session's finish readies a manual-land PR and stops there
-                continue
-            if agent == CODEX_MAIN:
-                return refused(number, "this call comes from the main Codex session, which may only finish it")
-            if agent == GEMINI_MAIN:
-                return refused(number, "this call comes from the main Gemini session, which may only finish it")
-            if not prompt:
-                prompt.append(newest_human(data.get("transcript_path")))
-        except Unread as err:
-            if finish:
-                return (
-                    f"Cannot tell whether {what} is manual-land ({err}), so this harness-work finish is refused: "
-                    "finish refuses labels it cannot read anyway. Retry it once gh answers."
-                )
-            if loop:
-                return (
-                    f"Cannot tell whether {what} is manual-land and the owner asked for it ({err}), so this --loop "
-                    f"land is refused: harness-pr land --loop refuses a manual-land PR anyway. Retry it, or leave "
-                    f"the PR for the owner's /harness:land {selector}."
-                )
-            notes.append(f"cannot tell whether {what} is manual-land and the owner asked for it ({err}); "
-                         "the land was let through unchecked")
-            continue
-        if not lands(prompt[0], number):
-            return refused(number, f"the newest prompt the owner typed is not /harness:land {number}")
+            why = f"{said}, so it is refused. Retry it once gh and git answer. {BY_HAND}"
+        if why:
+            return why
     return None
 
 

@@ -5,17 +5,19 @@ these tests read from the ticket:
   - hooks.json wires no land_ask.py, and every other hook keeps its event, matcher, place, command and timeout
     (land_owner.py, added by #452 and pinned by test_land_owner.py, left out of that comparison);
   - no hook hooks.json wires for Bash (the list read from hooks.json itself) answers ask or deny for
-    `harness-pr land 57`, `cd <worktree> && harness-pr land 57` or `harness-pr land 57 --accept-findings`, whatever
-    risk label the ticket PR 57 closes carries (risk:high, risk:low, none), from a ticket worktree or from the main
-    checkout; each hook exits 0 with nothing on stderr (exit 2 blocks the call, and a hook failing open is silent
-    for the wrong reason);
+    `harness-pr land 57`, `cd <worktree> && harness-pr land 57` or `harness-pr land 57 --accept-findings`, nor, since
+    PR 57 is checked and reviewed and touches no path of the owner's (#845), for `gh pr merge 57`, whatever risk label
+    the ticket PR 57 closes carries (risk:high, risk:low, none), from a ticket worktree or from the main checkout; each
+    hook exits 0 with nothing on stderr (exit 2 blocks the call, and a hook failing open is silent for the wrong
+    reason);
   - land_ask.py stays, for sessions that started before the change, as a silent stub: on any stdin (empty, a land
     event, text that is not JSON) it prints nothing, exits 0 and runs no gh.
 
 Hooks run as Claude Code runs them: `python3 <hook>`, the PreToolUse event on stdin, a temporary HOME and temporary
-git repos (guards_support.GuardTestCase). gh is fakegh.py behind a wrapper written once per module, given as
-HARNESS_GH and first on PATH as `gh`, so every gh call any hook makes is logged to FAKEGH_LOG. Each hook's first row
-is its own process; its further rows run in this process (gitrepo_support.run_in_process), held to the same contract.
+git repos (guards_support.GuardTestCase), whose origin git can fetch. gh is fakegh.py behind a wrapper written once per
+module (land_support.py), given as HARNESS_GH and first on PATH as `gh`, so every gh call any hook makes is logged to
+FAKEGH_LOG. Each hook's first row is its own process; its further rows run in this process
+(gitrepo_support.run_in_process), held to the same contract.
 
 Run: python3 -m unittest discover -s plugins/harness/tests -p test_land_unasked.py -v
 """
@@ -23,7 +25,6 @@ Run: python3 -m unittest discover -s plugins/harness/tests -p test_land_unasked.
 from __future__ import annotations
 
 import json
-import os
 import re
 import shlex
 import subprocess
@@ -31,8 +32,8 @@ import sys
 import unittest
 from pathlib import Path
 
-import guards_support
-from guards_support import SYSTEM_PATH, GuardTestCase
+from guards_support import GuardTestCase
+from land_support import add_origin, gh_env, pull, review_of, setUpModule, tearDownModule, write_scenario
 
 TESTS = Path(__file__).resolve().parent
 PLUGIN = TESTS.parent
@@ -81,35 +82,6 @@ EXPECTED_WIRING = {
     ],
 }
 
-# The fake gh: fakegh.py run under this interpreter, so FAKEGH_SCENARIO and FAKEGH_LOG work as they always do.
-WRAPPER = """#!@PYTHON@ -IS
-import runpy
-import sys
-
-FAKEGH = @FAKEGH@
-sys.argv[0] = FAKEGH
-runpy.run_path(FAKEGH, run_name="__main__")
-"""
-
-_GH: dict = {}
-
-
-def setUpModule() -> None:
-    """guards_support's shared folder, and the fake gh once for every test: a new executable costs time on macOS."""
-    guards_support.setUpModule()
-    gh = guards_support._SHARED["base"] / "bin" / "gh"
-    gh.parent.mkdir()
-    gh.write_text(
-        WRAPPER.replace("@PYTHON@", sys.executable).replace("@FAKEGH@", repr(str(TESTS / "fakegh.py"))),
-        encoding="utf-8",
-    )
-    gh.chmod(0o755)
-    _GH["gh"] = gh
-
-
-def tearDownModule() -> None:
-    guards_support.tearDownModule()
-
 
 def hooks_json() -> dict:
     return json.loads(HOOKS_JSON.read_text(encoding="utf-8"))
@@ -156,34 +128,13 @@ def bash_hooks() -> list:
     return found
 
 
-def pr_answer(pr: int, ticket: int, head: str) -> dict:
-    """gh pr view `pr` closing `ticket`, in gh's own shape; the PR carries no label (land_owner.py, #452, reads them)."""
-    ref = {
-        "id": f"I_kwDO{ticket:04d}",
-        "number": ticket,
-        "url": f"https://github.com/o/proj/issues/{ticket}",
-        "repository": {"id": "R_kgDO1", "name": "proj", "owner": {"id": "U_1", "login": "o"}},
-    }
-    return {"contains": ["pr", "view", str(pr)],
-            "stdout_json": {"closingIssuesReferences": [ref], "headRefName": head, "labels": []}}
-
-
-def issue_answer(ticket: int, labels) -> dict:
-    """gh issue view `ticket` answering its labels, in gh's own shape."""
-    return {
-        "contains": ["issue", "view", str(ticket)],
-        "stdout_json": {"labels": [{"id": f"LA_{ticket}_{i}", "name": name, "description": "", "color": "ededed"}
-                                   for i, name in enumerate(labels)]},
-    }
-
-
 class LandUnaskedTests(GuardTestCase):
     maxDiff = None
 
     def setUp(self) -> None:
         super().setUp()
         self.repo = self.make_repo("proj")
-        self.git(self.repo, "remote", "add", "origin", "https://github.com/o/proj.git")
+        add_origin(self.repo, self.env)
         # A ticket worktree where harness-work puts it, on the ticket's branch.
         self.ticket_worktree = self.repo / ".claude" / "worktrees" / f"t-{TICKET}-fix-login"
         self.git(self.repo, "worktree", "add", "-q", "-b", TICKET_BRANCH, str(self.ticket_worktree))
@@ -191,22 +142,13 @@ class LandUnaskedTests(GuardTestCase):
         self.scenarios = {}
         for risk, labels in RISKS.items():
             path = self.tmp / f"scenario-{risk.replace(':', '-').replace(' ', '-')}.json"
-            path.write_text(json.dumps({"calls": [pr_answer(PR, TICKET, TICKET_BRANCH), issue_answer(TICKET, labels)]}),
-                            encoding="utf-8")
-            self.scenarios[risk] = path
+            self.scenarios[risk] = write_scenario(path, pull(PR, tickets={TICKET: labels}, reviews=[review_of()]))
 
     def gh_env(self, risk: str, project: Path) -> dict:
         """The hook's environment beyond the test's: the fake gh answering for `risk`, on HARNESS_GH and on PATH,
         and the plugin and project directories Claude Code gives a plugin hook."""
-        gh = _GH["gh"]
-        return {
-            "HARNESS_GH": str(gh),
-            "PATH": str(gh.parent) + os.pathsep + SYSTEM_PATH,
-            "FAKEGH_SCENARIO": str(self.scenarios[risk]),
-            "FAKEGH_LOG": str(self.gh_log),
-            "CLAUDE_PLUGIN_ROOT": str(PLUGIN),
-            "CLAUDE_PROJECT_DIR": str(project),
-        }
+        return dict(gh_env(self.scenarios[risk]), FAKEGH_LOG=str(self.gh_log), CLAUDE_PLUGIN_ROOT=str(PLUGIN),
+                    CLAUDE_PROJECT_DIR=str(project))
 
     def gh_calls(self) -> list:
         if not self.gh_log.exists():
@@ -250,6 +192,7 @@ class LandUnaskedTests(GuardTestCase):
             f"harness-pr land {PR}",
             f"cd {worktree} && harness-pr land {PR}",
             f"harness-pr land {PR} --accept-findings",
+            f"gh pr merge {PR} --squash --delete-branch",
         )
         places = {"ticket worktree": self.ticket_worktree, "main checkout": self.repo}
         for hook in hooks:
