@@ -19,6 +19,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -35,7 +36,7 @@ from harness_lib.work_roles import *
 
 def waiting_handoffs():
     # The stored expiry applies to automatic polling. The request survives it.
-    return (request for request in pending_handoffs() if time.time() < request["expires"])
+    return (request for _, request in pending_handoffs() if time.time() < request["expires"])
 
 
 def successor_runs(repo, request, records):
@@ -144,10 +145,50 @@ def retry_handoffs(args):
         delay = min(10, delay * 2)
 
 
+def folder_gone(path):
+    """Whether no folder is at `path`. One that cannot be looked at (no permission) is not gone."""
+    try:
+        return not stat.S_ISDIR(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+
+
+def set_aside_handoff(path, request, why):
+    """Move a dead request to handoffs-dead and say so once. Not when it was replaced or served since it was read;
+    an earlier file of that name there is kept."""
+    try:
+        with dispatch_lock():
+            if read_handoff(path) != request:
+                return
+            folder = Path(harness_home("dispatch", "handoffs-dead"))
+            folder.mkdir(parents=True, exist_ok=True)
+            target, copy = folder / path.name, 1
+            while os.path.lexists(target):
+                copy += 1
+                target = folder / f"{path.stem}.{copy}{path.suffix}"
+            path.rename(target)
+    except (OSError, Problem) as err:
+        warn(f"dispatch after #{request['parent']}: {why}, but it cannot be set aside: {err}")
+        return
+    warn(f"dispatch after #{request['parent']}: {why}; set aside in {target}")
+
+
 def recover_handoffs(args, repo=None):
-    """A regular dispatch can try old requests once without restarting their polling window."""
-    expired = [r for r in pending_handoffs() if r["expires"] <= time.time()
-               and (repo is None or r["repo"] == repo.main)]
+    """A regular dispatch can try old requests once without restarting their polling window. A dead one (its folder is
+    gone, or its window ended more than HANDOFF_KEEP ago) is set aside instead (#855)."""
+    expired = []
+    for path, request in list(pending_handoffs()):
+        if repo is not None and request["repo"] != repo.main:
+            continue
+        age = time.time() - request["expires"]
+        if folder_gone(request["repo"]):
+            set_aside_handoff(path, request, f"its folder {request['repo']} is gone")
+        elif age > HANDOFF_KEEP:
+            set_aside_handoff(path, request, f"it expired more than {HANDOFF_KEEP // 86400} days ago")
+        elif age >= 0:
+            expired.append(request)
     recheck_handoffs(expired, args.max, all_projects=args.all_projects)
 
 
@@ -864,6 +905,27 @@ def _resolve_watchdog_venue(repo, primary, records, dry_run):
     return venue, driver_from
 
 
+def _watchdog_repo(path):
+    """The Repo of a registered folder, or None when there is no project to read there (#855): the folder is gone, is
+    in no git repository, or its repository has no `origin`. A Problem when git fails for any other reason."""
+    if folder_gone(path):
+        return None
+    try:
+        repo = Repo(path)
+    except Problem:
+        # git says "not a git repository" of a damaged .git too, but there something is left to repair, so it counts.
+        found = run(["git", "-C", path, "rev-parse", "--show-toplevel"], env=dict(os.environ, LC_ALL="C"))
+        if "not a git repository (or any" in found.stderr and not os.path.lexists(os.path.join(path, ".git")):
+            return None
+        raise
+    origin = git(repo.main, "config", "--get", "remote.origin.url")
+    if origin.returncode == 1:          # the key is not set; any other failure is git's own
+        return None
+    if origin.returncode != 0:
+        raise Problem(f"git config failed: {last_line(origin.stderr) or f'exit {origin.returncode}'}")
+    return repo
+
+
 def _watchdog_ticket_issue(repo, n):
     repo._issues.pop((repo.main, n), None)
     issues(repo).drop(n)
@@ -893,7 +955,8 @@ def cmd_watchdog(args, *, save_run_fn=None):
        (counted_tries: each start tried here counts, one that fails or ends on a budget too, #836).
     4. Alert once (macOS notification + board comment) when retries are exhausted or recovery is blocked.
     5. Dispatch ready tickets under the same limit in HARNESS_AUTODISPATCH=1 repos on their resolved driver.
-    A ticket the owner stopped (owner_held, #842) gets none of 2 to 5, only a skip line, until he releases it."""
+    A ticket the owner stopped (owner_held, #842) gets none of 2 to 5, only a skip line, until he releases it.
+    The last line carries the time and calls the queues healthy only when every project could be read (#855)."""
     if args.max < 1:
         raise Problem("--max must be at least 1")
     as_json = wants_json(args)
@@ -904,9 +967,10 @@ def cmd_watchdog(args, *, save_run_fn=None):
         try:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            report = {"skipped": "locked", "dry_run": args.dry_run, "rolled_back": [], "restarted": [],
-                      "exhausted": [], "blocked": []}
-            emit(as_json, report, "Watchdog: already running (locked).")
+            at = iso(now())
+            report = {"skipped": "locked", "at": at, "dry_run": args.dry_run, "rolled_back": [], "restarted": [],
+                      "exhausted": [], "blocked": [], "unread": [], "projects": 0}
+            emit(as_json, report, f"Watchdog {at}: already running (locked).")
             return
 
         agents = Agents()
@@ -924,14 +988,17 @@ def cmd_watchdog(args, *, save_run_fn=None):
             targets = load_registry()
 
         rolled_back, restarted, exhausted, blocked = [], [], [], []
+        tried = []                      # (name, its Repo or None when git could not open it)
         for project in targets:
-            if not os.path.isdir(project.path):
-                continue
             try:
-                repo = Repo(project.path)
+                repo = _watchdog_repo(project.path)
             except Problem as err:
                 warn(f"watchdog: {project.name}: {err}")
+                tried.append((project.name, None))
                 continue
+            if repo is None:
+                continue
+            tried.append((project.name, repo))
             try:
                 if issues(repo).list(["incident"], "open"):
                     continue
@@ -968,8 +1035,8 @@ def cmd_watchdog(args, *, save_run_fn=None):
                 if "status:in-review" in labels:
                     try:
                         in_review_landing = before_landing(repo, n, latest.get("branch")) is not None
-                    except Problem:
-                        in_review_landing = False
+                    except Problem as err:
+                        warn(f"watchdog: {repo.name} #{n}: cannot read its pull requests: {err}")
                 if not (in_progress or is_ready or in_review_landing):
                     continue
                 if owner_held(latest):
@@ -1058,12 +1125,17 @@ def cmd_watchdog(args, *, save_run_fn=None):
                     except Problem as err:
                         warn(f"watchdog: {repo.name}: {err}")
 
+        at = iso(now())
+        unread = [name for name, repo in tried if repo is None or repo.main in unread_mains()]
         report = {
+            "at": at,
             "dry_run": args.dry_run,
             "rolled_back": rolled_back,
             "restarted": restarted,
             "exhausted": exhausted,
             "blocked": blocked,
+            "unread": unread,
+            "projects": len(tried),
         }
         parts = []
         if rolled_back:
@@ -1074,7 +1146,9 @@ def cmd_watchdog(args, *, save_run_fn=None):
             parts.append(f"exhausted {len(exhausted)}")
         if blocked:
             parts.append(f"blocked {len(blocked)}")
-        summary = "Watchdog: " + (", ".join(parts) if parts else "all queues healthy.")
+        if unread:
+            parts.append(f"could not read {len(unread)} of {len(tried)} projects")
+        summary = f"Watchdog {at}: " + (", ".join(parts) if parts else "all queues healthy.")
         emit(as_json, report, summary)
 
 
