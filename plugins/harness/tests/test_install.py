@@ -37,9 +37,10 @@ import tempfile
 import unittest
 
 import launchd_support
+from harness_lib.paths import canonical_path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+REPO = canonical_path(os.path.dirname(os.path.dirname(os.path.dirname(HERE))))      # as install.sh hands it on
 INSTALL = os.path.join(REPO, "scripts", "install.sh")
 SNIPPET = os.path.join(REPO, "user", "settings.snippet.json")
 DIGEST = os.path.join(REPO, "plugins", "harness", "bin", "harness-digest")
