@@ -173,8 +173,9 @@ class Bugs(unittest.TestCase):
         self.assertEqual(set(data), {"path", "lines"})
         self.assertEqual(os.path.realpath(data["path"]), self.file)
         self.assertCountEqual(data["lines"], [
-            {"id": first, "date": "2026-12-29", "ticket": 811, "at": PLACE, "private": False, "text": TEXT},
-            {"id": second, "date": "2026-12-30", "ticket": None, "at": None, "private": False,
+            {"id": first, "date": "2026-12-29", "ticket": 811, "at": PLACE, "review": False, "private": False,
+             "text": TEXT},
+            {"id": second, "date": "2026-12-30", "ticket": None, "at": None, "review": False, "private": False,
              "text": "A flag is read twice."},
         ])
         shown = self.ok("list")

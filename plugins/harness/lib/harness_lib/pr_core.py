@@ -130,8 +130,9 @@ from harness_lib.dismissals import (apply as apply_dismissals, github_snapshots,
 from harness_lib.autoland import (CONVERSATION, behind_main, check_entries as lib_check_entries,
                                   evaluate, fetch_origin, gate_settings, gather_facts, overall, review_counts)
 from harness_lib.owner_comments import answer_rounds, fetch as fetch_owner_comments
-from harness_lib.reviews import (add_rulings, add_ticket, dismissed as round_dismissed, finding_key, latest_round,
-                                 load_rounds, load_rulings, load_tickets, reviews_dir, save_round, text_sha256)
+from harness_lib.reviews import (add_rulings, add_ticket, dismissed as round_dismissed, finding_key, finding_pattern,
+                                 latest_round, load_rounds, load_rulings, load_tickets, reviews_dir, save_round,
+                                 text_sha256)
 from harness_lib.drivers import FAMILIES, PREFER_INDEPENDENT, REVIEW_CHOICES, resolve_choice, resolve_driver
 from harness_lib.independence import UNAVAILABLE as NO_INDEPENDENT, builder_families, gap as independence_gap
 from harness_lib.roles import OUTPUT_LIMIT, load_role
@@ -183,7 +184,6 @@ MANUAL_LAND = "manual-land"               # the owner lands it, with /harness:la
 OWNER_LANDS = 9                           # land --loop's exit on a manual-land PR
 RULING_LINE = re.compile(r"^[ \t]*(?:- )?(Ruling:.*\S)[ \t]*$", re.M)
 OUTSIDE_NOTE = "(outside the files this ticket changed)"
-SENTENCE_END = re.compile(r"[.!?](?= |$)")
 TITLE_SENTENCE = 60          # an out-of-scope ticket's title: at most this much of the finding's first sentence
 AWAIT_FIELDS = "number,title,isDraft,createdAt,url,headRefName,closingIssuesReferences,statusCheckRollup"
 SHA_TEXT = re.compile(r"[0-9a-fA-F]{7,40}")
@@ -333,7 +333,7 @@ class Repo:
 
     def __init__(self, path):
         try:
-            self.root, _common_dir, self.main, self.key = repo_facts(path, git, first_line)
+            self.root, self.common_dir, self.main, self.key = repo_facts(path, git, first_line)
         except RepoError as exc:
             raise Problem(str(exc)) from None
         self.name = os.path.basename(self.main)
@@ -472,7 +472,8 @@ def normal_severity(value):
 
 def load_findings(path, *, require_array=False, text=None):
     """The reviewer's findings: a JSON list (or {"findings": [...]}, or one object per line), normalized to
-    {"path", "line", "severity", "body"}. `text`, when given, is the file's content already read and checked."""
+    {"path", "line", "severity", "body"}, and "pattern" when it has one (finding_pattern). `text`, when given, is the
+    file's content already read and checked."""
     text = read_text(path, "findings file") if text is None else text
     try:
         data = json.loads(text)
@@ -521,10 +522,11 @@ def load_findings(path, *, require_array=False, text=None):
         except (TypeError, ValueError):
             line = None
         path_text = str(item.get("path") or "").strip()
+        pattern = finding_pattern(item)
         findings.append({"path": path_text[2:] if path_text.startswith("./") else path_text,
                          "line": line if line and line > 0 else None,
                          "severity": normal_severity(item.get("severity")),
-                         "body": str(item.get("body") or "").strip()})
+                         "body": str(item.get("body") or "").strip(), **({"pattern": pattern} if pattern else {})})
     return findings
 
 
