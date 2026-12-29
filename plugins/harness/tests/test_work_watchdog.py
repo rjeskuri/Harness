@@ -9,7 +9,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import time
 import unittest
 from pathlib import Path
 
@@ -121,6 +120,16 @@ if os.path.exists(os.environ["AGY_CALLS"] + ".refuse"):      # the session start
     sys.exit(1)
 print(json.dumps({"conversation_id": "0d84951d-25fb-4e76-ab0d-8f40977e48be", "status": "SUCCESS", "response": "done"}))
 '''
+
+
+def exited(pid):
+    """`pid_gone`, reaping `pid` first when it is this process's child (a tool call run in process launched it):
+    an exited child stays a zombie, which `pid_gone` alone takes for a live process."""
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:           # not our child: a tool call in a process of its own launched it
+        pass
+    return pid_gone(pid)
 
 
 class WatchdogAndLivenessTest(WorkTest):
@@ -591,7 +600,7 @@ class WatchdogAndLivenessTest(WorkTest):
             self.assertEqual(len(self.agy_calls()), done + 1)
             path = os.path.join(self.runs_dir(), report["restarted"][0]["run"] + ".json")
             record = self.read_json(path)
-            self.assertTrue(wait_for(lambda pid=record["pid"]: pid_gone(pid)))
+            self.assertTrue(wait_for(lambda pid=record["pid"]: exited(pid)))
             ended = self.clock.replace(tzinfo=dt.timezone.utc).timestamp() + 60
             os.utime(record["log"], (ended, ended))
             env = self.pass_env(minutes=2)
