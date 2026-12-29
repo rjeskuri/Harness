@@ -18,6 +18,8 @@ from harness_lib.pr_core import *
 from harness_lib.pr_core import _host_fn
 
 CHECK_WORDS = {"success": "green", "failure": "red", "pending": "pending", "none": "none"}
+JOB_URL = re.compile(r"/actions/runs/\d+/job/(\d+)")
+NOT_STARTED = "The job was not started because"    # how GitHub's annotation on a job it never started begins (#844)
 
 def check_entries(rollup):
     """The lib's check_entries (so checks, land and the gate agree) over the rollup read through as_list."""
@@ -37,6 +39,37 @@ def failed_logs(repo, failed):
             f"(gh run view {m.group(1)} --log-failed failed: {first_line(done.stderr) or f'exit {done.returncode}'})"
         logs.append({"run": m.group(1), "name": e["name"], "tail": text})
     return logs
+
+
+def job_never_started(repo, entry):
+    """Whether the failed check is a job GitHub never started (#844), by all four signs: its conclusion is failure, it
+    has no steps, its runner name is empty, and an annotation starts with NOT_STARTED. A job or annotations that
+    cannot be read, or not in the shape GitHub gives them, say no: the check stays an ordinary failure."""
+    m = JOB_URL.search(entry["url"])
+    if entry["kind"] != "run" or entry["state"] != "FAILURE" or not m:
+        return False
+    try:
+        job = gh_json(["api", f"repos/{repo.slug()}/actions/jobs/{m.group(1)}"], repo.root)
+        if not isinstance(job, dict) or job.get("conclusion") != "failure" or job.get("steps") != [] \
+                or job.get("runner_name", "?") not in ("", None):
+            return False
+        notes = api_list(repo, f"repos/{repo.slug()}/check-runs/{m.group(1)}/annotations")
+    except Problem:
+        return False
+    return any(isinstance(n, dict) and str(n.get("message") or "").startswith(NOT_STARTED) for n in notes)
+
+
+def never_started(repo, entries):
+    """The failed checks among `entries` when every one of them is a job GitHub never started, else []. Only failed
+    checks are read from GitHub, up to the first ordinary failure."""
+    failed = [e for e in entries if e["bucket"] == "fail"]
+    return failed if all(job_never_started(repo, e) for e in failed) else []
+
+
+def not_started_text(number, never, at=""):
+    """What checks and land say of never_started's checks: their names and pages, never GitHub's reason."""
+    return (f"GitHub never started {', '.join(e['name'] for e in never)} on PR #{number}{at}; open each job's page to "
+            f"see why: {', '.join(e['url'] for e in never)}")
 
 
 def pinned_to(observed, head):
@@ -79,13 +112,17 @@ def cmd_checks(args, *, open_repo_fn=None, pr_view_fn=None):
     moved = bool(head) and not pinned_to(observed, head)
     failed = [e for e in entries if e["bucket"] == "fail"]
     pending = [e for e in entries if e["bucket"] == "pending"]
-    logs = failed_logs(repo, failed) if failed and not moved else []
+    never = never_started(repo, failed) if head and not moved else []
+    logs = failed_logs(repo, failed) if failed and not moved and not never else []    # a job never started has none
     if args.json:
         shown = [{key: e[key] for key in ("name", "state", "bucket", "url")} for e in entries]
         data = {"number": number, "state": state, "checks": shown,
                 "failed": [e["name"] for e in failed], "pending": [e["name"] for e in pending], "logs": logs}
         if head:
-            data.update(requested_head=head, head=observed, outcome="head-changed" if moved else state)
+            data.update(requested_head=head, head=observed,
+                        outcome="head-changed" if moved else "not-started" if never else state)
+        if never:
+            data["not_started"] = [e["name"] for e in never]
         emit(True, data, "")
     if moved:
         if not args.json:
@@ -113,7 +150,9 @@ def cmd_checks(args, *, open_repo_fn=None, pr_view_fn=None):
             print(f"\n--- {log['name']}: gh run view {log['run']} --log-failed (last {RUN_LOG_LINES} lines) ---")
             print(log["tail"])
     sys.stdout.flush()
-    sys.stderr.write(f"harness-pr: checks failed on PR #{number}: {', '.join(e['name'] for e in failed)}\n")
+    said = not_started_text(number, never) if never else \
+        f"checks failed on PR #{number}: {', '.join(e['name'] for e in failed)}"
+    sys.stderr.write(f"harness-pr: {said}\n")
     return 1
 
 

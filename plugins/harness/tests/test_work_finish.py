@@ -5,17 +5,20 @@ The contract these tests hold it to (docs/design.md has it in full):
 - stdout is one JSON object: {"ticket": N, "pr": P, "outcome", "observed_head" (the PR head it last saw),
   "checked_head" (the head whose completed checks it judged, null when none), "reviewed_head" (the commit of the
   latest harness review, null when none), "evidence" {...}, "counters" {...}, "next" (the orchestrator's next action:
-  a non-empty line on every outcome but landed)}. Exits: landed 0, manual-land 9; ci-fix, review, conflict,
-  owner-input, park, refused and post-merge 1. A bad invocation, a flag finish does not take (--accept-findings,
-  --discard) included, is the existing parser's (harness_lib.cli.Parser): one line on stderr naming it, nothing on
+  a non-empty line on every outcome but landed)}. Exits: landed 0, manual-land 9; ci-fix, not-started, review,
+  conflict, owner-input, park, refused and post-merge 1. A bad invocation, a flag finish does not take
+  (--accept-findings, --discard) included, is the existing parser's (harness_lib.cli.Parser): one line on stderr naming it, nothing on
   stdout, exit 1, before any gh call.
 - evidence: on ci-fix `failed` (the failed checks' names) and `logs` ([{"run", "name", "tail"}]) as
   `harness-pr checks P --head H --json` reports them; on conflict `conflicts` (the paths); whenever a land ran,
   `land`: that land's own --json document (#634: merged, merge_commit, catch_up_head, cleanup, canary, ...).
-- Pending checks are waited inside the process: three initial windows of 420 s, then park; the land's initial call
-  and three consecutive reruns on pending, then park. Running finish again resets neither, and pending records no
-  CI attempt. A completed CI result is recorded once in harness-work's attempt store (`ci fail`), a later check run
-  on the same commit being a new result, and the existing stage policy answers (retry and escalate: ci-fix; park).
+- Pending checks are waited inside the process: 13 initial windows of 420 s (91 minutes, #844), then park; the
+  land's initial call and 12 consecutive reruns on pending, then park. Running finish again resets neither, and
+  pending records no CI attempt. When every failed check is a job GitHub never started (#844), at the head or at the
+  merge of main the land pushed: not-started, naming the job and its page and not GitHub's reason, with no CI
+  attempt, no notification and nothing kept, so the next finish judges the same head afresh. Any other
+  completed CI result is recorded once in harness-work's attempt store (`ci fail`), a later check run on the same
+  commit being a new result, and the existing stage policy answers (retry and escalate: ci-fix; park).
 - Only the existing operations change anything: `harness-pr ready` (reconciled, never repeated once done) and
   `harness-pr land --catch-up --loop` (its receipt, lock, gates, catch-up, cleanup stop, canary and dispatch). A
   head that is the reviewed commit or adds only clean merges of main to it (autoland.at_head) is covered; a fix, a
@@ -62,9 +65,10 @@ import inproc_runner
 import pr_support
 from git_template_support import TemplateGitRepo
 from gitrepo_support import run_in_process
-from pr_support import (BINS, BRANCH, EPIC_SAID, FAKEGH, FIXTURE_A, FIXTURE_B, GIT, GREEN, LAND_FIELDS, PENDING,
+from pr_support import (BINS, BRANCH, EPIC_SAID, FAKEGH, FIXTURE_A, FIXTURE_B, GIT, GREEN, LAND_FIELDS, PENDING, RAN,
                         REPO_VIEW, SH, TICKET_12_BODY, PrTest, at, board_ticket, check_run, codex_review, executable,
-                        files_calls, gate_calls, harness_review, land_view, pr_data, status_context, write)
+                        files_calls, gate_calls, harness_review, job_calls, job_url, land_view, pr_data,
+                        status_context, write)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(os.path.dirname(HERE), "bin", "harness-work")
@@ -275,15 +279,19 @@ JS_FILES = sorted(BRANCH_FILES)
 
 PINNED = "headRefOid,statusCheckRollup"       # harness-pr checks --head H: one view per poll (#634)
 RUN_1, RUN_2 = "81110001", "82220002"
+UNSTARTED_URL = job_url(9001, "83330003")    # the page of the job GitHub never started (#844)
 LOG_1 = "FAIL test/widget.test.js\n  AssertionError: expected 2 frobs, got 1 (first run)\n"
 LOG_2 = "FAIL test/widget.test.js\n  AssertionError: expected 2 frobs, got 0 (the re-run)\n"
 
 
 def run_url(run):
-    return f"https://github.com/o/r/actions/runs/{run}/job/7"
+    return job_url(7, run)
 
 
+UNSTARTED = check_run("browser-tests", conclusion="FAILURE", url=UNSTARTED_URL)
 ROLLUPS = {"green": GREEN, "pending": PENDING, "none": [], "status": [status_context("unit-tests", "SUCCESS")],
+           "unstarted": [UNSTARTED, check_run("lint")],
+           "unstarted_red": [UNSTARTED, check_run("unit-tests", conclusion="FAILURE", url=run_url(RUN_1))],
            "red": [check_run("unit-tests", conclusion="FAILURE", url=run_url(RUN_1)), check_run("lint")],
            "red_rerun": [check_run("unit-tests", conclusion="FAILURE", url=run_url(RUN_2)), check_run("lint")]}
 P, G = "pending", "green"
@@ -559,8 +567,8 @@ class FinishFixture(PrTest):
     def conversation(self, keep=False, *, review_fixture=harness_review, pr_comments=()):
         """fakegh's part: self.reviews as harness reviews (each (commit, findings), posted in that order), the
         account, the repository, ticket #12 with self.issue_labels (its reads failing with self.labels_unreadable),
-        PR #34's comments, the Resolution's reads, PR 57 and the failed runs' logs. Without `keep` every log is
-        cleared."""
+        PR #34's comments, the Resolution's reads, PR 57, the failed runs' logs and the failed jobs (7 ran, 9001 never
+        started). Without `keep` every log is cleared."""
         reviews = []
         for k, (sha, findings) in enumerate(self.reviews):
             review, comments = review_fixture(101 + k, at(10 + k), inline=findings)
@@ -586,6 +594,7 @@ class FinishFixture(PrTest):
             {"match": ["pr", "view", "57"], "stdout_json": view_57()},
             {"match": ["run", "view", RUN_1], "stdout": LOG_1},
             {"match": ["run", "view", RUN_2], "stdout": LOG_2},
+            *job_calls(7, **RAN), *job_calls(9001),
         ]
         if keep:
             write(self.scenario_path, json.dumps({"calls": fakegh.as_rest(calls)}))
@@ -683,6 +692,23 @@ class FinishFixture(PrTest):
         self.assertIsInstance(data["counters"], dict, data)
         if outcome != "landed":
             self.assertTrue(isinstance(data["next"], str) and data["next"].strip(), data)
+        return data
+
+    def assertNotStarted(self, p):
+        """`p` is finish's not-started (#844): `next` names the job and says to open its page, the evidence names the
+        job, and the document (what goes on the ticket) links the page and never repeats GitHub's reason; no CI
+        attempt, merge, park, dispatch or model, and no notification but ready's own. The document."""
+        data = self.result(p, 1, "not-started")
+        self.assertIn("browser-tests", data["next"])
+        self.assertRegex(data["next"].lower(), r"\bopen\b")
+        self.assertIn("browser-tests", json.dumps(data["evidence"]))
+        self.assertIn(UNSTARTED_URL, p.stdout)
+        for reason in ("not started because", "spending limit"):
+            self.assertNotIn(reason, p.stdout)
+        self.assertEqual(self.ci_fails(), [])
+        self.assertEqual(self.effects(), self.NOTHING)
+        self.assertEqual(self.model_calls(), [])
+        self.assertEqual([n for n in self.notifications() if "ready for review" not in json.dumps(n)], [])
         return data
 
     def land_doc(self, data):
@@ -807,23 +833,24 @@ class Finish(FinishFixture):
         self.assertFalse(os.path.exists(self.wt), "the land removes the worktree")
 
     def test_pending_caps_survive_restart_without_failed_attempts(self):
-        """Pending checks are waited for inside finish, up to three initial windows and the land's initial call
-        plus three consecutive pending reruns. Just inside both (green at the third window's poll, the pushed
-        merge green at the fourth land call): landed. At either cap (still pending at the third window, or at the
-        fourth land call, when one more poll would be green): park, nothing merged. Running finish again on the
+        """Pending checks are waited for inside finish, up to 13 initial windows and the land's initial call plus 12
+        consecutive pending reruns (#844). Just inside both (green at the 13th window's poll, the pushed merge green
+        at the 13th land call): landed. At either cap (still pending at the 13th window, or at the 13th land call,
+        when one more poll would be green): park, nothing merged. Running finish again on the
         still-pending head waits no new window and makes no new land call, and no pending ever records a CI
         failure."""
         with self.subTest("just inside both caps"):
             self.advance_main(1)
-            self.live(checks={self.head0: [P, P, G]}, new_heads=[[P, P, G]])
+            # the first land call pushes the merge and reads none of its checks: call 13 is their 12th read
+            self.live(checks={self.head0: [P] * 12 + [G]}, new_heads=[[P] * 11 + [G]])
             self.conversation()
             self.result(self.finish(), 0, "landed")
             self.assertEqual(self.ci_fails(), [])
             self.assertEqual(len(self.merges()), 1)
 
-        with self.subTest("pending at the third initial window"):
+        with self.subTest("pending at the 13th initial window"):
             self.new_repos()
-            self.live(checks={self.head0: [P, P, P, G]})
+            self.live(checks={self.head0: [P] * 13 + [G]})
             self.conversation()
             self.result(self.finish(), 1, "park")
             self.assertEqual((self.merges(), self.readies(), self.ci_fails()), ([], [], []))
@@ -833,10 +860,10 @@ class Finish(FinishFixture):
             self.assertLessEqual(self.polls(self.head0, since), 1, "a rerun gets no new wait windows")
             self.assertEqual((self.merges(), self.ci_fails()), ([], []))
 
-        with self.subTest("pending at the fourth land call"):
+        with self.subTest("pending at the 13th land call"):
             self.new_repos()
             tip = self.advance_main(1)
-            self.live(new_heads=[[P, P, P, G]])
+            self.live(new_heads=[[P] * 12 + [G]])
             self.conversation()
             self.result(self.finish(), 1, "park")
             merge = self.origin_rev(f"refs/heads/{BRANCH}")
@@ -847,6 +874,50 @@ class Finish(FinishFixture):
             self.result(self.finish(), 1, "park")
             self.assertLessEqual(self.polls(merge, since), 1, "a rerun gets no new pending land calls")
             self.assertEqual((self.merges(), self.ci_fails()), ([], []))
+
+    def test_a_job_that_never_started_is_not_a_failure(self):
+        """#844: the head's only failed check, after a pending window, is a job GitHub never started: not-started,
+        exit 1, no ready and no attempt recorded; finish again answers the same. The answer is not kept: once the
+        owner has started the job again and it is green, the next finish on the same head lands."""
+        self.live(checks={self.head0: [P, "unstarted"]})
+        self.conversation()
+        for run in ("first", "again"):
+            with self.subTest(run):
+                data = self.assertNotStarted(self.finish())
+                self.assertEqual(data["observed_head"], self.head0, data)
+                self.assertEqual((self.readies(), len(self.attempts())), ([], len(PASSES)))
+        self.live_update(checks={self.head0: [G]})
+        self.result(self.finish(), 0, "landed")
+        self.assertEqual((self.live_state()["merged_head"], self.ci_fails()), (self.head0, []))
+        self.assertEqual(self.effects(), self.ONE_LAND)
+
+    def test_a_real_failure_beside_it_still_needs_a_coder(self):
+        """#844: a job that ran and failed beside one GitHub never started is the CI failure of today: ci-fix with the
+        failed check and its log, one CI failure recorded, nothing readied or merged."""
+        self.live(checks={self.head0: ["unstarted_red"]})
+        self.conversation()
+        data = self.result(self.finish(), 1, "ci-fix")
+        self.assertIn("unit-tests", data["evidence"].get("failed") or [], data)
+        self.assertTrue(any(str(x.get("run")) == RUN_1 and "got 1 (first run)" in (x.get("tail") or "")
+                            for x in data["evidence"].get("logs") or []), data)
+        self.assertEqual(len(self.ci_fails()), 1)
+        self.assertEqual((self.merges(), self.readies()), ([], []))
+
+    def test_after_the_catch_up_a_job_never_started(self):
+        """#844: the reviewed head is green, main moved, and on the merge of main the land pushed the only failed check
+        is a job GitHub never started: the same not-started, the pushed merge the head it saw. Once the job is green
+        there, the next finish lands that merge."""
+        tip = self.advance_main(1)
+        self.live(new_heads=[[P, "unstarted"]])
+        self.conversation()
+        data = self.assertNotStarted(self.finish())
+        merge = self.origin_rev(f"refs/heads/{BRANCH}")
+        self.assertEqual(self.parents(merge), [self.head0, tip], "the land's catch-up pushed M")
+        self.assertEqual(data["observed_head"], merge, data)
+        self.live_update(checks={self.head0: [G], merge: [G]})
+        self.result(self.finish(), 0, "landed")
+        self.assertEqual((self.live_state()["merged_head"], self.ci_fails()), (merge, []))
+        self.assertEqual(self.effects(), self.ONE_LAND)
 
     def test_finish_stops_when_no_check_ran(self):
         """The reviewed head has no check, or only a green commit status (#840): finish exits 1 and passes on that no
@@ -977,7 +1048,7 @@ class Finish(FinishFixture):
         """`manual-land` on the PR, or on its ticket only: finish readies the PR and exits 9, outcome manual-land,
         with nothing merged, parked or dispatched and the worktree kept; finish again changes nothing (no second
         ready, status change or notification). A manual-land PR whose checks are red (ci-fix) or still pending at
-        the third window (park) is neither readied nor merged. A ticket waiting in needs-input with no answer:
+        the 13th window (park) is neither readied nor merged. A ticket waiting in needs-input with no answer:
         owner-input, exit 1, with no ready, merge, park, dispatch, question or comment."""
         for where in ("the PR", "the ticket"):
             with self.subTest(f"manual-land on {where}"):
@@ -995,9 +1066,9 @@ class Finish(FinishFixture):
                 self.assertEqual((len(self.board("status")), len(self.notifications())), said)
                 self.assertEqual(self.effects(), self.NOTHING)
 
-        # #644: Codex manual-land tickets go through finish too, so CI that is red or still pending at the third
+        # #644: Codex manual-land tickets go through finish too, so CI that is red or still pending at the 13th
         # window readies nothing and merges nothing.
-        for checks, outcome in ((["red"], "ci-fix"), ([P, P, P, G], "park")):
+        for checks, outcome in ((["red"], "ci-fix"), ([P] * 13 + [G], "park")):
             with self.subTest(f"manual-land with {outcome} checks"):
                 self.new_repos()
                 self.live(checks={self.head0: checks}, labels=["manual-land"])
