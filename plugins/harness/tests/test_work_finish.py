@@ -64,7 +64,7 @@ from git_template_support import TemplateGitRepo
 from gitrepo_support import run_in_process
 from pr_support import (BINS, BRANCH, EPIC_SAID, FAKEGH, FIXTURE_A, FIXTURE_B, GIT, GREEN, LAND_FIELDS, PENDING,
                         REPO_VIEW, SH, TICKET_12_BODY, PrTest, at, board_ticket, check_run, codex_review, executable,
-                        files_calls, gate_calls, harness_review, land_view, pr_data, write)
+                        files_calls, gate_calls, harness_review, land_view, pr_data, status_context, write)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(os.path.dirname(HERE), "bin", "harness-work")
@@ -283,7 +283,7 @@ def run_url(run):
     return f"https://github.com/o/r/actions/runs/{run}/job/7"
 
 
-ROLLUPS = {"green": GREEN, "pending": PENDING, "none": [],
+ROLLUPS = {"green": GREEN, "pending": PENDING, "none": [], "status": [status_context("unit-tests", "SUCCESS")],
            "red": [check_run("unit-tests", conclusion="FAILURE", url=run_url(RUN_1)), check_run("lint")],
            "red_rerun": [check_run("unit-tests", conclusion="FAILURE", url=run_url(RUN_2)), check_run("lint")]}
 P, G = "pending", "green"
@@ -847,6 +847,24 @@ class Finish(FinishFixture):
             self.result(self.finish(), 1, "park")
             self.assertLessEqual(self.polls(merge, since), 1, "a rerun gets no new pending land calls")
             self.assertEqual((self.merges(), self.ci_fails()), ([], []))
+
+    def test_finish_stops_when_no_check_ran(self):
+        """The reviewed head has no check, or only a green commit status (#840): finish exits 1 and passes on that no
+        check ran. Nothing is merged, no fix round is asked for and no CI failure is recorded: nothing failed."""
+        for name, rollup in (("no check", "none"), ("only a green commit status", "status")):
+            with self.subTest(name):
+                if rollup != "none":
+                    self.new_repos()
+                self.live(checks={self.head0: [rollup]})
+                self.conversation()
+                p = self.finish(HARNESS_POLL_SECONDS="0.01")
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                outcome = json.loads(p.stdout)["outcome"]
+                self.assertIn(outcome, ("refused", "park"))
+                data = self.result(p, 1, outcome)
+                self.assertSaysNoCheckRan(data["next"])
+                self.assertEqual(self.effects(), self.NOTHING)
+                self.assertEqual(self.ci_fails(), [])
 
     def test_completed_ci_observations_are_recorded_once(self):
         """Red checks at the reviewed head (run 81110001): ci-fix with the failed check and its run's log, one CI
