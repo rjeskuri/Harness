@@ -85,7 +85,7 @@ The main session runs Opus 5.6 at high effort. `harness-board tier N` picks the 
 | git hooks (`.githooks/`, installed by the scaffold) | commit, push | `pre-commit` refuses a commit on main or master; `pre-push` refuses a push to either, a push that is not a fast-forward and a branch deletion, whatever the command was spelled as |
 | tests first | before edits | On a `t/N-` branch, refuses source edits until a current red run exists; the test-author edits tests only, the coder and breaker never edit tests |
 | read-only guard | before Bash | Keeps planner, reviewer and researcher from changing files |
-| landing and subrole guard | before Bash | Reserves provider launches, role management, dispatch and finish for main sessions. Only the owner lands a `manual-land` PR |
+| landing and subrole guard | before Bash | Reserves provider launches, role management, dispatch, `harness-work stop` and finish for main sessions. Only the owner lands a `manual-land` PR |
 | Codex PreToolUse adapter (`codex_pretool.py`) | Codex Bash and apply_patch | Uses the launch-bound role when running the guards on shell commands and patch paths. A denial refuses the whole call. Hosted tools and interactive stdin need separate launch controls |
 | Codex events adapter (`codex_events.py`) | Codex session start and resume; after Bash and apply_patch | Gives a Codex session the session brief, and runs the secret scan on the shell call's changed files and each patch path |
 
@@ -96,7 +96,7 @@ Hooks run outside the sandbox with your permissions. Point `CLAUDE_VERIFY_CMD` a
 | Tool | What it does |
 |---|---|
 | `harness-board` | The board: labels, epics, tasks, `plan apply`, status, comments, needs-input, tier |
-| `harness-work` | Start a ticket's branch and worktree, record attempts, finish a reviewed PR, dispatch runs, restart failed runs with the watchdog (at most 3 counted tries per ticket in 7 days), budgets, worktrees |
+| `harness-work` | Start a ticket's branch and worktree, record attempts, finish a reviewed PR, dispatch runs, restart failed runs with the watchdog (at most 3 counted tries per ticket in 7 days), stop a ticket's run and hold the ticket until you release it (`stop N`), budgets, worktrees |
 | `harness-red` | Prove the branch's tests fail before the implementation; the breaker's scratch copy |
 | `harness-codex` | Install Codex guard hooks and check whether a project is ready for a writable Codex run |
 | `harness-pr` | Open, review, check, mark ready and land pull requests |
