@@ -63,7 +63,7 @@ The main session runs Opus 5.6 at high effort. `harness-board tier N` picks the 
 | Skill | What it does |
 |---|---|
 | `/harness:new-project [path]` | Interview, scaffold, private GitHub repo, labels, registry entry |
-| `/harness:plan [--council M,...] [request]` | Interview, advice (Astra, or the council you name), planner proposal, issues on the board as proposed until you promote them |
+| `/harness:plan [--council M,...] [request]` | Interview, advice (Astra, or the council you name), planner proposal, issues on the board as proposed until you promote them. `/harness:plan fix bug pattern <n>` checks the pattern in the code and plans one fix for all of it, with no interview or advice |
 | `/harness:work [issue#]` | One ticket to a landed PR here, at any risk, or dispatch every ready ticket |
 | `/harness:cloud N` | One ticket started in a Claude cloud session as a plain worker; review, the PR, CI and landing stay on this Mac |
 | `/harness:land [PR#]` | A parked ticket's PR: the PRs awaiting you, or one PR merged with no confirmation question |
