@@ -1827,6 +1827,9 @@ class VerifyOnStopTests(HookTestCase):
         self.assertEqual(hook.stdout.read(), b"")
         hook.stdout.close()
         hook.stderr.close()
+        self.assert_command_gone(pid)
+
+    def assert_command_gone(self, pid: int) -> None:
         # poll for the command's exit. The window is wide on purpose: a loaded CI runner
         # can keep a dying process visible for a while after the hook returned, and the
         # wait only runs to its end when the command really outlives its hook (the
@@ -1840,6 +1843,43 @@ class VerifyOnStopTests(HookTestCase):
             if time.monotonic() >= deadline:
                 self.fail("the verify command outlived its hook")
             time.sleep(0.02)
+
+    def test_cancel_while_the_command_starts_takes_it_down_too(self):
+        # A cancel can land when the command already runs and Popen has not yet returned
+        # it to the hook. No test hits that moment from outside, so the real hook runs
+        # here under a Popen that sends the cancel itself, just before it returns.
+        self.edit()
+        pidfile = self.tmp / "verify.pid"
+        cancelled_in_popen = (
+            "import os, runpy, signal, subprocess, sys, time\n"
+            "hook, pidfile = sys.argv[1:]\n"
+            "class Popen(subprocess.Popen):\n"
+            "    def __init__(self, *args, **kwargs):\n"
+            "        super().__init__(*args, **kwargs)\n"
+            "        if kwargs.get('start_new_session'):\n"
+            "            deadline = time.monotonic() + 30\n"
+            "            while time.monotonic() < deadline:\n"
+            "                if os.path.exists(pidfile) and os.path.getsize(pidfile):\n"
+            "                    break\n"
+            "                time.sleep(0.02)\n"
+            "            os.kill(os.getpid(), signal.SIGTERM)\n"
+            "subprocess.Popen = Popen\n"
+            "sys.argv = [hook]\n"
+            "sys.path.insert(0, os.path.dirname(hook))\n"
+            "runpy.run_path(hook, run_name='__main__')\n"
+        )
+        hook = subprocess.run(
+            [sys.executable, "-c", cancelled_in_popen, str(HOOKS / "verify_on_stop.py"), str(pidfile)],
+            input=json.dumps({"session_id": "sess-1", "cwd": str(self.repo), "stop_hook_active": False}),
+            capture_output=True,
+            text=True,
+            env=dict(self.env, CLAUDE_VERIFY_CMD=f"echo $$ > {shlex.quote(str(pidfile))}; exec sleep 30"),
+            cwd=str(self.tmp),
+            timeout=60,
+        )
+        self.assertTrue(pidfile.exists(), f"the verify command never started: {hook.stderr}")
+        self.assertEqual((hook.returncode, hook.stdout), (0, ""), hook.stderr)
+        self.assert_command_gone(int(pidfile.read_text()))
 
     # ---- docs-and-config-only turns (#163)
 

@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -99,6 +101,59 @@ class WarmRunSuiteTests(unittest.TestCase):
         self.assertIn("test_b_fail", p.stdout)
         self.assertIn("test_c_pass", p.stdout)
         self.assertIn("FAILED", p.stdout)
+
+    def test_a_stopped_run_ends_at_once_and_leaves_no_worker(self) -> None:
+        """Stopped while both workers are inside a module and two more modules wait: the runner exits long before a
+        module would end, starts none of the waiting ones, and its workers are gone with it."""
+        pids = self.tmp / "pids"
+        for i in range(4):
+            (self.tests_dir / f"test_slow_{i}.py").write_text(
+                "import os, time, unittest\n"
+                f"class Slow{i}Test(unittest.TestCase):\n"
+                "    def test_wait(self):\n"
+                f"        with open({str(pids)!r}, 'a', encoding='utf-8') as fh:\n"
+                "            fh.write(f'{os.getpid()}\\n')\n"
+                "        time.sleep(60)\n",
+                encoding="utf-8",
+            )
+
+        def workers() -> list[int]:
+            return [int(pid) for pid in pids.read_text(encoding="utf-8").split()] if pids.exists() else []
+
+        def alive(pid: int) -> bool:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            return True
+
+        def wait_until(condition, seconds: float) -> bool:
+            deadline = time.monotonic() + seconds
+            while not condition() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            return condition()
+
+        for stop in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            with self.subTest(stop.name):
+                pids.write_text("", encoding="utf-8")
+                runner = subprocess.Popen(
+                    [sys.executable, str(self.scripts_dir / "run_suite.py"), "-j", "2"],
+                    cwd=str(self.fake_root),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                try:
+                    self.assertTrue(wait_until(lambda: len(workers()) == 2, 30), "the workers never started")
+                    runner.send_signal(stop)
+                    wait_until(lambda: runner.poll() is not None, 20)
+                    self.assertEqual(runner.poll(), 128 + stop, "None: still running 20 s after the signal")
+                    self.assertTrue(wait_until(lambda: not any(map(alive, workers())), 20), "a worker outlived its runner")
+                    self.assertEqual(len(workers()), 2, "a waiting module was started after the signal")
+                finally:
+                    runner.kill()
+                    runner.wait()
+                    for pid in filter(alive, workers()):
+                        os.kill(pid, signal.SIGKILL)
 
 
 if __name__ == "__main__":

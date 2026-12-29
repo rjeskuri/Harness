@@ -472,35 +472,44 @@ class WarmWorker:
     def __init__(self, pycache_dir: str) -> None:
         self.pycache_dir = pycache_dir
         self.proc: subprocess.Popen | None = None
+        self.stopped = False
+        self.lock = threading.RLock()  # a signal can stop the workers while a pool thread starts one
         self._spawn()
 
     def _spawn(self) -> None:
-        self.proc = subprocess.Popen(
-            [sys.executable, os.path.realpath(__file__), "--worker", self.pycache_dir],
-            cwd=TESTS,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            start_new_session=True,
-            env=_worker_env(self.pycache_dir),
-        )
+        with self.lock:
+            if self.stopped:
+                return
+            self.proc = subprocess.Popen(
+                [sys.executable, os.path.realpath(__file__), "--worker", self.pycache_dir],
+                cwd=TESTS,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                start_new_session=True,
+                env=_worker_env(self.pycache_dir),
+            )
 
     def run(self, module: str, verbose: bool) -> dict:
         started = time.monotonic()
-        if self.proc is None or self.proc.poll() is not None:
+        proc = self.proc  # stop() takes it away from under a running module
+        if proc is None or proc.poll() is not None:
             self.close()
             self._spawn()
-        assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
-        try:
-            self.proc.stdin.write(json.dumps({"module": module, "verbose": verbose}) + "\n")
-            self.proc.stdin.flush()
-            line = self.proc.stdout.readline()
-        except OSError:
-            line = ""
+            proc = self.proc
+        line = ""
+        if proc is not None:
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                proc.stdin.write(json.dumps({"module": module, "verbose": verbose}) + "\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+            except (OSError, ValueError):  # ValueError: stop() has closed the pipe
+                line = ""
         if line:
             try:
                 return json.loads(line)
@@ -508,17 +517,17 @@ class WarmWorker:
                 pass
         # Worker crashed or exited (e.g. os._exit or SIGKILL inside module): harvest stderr & respawn for future tasks.
         err_tail = ""
-        if self.proc is not None:
+        if proc is not None:
             try:
-                self.proc.wait(timeout=2)
+                proc.wait(timeout=2)
             except subprocess.SubprocessError:
                 pass
-            if self.proc.stderr is not None:
+            if proc.stderr is not None:
                 try:
-                    err_tail = self.proc.stderr.read()
-                except OSError:
+                    err_tail = proc.stderr.read()
+                except (OSError, ValueError):
                     pass
-            rc = self.proc.returncode
+            rc = proc.returncode
         else:
             rc = -1
         self.close()
@@ -531,28 +540,36 @@ class WarmWorker:
             "tally": {},
         }
 
+    def stop(self) -> None:
+        """End the worker for good: a module that still waits for it is not run."""
+        self.stopped = True
+        self.close()
+
     def close(self) -> None:
-        if self.proc is None:
+        with self.lock:
+            proc, self.proc = self.proc, None
+        if proc is None:
             return
-        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+        # The worker ends before its pipes are closed: closing one that a pool thread is reading waits for that read, so
+        # a runner told to stop would hang until the module is over and then be killed without its workers.
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 try:
                     stream.close()
                 except OSError:
                     pass
-        if self.proc.poll() is None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
-                self.proc.wait(timeout=2)
-            except (OSError, subprocess.SubprocessError):
-                try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                except OSError:
-                    try:
-                        self.proc.kill()
-                    except OSError:
-                        pass
-        self.proc = None
 
 
 def run_warm_pool(todo: list[str], jobs: int, verbose: bool, pycache_dir: str):
@@ -563,18 +580,17 @@ def run_warm_pool(todo: list[str], jobs: int, verbose: bool, pycache_dir: str):
 
     def _cleanup_workers() -> None:
         for w in workers:
-            w.close()
+            w.stop()
 
-    prev_term = signal.getsignal(signal.SIGTERM)
-    prev_hup = signal.getsignal(signal.SIGHUP) if hasattr(signal, "SIGHUP") else None
+    stops = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGINT") if hasattr(signal, name)]
+    previous = {sig: signal.getsignal(sig) for sig in stops}
 
     def _on_signal(signum, _frame):
         _cleanup_workers()
         raise SystemExit(128 + signum)
 
-    signal.signal(signal.SIGTERM, _on_signal)
-    if hasattr(signal, "SIGHUP"):
-        signal.signal(signal.SIGHUP, _on_signal)
+    for sig in stops:
+        signal.signal(sig, _on_signal)
     available: queue.Queue[WarmWorker] = queue.Queue()
     for w in workers:
         available.put(w)
@@ -605,9 +621,9 @@ def run_warm_pool(todo: list[str], jobs: int, verbose: bool, pycache_dir: str):
                     next_idx += 1
     finally:
         _cleanup_workers()
-        signal.signal(signal.SIGTERM, prev_term)
-        if hasattr(signal, "SIGHUP") and prev_hup is not None:
-            signal.signal(signal.SIGHUP, prev_hup)
+        for sig, handler in previous.items():
+            if handler is not None:
+                signal.signal(sig, handler)
 
 
 def main() -> int:
