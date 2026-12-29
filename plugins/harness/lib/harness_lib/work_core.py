@@ -196,6 +196,7 @@ EASEL_OFF = {"enabledPlugins": {"cc-plugin-easel@builtin": False}}     # a bg se
 DISPATCH_MCP_FLAGS = ("claude-in-chrome", "easel")     # kept by HARNESS_DISPATCH_MCP name through a flag, not a config
 AGENTS_TIMEOUT = 30
 STOP_TIMEOUT = 30             # claude stop <id> of a finished ticket's session
+STOP_GRACE = 10               # seconds harness-work stop waits for a signalled run's process group to be gone (#842)
 GH_TIMEOUT = 60
 BILLING_WORDS = r"credit balance|insufficient.*credit|billing_error|payment required|\b402\b"
 BILLING_RE = re.compile(BILLING_WORDS, re.I)

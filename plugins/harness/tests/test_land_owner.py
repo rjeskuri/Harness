@@ -540,6 +540,27 @@ class LandOwnerTests(GuardTestCase):
                 r = self.land_hook(command, paths[pr], agent=CODEX_MAIN)
                 self.assert_denied(r, f"{command!r} from codex-main after the owner's /harness:land {pr}", pr)
 
+    # ---- #842: only the main session stops a ticket
+
+    def test_a_subagent_cannot_stop_a_ticket(self):
+        """`harness-work stop`, its --release too, is the owner's: a subagent's or a role's is denied, the main
+        session's gets no decision, and a subagent's read-only harness-work command stays allowed."""
+        transcript = self.transcript("stopping", loop_working())
+        wt = shlex.quote(str(self.wt))
+        commands = ("harness-work stop 12", "harness-work stop 12 --release --json",
+                    f"cd {wt} && harness-work stop 12")
+        for who, agent in (("a Claude coder", AGENT), ("a Codex coder", CODEX_CODER)):
+            for command in commands:
+                with self.subTest(who=who, command=command):
+                    r = self.land_hook(command, transcript, cwd=self.wt, agent=agent)
+                    self.assert_denied(r, f"{command!r} from {who}")
+        for who, agent, command in (*(("the main Claude session", False, c) for c in commands),
+                                    ("the main Codex session", CODEX_MAIN, commands[0]),
+                                    ("a Claude coder", AGENT, "harness-work runs --json")):
+            with self.subTest(who=who, command=command):
+                r = self.land_hook(command, transcript, cwd=self.wt, agent=agent)
+                self.assert_no_decision(r, f"{command!r} from {who}")
+
     # ---- wiring
 
     def test_hooks_json_runs_it_on_pretooluse_for_bash(self):
