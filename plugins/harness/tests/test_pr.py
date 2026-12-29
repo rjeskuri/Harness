@@ -559,6 +559,65 @@ class Checks(PrTest):
         self.assertEqual(self.polls(), 1)
         self.assertFalse(any(a[:2] == ["run", "view"] for a in self.gh_argv()))
 
+    def pinned(self, rollup, calls=()):
+        """(exit, document) of `checks 34 --head SHA --json` on a head with `rollup`, `calls` GitHub's answers about
+        its jobs."""
+        self.scenario([{"match": ["pr", "view", "34"], "stdout_json": {"headRefOid": SHA, "statusCheckRollup": rollup}},
+                       REPO_VIEW, *calls])
+        p = self.pr("checks", "34", "--head", SHA, "--json")
+        self.assertNotIn("Traceback", p.stderr)
+        return p.returncode, json.loads(p.stdout)
+
+    def test_checks_recognise_a_job_that_never_started(self):
+        """#844: a failed check is a job GitHub never started only with all four signs: conclusion failure, no steps,
+        an empty runner name and an annotation that starts with GitHub's sentence. When every failed check is one, the
+        outcome is not-started and `not_started` names them; one sign missing, a failed read or another failed check
+        beside it leaves the failure of today. Either way the head stays red (state, failed, exit 1)."""
+        def failed(name, job, conclusion="FAILURE"):
+            return check_run(name, conclusion=conclusion, url=job_url(job))
+
+        verify, docs = failed("verify", 501), failed("docs", 502)
+        job, notes = job_calls(501)
+        no_job, no_notes = (fakegh.rest_entry(route, "GET", stderr="HTTP 502: Bad Gateway (fake)\n", exit=1)
+                            for route in ("actions/jobs/501", "check-runs/501/annotations"))
+        rows = [
+            ("all four signs", [verify], [job, notes], {"verify"}),
+            ("another reason, after another annotation", [verify],
+             job_calls(501, notes=["Node.js 20 actions are deprecated.", NO_START_LOCKED]), {"verify"}),
+            ("two such jobs", [verify, docs], [job, notes, *job_calls(502)], {"verify", "docs"}),
+            ("it has steps", [verify], job_calls(501, steps=RAN["steps"]), None),
+            ("it has a runner name", [verify], job_calls(501, runner=RAN["runner"]), None),
+            ("it was cancelled", [failed("verify", 501, "CANCELLED")], job_calls(501, conclusion="cancelled"), None),
+            ("another annotation", [verify], job_calls(501, notes=RAN["notes"]), None),
+            ("the sentence inside an annotation", [verify], job_calls(501, notes=["Deploy: " + NO_START]), None),
+            ("no annotation", [verify], job_calls(501, notes=[]), None),
+            ("an unreadable job", [verify], [no_job, notes], None),
+            ("unreadable annotations", [verify], [job, no_notes], None),
+            ("beside a job that ran and failed", [verify, docs], [job, notes, *job_calls(502, **RAN)], None),
+            ("beside a failed commit status", [verify, status_context("ci/legacy", "ERROR")], [job, notes], None),
+        ]
+        for name, red, calls, never in rows:
+            with self.subTest(name):
+                code, data = self.pinned(red + [check_run("lint", url=job_url(503))], calls)
+                self.assertEqual((code, data["outcome"]), (1, "not-started" if never else "failure"), data)
+                self.assertEqual((data["state"], data["failed"]),
+                                 ("failure", [e.get("name") or e["context"] for e in red]), data)
+                if never:
+                    self.assertEqual(set(data["not_started"]), never, data)
+        self.assertEqual(self.notifications(), [])
+
+    def test_only_a_failed_job_is_looked_up(self):
+        """#844: a green or a pending head costs the one view, as before; of a red head only the failed job is read."""
+        green = [check_run("verify", url=job_url(501)), check_run("lint", url=job_url(502))]
+        for name, rollup, code in (("green", green, 0),
+                                   ("pending", green + [check_run("docs", "QUEUED", "", job_url(503))], 8)):
+            with self.subTest(name):
+                self.assertEqual(self.pinned(rollup)[0], code)
+                self.assertEqual([a[:2] for a in self.gh_argv()], [["pr", "view"]])
+        self.pinned([check_run("docs", conclusion="FAILURE", url=job_url(503)), *green], job_calls(503))
+        read = {m for a in self.gh_argv() for m in re.findall(r"/(jobs|check-runs)/(\d+)", " ".join(a))}
+        self.assertEqual(read, {("jobs", "503"), ("check-runs", "503")})
+
     def test_no_checks_after_six_polls_warns_and_exits_0(self):
         self.scenario([self.rollup([])])
         p = self.ok("checks", "34", "--wait")

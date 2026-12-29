@@ -31,9 +31,9 @@ from harness_lib.work_core import *
 from harness_lib.work_budgets import *
 from harness_lib.work_runs import *
 from harness_lib.work_stages import *
-FINISH_WINDOWS = 3            # CI wait windows at one head before the land, each a harness-pr checks --wait
+FINISH_WINDOWS = 13           # CI wait windows at one head before the land, each a harness-pr checks --wait: 91 min
 FINISH_WAIT = 420             # seconds of one window, and of one land call's waits (land's own --timeout)
-LAND_PENDING_CALLS = 4        # the land's initial call and three consecutive reruns, each ending pending
+LAND_PENDING_CALLS = 13       # the land's initial call and 12 consecutive reruns, each ending pending: 91 min too
 LAND_CALLS = 5                # land calls that did not end pending, over every finish of the PR
 CONFLICT_ROUNDS = 2           # conflict resolutions; the conflict after them parks
 HEAD_MOVES = 3                # new heads one finish follows during its CI wait before it parks
@@ -231,6 +231,8 @@ class Finish:
                     raise self.park("ci", f"checks still pending at {head[:7]} after {FINISH_WINDOWS} waits of "
                                           f"{FINISH_WAIT} s", pending=waiting)
                 continue
+            if outcome == "not-started":
+                raise self.not_started(head, checks)
             if outcome == "failure":
                 self.ci_failed(head, checks)
             if outcome not in ("success", "none"):
@@ -268,6 +270,19 @@ class Finish:
         raise handoff("ci-fix", f"{said}. A #{self.n} fix round{at}: a coder briefed with evidence.logs, the files "
                                 f"and the head fixes it, runs harness-red run and commits; git push in the "
                                 f"worktree, then harness-work finish {self.n} --pr {self.pr} --json", **evidence)
+
+    def not_started(self, head, checks):
+        """The not-started handoff (#844): every failed check at `head` is a job GitHub never started, which no coder
+        can fix, so the ticket is parked. No CI attempt is recorded and the answer is not kept: a later finish judges
+        the same head afresh. It names the jobs and links their pages, never GitHub's reason."""
+        jobs = [{"name": e.get("name"), "url": e.get("url")} for e in checks.get("checks") or []
+                if isinstance(e, dict) and e.get("bucket") == "fail"] or \
+            [{"name": x, "url": None} for x in checks.get("failed") or []]
+        links = ", ".join(str(j["url"]) for j in jobs if j["url"])
+        self.doc["checked_head"] = head
+        return self.park("ci", f"GitHub never started {', '.join(str(j['name']) for j in jobs)} at {head[:7]}; open "
+                               f"each job's page to see why{f': {links}' if links else ''}",
+                         outcome="not-started", not_started=jobs)
 
     def cover(self, view, head, closes):
         """The latest harness review covers `head` (autoland.at_head, as land judges it), certifies the independent
@@ -413,11 +428,16 @@ class Finish:
         if outcome == "manual-land":
             raise handoff("manual-land", f"PR #{pr} is manual-land: only the owner lands it, with /harness:land "
                                          f"{pr}. End the turn; no park and no dispatch")
-        if outcome == "ci-failure":
+        if outcome in ("ci-failure", "not-started"):
             at = str(doc.get("head") or head)
-            checks = self.checks(at, wait=False)      # the failed runs' logs
-            if checks.get("outcome") != "failure":
+            checks = self.checks(at, wait=False)      # the failed runs' logs, or the pages of jobs never started
+            seen = checks.get("outcome")
+            if seen not in ("failure", "not-started"):      # the checks moved on: what the land saw stands
+                seen = "not-started" if outcome == "not-started" else "failure"
                 checks = {"failed": doc.get("failed") or [], "logs": [], "checks": []}
+            if seen == "not-started":
+                self.save(land_calls=self.state["land_calls"] - 1)      # not kept, so it costs no land call
+                raise self.not_started(at, checks)
             self.ci_failed(at, checks)
         if outcome == "uncovered-review":
             raise handoff("review", f"{reason}: review the head (steps 5 and 6), then harness-work finish {self.n} "
@@ -435,8 +455,8 @@ class Finish:
                                       f"{self.n} --pr {pr} --json", conflicts=paths)
         raise self.park("land", f"harness-pr land did not land PR #{pr}: {reason or outcome}")
 
-    def park(self, stage, reason, **evidence):
-        return handoff("park", f"park #{self.n}: harness-board park {self.n} --reason \"{stage}: {reason}\" "
+    def park(self, stage, reason, outcome="park", **evidence):
+        return handoff(outcome, f"park #{self.n}: harness-board park {self.n} --reason \"{stage}: {reason}\" "
                                f"--evidence-file <this output>, then harness-work dispatch --after {self.n}",
                        park={"stage": stage, "reason": reason}, **evidence)
 

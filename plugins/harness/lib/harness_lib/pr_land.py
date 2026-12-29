@@ -26,8 +26,8 @@ from harness_lib.pr_review import *
 from harness_lib.pr_findings import *
 from harness_lib.pr_revert import *
 
-LAND_OUTCOMES = ("landed", "pending", "ci-failure", "uncovered-review", "conflict", "manual-land", "refused",
-                 "post-merge")
+LAND_OUTCOMES = ("landed", "pending", "ci-failure", "not-started", "uncovered-review", "conflict", "manual-land",
+                 "refused", "post-merge")
 CANARY_RESULTS = ("healthy", "degraded", "failed", "none", "skipped")    # a canary that finished, or never ran
 HEAD_MODIFIED = "head branch was modified"    # GitHub's refusal of a merge whose --match-head-commit is stale
 LAND_EXITS = {"landed": 0, "pending": 8, "manual-land": OWNER_LANDS}
@@ -241,8 +241,8 @@ def land_ticket(repo, number, sha, pr, resolution, url=None, landed_by="hand"):
 
 
 class LandStop(Problem):
-    """A land stopping before the merge for a reason land --json names: its `outcome` (ci-failure, conflict,
-    uncovered-review, pending; any plain Problem before the merge is refused) and the evidence it carries."""
+    """A land stopping before the merge for a reason land --json names: its `outcome` (ci-failure, not-started,
+    conflict, uncovered-review, pending; any plain Problem before the merge is refused) and the evidence it carries."""
 
     def __init__(self, message, outcome, **evidence):
         super().__init__(message)
@@ -395,6 +395,17 @@ class Landing:
                         canary=canary, reason=reason)
 
 
+def red_stop(repo, number, entries, head=None):
+    """The LandStop for red checks (`head` named by the catch-up): not-started when every failed one is a job GitHub
+    never started (never_started, the judgment of harness-pr checks --head), else ci-failure."""
+    at, end = (f" at {head[:7]}", "; nothing landed") if head else ("", "")
+    never = never_started(repo, entries)
+    if never:
+        return LandStop(not_started_text(number, never, at + end), "not-started")
+    return LandStop(f"checks are red on PR #{number}{at}: " + ", ".join(
+        f"{e['name']} ({e['state'].lower()})" for e in entries if e["bucket"] == "fail") + end, "ci-failure")
+
+
 def merge_preconditions(repo, number, view, landing):
     """Refuse a draft, a conflict, checks that are red or still running, or a head where no check ran
     (merge_rule.check_ran), whatever the flags; the view, fetched again while GitHub has not worked out
@@ -417,8 +428,7 @@ def merge_preconditions(repo, number, view, landing):
     entries = check_entries(view.get("statusCheckRollup"))
     checks = overall(entries)
     if checks == "failure":
-        raise LandStop(f"checks are red on PR #{number}: " + ", ".join(
-            f"{e['name']} ({e['state'].lower()})" for e in entries if e["bucket"] == "fail"), "ci-failure")
+        raise red_stop(repo, number, entries)
     if checks == "pending":
         raise LandStop(f"checks are still running on PR #{number}: " + ", ".join(
             e["name"] for e in entries if e["bucket"] == "pending") + f"; harness-pr checks {number} --wait",
@@ -595,10 +605,8 @@ def catch_up(repo, number, view, args, landing):
         if want is None or head == want:      # until GitHub shows the pushed merge, its checks are not these
             entries = check_entries(view.get("statusCheckRollup"))
             checks = overall(entries)
-            red = f"checks are red on PR #{number} at {head[:7]}: " + ", ".join(
-                f"{e['name']} ({e['state'].lower()})" for e in entries if e["bucket"] == "fail") + "; nothing landed"
             if want and checks == "failure":
-                raise LandStop(red, "ci-failure")
+                raise red_stop(repo, number, entries, head)
             try:
                 behind = behind_main(main, slug, head)
             except Problem as err:
@@ -612,7 +620,7 @@ def catch_up(repo, number, view, args, landing):
                 want, left, empty = merge_main_into(repo, number, branch, head), left - 1, 0
                 landing.note(catch_up_head=want)
             elif checks == "failure":
-                raise LandStop(red, "ci-failure")
+                raise red_stop(repo, number, entries, head)
             elif checks == "pending":
                 empty = 0
             else:
