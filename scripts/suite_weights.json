@@ -523,7 +523,7 @@
   "test_revert": 22.1,
   "test_revert.LocalCommitsOnMain": 4.8,
   "test_revert.Revert": 17.3,
-  "test_run_suite_warm": 1.5,
+  "test_run_suite_warm": 14.0,
   "test_runner": 16.2,
   "test_runner.Add": 4.4,
   "test_runner.Flags": 2.5,

@@ -379,13 +379,14 @@ def capacity_hold(capacity, added=0, dry_run=False):
     return ". ".join(reasons)
 
 
-def reserve_run(repo, n, venue, args, env_limit, observed, inactive, driver_from, reading, *, save_run_fn=None):
+def reserve_run(repo, n, venue, args, env_limit, observed, inactive, driver_from, reading, *, started_by=None,
+                save_run_fn=None):
     """Recheck durable records against the swept plan, then admit one ticket under the machine lock.
     Liveness was probed before taking the lock. A new unended record holds its slot without another driver query;
     an unended record of either driver keeps the ticket, and so does a live role run of it (role_block, #568), which
     takes no slot. A Codex record of the fallback (#574) keeps `driver_from`; its recheck is the codex budget's.
     Just before saving, the memory pressure level is read again under the lock (#704), into `reading["pressure"]`;
-    critical holds the ticket as a full capacity does; warning admits."""
+    critical holds the ticket as a full capacity does; warning admits. The record keeps `started_by` when given."""
     with dispatch_lock():
         request = read_handoff(handoff_path(repo, args.after)) if args.after is not None else None
         if request is not None and n != request["ticket"]:
@@ -429,12 +430,17 @@ def reserve_run(repo, n, venue, args, env_limit, observed, inactive, driver_from
             record["driver"] = venue
         if driver_from:
             record["driver_from"] = driver_from
+        if started_by:
+            record["started_by"] = started_by
         (save_run_fn or save_run)(record)
         return record, None, None
 
 
-def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, preview=0, *, save_run_fn=None):
-    """Plan, start and launch in one repository. `preview` counts earlier projects' dry-run admissions."""
+def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, preview=0, *, watchdog=False,
+                  save_run_fn=None):
+    """Plan, start and launch in one repository. `preview` counts earlier projects' dry-run admissions. For the
+    `watchdog` (#836) each reserved run is marked `started_by` and kept when its start fails, so counted_tries sees
+    it, and a ready ticket at REDISPATCH_MAX is skipped too and listed in the result's `at_limit`."""
     venue = args.venue or "bg"
     effort = CODEX_EFFORT if venue == "codex" else (None if venue == "gemini" else routing["code_effort"])
     mine = [r for r in records if of_repo(r, repo)]
@@ -511,6 +517,7 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
     kept_local = []                 # ops / needs-local tickets skipped on this host or venue
     held = []                       # tickets a live role run keeps from a new orchestrator (#568), no slot taken
     skip_local = skip_local_enabled(args)
+    tries, at_limit = counted_tries(mine) if watchdog else {}, []
     eligible = []
     for row in candidates:
         if row["number"] in live:
@@ -535,6 +542,11 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
             if why:
                 held.append({"number": row["number"], "why": why})
                 skipped.append(held[-1])
+                continue
+            if tries.get(row["number"], 0) >= REDISPATCH_MAX:
+                at_limit.append(row["number"])
+                skipped.append({"number": row["number"], "why": f"{tries[row['number']]} tries in "
+                                                                f"{REDISPATCH_WINDOW.days} days"})
                 continue
             eligible.append(row)
     wave0, overlap_skips = waves.overlap_deferrals(
@@ -562,6 +574,8 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
     wave_tier = routing["wave_tier"]
     extra = {"wave": None} if wave_tier else {}     # without HARNESS_WAVE_REVIEW the output is as before #180
     extra.update(capacity=capacity, capacity_held=capacity_held, pressure=pressure)
+    if watchdog:
+        extra["at_limit"] = at_limit
     if after is not None:
         extra["after"] = after
     driver_from = args.driver_from
@@ -638,7 +652,8 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
         n = row["number"]
         try:
             record, reason, current = reserve_run(repo, n, venue, args, env_limit, observed, inactive, driver_from,
-                                                  reading=extra, save_run_fn=save_run_fn)
+                                                  reading=extra, started_by=WATCHDOG if watchdog else None,
+                                                  save_run_fn=save_run_fn)
         except Problem as err:
             if not pending:
                 raise
@@ -660,7 +675,10 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
         try:
             ticket = start_ticket(repo, n, venue, row.get("draft_pr"))
         except Problem as err:
-            if request is not None:
+            if watchdog:        # kept, so it counts; the next pass still finds the ticket's pull request and worktree by it
+                known = latest_runs(mine).get(n) or read_cache(repo, n) or {}
+                record.update(branch=known.get("branch"), worktree=known.get("worktree"))
+            if request is not None or watchdog:
                 end_failed(record, str(err))  # keep evidence of an interrupted start that may have changed the board
             else:
                 os.unlink(os.path.join(runs_dir(), f"{record['id']}.json"))
@@ -834,13 +852,29 @@ def _watchdog_ticket_issue(repo, n):
     return ticket_issue(repo, n)
 
 
+def _watchdog_exhausted(repo, latest, count, dry_run):
+    """Alert the owner, once per latest run, that a ticket is at REDISPATCH_MAX. Returns the report's row."""
+    n, outcome = latest["ticket"], latest.get("outcome") or "ended"
+    alerted = _alert_once(
+        f"{repo.key}:{n}:{latest['id']}:exhausted", "Harness: retries exhausted",
+        f"{repo.name} #{n} stopped after {count} tries (last: {outcome} at {latest.get('ended_at')})",
+        repo=repo, ticket=n, dry_run=dry_run,
+        comment_body=(f"Watchdog stopped retrying #{n} after {count} tries within {REDISPATCH_WINDOW.days} days "
+                      f"(latest run `{latest['id']}`: `{outcome}`"
+                      + (f" — {latest.get('error')}" if latest.get("error") else "")
+                      + f"). Run `/harness:work {n}` interactively to inspect and resume."),
+    )
+    return {"repo": repo.name, "ticket": n, "runs": count, "last_run": latest["id"], "alerted": alerted}
+
+
 def cmd_watchdog(args, *, save_run_fn=None):
     """Self-healing periodic watchdog across all drivers (Claude, Codex, Gemini):
     1. Sweep dead/orphaned/early runs and recover pending handoffs.
     2. Roll back clean stranded status:in-progress tickets to status:ready.
-    3. Restart recoverable failed/early/orphaned tickets on their driver (up to REDISPATCH_MAX).
+    3. Restart recoverable failed/early/orphaned tickets on their driver, up to REDISPATCH_MAX tries
+       (counted_tries: each start tried here counts, one that fails or ends on a budget too, #836).
     4. Alert once (macOS notification + board comment) when retries are exhausted or recovery is blocked.
-    5. Dispatch ready tickets in HARNESS_AUTODISPATCH=1 repos on their resolved driver."""
+    5. Dispatch ready tickets under the same limit in HARNESS_AUTODISPATCH=1 repos on their resolved driver."""
     if args.max < 1:
         raise Problem("--max must be at least 1")
     as_json = wants_json(args)
@@ -892,18 +926,9 @@ def cmd_watchdog(args, *, save_run_fn=None):
             mine = [r for r in snapshot if of_repo(r, repo)]
             live = live_runs(mine, agents)
 
-            latest_by_ticket, ended_counts = {}, {}
-            for rec in mine:
-                n = rec.get("ticket")
-                if not isinstance(n, int):
-                    continue
-                if n not in latest_by_ticket or str(rec.get("started_at")) > str(latest_by_ticket[n].get("started_at")):
-                    latest_by_ticket[n] = rec
-                ended = parse_iso(rec.get("ended_at"))
-                if ended is not None and ended >= cutoff and rec.get("outcome") not in UNCOUNTED:
-                    ended_counts[n] = ended_counts.get(n, 0) + 1
+            tries = counted_tries(mine)
 
-            for n, latest in sorted(latest_by_ticket.items()):
+            for n, latest in sorted(latest_runs(mine).items()):
                 ended = parse_iso(latest.get("ended_at"))
                 if n in live or ended is None or ended < cutoff:
                     continue
@@ -938,22 +963,9 @@ def cmd_watchdog(args, *, save_run_fn=None):
                     if rollback_clean_start(repo, latest, dry_run=args.dry_run):
                         rolled_back.append({"repo": repo.name, "ticket": n, "run": latest["id"]})
 
-                count = ended_counts.get(n, 0)
+                count = tries.get(n, 0)
                 if count >= REDISPATCH_MAX:
-                    alert_key = f"{repo.key}:{n}:{latest['id']}:exhausted"
-                    msg = f"{repo.name} #{n} failed {count} times (last: {outcome} at {latest.get('ended_at')})"
-                    comment_body = (
-                        f"Watchdog stopped retrying #{n} after {count} failed/early runs within "
-                        f"{REDISPATCH_WINDOW.days} days (latest run `{latest['id']}`: `{outcome}`"
-                        + (f" — {latest.get('error')}" if latest.get("error") else "")
-                        + f"). Run `/harness:work {n}` interactively to inspect and resume."
-                    )
-                    alerted = _alert_once(
-                        alert_key, "Harness: retries exhausted", msg,
-                        repo=repo, ticket=n, comment_body=comment_body, dry_run=args.dry_run,
-                    )
-                    exhausted.append({"repo": repo.name, "ticket": n, "runs": count,
-                                      "last_run": latest["id"], "alerted": alerted})
+                    exhausted.append(_watchdog_exhausted(repo, latest, count, args.dry_run))
                     continue
 
                 driver = latest.get("driver")
@@ -976,7 +988,8 @@ def cmd_watchdog(args, *, save_run_fn=None):
                     )
                     fresh = load_runs(strict=True)
                     data, failed_any = dispatch_repo(
-                        repo, retry_args, routing, fresh, inactive_runs(fresh, agents), save_run_fn=save_run_fn,
+                        repo, retry_args, routing, fresh, inactive_runs(fresh, agents), watchdog=True,
+                        save_run_fn=save_run_fn,
                     )
                     if data.get("launched"):
                         restarted.append({"repo": repo.name, "ticket": n, "driver": venue if venue in ("codex", "gemini") else "claude",
@@ -1004,9 +1017,14 @@ def cmd_watchdog(args, *, save_run_fn=None):
                             handoff_deadline=None, driver_from=driver_from, sweep_ticket=None,
                         )
                         data, _ = dispatch_repo(
-                            repo, auto_args, routing_of(repo), fresh, inactive_runs(fresh, agents),
+                            repo, auto_args, routing_of(repo), fresh, inactive_runs(fresh, agents), watchdog=True,
                             save_run_fn=save_run_fn,
                         )
+                        ours = [r for r in fresh if of_repo(r, repo)]
+                        for n in data["at_limit"]:      # those the loop above did not stop: a last run that ended `ok`
+                            if not any(e["repo"] == repo.name and e["ticket"] == n for e in exhausted):
+                                exhausted.append(_watchdog_exhausted(repo, latest_runs(ours)[n],
+                                                                     counted_tries(ours)[n], False))
                         for launched_rec in data.get("launched") or []:
                             restarted.append({"repo": repo.name, "ticket": launched_rec["ticket"],
                                               "driver": venue if venue in ("codex", "gemini") else "claude",
