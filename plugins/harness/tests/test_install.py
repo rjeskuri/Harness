@@ -104,9 +104,9 @@ SETTINGS = {
 
 
 # The snippet's permission and autoMode lists, pinned independently of the installer: the nine harness rules of
-# the project template, the one ask rule (a raw merge, which skips the gate; every PR lands through `harness-pr land`
-# without asking, so its old ask rule and autoland's are retired, #324 and #393), and the two autoMode lists led by
-# the "$defaults" sentinel (the prose entries are pinned by their opening words, from the ticket's outline, with
+# the project template, no ask rule (every PR lands through `harness-pr land` without asking, and land_owner.py holds a
+# raw merge to the same rule, #845, so the ask rules of land, autoland and a raw merge are retired, #324 and #393), and
+# the two autoMode lists led by the "$defaults" sentinel (the prose entries are pinned by their opening words, from the ticket's outline, with
 # Asks last; no autoMode.allow entry allows landing).
 RAW_MERGE, LAND, AUTOLAND = "Bash(gh pr merge *)", "Bash(harness-pr land *)", "Bash(harness-pr autoland *)"
 ASK_RULES = []
@@ -495,10 +495,10 @@ class Install(unittest.TestCase):
         self.assertIn("the LaunchAgent is not loaded", p.stdout)
         self.assertIn("security add-generic-password", p.stdout)                  # the install carried on
 
-    # Sessions may land but never merge raw (#324, Ryan 2026-11-04; #393): after an install a raw `gh pr merge`
-    # prompts, neither `harness-pr land` nor `harness-pr autoland` does (their retired ask rules are gone,
-    # `Bash(harness-pr:*)` allows them), and the classifier is told so. The rules are spelled out here, not read
-    # from the snippet.
+    # Sessions land without a prompt (#324, Ryan 2026-11-04; #393): after an install no ask rule is left for a raw
+    # `gh pr merge` (land_owner.py denies one the land rule refuses, #845), `harness-pr land` or `harness-pr autoland`
+    # (their retired rules are gone, `Bash(harness-pr:*)` allows the last two), and the classifier is told so. The
+    # rules are spelled out here, not read from the snippet.
 
     def test_sessions_may_land_but_never_merge_raw_after_install(self):
         snippet_convention = [e for e in read_json(SNIPPET)["autoMode"]["environment"]
@@ -561,8 +561,9 @@ class Install(unittest.TestCase):
     def test_the_snippet_environment_asks_only_before_the_irreversible(self):
         # #393: every PR lands through `harness-pr land` unasked and `harness-pr revert` undoes a land; autoland is
         # retired, not planned; writes to the sensitive remote targets run unasked while deleting records there and
-        # changing that workflow's secrets still need Ryan's go; the sensitive data entry stays as it was. The
-        # wording is the coder's: only these facts are pinned (Asks by its label, in snippet_lists).
+        # changing that workflow's secrets still need Ryan's go; the sensitive data entry stays as it was. #845: what
+        # a session merges directly is a small chore, and anything bigger needs a harness review first. The wording
+        # is the coder's: only these facts are pinned (Asks by its label, in snippet_lists).
         auto = read_json(SNIPPET)["autoMode"]
         env = auto["environment"]
         by_label = {}
@@ -575,6 +576,9 @@ class Install(unittest.TestCase):
         self.assertIn("harness-pr land", review)
         self.assertIn("harness-pr revert", review)
         self.assertRegex(review, r"(?i)\bwithout\b[^.;]*\bask|\bunasked\b")
+        with self.subTest("what a session may merge directly"):
+            self.assertRegex(review, r"(?i)\bsmall chores?\b")
+            self.assertRegex(review, r"(?i)\bharness review\b")
         for name, entry in (("Review convention", review), ("Key internal services", services)):
             with self.subTest(entry=name):
                 self.assertNotRegex(entry, r"(?i)autoland|#132\b|epic 132\b")

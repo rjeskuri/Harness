@@ -17,8 +17,9 @@ Matching rules, first hit wins:
 - "stdin_contains": the text must also appear in stdin.
 A call entry gives one response ("stdout" or "stdout_json", "stderr", "exit") or a list under
 "responses" consumed in order across invocations, repeating the last one. Consumption state is
-kept in <scenario>.state.json. Without a match and without "default" the fake prints
-`fakegh: no match for: gh ...` on stderr and exits 1.
+kept in <scenario>.state.json. With "fields": true a "stdout_json" object is cut to the fields the call's --json names,
+as gh prints it, so a tool that forgets to ask for one does not get it. Without a match and without "default" the fake
+prints `fakegh: no match for: gh ...` on stderr and exits 1.
 
 The REST layer (#447). After the "calls" entries and before "default", `gh api` calls on GitHub's issue and pull
 request REST routes are answered from the scenario's world:
@@ -85,11 +86,20 @@ def invoke(argv: list[str], stdin: str = "", env: dict | None = None, cwd=None) 
     if answer.get("none"):
         return 1, "", "fakegh: no match for: gh " + " ".join(argv) + "\n"
     if "stdout_json" in answer:
-        out = json.dumps(answer["stdout_json"])
+        data = answer["stdout_json"]
+        out = json.dumps(asked_fields(data, argv) if answer.get("fields") else data)
     else:
         out = answer.get("stdout", "")
     err = answer.get("stderr") or ""
     return int(answer.get("exit", 0)), out, err
+
+
+def asked_fields(data: dict, argv: list[str]) -> dict:
+    """The object `data` cut to the fields `--json a,b` or `--json=a,b` names."""
+    asked = [after if arg == "--json" else arg[len("--json="):] for arg, after in zip(argv, [*argv[1:], ""])
+             if arg == "--json" or arg.startswith("--json=")]
+    names = ",".join(asked).split(",")
+    return {name: value for name, value in data.items() if name in names}
 
 
 def main() -> int:

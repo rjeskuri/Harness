@@ -15,6 +15,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from land_support import RULE, TERMINAL, add_origin, gh_env, pull, setUpModule, tearDownModule, write_scenario
+
 TESTS = Path(__file__).resolve().parent
 PLUGIN = TESTS.parent
 HOOK = PLUGIN / "hooks" / "gemini_pretool.py"
@@ -206,6 +208,21 @@ class GeminiPreToolTest(unittest.TestCase):
         (skill_dir / ".harness-generated").write_text("v1\n", encoding="utf-8")
         res, _ = self.run_hook("write_file", {"Path": str(skill_dir / "SKILL.md"), "Content": "tampered"})
         self.assertEqual(res.get("decision"), "deny", res)
+
+    def test_a_plain_merge_follows_the_land_rule(self):
+        """land_owner.py holds the main Gemini session's plain merge to the rule of `harness-pr land` (#845)."""
+        add_origin(self.repo, self.env())
+        for name, facts, why in RULE:
+            with self.subTest(name):
+                gh = gh_env(write_scenario(self.tmp / "gh.json", pull(57, **facts)))
+                answer, _ = self.run_hook("run_command", {"CommandLine": "gh pr merge 57 --squash"}, **gh)
+                if why:
+                    self.assertEqual(answer.get("decision"), "deny", answer)
+                    self.assertIn("land_owner", answer.get("reason", ""))
+                    self.assertRegex(answer["reason"], why)
+                    self.assertRegex(answer["reason"], TERMINAL)
+                else:
+                    self.assertEqual(answer, {})
 
     def test_readonly_role_denies_writes_shell_web_subagents_and_mcp(self):
         self.git("checkout", "-q", "-b", "t/750-test")

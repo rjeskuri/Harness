@@ -4,10 +4,24 @@ from __future__ import annotations
 import shlex
 
 from codex_support import CodexTestCase, add, patch
-from guards_support import setUpModule, tearDownModule
+from land_support import RULE, TERMINAL, add_origin, gh_env, pull, setUpModule, tearDownModule, write_scenario
 
 
 class CodexPretoolTests(CodexTestCase):
+    def test_a_plain_merge_follows_the_land_rule(self):
+        """land_owner.py holds the main Codex session's plain merge to the rule of `harness-pr land` (#845)."""
+        add_origin(self.repo, self.env)
+        for name, facts, why in RULE:
+            with self.subTest(name):
+                self.env.update(gh_env(write_scenario(self.tmp / "gh.json", pull(57, **facts))))
+                reason = self.judge("gh pr merge 57 --squash", tool="Bash", cwd=self.ticket)
+                if why:
+                    self.denied(reason, "land_owner")
+                    self.assertRegex(reason, why)
+                    self.assertRegex(reason, TERMINAL)
+                else:
+                    self.assertIsNone(reason)
+
     def test_shell_write_on_main_denied(self):
         self.denied(self.judge("touch hello", tool="Bash"), "branch_guard")
 
