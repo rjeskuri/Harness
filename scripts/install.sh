@@ -16,7 +16,9 @@ for arg in "$@"; do
     *) echo "usage: sh scripts/install.sh [--codex] [--gemini] [--all]" >&2; exit 2 ;;
   esac
 done
-HERE="$(cd "$(dirname "$0")/.." && pwd)"
+# The checkout's canonical path: sh's own pwd repeats the links and capitals the caller's shell came by, and the
+# marketplace, the Codex hooks and the rules record this path and compare it as text.
+HERE="$(cd "$(dirname "$0")/.." && /bin/pwd -P)"
 CLAUDE="${CLAUDE_BIN:-$(command -v claude 2>/dev/null || echo "$HOME/.local/bin/claude")}"
 if [ ! -x "$CLAUDE" ]; then
   echo "claude CLI not found; install it (the VS Code extension's bundled binary can: '<binary> install stable') or set CLAUDE_BIN" >&2
@@ -68,8 +70,10 @@ EOF
 
 mkdir -p "$HOME/.claude"
 if [ -f "$HOME/.claude/CLAUDE.md" ] && ! cmp -s "$HERE/user/CLAUDE.md" "$HOME/.claude/CLAUDE.md"; then
-  cp "$HOME/.claude/CLAUDE.md" "$HOME/.claude/CLAUDE.md.bak-$(date +%Y-%m-%d)"
-  echo "~/.claude/CLAUDE.md: existing file backed up"
+  backup="CLAUDE.md.bak-$(date +%Y-%m-%d)"
+  [ -e "$HOME/.claude/$backup" ] && backup="$backup-$(date +%H%M%S)"      # never overwrite an earlier backup
+  cp "$HOME/.claude/CLAUDE.md" "$HOME/.claude/$backup"
+  echo "~/.claude/CLAUDE.md: existing file backed up ($backup)"
 fi
 cp "$HERE/user/CLAUDE.md" "$HOME/.claude/CLAUDE.md" && echo "~/.claude/CLAUDE.md: installed"
 
