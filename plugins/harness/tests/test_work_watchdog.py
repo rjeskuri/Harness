@@ -12,6 +12,8 @@ import time
 import unittest
 from pathlib import Path
 
+import launchd_support
+from gitrepo_support import run_in_process
 from work_support import (
     PLUGIN_DIR,
     TOOL,
@@ -511,6 +513,17 @@ class WatchdogAndLivenessTest(WorkTest):
             calls = [json.loads(line) for line in fh if line.strip()]
         self.assertIn(["launchctl", "bootstrap", f"gui/{uid}", plist], calls)
         self.assertIn(["launchctl", "bootout", f"gui/{uid}/{WATCHDOG_LABEL}"], calls)
+
+        # #838: once a release is published the program is the link's, whichever file ran; the rest stays
+        linked = dict(job, ProgramArguments=[job["ProgramArguments"][0],
+                                             launchd_support.linked(self.home, "harness-work"),
+                                             "watchdog", "--max", "8"])
+        for how, script in launchd_support.starts(self.home, "harness-work"):
+            with self.subTest(started_from=how):
+                p = run_in_process(script, ["watchdog", "--install-launchd"], cwd=self.repo, env=self.wd_env())
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                with open(plist, "rb") as fh:
+                    self.assertEqual(plistlib.load(fh), linked)
 
 
 if __name__ == "__main__":

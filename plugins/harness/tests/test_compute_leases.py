@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -10,13 +11,15 @@ import unittest
 
 sys.dont_write_bytecode = True
 
+import launchd_support  # noqa: E402
 from compute_support import (  # noqa: E402
+    TOOL,
     make_env,
     read_jsonl,
     run_compute,
     write_exe,
 )
-from gitrepo_support import GIT  # noqa: E402
+from gitrepo_support import GIT, run_in_process  # noqa: E402
 
 FAKE_GH_COMPUTE = r'''
 import json, os, sys
@@ -217,6 +220,9 @@ class TestComputeLeases(unittest.TestCase):
         plist = os.path.join(self.env["HOME"], "Library", "LaunchAgents",
                              "com.ryaneskuri.harness-compute-watchdog.plist")
         self.assertTrue(os.path.isfile(plist))
+        with open(plist, "rb") as fh:
+            own = plistlib.load(fh)
+        self.assertEqual(own["ProgramArguments"][1:], [os.path.realpath(TOOL), "idle-check"])
         calls = read_jsonl(self.env["FAKELAUNCHCTL_LOG"])
         self.assertTrue(any("bootstrap" in c["argv"] for c in calls))
 
@@ -229,6 +235,17 @@ class TestComputeLeases(unittest.TestCase):
         self.assertIn("[Service]", sd.stdout)
         self.assertIn("[Timer]", sd.stdout)
         self.assertIn("idle-check", sd.stdout)
+
+        # #838: once a release is published the program is the link's, whichever file ran; the rest stays
+        home = self.env["HOME"]
+        linked = dict(own, ProgramArguments=[own["ProgramArguments"][0],
+                                             launchd_support.linked(home, "harness-compute"), "idle-check"])
+        for how, script in launchd_support.starts(home, "harness-compute"):
+            with self.subTest(started_from=how):
+                p = run_in_process(script, ["watchdog", "--install-launchd"], cwd=self.tmp.name, env=self.env)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                with open(plist, "rb") as fh:
+                    self.assertEqual(plistlib.load(fh), linked)
 
     def test_idle_check_keeps_vm_warm_for_live_remote_runs_and_deallocates_after_end_or_floor(self):
         # #729: live dispatched ticket runs on the VM keep the VM warm with no hold;
