@@ -20,7 +20,7 @@ its bare name, with no assignment, keyword or wrapper in front:
     never with --output, -o, --ext-diff or --no-index (git grep: nor -O, --open-files-in-pager, --untracked or
     --no-exclude-standard; -O found as git reads it, in a cluster or with a value stuck to it), in the main
     checkout or one of its worktrees;
-  - one of the nine harness bin tools (any words: permissions.allow already allows them one by one).
+  - one of the ten harness bin tools (any words: permissions.allow already allows them one by one).
 The whole command: no heredoc and no (( )) or $(( )); no command or process substitution ($( ), backtick, <( ),
 >( )) anywhere, since split_command walks it after the command's own parts (a later cd misplaces it) and drops a
 part that only redirects input ("$(< .env)"); no simple command starting with a redirection (`pwd; < .env`, which
@@ -81,7 +81,7 @@ GIT_TIMEOUT = 3
 WALK_LIMIT = 20000  # entries a folder grep reads whole may hold
 ALLOW = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
                                 "permissionDecisionReason": "read-only"}}
-HARNESS_TOOLS = {"harness-board", "harness-digest", "harness-pr", "harness-projects", "harness-red",
+HARNESS_TOOLS = {"harness-board", "harness-bugs", "harness-digest", "harness-pr", "harness-projects", "harness-red",
                  "harness-scaffold", "harness-standup", "harness-work", "harness-worklog"}
 SHELL_OWN = {"pwd", "true", "test", "["}
 # reader: (short options taking a value, long ones taking a value, long ones refused, short ones refused)

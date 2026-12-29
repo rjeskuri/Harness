@@ -55,7 +55,7 @@ _SUBCOMMAND_BINS = frozenset({
     "git", "gh", "docker", "az", "gcloud", "uv", "npm", "npx", "pip", "pip3",
     "harness-board", "harness-pr", "harness-work", "harness-red", "harness-gpt",
     "harness-scaffold", "harness-codex", "harness-gemini", "harness-mcp",
-    "harness-perms", "harness-compute", "harness-deadcode", "harness-worklog",
+    "harness-perms", "harness-compute", "harness-deadcode", "harness-worklog", "harness-bugs",
     "security", "launchctl", "systemctl", "kubectl", "terraform",
 })
 _WRAPPER_BINS = frozenset({"env", "sudo", "xargs", "timeout", "eval"})

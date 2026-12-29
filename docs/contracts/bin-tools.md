@@ -63,7 +63,7 @@ harness-standup and harness-digest print a `## Prompts` section with the five mo
 
 ### harness-bugs
 
-One line per bug, the kind of mistake first, in the project's `<git common dir>/harness-bugs/bugs.md` (State, `docs/design.md`; `harness_lib/bugs.py`, #864). `--repo PATH` is any folder of the project (default: the current directory). Failures are one line, exit 1.
+One line per bug, the kind of mistake first, in the project's `<git common dir>/harness-bugs/bugs.md` (State, `docs/design.md`; `harness_lib/bugs.py`, #864). `--repo PATH` is any folder of the project (default: the current directory). Failures are one line, exit 1. Claude, Codex and Gemini run it without a question (#865): it is a default allow of `harness-perms` (`DEFAULT_ALLOW`) and one of readonly_allow.py's harness bin tools.
 
 - `add "<text>" [--at PATH[:LINE]] [--ticket N] [--private] [--repo PATH] [--json]` adds the line at the end of `## Not grouped` and prints `added <id>: <text>`. The same text, ticket and place on the same UTC day (`HARNESS_NOW` pins it) are one line: the second call prints `already noted as <id>`, or `now private: <id>` when it has `--private` and the line does not; no call takes the mark away. A review's own line is never that one line, because it goes when its finding does. `--json` prints `result` (`added`, `already noted` or `now private`), `path` and the line's fields.
 - What `add` refuses, with nothing written and no folder made: a text that is empty or longer than 140 characters (each run of blanks and line breaks counts as, and becomes, one space), a place that is empty, spans lines or has a bracket without its partner, and a text or place with a secret-shaped value (`secret_patterns.py`). No refusal of an argument repeats a secret-shaped value.
