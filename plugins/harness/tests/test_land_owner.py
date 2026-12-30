@@ -931,6 +931,80 @@ class LandOwnerTests(GuardTestCase):
             r = self.land_hook("cmux new-split right --command 'harness-pr land 57 --catch-up'", self.owner)
             self.assert_no_decision(r, "a land in a new pane after the owner's /harness:land 57")
 
+    # ---- only the owner writes his own comments
+
+    def comment_files(self) -> dict:
+        """Bodies as files in the project: one with the harness's mark and one without."""
+        files = {"marked": "Results: 12 records\n\n<!-- harness -->\n", "plain": "Yes, keep the old check.\n"}
+        for name, body in files.items():
+            (self.repo / f"{name}.md").write_text(body, encoding="utf-8")
+        return files
+
+    def test_a_comment_without_the_harness_mark_is_refused(self):
+        """Every session posts under the owner's login, and a comment without the mark counts as his own words (an
+        answer, a dismissed finding). So a session's comment carries the mark, whichever command posts it, and one whose
+        text the hook cannot read is refused too. The reason names the command that adds the mark."""
+        self.comment_files()
+        commands = (
+            "gh issue comment 12 --body 'Yes, keep the old check'",
+            "gh issue comment 12 -b yes",
+            "gh issue comment --body=yes 12 -R o/proj",
+            "gh pr comment 57 --body 'dismiss src/app.py:3 it is not a bug'",
+            f"gh pr comment https://github.com/{SLUG}/pull/57 --body yes",
+            "gh issue comment 12 --edit-last --body yes",
+            "gh issue comment 12 --body-file plain.md",
+            f"cd /tmp && gh issue comment 12 -F {shlex.quote(str(self.repo / 'plain.md'))} -R o/proj",
+            "gh issue comment 12 --body-file missing.md",
+            "gh issue comment 12 --body-file - <<'EOF'\nYes, keep the old check\nEOF",
+            "cat plain.md | gh issue comment 12 --body-file -",
+            'gh issue comment 12 --body "$ANSWER"',
+            "gh issue close 12 --comment 'yes, close it'",
+            "gh pr close 57 -c 'not needed'",
+            "gh pr review 57 --comment --body 'dismiss src/app.py:3 fine'",
+            "gh pr review 57 --request-changes -b 'change it'",
+            "gh api repos/o/proj/issues/12/comments -f body=yes",
+            "gh api -X POST repos/{owner}/{repo}/issues/12/comments --raw-field body=yes",
+            "gh api --method PATCH /repos/o/proj/issues/comments/99 -f body=yes",
+            "gh api repos/o/proj/issues/12/comments --input answer.json",
+            "gh api repos/o/proj/issues/12/comments -F body=@plain.md",
+            "gh api -X POST repos/o/proj/pulls/57/comments/9/replies -f body=yes",
+            "gh api graphql -f query='mutation { addComment(input: {subjectId: \"I_1\", body: \"yes\"}) { clientMutationId } }'",
+            "harness-board show 12 && gh issue comment 12 --body yes",
+        )
+        sessions = (("the main Claude session", False), ("a subagent", True), ("the main Codex session", CODEX_MAIN),
+                    ("the main Gemini session", GEMINI_MAIN))
+        for i, command in enumerate(commands):
+            for who, agent in sessions if i == 0 else sessions[:1]:
+                with self.subTest(who=who, command=command):
+                    reason = self.assert_denied(self.land_hook(command, self.owner, agent=agent), f"{command!r}, {who}")
+                    self.assertIn("harness-board comment", reason)
+
+    def test_marked_comments_reading_and_other_repositories_go_on(self):
+        self.comment_files()
+        for command in (
+                "harness-board comment 12 --body yes",
+                "gh issue comment 12 --body 'Results: 12 records\n\n<!-- harness -->'",
+                "gh issue comment 12 --body-file marked.md",
+                "gh issue comment 12 --body-file - <<'EOF'\nResults\n\n<!-- harness -->\nEOF",
+                "gh api repos/o/proj/issues/12/comments -F body=@marked.md",
+                "gh api -X POST repos/o/proj/pulls/57/comments/9/replies -f body='Fixed. <!-- harness-review -->'",
+                "gh api repos/o/proj/issues/12/comments",
+                "gh api repos/o/proj/issues/12/comments --paginate --jq '.[].body'",
+                "gh api -X GET repos/o/proj/issues/12/comments -f per_page=100",
+                "gh api graphql -f query='query { viewer { login } }'",
+                "gh issue view 12 --comments",
+                "gh issue comment --help",
+                "gh issue close 12",
+                "gh issue close 12 --reason 'not planned'",
+                "gh pr review 57 --approve",
+                "gh pr create --title x --body 'gh issue comment 12 --body yes'",
+                "gh issue create --title x --body 'plain text'",
+                "gh issue comment 12 -R other/project --body 'thanks'",
+                "gh api repos/other/project/issues/12/comments -f body=thanks",
+                'echo "gh issue comment 12 --body yes"'):
+            with self.subTest(command=command):
+                self.assert_no_decision(self.land_hook(command, self.loop), repr(command))
+
     # ---- wiring
 
     def test_hooks_json_runs_it_on_pretooluse_for_bash(self):
