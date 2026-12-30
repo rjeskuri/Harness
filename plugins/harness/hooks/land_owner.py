@@ -37,9 +37,10 @@ prompt, and so does what a heredoc, a here-string or the command piped into it p
 
 A part that types into a terminal pane (`cmux send`, send-key, send-panel, send-key-panel, paste, paste-buffer, or
 `cmux rpc` with a call that does the same) is denied in every session: the text is stored in that pane's session as the
-owner's own. `cmux agent message` reaches another agent instead. What a cmux command is told to run in a pane
-(`--command TEXT`) is judged like a command of the session's own, in the pane's directory; there any `claude` whose
-prompt starts with /harness:land counts as started, with or without --bg.
+owner's own. `cmux agent message` reaches another agent instead. So is a `claude` part that gives a prompt to a chat that
+exists already (--resume, --continue, --from-pr, --teleport), unless --fork-session makes a copy of it. What a cmux
+command is told to run in a pane (`--command TEXT`) is judged like a command of the session's own, in the pane's
+directory; there any `claude` whose prompt starts with /harness:land counts as started, with or without --bg.
 
 A gh part that writes a comment or a review (`gh issue comment`, `gh pr comment`, `gh pr review` with a body, a close
 with --comment, `gh api` on those paths, a GraphQL mutation) is denied in every session unless its text holds one of the
@@ -63,6 +64,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import sys
 import time
 from typing import NamedTuple
@@ -97,10 +99,19 @@ API_VALUES = set(
     "--hostname".split()
 )
 LAUNCH_FLAGS = {"--bg", "--background", "-p", "--print"}
+RESUMES = {"-r", "--resume", "-c", "--continue", "--from-pr", "--teleport"}  # claude's ways into a chat that exists
+CLAUDE_VALUES = set(  # claude's options that take a value
+    "-r --resume --from-pr --teleport -n --name --add-dir --agent --agents --allowedTools --allowed-tools "
+    "--append-system-prompt --autocompact --betas --debug-file --disallowedTools --disallowed-tools --effort "
+    "--environment --fallback-model --file --input-format --json-schema --max-budget-usd --mcp-config --model "
+    "--output-format --permission-mode --permission-prompts --plugin-dir --plugin-url --session-id --setting-sources "
+    "--settings --system-prompt --system-prompt-snapshot --tools".split()
+)
 CMUX_VALUES = {"--id-format", "--password", "--socket", "--window", "--workspace", "--surface", "--command"}
 TYPING = {"send", "send-key", "send-panel", "send-key-panel", "paste", "paste-buffer"}  # what types into a pane
 TYPING_CALL = re.compile(r"(?:^|\.)(?:send_text|send_key|input|paste|prompt_submit)$|^mobile\.chat\.send$")  # rpc's
 ENDS_IN_A_COMMAND = {"respawn-pane": 1, "pipe-pane": 1, "set-hook": 2}  # and how many words stand before it
+COMMAND_KEYS = {"command", "initial_command"}  # what cmux's JSON calls a command for a pane
 PR_NUMBER = re.compile(r"#?(\d+)$")  # harness-pr's P: 57 or #57
 BODY_VALUES = {"-b", "--body", "-F", "--body-file", "--attach", "-R", "--repo"}  # what takes a value where gh has --body
 STATE_VALUES = {"-c", "--comment", "-r", "--reason", "--duplicate-of", "-R", "--repo"}  # and where it has --comment
@@ -140,11 +151,18 @@ TYPING_REASON = (
     'start a program in a new pane use `cmux new-split right --command "<command>"`.'
 )
 
+RESUME_REASON = (
+    "A session does not send a prompt to another chat: it would be stored there as the owner's own words, and only the "
+    'owner types those. To reach an agent that runs use `cmux agent message <workspace or surface> "<text>"`; for new '
+    "work start a session of its own; to ask a copy of that chat add `--fork-session`."
+)
+
 COMMENT_REASON = (
     "A comment without the harness's mark counts as the owner's own words, and only the owner writes those. Post it with "
-    "`harness-board comment <number> --body-file <file>` (a pull request's number works too), which adds the mark; a "
-    "reply inside a review thread ends with the line `<!-- harness -->`. A text or a GraphQL query that this hook cannot "
-    "read (a variable, a pipe, a missing file) counts as one without it: write it out in the command."
+    "`harness-board comment <number> --body-file <file>` (a pull request's number works too; `--repo <its checkout>` for "
+    "another project), which adds the mark; a reply inside a review thread ends with the line `<!-- harness -->`. A text "
+    "or a GraphQL query that this hook cannot read (a variable, a pipe, a missing file) counts as one without it: write "
+    "it out in the command."
 )
 
 
@@ -198,15 +216,13 @@ def parsed(args: list[str], values: set) -> tuple[list[str], list[tuple[str, str
     return words, options
 
 
-def gh_parsed(args: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
-    """parsed(args) of a `gh api`, else of what may be a `gh pr merge`; gh takes an option in front of its command."""
-    words, options = parsed(args, API_VALUES)
-    return (words, options) if words[:1] == ["api"] else parsed(args, MERGE_VALUES)
-
-
 def last(options: list[tuple[str, str]], *names: str) -> str | None:
     """The value of the last of `options` called one of `names`: the one gh and argparse keep."""
     return next((value for option, value in reversed(options) if option in names), None)
+
+
+def asks_for_help(options: list[tuple[str, str]]) -> bool:
+    return ("--help", "") in options or ("-h", "") in options
 
 
 def landing(guard, name: str, args: list[str]) -> Land | None:
@@ -220,18 +236,16 @@ def landing(guard, name: str, args: list[str]) -> Land | None:
         return Land(name, number.group(1) if number else None, path=last(options, "--repo", "--worktree"))
     if name != "gh":
         return None
-    words, options = gh_parsed(args)
-    if ("--help", "") in options or ("-h", "") in options:
-        return None
-    if words[:1] == ["api"]:
-        merge = next(filter(None, map(MERGE_PATH.match, words[1:])), None)
-        if merge is None or (last(options, "-X", "--method") or "").upper() != "PUT":
-            return None
+    # gh takes an option in front of its command, so `api` or `pr` may be an option's value: both readings are tried
+    words, options = parsed(args, API_VALUES)
+    merge = next(filter(None, map(MERGE_PATH.match, words[1:])), None) if words[:1] == ["api"] else None
+    if merge and (last(options, "-X", "--method") or "").upper() == "PUT" and not asks_for_help(options):
         number, repo = PR_NUMBER.match(merge.group(2)), API_ROOT.sub("", merge.group(1) or "", count=1)
         host = last(options, "--hostname") or "github.com"
         repo = f"{host}/{repo}" if host.lower() != "github.com" else None if repo in OWN_REPO else repo
         return Land(name, number.group(1) if number else None, repo)
-    if words[:2] != ["pr", "merge"]:
+    words, options = parsed(args, MERGE_VALUES)
+    if words[:2] != ["pr", "merge"] or asks_for_help(options):
         return None
     selector, repo = "".join(words[2:3]), last(options, "-R", "--repo")
     number, url = PR_NUMBER.match(selector), PR_URL.match(selector)
@@ -263,11 +277,11 @@ def moves_head(guard, name: str, args: list[str]) -> bool:
         return words[:1] == ["open"] or (words[:1] == ["land"] and ("--catch-up", "") in options)
     if name != "gh":
         return False
-    words, options = gh_parsed(args)
-    if words[:1] == ["api"]:
-        put = (last(options, "-X", "--method") or "").upper() == "PUT"
-        return put and any(map(UPDATE_PATH.search, words[1:]))
-    return words[:2] == ["pr", "update-branch"]
+    words, options = parsed(args, API_VALUES)
+    if words[:1] == ["api"] and (last(options, "-X", "--method") or "").upper() == "PUT":
+        if any(map(UPDATE_PATH.search, words[1:])):
+            return True
+    return parsed(args, MERGE_VALUES)[0][:2] == ["pr", "update-branch"]
 
 
 def role_refusal(guard, name, args):
@@ -285,46 +299,86 @@ def starts_land(text: str) -> bool:
     return text.split()[:1] == [LAND_COMMAND]
 
 
+def stdin(part, before) -> list[str]:
+    """What the command shows of a part's stdin: its heredocs and here-strings, and the words and heredocs of the
+    command piped into it."""
+    piped = before.words[1:] + before.heredocs if before is not None and before.sep == "|" else []
+    return part.heredocs + part.inputs + piped
+
+
 def land_launch(args: list[str], part, before, in_pane: bool = False) -> bool:
     """Whether a `claude` part starts a session (one of LAUNCH_FLAGS, or any that runs in a pane) whose prompt starts
     with /harness:land: one of its arguments, its heredocs or here-strings, or the words of the command piped into it."""
     if not in_pane and not LAUNCH_FLAGS.intersection(args):
         return False
-    texts = args + part.heredocs + part.inputs
-    if before is not None and before.sep == "|":
-        texts += before.words[1:] + before.heredocs
-    return any(starts_land(text) for text in texts)
+    return any(starts_land(text) for text in args + stdin(part, before))
 
 
-def types_into_a_pane(guard, args: list[str]) -> bool:
-    """Whether a `cmux` part puts text or keys into a terminal pane."""
+def prompts_a_chat(args: list[str], part, before) -> bool:
+    """Whether a `claude` part gives a prompt to a chat that exists already, and not to a copy of it: a word that is no
+    option's value, or what it reads on its stdin (with `-p`, whether the command shows that text or not)."""
+    words, options = parsed(args, CLAUDE_VALUES)
+    names = {option for option, _ in options}
+    if not RESUMES & names or "--fork-session" in names:
+        return False
+    piped = before is not None and before.sep == "|"
+    return bool(words or {"-p", "--print"} & names or part.heredocs or part.inputs or piped)
+
+
+def cmux_json(guard, args: list[str], part, before) -> list[tuple[str, object]]:
+    """Each (key, value) in the JSON a `cmux` part passes on: a `--layout`, the words of an rpc call, and for its `-`
+    what the command shows of its stdin."""
+    words = guard.plain_args(args, CMUX_VALUES)
+    texts = [guard.option_value(args, ("--layout",)) or "", *(words[2:] if words[:1] == ["rpc"] else [])]
+    found: list = []
+    for text in texts + (stdin(part, before) if "-" in texts else []):
+        try:
+            json.loads(text, object_pairs_hook=found.extend)
+        except (ValueError, RecursionError):
+            continue
+    return found
+
+
+def types_into_a_pane(guard, args: list[str], told: list[tuple[str, object]]) -> bool:
+    """Whether a `cmux` part puts text or keys into a terminal pane; `told` is its cmux_json."""
     if "--help" in args:
         return False
     words = guard.plain_args(args, CMUX_VALUES)
     if words[:1] == ["rpc"]:
-        return bool(TYPING_CALL.search("".join(words[1:2])))
+        return bool(TYPING_CALL.search("".join(words[1:2]))) or any(key == "initial_input" for key, _ in told)
     return words[:1] != [] and words[0] in TYPING
 
 
-def pane_commands(guard, args: list[str]) -> list[str]:
-    """The shell commands a `cmux` part has a pane run: `--command` or `--shell TEXT`, the last words of the commands in
-    ENDS_IN_A_COMMAND, what follows the `--` of `cmux surface`, claude with the arguments of `cmux claude-teams`, and
-    each "command" in the JSON of a `--layout` or an rpc call."""
-    words = guard.plain_args(args, CMUX_VALUES)
-    name = "".join(words[:1])
+def last_words(args: list[str], skip: int) -> list[str]:
+    """The words of a `cmux` part behind its first `skip` plain ones, options included, without cmux's own options."""
+    found, words = [], iter(args)
+    for word in words:
+        if word in CMUX_VALUES:
+            next(words, None)
+        elif found or not (skip or word.startswith("-")):
+            found.append(word)
+        elif not word.startswith("-"):
+            skip -= 1
+    return found
+
+
+def pane_commands(guard, args: list[str], told: list[tuple[str, object]]) -> list[str]:
+    """The shell commands a `cmux` part has a pane run: `--command` or `--shell TEXT`; the last words of the commands in
+    ENDS_IN_A_COMMAND, which cmux joins with blanks; the words behind the `--` of `cmux surface` and claude with those
+    of `cmux claude-teams`, which it passes on one by one; the COMMAND_KEYS of `told`, its cmux_json."""
+    name = "".join(guard.plain_args(args, CMUX_VALUES)[:1])
     if name == "claude-teams":
-        return ["claude " + " ".join(args[args.index(name) + 1 :])]
+        return [shlex.join(["claude", *args[args.index(name) + 1 :]])]
     found = [guard.option_value(args, ("--command",)), guard.option_value(args, ("--shell",))]
+    found += [value for key, value in told if key in COMMAND_KEYS]
     if name in ENDS_IN_A_COMMAND:
-        found.append(" ".join(words[ENDS_IN_A_COMMAND[name] :]))
+        found.append(" ".join(last_words(args, ENDS_IN_A_COMMAND[name])))
     if name == "surface" and "--" in args:
-        found.append(" ".join(args[args.index("--") + 1 :]))
-    for text in [guard.option_value(args, ("--layout",)) or "", *(words[2:] if name == "rpc" else [])]:
-        try:
-            json.loads(text, object_hook=lambda each: found.append(each.get("command")))
-        except (ValueError, RecursionError):
-            continue
-    return [text for text in found if text and isinstance(text, str)]
+        found.append(args[args.index("--") + 1 :])
+    lists = [each for each in found if isinstance(each, list) and all(isinstance(word, str) for word in each)]
+    return [each for each in found if each and isinstance(each, str)] + [
+        each[0] if len(each) == 1 else shlex.join(each) for each in lists if each
+    ]
 
 
 # ---------- comments ----------
@@ -377,9 +431,11 @@ def comment(args: list[str], read) -> tuple[str | None, list[str | None]] | None
 
 def repo_owner(name: str) -> str | None:
     """The owner in [HOST/]OWNER/REPO or in a URL, in lower case; None when that is not what `name` holds, or only the
-    shell or GitHub knows it (`$REPO`, `{owner}/proj`, `repositories/7`)."""
+    shell or GitHub knows it (`$REPO`, `${REPO:-o/proj}`, `{owner}/proj`, `repositories/7`)."""
     parts = (repo_slug(name) or name).lower().split("/")
-    if len(parts) not in (2, 3) or parts[0] == "repositories" or re.search(r"[$`{:]", parts[-2]):
+    if len(parts) not in (2, 3) or parts[0] == "repositories" or ":" in parts[-2]:
+        return None
+    if re.search(r"[$`{]", name.rpartition("/")[0]):
         return None
     return parts[-2] or None
 
@@ -559,13 +615,16 @@ def refusal(data: dict, command: str, notes: list, pane: tuple | None = None) ->
                 return why
         if name == "claude" and land_launch(args, part, before, in_pane=pane is not None):
             return LAUNCH_REASON
+        if name == "claude" and prompts_a_chat(args, part, before):
+            return RESUME_REASON
         if name == "cmux":
-            if types_into_a_pane(guard, args):
+            told = cmux_json(guard, args, part, before)
+            if types_into_a_pane(guard, args, told):
                 return TYPING_REASON
             folder = guard.option_value(args, ("--cwd", "--working-directory"))
             here = guard.absolute(folder, state["cwd"]) if folder else state["cwd"]
-            for told in pane_commands(guard, args):
-                why = refusal(data, told, notes, (here, deadline, moved))
+            for text in pane_commands(guard, args, told):
+                why = refusal(data, text, notes, (here, deadline, moved))
                 if why:
                     return why
         front = part.words[: -len(args) - 1]  # the assignments and wrappers before the command word
