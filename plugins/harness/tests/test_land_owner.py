@@ -165,6 +165,17 @@ def notification(text: str) -> dict:
             "origin": {"kind": "task-notification"}, "turnOrigin": "task_notification"}
 
 
+def during_work(content: str | list, origin: str = "human") -> dict:
+    """What reached the session while Claude was working, as Claude Code 2.1.358 writes it: an attachment that carries
+    its own origin, with a string or a list of blocks as its text."""
+    mode = "task-notification" if origin == "task-notification" else "prompt"
+    queued = {"type": "queued_command", "prompt": content, "commandMode": mode, "origin": {"kind": origin},
+              "timestamp": "2026-11-24T10:00:30.000Z"}
+    if origin == "human":
+        queued["humanTurn"] = True
+    return {"type": "attachment", "attachment": queued}
+
+
 def owner_landing(pr: int) -> list:
     """The owner typed `/harness:land pr` after an earlier `/harness:work 40`; a background task's notice came in
     since, and the skill is now running its land."""
@@ -435,6 +446,8 @@ class LandOwnerTests(GuardTestCase):
              "claude --bg -n 'proj #40 Fix login' --permission-mode auto '/harness:land 58'"),
             ("newest human prompt /harness:work 40",
              "claude -p '/harness:land 312' --permission-mode auto --output-format json"),
+            ("newest human prompt /harness:work 40", 'claude --background "/harness:land 57"'),
+            ("newest human prompt /harness:work 40", "claude -n 'proj #40 Fix login' --background '/harness:land 58'"),
             ("a subagent", "cd /tmp && claude -p '/harness:land 58'"),
         )
         for name, command in denied:
@@ -445,6 +458,7 @@ class LandOwnerTests(GuardTestCase):
         allowed = (
             ("newest human prompt /harness:work 40",
              "claude --bg -n 'proj #40 Fix login' --permission-mode auto '/harness:work 40'"),
+            ("newest human prompt /harness:work 40", "claude --background '/harness:work 40'"),
             ("the owner's /harness:land 57",
              "claude -p '/harness:work 40' --permission-mode auto --output-format json"),
         )
@@ -812,6 +826,104 @@ class LandOwnerTests(GuardTestCase):
             with self.subTest(who=who, command=command):
                 r = self.land_hook(command, transcript, cwd=self.wt, agent=agent)
                 self.assert_no_decision(r, f"{command!r} from {who}")
+
+    # ---- only the owner types: his newest message counts in both forms, and no session types into a pane
+
+    def test_a_message_typed_during_the_land_withdraws_it(self):
+        """A message the owner types while Claude works is his newest one, however it is written down. What a program
+        or another agent sent in the same form is not his, and neither is an older one after his /harness:land."""
+        *before, land = owner_landing(57)
+        rows = (
+            ("the owner: stop", [*before, during_work("stop, do not land it yet"), land], True),
+            ("the owner, as blocks", [*before, during_work([{"type": "text", "text": "wait"}]), land], True),
+            ("the owner, about another matter", [*before, during_work("what does the test cover?"), land], True),
+            ("a background task", [*before, during_work("Background session done", "task-notification"), land], False),
+            ("another agent", [*before, during_work("stop, do not land it", "peer"), land], False),
+            ("the owner, before his command", [during_work("not yet, wait for the check"), *before, land], False),
+        )
+        for i, (name, entries, withdrawn) in enumerate(rows):
+            transcript = self.transcript(f"during-{i}", entries)
+            for command in (LANDS[0], MERGES[0]):
+                with self.subTest(name, command=command):
+                    r = self.land_hook(command, transcript)
+                    if withdrawn:
+                        self.assert_denied(r, f"{command!r} after {name}", 57)
+                    else:
+                        self.assert_no_decision(r, f"{command!r} after {name}")
+
+    def test_no_session_types_into_a_pane(self):
+        """What a session types into a terminal pane is stored there as the owner's own words, so every way to do it is
+        refused, for every kind of session, and the reason names the way to reach another agent."""
+        app = "/Applications/cmux.app/Contents/Resources/bin/cmux"
+        commands = (
+            'cmux send --surface surface:4 "/harness:land 57"',
+            'cmux send "yes"',
+            "cmux send-key --workspace workspace:2 enter",
+            "cmux send-panel --panel panel:3 '1. yes'",
+            "cmux send-key-panel --panel panel:3 enter",
+            "cmux paste --surface surface:4 --submit 'go on'",
+            "cmux paste-buffer --name reply --surface surface:4",
+            """cmux rpc surface.send_text '{"surface_id": "4", "text": "yes"}'""",
+            """cmux rpc surface.send_key '{"surface_id": "4", "key": "enter"}'""",
+            """cmux rpc terminal.input '{"text": "yes"}'""",
+            """cmux rpc workspace.prompt_submit '{"text": "yes"}'""",
+            'cmux --json --id-format uuids send --surface surface:4 "yes"',
+            f'{app} send --surface surface:4 "yes"',
+            "cd /tmp && echo ready; cmux send --surface surface:4 yes",
+            "sh -c 'cmux send --surface surface:4 yes'",
+            "echo yes | cmux paste --surface surface:4 -",
+        )
+        sessions = (("the main Claude session", False), ("a subagent", True), ("the main Codex session", CODEX_MAIN),
+                    ("the main Gemini session", GEMINI_MAIN))
+        for i, command in enumerate(commands):
+            for who, agent in sessions if i < 2 else sessions[:1]:
+                with self.subTest(who=who, command=command):
+                    reason = self.assert_denied(self.land_hook(command, self.owner, agent=agent), f"{command!r}, {who}")
+                    self.assertIn("cmux agent message", reason)
+
+    def test_the_other_cmux_commands_go_on(self):
+        """Messages to an agent, reading, arranging panes and starting an ordinary program get no decision, and a text
+        that only mentions a typing command types nothing."""
+        for command in (
+                'cmux agent message workspace:4 "The handoff is in docs/agent/handoff.md"',
+                'cmux agent message --reply-to 3f2a "/harness:land 57 is for the owner to type"',
+                "cmux agent inbox --surface workspace:4",
+                "cmux read-screen --surface surface:4 --lines 40",
+                "cmux list-workspaces",
+                "cmux rpc surface.list",
+                "cmux rpc surface.input_state",
+                "cmux rename-tab send",
+                "cmux set-buffer --name reply 'yes'",
+                'cmux notify --title "send" --body "paste the key"',
+                "cmux new-split right --workspace workspace:2 --focus false",
+                "cmux new-split right --command 'harness-agents --watch'",
+                "cmux new-workspace --name tests --command 'claude --model haiku'",
+                "cmux new-split right --command 'claude attach 72f5dd01'",
+                "cmux new-split right --command=\"claude --bg '/harness:work 40'\"",
+                'echo "cmux send yes"',
+                "git commit --allow-empty -m 'cmux send is refused'"):
+            with self.subTest(command=command):
+                self.assert_no_decision(self.land_hook(command, self.loop), repr(command))
+
+    def test_a_command_for_a_new_pane_is_judged_like_any_other(self):
+        """No hook sees what a new pane runs, so its command is judged when the session asks for the pane: a session
+        started with the land prompt, with or without --bg, a land and a merge that wait for the owner."""
+        wt = shlex.quote(str(self.wt))
+        rows = (
+            ("cmux new-split right --command \"claude '/harness:land 57'\"", None),
+            ("cmux new-workspace --name x --command=\"claude --model opus '/harness:land 58'\"", None),
+            ("cmux respawn-pane --surface surface:4 --command \"claude --background '/harness:land 57'\"", None),
+            ("cmux new-pane --command \"cmux send --surface surface:4 yes\"", None),
+            ("""cmux new-workspace --layout '{"panes": [{"command": "claude /harness:land 57"}]}'""", None),
+            ("cmux new-split right --command 'harness-pr land 57 --catch-up'", 57),
+            (f"cmux new-workspace --cwd {wt} --command 'gh pr merge 57 --squash'", 57),
+        )
+        for command, pr in rows:
+            with self.subTest(command=command):
+                self.assert_denied(self.land_hook(command, self.loop), repr(command), pr)
+        with self.subTest("the owner's own land in a new pane"):
+            r = self.land_hook("cmux new-split right --command 'harness-pr land 57 --catch-up'", self.owner)
+            self.assert_no_decision(r, "a land in a new pane after the owner's /harness:land 57")
 
     # ---- wiring
 
