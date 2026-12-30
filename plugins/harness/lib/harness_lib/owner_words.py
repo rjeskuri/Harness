@@ -1,5 +1,5 @@
 """What the owner typed into a Claude Code session, read from its transcript: the one reader for whoever has to know
-his own words (hooks/land_owner.py).
+his own words (hooks/land_owner.py), and the marks that tell his comments from the harness's.
 
 Claude Code (2.1.358) writes a typed message in one of two forms. Typed while the session waits, it is an entry whose
 top-level `origin` is {"kind": "human"}. Typed while Claude works, it is an entry of type `attachment` whose

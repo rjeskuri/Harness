@@ -60,6 +60,7 @@ Standard library only; works with the python3 from Xcode's command line tools (3
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -96,21 +97,24 @@ API_VALUES = set(
     "--hostname".split()
 )
 LAUNCH_FLAGS = {"--bg", "--background", "-p", "--print"}
-CMUX_VALUES = {"--id-format", "--password", "--socket", "--window"}  # cmux's options before the command, with a value
+CMUX_VALUES = {"--id-format", "--password", "--socket", "--window", "--workspace", "--surface", "--command"}
 TYPING = {"send", "send-key", "send-panel", "send-key-panel", "paste", "paste-buffer"}  # what types into a pane
 TYPING_CALL = re.compile(r"(?:^|\.)(?:send_text|send_key|input|paste|prompt_submit)$|^mobile\.chat\.send$")  # rpc's
+ENDS_IN_A_COMMAND = {"respawn-pane": 1, "pipe-pane": 1, "set-hook": 2}  # and how many words stand before it
 PR_NUMBER = re.compile(r"#?(\d+)$")  # harness-pr's P: 57 or #57
-COMMENT_VALUES = {"-b", "--body", "-F", "--body-file", "-R", "--repo"}  # what takes a value in the first three
-CLOSE_VALUES = {"-c", "--comment", "-r", "--reason", "-R", "--repo"}
+BODY_VALUES = {"-b", "--body", "-F", "--body-file", "--attach", "-R", "--repo"}  # what takes a value where gh has --body
+STATE_VALUES = {"-c", "--comment", "-r", "--reason", "--duplicate-of", "-R", "--repo"}  # and where it has --comment
 COMMENTS = {
-    ("issue", "comment"): COMMENT_VALUES,
-    ("pr", "comment"): COMMENT_VALUES,
-    ("pr", "review"): COMMENT_VALUES,
-    ("issue", "close"): CLOSE_VALUES,
-    ("pr", "close"): CLOSE_VALUES,
+    ("issue", "comment"): BODY_VALUES,
+    ("pr", "comment"): BODY_VALUES,
+    ("pr", "review"): BODY_VALUES,
+    ("issue", "close"): STATE_VALUES,
+    ("pr", "close"): STATE_VALUES,
+    ("issue", "reopen"): STATE_VALUES,
+    ("pr", "reopen"): STATE_VALUES,
 }
 COMMENT_PATH = re.compile(  # what names the repository, then the comments or reviews of an issue or a pull request
-    r"(?:(.*)/)?(?:issues|pulls)/(?:comments/[^/?#]+|[^/]+/(?:comments|reviews))(?:/[^?#]*)?(?:[?#].*)?$", re.S
+    r"(?:(.*)/)?(?:issues|pulls)/(?:comments/[^/?#]+|[^/]+/(?:comments|reviews)(?:/[^?#]*)?)/?(?:[?#].*)?$", re.S
 )
 COMMENT_MUTATION = re.compile(r"\b(?:add|update|submit)\w*(?:Comment|Review)\w*")
 ITEM_URL = re.compile(r"https?://([^/]+/[^/]+/[^/]+)/(?:pull|issues)/\d+", re.I)
@@ -138,7 +142,9 @@ TYPING_REASON = (
 
 COMMENT_REASON = (
     "A comment without the harness's mark counts as the owner's own words, and only the owner writes those. Post it with "
-    "`harness-board comment <number> --body-file <file>` (a pull request's number works too), which adds the mark."
+    "`harness-board comment <number> --body-file <file>` (a pull request's number works too), which adds the mark; a "
+    "reply inside a review thread ends with the line `<!-- harness -->`. A text or a GraphQL query that this hook cannot "
+    "read (a variable, a pipe, a missing file) counts as one without it: write it out in the command."
 )
 
 
@@ -192,6 +198,12 @@ def parsed(args: list[str], values: set) -> tuple[list[str], list[tuple[str, str
     return words, options
 
 
+def gh_parsed(args: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
+    """parsed(args) of a `gh api`, else of what may be a `gh pr merge`; gh takes an option in front of its command."""
+    words, options = parsed(args, API_VALUES)
+    return (words, options) if words[:1] == ["api"] else parsed(args, MERGE_VALUES)
+
+
 def last(options: list[tuple[str, str]], *names: str) -> str | None:
     """The value of the last of `options` called one of `names`: the one gh and argparse keep."""
     return next((value for option, value in reversed(options) if option in names), None)
@@ -208,7 +220,7 @@ def landing(guard, name: str, args: list[str]) -> Land | None:
         return Land(name, number.group(1) if number else None, path=last(options, "--repo", "--worktree"))
     if name != "gh":
         return None
-    words, options = parsed(args, API_VALUES if args[:1] == ["api"] else MERGE_VALUES)
+    words, options = gh_parsed(args)
     if ("--help", "") in options or ("-h", "") in options:
         return None
     if words[:1] == ["api"]:
@@ -251,7 +263,7 @@ def moves_head(guard, name: str, args: list[str]) -> bool:
         return words[:1] == ["open"] or (words[:1] == ["land"] and ("--catch-up", "") in options)
     if name != "gh":
         return False
-    words, options = parsed(args, API_VALUES if args[:1] == ["api"] else MERGE_VALUES)
+    words, options = gh_parsed(args)
     if words[:1] == ["api"]:
         put = (last(options, "-X", "--method") or "").upper() == "PUT"
         return put and any(map(UPDATE_PATH.search, words[1:]))
@@ -294,51 +306,108 @@ def types_into_a_pane(guard, args: list[str]) -> bool:
     return words[:1] != [] and words[0] in TYPING
 
 
+def pane_commands(guard, args: list[str]) -> list[str]:
+    """The shell commands a `cmux` part has a pane run: `--command` or `--shell TEXT`, the last words of the commands in
+    ENDS_IN_A_COMMAND, what follows the `--` of `cmux surface`, claude with the arguments of `cmux claude-teams`, and
+    each "command" in the JSON of a `--layout` or an rpc call."""
+    words = guard.plain_args(args, CMUX_VALUES)
+    name = "".join(words[:1])
+    if name == "claude-teams":
+        return ["claude " + " ".join(args[args.index(name) + 1 :])]
+    found = [guard.option_value(args, ("--command",)), guard.option_value(args, ("--shell",))]
+    if name in ENDS_IN_A_COMMAND:
+        found.append(" ".join(words[ENDS_IN_A_COMMAND[name] :]))
+    if name == "surface" and "--" in args:
+        found.append(" ".join(args[args.index("--") + 1 :]))
+    for text in [guard.option_value(args, ("--layout",)) or "", *(words[2:] if name == "rpc" else [])]:
+        try:
+            json.loads(text, object_hook=lambda each: found.append(each.get("command")))
+        except (ValueError, RecursionError):
+            continue
+    return [text for text in found if text and isinstance(text, str)]
+
+
 # ---------- comments ----------
 
 
-def comment(guard, args: list[str], read) -> tuple[str | None, list[str]] | None:
-    """(the repository a `gh` part is told, the texts it posts) when it writes a comment or a review, else None.
-    read(path) gives a file's text, "-" being the part's stdin, and "" when it cannot be known."""
+def comment(args: list[str], read) -> tuple[str | None, list[str | None]] | None:
+    """(the repository a `gh` part is told, the texts it posts) when it writes a comment or a review, else None. The
+    repository is None for the checkout's own. read(path) gives a file's text, "-" being the part's stdin; None is a
+    text that cannot be known. A GraphQL query like that counts as writing one when the call passes a `body` too, or its
+    whole request as such a text."""
     if "--help" in args or "-h" in args:
         return None
-    if args[:1] != ["api"]:
-        values = COMMENTS.get(tuple(args[:2]))
-        if values is None:
-            return None
+    for name, values in COMMENTS.items():
         words, options = parsed(args, values)
-        said = ("-b", "--body") if values is COMMENT_VALUES else ("-c", "--comment")
+        if tuple(words[:2]) != name:
+            continue
+        said = ("-b", "--body") if values is BODY_VALUES else ("-c", "--comment")
         texts = [value for option, value in options if option in said]
-        if values is COMMENT_VALUES:
+        if values is BODY_VALUES:
             texts += [read(value) for option, value in options if option in ("-F", "--body-file")]
+            texts += [None for option, _ in options if option in ("--attach", "-e", "--editor")]
         url = next(filter(None, map(ITEM_URL.match, words[2:])), None)
         return (url.group(1) if url else last(options, "-R", "--repo"), texts) if texts else None
     words, options = parsed(args, API_VALUES)
-    fields = [value for option, value in options if option in ("-f", "--raw-field")]
-    fields += [read(value.partition("=@")[2]) if "=@" in value else value
-               for option, value in options if option in ("-F", "--field")]
-    fields += [read(value) for option, value in options if option == "--input"]
+    if words[:1] != ["api"]:
+        return None
+    fields = []
+    for option, value in options:
+        key, _, given = value.partition("=")
+        if option == "--input":
+            fields.append(("", read(value)))  # the whole request
+        elif option in ("-F", "--field") and given.startswith("@"):
+            fields.append((key, read(given[1:])))
+        elif option in ("-f", "--raw-field", "-F", "--field"):
+            fields.append((key, given))
+    texts = [text for _, text in fields]
     if words[1:2] == ["graphql"]:
-        return (None, fields) if any(map(COMMENT_MUTATION.search, fields)) else None
+        queries = [text for key, text in fields if key in ("", "query")]
+        hidden = any(not query or SHELL_ONLY.match(query.strip()) for query in queries)
+        writes = any(COMMENT_MUTATION.search(query) for query in queries if query)
+        if not writes and not (hidden and any(key in ("", "body") for key, _ in fields)):
+            return None
+        return "{the ids in the query}", texts
     path = next(filter(None, map(COMMENT_PATH.match, words[1:])), None)
     method = (last(options, "-X", "--method") or ("POST" if fields else "GET")).upper()
     if path is None or method not in ("POST", "PATCH", "PUT"):
         return None
-    return API_ROOT.sub("", path.group(1) or "", count=1), fields
+    return API_ROOT.sub("", path.group(1) or "", count=1), texts
 
 
-def another_owner(guard, named: str | None, *places) -> bool:
-    """Whether `named`, the repository gh is told, belongs to someone other than the owner of the first of `places`
-    (directories) that has an origin; False when that cannot be told."""
-    if not named or named in OWN_REPO:
-        return False
-    for place in filter(None, places):
+def repo_owner(name: str) -> str | None:
+    """The owner in [HOST/]OWNER/REPO or in a URL, in lower case; None when that is not what `name` holds, or only the
+    shell or GitHub knows it (`$REPO`, `{owner}/proj`, `repositories/7`)."""
+    parts = (repo_slug(name) or name).lower().split("/")
+    if len(parts) not in (2, 3) or parts[0] == "repositories" or re.search(r"[$`{:]", parts[-2]):
+        return None
+    return parts[-2] or None
+
+
+def someone_elses(guard, named: str | None, here: str | None, start: str, deadline: float) -> bool:
+    """Whether a comment goes to a repository whose owner has none of the registered projects (with none registered, or
+    none that has an origin: not the checkout's own). `named` is the repository gh is told; without one it takes the
+    checkout `here`. False when that cannot be told, a git that fails or is slow included."""
+
+    def at(place: str | None) -> str | None:
+        if not place or not os.path.isdir(place):
+            return None
+        if time.monotonic() > deadline:
+            raise Unread("no time left for git")
         origin = guard.git(place, "remote", "get-url", "origin")
         slug = repo_slug(origin.stdout) if origin.returncode == 0 else None
-        if slug:
-            told = repo_slug(named) or named
-            return told.lower().split("/")[-2:-1] != slug.lower().split("/")[-2:-1]
-    return False
+        return repo_owner(slug) if slug else None
+
+    try:
+        from harness_lib.registry import load_registry
+
+        told = at(here) if not named or named in OWN_REPO else repo_owner(named)
+        if told is None:
+            return False
+        own = {at(project.path) for project in load_registry()} - {None} or {at(here) or at(start)} - {None}
+    except Exception:  # what cannot be told must neither pass the comment nor stop the look at the parts after it
+        return False
+    return bool(own) and told not in own
 
 
 # ---------- the pull request and its labels ----------
@@ -472,7 +541,7 @@ def refusal(data: dict, command: str, notes: list, pane: tuple | None = None) ->
     agent, agent_type = data.get("agent_id"), data.get("agent_type")
     subrole = bool(agent_type or (agent and agent not in MAIN_AGENTS) or roles.bound_role())
     prompt, before = [], None  # prompt: the newest human entry's text, once read
-    written = set()  # the files an earlier part writes: what they hold now is not what gh will read
+    written = {}  # the files an earlier part writes: the text it gives them, None when only the shell knows it
 
     def not_the_owner(number: int) -> str:
         if subrole:
@@ -493,36 +562,37 @@ def refusal(data: dict, command: str, notes: list, pane: tuple | None = None) ->
         if name == "cmux":
             if types_into_a_pane(guard, args):
                 return TYPING_REASON
-            if LAND_COMMAND in (guard.option_value(args, ("--layout",)) or ""):
-                return LAUNCH_REASON
-            told = guard.option_value(args, ("--command",))
-            folder = guard.option_value(args, ("--cwd",))
+            folder = guard.option_value(args, ("--cwd", "--working-directory"))
             here = guard.absolute(folder, state["cwd"]) if folder else state["cwd"]
-            why = refusal(data, told, notes, (here, deadline, moved)) if told else None
-            if why:
-                return why
+            for told in pane_commands(guard, args):
+                why = refusal(data, told, notes, (here, deadline, moved))
+                if why:
+                    return why
+        front = part.words[: -len(args) - 1]  # the assignments and wrappers before the command word
+        gh_repo = next((w[len("GH_REPO=") :] for w in front if w.startswith("GH_REPO=")), None)
         if name == "gh":
 
-            def read(path: str, part=part, where=state["cwd"]) -> str:
+            def read(path: str, part=part, where=state["cwd"]) -> str | None:
                 if path == "-":
-                    return "\n".join(part.heredocs + part.inputs)
+                    return "\n".join(part.heredocs + part.inputs) or None
                 path = guard.absolute(path, where)
                 if path is None or path in written:
-                    return ""
+                    return written.get(path)
                 try:
                     with open(path, encoding="utf-8", errors="replace") as fh:
                         return fh.read(BODY_LIMIT)
                 except OSError:
-                    return ""
+                    return None
 
-            posted = comment(guard, args, read)
-            if posted and not any(mark in text for text in posted[1] for mark in owner_words.MARKS):
-                if not another_owner(guard, posted[0], state["cwd"], cwd):
+            posted = comment(args, read)
+            if posted and not any(mark in text for text in posted[1] if text for mark in owner_words.MARKS):
+                named = gh_repo if not posted[0] or posted[0] in OWN_REPO else posted[0]
+                if not someone_elses(guard, named, state["cwd"], cwd, deadline):
                     return COMMENT_REASON
-        elif "gh" in command:
-            written.update(path for _, path, _, _ in guard.writes(part, name, args, state["cwd"]) if path)
+        if "gh" in command:
+            text = "\n".join(part.heredocs) if name in ("cat", "tee") else ""
+            written.update((path, text or None) for _, path, _, _ in guard.writes(part, name, args, state["cwd"]) if path)
         before = part
-        front = part.words[: -len(args) - 1]  # the assignments and wrappers before the command word
         if any(os.path.basename(word) == "xargs" for word in front):
             args = [*args, "$(xargs)"]  # it adds words only the shell knows
         land = finishing(guard, name, args) or landing(guard, name, args)
@@ -537,7 +607,7 @@ def refusal(data: dict, command: str, notes: list, pane: tuple | None = None) ->
         if land is None:
             continue
         if land.tool == "gh" and not land.repo:
-            land = land._replace(repo=next((w[len("GH_REPO=") :] for w in front if w.startswith("GH_REPO=")), None))
+            land = land._replace(repo=gh_repo)
         shown = guard.shown(part.text)
         here = guard.absolute(land.path, state["cwd"]) if land.path else state["cwd"]
         if land.tool == "harness-work" and not (here and os.path.isdir(here)):
