@@ -17,6 +17,15 @@ MAX_DEPTH = 8  # how deep substitutions and child shells are followed
 
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 WRAPPERS = {"env", "command", "builtin", "exec", "nohup", "nice", "timeout", "xargs"}
+WRAPPER_OPTIONS = {  # their options that take the next word
+    "env": {"-u", "--unset", "-C", "--chdir", "-P"},
+    "exec": {"-a"},
+    "nice": {"-n", "--adjustment"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "xargs": set(
+        "-a --arg-file -d --delimiter -E -I -J -L -n --max-args -P --max-procs -R -S -s --max-chars".split()
+    ),
+}
 KEYWORDS = set("! { } if then elif else fi do done while until time".split())
 GIT_VALUE_OPTIONS = set("-C -c --git-dir --work-tree --namespace --config-env".split())
 
@@ -24,6 +33,12 @@ ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 NUMBER = re.compile(r"\d+(\.\d+)?[smhd]?$")
 PYTHON = re.compile(r"python[0-9.]*$")
 SED_IN_PLACE = re.compile(r"-[nrsuzE]*i|--in-place(=|$)")
+HEREDOC_START = re.compile(r"""<<(-?)[ \t]*((?:\\.|'[^']*'|"[^"]*"|[^\s;|&()<>'"\\])+)""", re.S)
+ANSI_QUOTED = re.compile(r"\$'((?:[^'\\]|\\.)*)'?", re.S)  # $'...'
+ANSI_ESCAPE = re.compile(
+    r"\\(?:x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})|([0-7]{1,3})|(.))", re.S
+)
+ANSI_LETTERS = dict(zip("nrtabeEfv", "\n\r\t\a\b\x1b\x1b\f\v"))
 REDIRECT = re.compile(r"&>>|&>|>>|>\||>&|>|<<<|<<-|<<|<>|<&|<")
 REDIRECTS = {
     "&>>": "out",
@@ -64,20 +79,47 @@ class Part:
         self.marker = marker
 
 
-def closing(text: str, i: int) -> int:
-    """Index of the ")" that closes the "(" at text[i], or len(text); quotes skipped."""
+def closing(text: str, i: int, shell: int = 0) -> int:
+    """Index of the ")" that closes the "(" at text[i], or len(text); quotes skipped. With `shell` the text is a
+    command's: comments and heredocs are skipped too, and what stands in a substitution within double quotes, that
+    many deep."""
     depth, quote, j = 0, "", i
+    bodies: list[re.Pattern] = []  # the end of each heredoc whose body follows this line
     while j < len(text):
         ch = text[j]
         if quote:
-            if ch == "\\" and quote == '"':
+            if ch == "\\" and quote != "'":
                 j += 1
-            elif ch == quote:
+            elif ch == quote[-1]:
                 quote = ""
+            elif shell and quote == '"' and text.startswith("$(", j):
+                j = closing(text, j + 1, 0 if text.startswith("$((", j) else shell - 1)
         elif ch == "\\":
+            j += 1
+        elif text.startswith("$'", j):
+            quote = "$'"
             j += 1
         elif ch in "'\"":
             quote = ch
+        elif shell and text.startswith(("$((", "(("), j) and j > i:  # arithmetic, where << is a shift
+            j = closing(text, j + (ch == "$"))
+        elif shell and ch == "#" and text[j - 1] in " \t\n;|&(":
+            j = text.find("\n", j)
+            if j < 0:
+                break
+            continue
+        elif shell and text.startswith("<<<", j):
+            j += 2
+        elif shell and (heredoc := HEREDOC_START.match(text, j)):
+            end = re.escape(re.sub(r"\\(.)|['\"]", r"\1", heredoc.group(2)))
+            bodies.append(re.compile(("^\t*" if heredoc.group(1) else "^") + end + r"(?=\)|$)", re.M))
+            j = heredoc.end() - 1
+        elif ch == "\n" and bodies:
+            for body in bodies:
+                found = body.search(text, j + 1)
+                j = found.end() if found else j
+            bodies = []
+            continue
         elif ch == "(":
             depth += 1
         elif ch == ")":
@@ -98,9 +140,23 @@ def substitution(text: str, i: int, nested: list[str]) -> int:
         j = len(text) if j < 0 else j
         nested.append(text[i + 1 : j])
         return j + 1
-    j = closing(text, i + 1)
+    j = closing(text, i + 1, MAX_DEPTH)
     nested.append(text[i + 2 : j])
     return j + 1
+
+
+def unescaped(quoted: re.Match) -> str:
+    """What stands in the $'...' that ANSI_QUOTED found, its escapes read as zsh reads them."""
+
+    def character(escape: re.Match) -> str:
+        *hexadecimal, octal, other = escape.groups()
+        digits = next(filter(None, hexadecimal), None)
+        if not digits and not octal:
+            return ANSI_LETTERS.get(other, other)
+        code = int(digits, 16) if digits else int(octal, 8)
+        return chr(code) if code <= 0x10FFFF else ""
+
+    return ANSI_ESCAPE.sub(character, quoted.group(1)).partition("\0")[0]
 
 
 def split_command(command: str, depth: int = 0) -> list[Part]:
@@ -176,6 +232,10 @@ def split_command(command: str, depth: int = 0) -> list[Part]:
             if command[i + 1 : i + 2] != "\n":
                 word = (word or "") + command[i + 1 : i + 2]
             i += 2
+        elif command.startswith("$'", i):
+            quoted = ANSI_QUOTED.match(command, i)
+            word = (word or "") + unescaped(quoted)
+            i += len(quoted.group(0))
         elif c == "'":
             j = command.find("'", i + 1)
             j = n if j < 0 else j
@@ -207,7 +267,7 @@ def split_command(command: str, depth: int = 0) -> list[Part]:
             i = closing(command, i) + 1
         elif c in "<>" and command.startswith("(", i + 1):  # process substitution
             end_word()
-            k = closing(command, i + 1)
+            k = closing(command, i + 1, MAX_DEPTH)
             nested.append(command[i + 2 : k])
             i = k + 1
         elif c in "<>" or command.startswith("&>", i):
@@ -235,6 +295,15 @@ def split_command(command: str, depth: int = 0) -> list[Part]:
     return parts
 
 
+def takes_next(option: str, valued: set) -> bool:
+    """Whether `option` takes the next word: a long one in `valued`, or short ones in one word (-0I) whose first in
+    `valued` is the last."""
+    if option.startswith("--") or not option.startswith("-"):
+        return option in valued
+    first = next((k for k in range(1, len(option)) if "-" + option[k] in valued), 0)
+    return 0 < first == len(option) - 1
+
+
 def command_words(words: list[str]) -> list[str]:
     """`words` from the command's name on: assignments, keywords and wrappers skipped."""
     k = 0
@@ -243,13 +312,14 @@ def command_words(words: list[str]) -> list[str]:
         if ASSIGNMENT.match(w) or w in KEYWORDS:
             k += 1
         elif os.path.basename(w) in WRAPPERS:
+            valued = WRAPPER_OPTIONS.get(os.path.basename(w), set())
             k += 1
             while k < len(words) and (
                 words[k].startswith("-")
                 or ASSIGNMENT.match(words[k])
                 or NUMBER.match(words[k])
             ):
-                k += 1
+                k += 2 if takes_next(words[k], valued) else 1
         else:
             break
     return words[k:]
