@@ -35,12 +35,14 @@ A part that starts a session (`claude` with --bg, --background, -p or --print) w
 denied, on any PR and in any session: dispatch only ever sends /harness:work N. Any of its arguments counts as the
 prompt, and so does what a heredoc, a here-string or the command piped into it puts on its stdin.
 
-A part that types into a terminal pane (`cmux send`, send-key, send-panel, send-key-panel, paste, paste-buffer, or
-`cmux rpc` with a call that does the same) is denied in every session: the text is stored in that pane's session as the
-owner's own. `cmux agent message` reaches another agent instead. So is a `claude` part that gives a prompt to a chat that
-exists already (--resume, --continue, --from-pr, --teleport), unless --fork-session makes a copy of it. What a cmux
-command is told to run in a pane (`--command TEXT`) is judged like a command of the session's own, in the pane's
-directory; there any `claude` whose prompt starts with /harness:land counts as started, with or without --bg.
+A part that types into a terminal pane (`cmux send`, send-key, send-panel, send-key-panel, paste, paste-buffer, `cmux vm
+terminal send`, `cmux rpc` with a call that does the same or answers another session's question, or a command for a new
+pane with a line below its `claude`) is denied in every session: the text is stored in that pane's session as the owner's
+own. `cmux agent message` reaches another agent instead. So is a `claude`
+part that gives a prompt to a chat that exists already (--resume, --continue, --from-pr, --teleport, --cloud with a
+session), unless --fork-session makes a copy of it. What a cmux command is told to run in a pane (`--command TEXT`), and
+what `claude --exec TEXT` runs as a job, is judged like a command of the session's own, in the pane's directory; there
+any `claude` whose prompt starts with /harness:land counts as started, with or without --bg.
 
 A gh part that writes a comment or a review (`gh issue comment`, `gh pr comment`, `gh pr review` with a body, a close
 with --comment, `gh api` on those paths, a GraphQL mutation) is denied in every session unless its text holds one of the
@@ -100,16 +102,29 @@ API_VALUES = set(
 )
 LAUNCH_FLAGS = {"--bg", "--background", "-p", "--print"}
 RESUMES = {"-r", "--resume", "-c", "--continue", "--from-pr", "--teleport"}  # claude's ways into a chat that exists
-CLAUDE_VALUES = set(  # claude's options that take a value
-    "-r --resume --from-pr --teleport -n --name --add-dir --agent --agents --allowedTools --allowed-tools "
-    "--append-system-prompt --autocompact --betas --debug-file --disallowedTools --disallowed-tools --effort "
-    "--environment --fallback-model --file --input-format --json-schema --max-budget-usd --mcp-config --model "
-    "--output-format --permission-mode --permission-prompts --plugin-dir --plugin-url --session-id --setting-sources "
-    "--settings --system-prompt --system-prompt-snapshot --tools".split()
+CLOUD_CHAT = re.compile(r"^(?:session|cse)_|claude\.ai/code")  # and what --cloud calls one; else it starts a new one
+CLAUDE_LISTS = set(  # claude's options that take every word up to the next option
+    "--add-dir --allowedTools --allowed-tools --betas --channels --dangerously-load-development-channels "
+    "--disallowedTools --disallowed-tools --file --mcp-config --tools".split()
+)
+CLAUDE_MAYBE = set(  # that take the next word unless it is an option
+    "-r --resume --from-pr --teleport --cloud --remote --remote-control --rc -w --worktree -d --debug "
+    "--prompt-suggestions".split()
+)
+CLAUDE_VALUES = CLAUDE_LISTS | CLAUDE_MAYBE | set(  # and those that take one word; every other option takes none
+    "--advisor --agent --agents --append-subagent-system-prompt --append-subagent-system-prompt-file "
+    "--append-system-prompt --append-system-prompt-file --autocompact --correlation-id --debug-file --effort "
+    "--environment --exec --fallback-model --input-format --json-schema --max-budget-usd --max-turns --metadata "
+    "--model -n --name --output-format --permission-mode --permission-prompt-tool --permission-prompts --plugin-dir "
+    "--plugin-url --ref --remote-control-session-name-prefix --session-id --setting-sources --settings "
+    "--system-prompt --system-prompt-file --system-prompt-snapshot --teammate-mode".split()
 )
 CMUX_VALUES = {"--id-format", "--password", "--socket", "--window", "--workspace", "--surface", "--command"}
 TYPING = {"send", "send-key", "send-panel", "send-key-panel", "paste", "paste-buffer"}  # what types into a pane
-TYPING_CALL = re.compile(r"(?:^|\.)(?:send_text|send_key|input|paste|prompt_submit)$|^mobile\.chat\.send$")  # rpc's
+CLOUD_TYPING = ("terminal", "send")  # the same on a cloud machine, behind `cmux vm` or `cmux cloud`
+TYPING_CALL = re.compile(  # and which rpc calls do, or answer what another session asks the owner
+    r"(?:^|\.)(?:send_text|send_key|input|paste|prompt_submit)$|^mobile\.chat\.send$|^feed\.\w+\.reply$"
+)
 ENDS_IN_A_COMMAND = {"respawn-pane": 1, "pipe-pane": 1, "set-hook": 2}  # and how many words stand before it
 COMMAND_KEYS = {"command", "initial_command"}  # what cmux's JSON calls a command for a pane
 PR_NUMBER = re.compile(r"#?(\d+)$")  # harness-pr's P: 57 or #57
@@ -146,15 +161,26 @@ LAUNCH_REASON = (
 )
 
 TYPING_REASON = (
-    "A session does not type into a terminal pane: the text would be stored there as the owner's own words, and only the "
-    'owner types those. To reach an agent in another pane use `cmux agent message <workspace or surface> "<text>"`; to '
-    'start a program in a new pane use `cmux new-split right --command "<command>"`.'
+    "A session does not type into a terminal pane or answer what another session asks: that would count as the owner's "
+    "own words, and only the owner gives those. To reach an agent in another pane use `cmux agent message <workspace or "
+    'surface> "<text>"`; to start a program in a new pane use `cmux new-split right --command "<command>"`, with no '
+    "further line behind a `claude`."
 )
 
 RESUME_REASON = (
     "A session does not send a prompt to another chat: it would be stored there as the owner's own words, and only the "
     'owner types those. To reach an agent that runs use `cmux agent message <workspace or surface> "<text>"`; for new '
-    "work start a session of its own; to ask a copy of that chat add `--fork-session`."
+    "work start a session of its own; to ask a copy of that chat add `--fork-session`. An option's value that is taken "
+    "for a prompt here is written with a `=`."
+)
+
+JSON_REASON = (
+    "This hook cannot read the JSON that this cmux command passes on, and with it what a pane would run (it comes from a "
+    "variable, a file or another program, or is no JSON). Write it in the command itself."
+)
+
+NO_TIME_REASON = (
+    "There was no time left to judge what this command has a pane or a job run, so it is refused. Retry it on its own."
 )
 
 COMMENT_REASON = (
@@ -168,6 +194,15 @@ COMMENT_REASON = (
 
 class Unread(Problem):
     """gh, git or the transcript could not be read, so the land cannot be judged."""
+
+
+class Handed(NamedTuple):
+    """What judges a command that this one only hands on: to a cmux pane, or to claude as a background job."""
+
+    cwd: str | None
+    deadline: float
+    moved: str  # the part before it that moves a pull request's head, "" for none
+    subrole: bool  # whether a role or a subagent hands it on
 
 
 class Land(NamedTuple):
@@ -192,9 +227,12 @@ def branch_guard():
 # ---------- which parts land a pull request ----------
 
 
-def parsed(args: list[str], values: set) -> tuple[list[str], list[tuple[str, str]]]:
-    """(the words, [(option, its value or "")]) of `args` as gh and argparse read them: an option in `values` takes
-    what follows its `=` or the rest of its own word (-Rx, also behind short flags, -sdRx), else the next word."""
+def parsed(
+    args: list[str], values: set, lists: frozenset | set = frozenset(), maybe: frozenset | set = frozenset()
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """(the words, [(option, its value or "")]) of `args` as gh, argparse and claude read them: an option in `values`
+    takes what follows its `=` or the rest of its own word (-Rx, also behind short flags, -sdRx), else the next word;
+    one in `maybe` only a word that is no option, one in `lists` also those after it up to the next option."""
     words, options, rest = [], [], list(args)
     while rest:
         word = rest.pop(0)
@@ -210,8 +248,10 @@ def parsed(args: list[str], values: set) -> tuple[list[str], list[tuple[str, str
             options += [("-" + letter, "") for letter in word[1:at]]
             option, given = "-" + word[at], word[at + 1 :]
             value = given[1:] if given.startswith("=") else given
-        if option in values and not given and rest:
+        if option in values and not given and rest and not (option in maybe and rest[0].startswith("-")):
             value = rest.pop(0)
+            while option in lists and rest and not rest[0].startswith("-"):
+                rest.pop(0)
         options.append((option, value))
     return words, options
 
@@ -314,28 +354,35 @@ def land_launch(args: list[str], part, before, in_pane: bool = False) -> bool:
     return any(starts_land(text) for text in args + stdin(part, before))
 
 
-def prompts_a_chat(args: list[str], part, before) -> bool:
+def prompts_a_chat(args: list[str], part, fed: bool) -> bool:
     """Whether a `claude` part gives a prompt to a chat that exists already, and not to a copy of it: a word that is no
-    option's value, or what it reads on its stdin (with `-p`, whether the command shows that text or not)."""
-    words, options = parsed(args, CLAUDE_VALUES)
+    option's value, or what it reads on its stdin (with `-p`, whether the command shows that text or not). `fed` is
+    whether any part of the whole command gets a stdin, as a group around this one may."""
+    words, options = parsed(args, CLAUDE_VALUES, CLAUDE_LISTS, CLAUDE_MAYBE)
     names = {option for option, _ in options}
-    if not RESUMES & names or "--fork-session" in names:
+    resumed = RESUMES & names or CLOUD_CHAT.search(last(options, "--cloud", "--remote") or "")
+    if not resumed or "--fork-session" in names or words[:1] in (["remote-control"], ["rc"]):
         return False
-    piped = before is not None and before.sep == "|"
-    return bool(words or {"-p", "--print"} & names or part.heredocs or part.inputs or piped)
+    piped = "|" in part.lead.replace("||", "")
+    return bool(words or {"-p", "--print"} & names or part.heredocs or part.inputs or piped or fed)
 
 
-def cmux_json(guard, args: list[str], part, before) -> list[tuple[str, object]]:
+def cmux_json(guard, args: list[str], part, before) -> list[tuple[str, object]] | None:
     """Each (key, value) in the JSON a `cmux` part passes on: a `--layout`, the words of an rpc call, and for its `-`
-    what the command shows of its stdin."""
+    what the command shows of its stdin. None when one of them cannot be read here."""
     words = guard.plain_args(args, CMUX_VALUES)
-    texts = [guard.option_value(args, ("--layout",)) or "", *(words[2:] if words[:1] == ["rpc"] else [])]
+    texts = [guard.option_value(args, ("--layout",)), *(words[2:] if words[:1] == ["rpc"] else [])]
     found: list = []
-    for text in texts + (stdin(part, before) if "-" in texts else []):
-        try:
-            json.loads(text, object_pairs_hook=found.extend)
-        except (ValueError, RecursionError):
-            continue
+    for text in filter(None, texts):
+        read = False
+        for shown in stdin(part, before) if text == "-" else [text]:
+            try:
+                json.loads(shown, object_pairs_hook=found.extend)
+                read = True
+            except (ValueError, RecursionError):
+                continue
+        if not read:
+            return None
     return found
 
 
@@ -346,7 +393,23 @@ def types_into_a_pane(guard, args: list[str], told: list[tuple[str, object]]) ->
     words = guard.plain_args(args, CMUX_VALUES)
     if words[:1] == ["rpc"]:
         return bool(TYPING_CALL.search("".join(words[1:2]))) or any(key == "initial_input" for key, _ in told)
-    return words[:1] != [] and words[0] in TYPING
+    return words[:1] != [] and words[0] in TYPING or words[:3] in (["vm", *CLOUD_TYPING], ["cloud", *CLOUD_TYPING])
+
+
+def types_into_a_chat(guard, text: str) -> bool:
+    """Whether a terminal that `text` is typed into passes a line of it on to a chat: one below a `claude` without
+    LAUNCH_FLAGS, a comment too."""
+    end, last_break = 0, text.rstrip().rfind("\n")
+    for part in guard.split_command(text):
+        at = text.find(part.text, end)
+        if at < 0:  # inside a substitution, so it reads no line below
+            continue
+        end = at + len(part.text)
+        words = guard.command_words(part.words)
+        opens = words and os.path.basename(words[0]) == "claude" and not LAUNCH_FLAGS.intersection(words)
+        if opens and end <= last_break:
+            return True
+    return False
 
 
 def last_words(args: list[str], skip: int) -> list[str]:
@@ -587,15 +650,20 @@ def judged(land: Land, shown: str, here: str, deadline: float, not_the_owner) ->
     return refused(number, waits, why) if why else None
 
 
-def refusal(data: dict, command: str, notes: list, pane: tuple | None = None) -> str | None:
-    """The deny reason for `command`, or None; a land let through on an error adds its line to `notes`. `pane` is
-    (its directory, the deadline, what moved a head before it) when `command` is what a cmux part runs in a pane."""
+def refusal(data: dict, command: str, notes: list, handed: Handed | None = None) -> str | None:
+    """The deny reason for `command`, or None; a land let through on an error adds its line to `notes`. `handed` is set
+    when `command` is what a part of the session's own command has a pane or a job run."""
     guard = branch_guard()
-    # moved: the first part that moves a pull request's head, as shown
-    cwd, deadline, moved = pane or (hook_cwd(data), time.monotonic() + BUDGET, "")
-    state = {"cwd": cwd}
     agent, agent_type = data.get("agent_id"), data.get("agent_type")
-    subrole = bool(agent_type or (agent and agent not in MAIN_AGENTS) or roles.bound_role())
+    own = handed is None
+    if own:
+        subrole = bool(agent_type or (agent and agent not in MAIN_AGENTS) or roles.bound_role())
+        handed = Handed(hook_cwd(data), time.monotonic() + BUDGET, "", subrole)
+    elif time.monotonic() > handed.deadline:
+        return NO_TIME_REASON
+    cwd, deadline, moved, subrole = handed  # moved: the first part that moves a head, as shown
+    state = {"cwd": cwd}
+    fed = any(each.sep == "|" or each.inputs or each.heredocs for each in guard.split_command(command))
     prompt, before = [], None  # prompt: the newest human entry's text, once read
     written = {}  # the files an earlier part writes: the text it gives them, None when only the shell knows it
 
@@ -613,20 +681,28 @@ def refusal(data: dict, command: str, notes: list, pane: tuple | None = None) ->
             why = role_refusal(guard, name, args)
             if why:
                 return why
-        if name == "claude" and land_launch(args, part, before, in_pane=pane is not None):
-            return LAUNCH_REASON
-        if name == "claude" and prompts_a_chat(args, part, before):
-            return RESUME_REASON
+        hands_on, here = [], state["cwd"]
+        if name == "claude":
+            if land_launch(args, part, before, in_pane=not own):
+                return LAUNCH_REASON
+            if prompts_a_chat(args, part, fed):
+                return RESUME_REASON
+            hands_on = [last(parsed(args, CLAUDE_VALUES, CLAUDE_LISTS, CLAUDE_MAYBE)[1], "--exec") or ""]
         if name == "cmux":
             told = cmux_json(guard, args, part, before)
+            if told is None:
+                return JSON_REASON
             if types_into_a_pane(guard, args, told):
                 return TYPING_REASON
             folder = guard.option_value(args, ("--cwd", "--working-directory"))
             here = guard.absolute(folder, state["cwd"]) if folder else state["cwd"]
-            for text in pane_commands(guard, args, told):
-                why = refusal(data, text, notes, (here, deadline, moved))
-                if why:
-                    return why
+            hands_on = pane_commands(guard, args, told)
+            if any(types_into_a_chat(guard, text) for text in hands_on):
+                return TYPING_REASON
+        for text in filter(None, hands_on):
+            why = refusal(data, text, notes, Handed(here, deadline, moved, subrole))
+            if why:
+                return why
         front = part.words[: -len(args) - 1]  # the assignments and wrappers before the command word
         gh_repo = next((w[len("GH_REPO=") :] for w in front if w.startswith("GH_REPO=")), None)
         if name == "gh":
