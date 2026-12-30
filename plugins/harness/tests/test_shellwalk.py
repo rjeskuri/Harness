@@ -718,6 +718,23 @@ class LibShellwalkTests(unittest.TestCase):
                 parts = self.lib.split_command(command)
                 self.assertEqual([(p.words, p.lead) for p in parts if not p.marker], expected)
 
+    def test_split_command_end(self):
+        """Where each part ends in the command: before its operator, its comment line and its heredoc's text."""
+        for command, expected in (
+            ("a b", [(["a", "b"], "a b")]),
+            ("a b; (c)  # d\ne\n", [(["a", "b"], "a b"), (["c"], "a b; (c"), (["e"], "a b; (c)  # d\ne")]),
+            ("# a\na", [(["a"], "# a\na")]),
+            ("a <<E\nb\nE\nc", [(["a"], "a <<E"), (["c"], "a <<E\nb\nE\nc")]),
+            ("a 'b\nc' \\\n d\ne", [(["a", "b\nc", "d"], "a 'b\nc' \\\n d"), (["e"], "a 'b\nc' \\\n d\ne")]),
+        ):
+            with self.subTest(command=command):
+                parts = [part for part in self.lib.split_command(command) if not part.marker]
+                self.assertEqual([(part.words, command[: part.end]) for part in parts], expected)
+        with self.subTest("inside a substitution"):
+            parts = [part for part in self.lib.split_command("a $(b; echo $(c)); d") if not part.marker]
+            self.assertEqual([(part.words[0], part.end) for part in parts],
+                             [("a", 17), ("d", 20), ("b", -1), ("echo", -1), ("c", -1)])
+
     def test_substitutions_nest_eight_deep_and_no_further(self):
         for depth, found in ((1, True), (7, True), (8, True), (9, False), (12, False)):
             command = "echo " + "$(echo " * depth + f"rm{depth}" + ")" * depth
