@@ -413,6 +413,8 @@ class LandOwnerTests(GuardTestCase):
             ("newest human prompt /harness:work 40", 312, "gh pr merge --squash 312"),
             ("newest human prompt /harness:work 40", 312, "gh api --method PUT repos/{owner}/{repo}/pulls/312/merge"),
             ("newest human prompt /harness:work 40", 57, "gh -X PUT api repos/o/proj/pulls/57/merge"),
+            ("newest human prompt /harness:work 40", 57, "gh -b api pr merge 57 --squash"),
+            ("newest human prompt /harness:work 40", 57, "gh -H pr api -X PUT repos/o/proj/pulls/57/merge"),
             ("the owner's /harness:land 58", 312, "gh pr merge 312 --merge"),
             ("a subagent in the owner's /harness:land 57 turn", 57, "gh pr merge 57 --squash"),
             ("a subagent in the owner's /harness:land 57 turn", 57, "gh api -X PUT repos/o/proj/pulls/57/merge"),
@@ -606,6 +608,7 @@ class LandOwnerTests(GuardTestCase):
         moves = ("git push", "git push origin HEAD", f"git -C {shlex.quote(str(self.wt))} push",
                  "gh pr update-branch 57", "harness-pr open 40")
         denied = [(f"{move} && {land}", self.loop) for move in moves for land in MERGES]
+        denied += [(f"gh -b api pr update-branch 57 && {merge}", self.loop)]
         denied += [(command, self.loop) for command in (
             f"git push; {merge}",
             f"git push\n{merge}",
@@ -869,6 +872,7 @@ class LandOwnerTests(GuardTestCase):
             """cmux rpc surface.send_key '{"surface_id": "4", "key": "enter"}'""",
             """cmux rpc terminal.input '{"text": "yes"}'""",
             """cmux rpc workspace.prompt_submit '{"text": "yes"}'""",
+            r"""cmux rpc surface.split '{"direction": "right", "initial_input": "yes\r"}'""",
             'cmux --json --id-format uuids send --surface surface:4 "yes"',
             f'{app} send --surface surface:4 "yes"',
             "cd /tmp && echo ready; cmux send --surface surface:4 yes",
@@ -902,8 +906,41 @@ class LandOwnerTests(GuardTestCase):
                 "cmux new-workspace --name tests --command 'claude --model haiku'",
                 "cmux new-split right --command 'claude attach 72f5dd01'",
                 "cmux new-split right --command=\"claude --bg '/harness:work 40'\"",
+                "cmux claude-teams 'Look at PR 57; then gh pr merge 57 is for the owner'",
+                """cmux rpc workspace.rename '{"title": "command"}'""",
                 'echo "cmux send yes"',
                 "git commit --allow-empty -m 'cmux send is refused'"):
+            with self.subTest(command=command):
+                self.assert_no_decision(self.land_hook(command, self.loop), repr(command))
+
+    def test_no_session_puts_words_into_another_chat(self):
+        """A prompt for a chat that exists already is stored there as the owner's own words, so only he sends one. A
+        chat opened without a prompt, a copy of it and a new one go on."""
+        for command in (
+                "claude --resume 72f5dd01 --bg 'yes, go on'",
+                "claude --bg --model opus --resume=72f5dd01 'use the second one'",
+                "claude -r 72f5dd01 'go on'",
+                "claude -c -p 'go on'",
+                "claude --continue 'go on'",
+                "claude --from-pr 57 'go on'",
+                "echo 'go on' | claude --resume 72f5dd01",
+                "claude --resume 72f5dd01 <<'EOF'\ngo on\nEOF",
+                "claude -p --resume 72f5dd01 < answer.md",
+                "cmux new-split right --command \"claude --resume 72f5dd01 'go on'\""):
+            for transcript in (self.loop, self.owner):
+                with self.subTest(command=command, transcript=transcript.stem):
+                    r = self.land_hook(command, transcript)
+                    self.assertIn("cmux agent message", self.assert_denied(r, repr(command)))
+        for command in (
+                "claude --resume 72f5dd01",
+                "claude --resume 72f5dd01 --model opus --permission-mode auto",
+                "cmux new-split right --command 'claude --continue'",
+                "claude --resume 72f5dd01 --fork-session -p 'what did you change?'",
+                "claude --bg -n t-40 --model opus '/harness:work 40'",
+                "claude -p 'what does -c do?'",
+                "claude mcp add notes -- npx -y notes -c config.json",
+                "claude attach 72f5dd01",
+                "claude stop 72f5dd01"):
             with self.subTest(command=command):
                 self.assert_no_decision(self.land_hook(command, self.loop), repr(command))
 
@@ -920,9 +957,19 @@ class LandOwnerTests(GuardTestCase):
             ("cmux respawn-pane --surface surface:4 harness-pr land 57", 57),
             ("cmux pipe-pane --surface surface:4 'harness-pr land 57'", 57),
             ("cmux set-hook pane-exited 'harness-pr land 57'", 57),
+            ("cmux respawn-pane 'harness-pr land 57' --surface surface:4", 57),
+            ("cmux pipe-pane --surface surface:4 gh pr merge --squash 57", 57),
+            ("cmux pipe-pane --surface surface:4 gh issue comment 12 --body yes", None),
+            ("cmux set-hook pane-exited gh issue comment 12 --body yes", None),
             ("cmux claude-teams '/harness:land 57'", None),
             ("cmux surface new-terminal --machine local -- claude '/harness:land 57'", None),
+            ("cmux surface new-terminal --machine local -- sh -c 'harness-pr land 57'", 57),
+            ("cmux surface new-terminal --machine local -- 'harness-pr land 57'", 57),
             ("""cmux rpc surface.respawn '{"command": "harness-pr land 57"}'""", 57),
+            ("""cmux rpc surface.new_terminal '{"machine": "local", "command": ["harness-pr", "land", "57"]}'""", 57),
+            ("""cmux rpc workspace.create '{"initial_command": "harness-pr land 57"}'""", 57),
+            ("""cmux rpc surface.respawn - <<'EOF'\n{"command": "harness-pr land 57"}\nEOF""", 57),
+            ("""echo '{"command": "harness-pr land 57"}' | cmux rpc surface.respawn -""", 57),
             ("""cmux new-workspace --layout='{"pane": {"surfaces": [{"command": "harness-pr land 57"}]}}'""", 57),
             ("""cmux new-workspace --layout '{"panes": [{"command": "claude /harness:land 57"}]}'""", None),
             ("cmux new-split right --command 'harness-pr land 57 --catch-up'", 57),
@@ -997,6 +1044,8 @@ class LandOwnerTests(GuardTestCase):
             'REPO=o/proj; gh issue comment 12 -R "$REPO" --body yes',
             'gh api "repos/$REPO/issues/12/comments" -f body=yes',
             'gh issue comment 12 -R "$OWNER/proj" --body yes',
+            'gh issue comment 12 -R "$(git -C ~/Projects/proj remote get-url origin)" --body yes',
+            'gh issue comment 12 -R "${REPO:-other/project}" --body yes',
             "gh api repos/{owner}/proj/issues/12/comments -f body=yes",
             # the other commands that write one
             "gh issue reopen 12 --comment 'yes, go on'",
@@ -1020,6 +1069,7 @@ class LandOwnerTests(GuardTestCase):
                 with self.subTest(who=who, command=command):
                     reason = self.assert_denied(self.land_hook(command, self.owner, agent=agent), f"{command!r}, {who}")
                     self.assertIn("harness-board comment", reason)
+                    self.assertIn("--repo", reason)
 
     def test_marked_comments_reading_and_other_repositories_go_on(self):
         self.comment_files()
@@ -1045,6 +1095,7 @@ class LandOwnerTests(GuardTestCase):
                 "gh issue comment 12 --delete-last --yes",
                 "gh issue comment 12 -R other/project --body 'thanks'",
                 "gh -R other/project issue comment 12 --body 'thanks'",
+                'gh issue comment 12 -R "other/$NAME" --body thanks',
                 "gh pr comment https://github.com/other/project/pull/5 --body thanks",
                 "GH_REPO=other/project gh issue comment 12 --body thanks",
                 "cd /tmp && gh issue comment 12 -R other/project --body thanks",
