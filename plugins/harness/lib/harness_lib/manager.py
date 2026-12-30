@@ -1,8 +1,9 @@
 """The list behind `harness-manager list` (#923): what needs the owner and what is next, over all registered projects.
 
 Two gh calls for each project (CALLS), all projects side by side, each within BUDGET seconds. Board sorts one
-project's answers; listing() puts the projects together and numbers the items, which is what `--json` prints; render()
-makes the text of it. GitHub is only read. Contract: docs/contracts/bin-tools.md, harness-manager.
+project's answers; listing() puts the projects together and numbers the items (manager_state.py), which is what
+`--json` prints; render() makes the text of it. GitHub is only read. Contract: docs/contracts/bin-tools.md,
+harness-manager.
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -15,8 +16,9 @@ import shlex
 import threading
 import time
 
+from harness_lib import manager_state
 from harness_lib.bugs import UNWRITABLE, counted
-from harness_lib.cli import Problem
+from harness_lib.cli import Problem, warn
 from harness_lib.gh import GhBatch, gh_binary, gh_exe
 from harness_lib.owner_comments import author_login, is_question, question_text, replies_since
 from harness_lib.pr_core import PARKED, TICKET_BRANCH
@@ -29,6 +31,7 @@ from harness_lib.work_dispatch import _watchdog_repo as registered_repo
 BUDGET = 10         # seconds for one project's git and gh calls
 NEXT_SHOWN = 10     # Next in the text; the JSON has all
 WIDTH = 160         # a longer reason or question is cut in the text
+ACTIVE = ("status:ready", "status:blocked", "status:needs-input")   # what is counted of a project on hold
 UNDATED = dt.datetime.max.replace(tzinfo=dt.timezone.utc)   # an item of unknown age comes last
 # Without the label events, which say since when a label is there: with them a project of 300 open issues needs about
 # 10 seconds, without them 6.
@@ -77,8 +80,8 @@ def label_names(thing):
 
 class Board:
     """One project's open issues and pull requests, sorted: `needs` (its Needs you items, each as (what it is sorted
-    by, item)), `next` (the numbers of the tickets that can start) and `waiting` (for each ticket that waits, the
-    tickets it waits for)."""
+    by, item)), `next` (the numbers of the tickets that can start), `waiting` (for each ticket that waits, the tickets
+    it waits for) and `active` (how many tickets are approved, parked or wait for an answer)."""
 
     def __init__(self, project, pages, prs):
         self.name, self.path, self.needs = project.name, project.path, []
@@ -89,6 +92,7 @@ class Board:
                     for n, names in self.labels.items() if "status:ready" in names and "epic" not in names}
         self.blocked = {n: numbers for n, numbers in blockers.items() if numbers}
         self.next, self.waiting = set(blockers) - set(self.blocked), list(self.blocked.values())
+        self.active = sum("epic" not in names and not names.isdisjoint(ACTIVE) for names in self.labels.values())
         for n, names in self.labels.items():
             comments = as_list(self.issues[n]["comments"])
             if "status:needs-input" in names:
@@ -211,28 +215,48 @@ def read_all(projects):
     return [(project, found.get(i, f"timed out after {BUDGET} s")) for i, project in enumerate(projects)]
 
 
+def folders_on_hold():
+    """The folders on hold. A damaged holds.json does not stop the list: every project is shown, with a warning."""
+    try:
+        return manager_state.holds()
+    except Problem as err:
+        warn("harness-manager", f"{err}; until then no project counts as on hold")
+        return set()
+
+
 def listing():
     """What `harness-manager list --json` prints."""
     at = iso(now())
-    projects, needs, tickets, waiting, unread = [], [], [], [], []
-    for project, board in read_all(load_registry()):
+    projects, needs, tickets, waiting, on_hold, unread = [], [], [], [], [], []
+    kept = set()        # the folders whose items keep their numbers although they are not listed
+    boards, held = read_all(load_registry()), folders_on_hold()
+    for project, board in boards:
         if board is None:
             continue
-        projects.append({"name": project.name, "path": project.path})
+        folder = manager_state.folder_of(project)
+        projects.append({"name": project.name, "path": project.path, "on_hold": folder in held})
         if isinstance(board, str):
+            kept.add(folder)
             unread.append({"project": project.name, "why": board})
             continue
-        needs += board.needs
-        tickets += [("priority:high" not in board.labels[n],
+        if folder in held:
+            kept.add(folder)
+            on_hold.append({"project": project.name, "tickets": board.active})
+            continue
+        needs += [(order, folder, item) for order, item in board.needs]
+        tickets += [("priority:high" not in board.labels[n], folder,
                      {"id": f"ticket:{project.name}#{n}", "kind": "ticket", "project": project.name, "ticket": n,
                       "title": clean(board.issues[n]["title"])}) for n in sorted(board.next)]
         waiting += [[f"{project.name}#{n}" for n in numbers] for numbers in board.waiting]
     # Both sorts keep the order of the projects, and in a project that of the numbers, for equal items.
-    needs, tickets = ([item for _, item in sorted(rows, key=lambda row: row[0])] for rows in (needs, tickets))
-    rows = [{"number": number, **item} for number, item in enumerate(needs + tickets, 1)]
+    rows = [row[1:] for part in (needs, tickets) for row in sorted(part, key=lambda row: row[0])]
+    # The state knows an item by its folder and its id without the project's name.
+    numbers = manager_state.number([(folder, item["kind"] + item["id"][len(f"{item['kind']}:{item['project']}"):])
+                                    for folder, item in rows], kept, at)
+    rows = [{"number": number, **item} for number, (_, item) in zip(numbers, rows)]
     return {"at": at, "projects": projects, "needs_you": rows[:len(needs)], "next": rows[len(needs):],
             "waiting": {"count": len(waiting), "for": list(dict.fromkeys(name for names in waiting for name in names))},
-            "unread": unread}
+            "on_hold": on_hold, "unread": unread}
 
 
 def render(data):
@@ -256,5 +280,8 @@ def render(data):
     waiting, rest = data["waiting"], []
     if waiting["count"]:
         rest.append(f"Waiting: {counted(waiting['count'], 'ticket')}, for {', '.join(waiting['for'])}")
-    rest += [f"Not read: {row['project']}: {row['why']}" for row in data["unread"]]
+    rest += [f"On hold: {row['project']}, {counted(row['tickets'], 'ticket')}" for row in data["on_hold"]]
+    held = {project["name"] for project in data["projects"] if project["on_hold"]}
+    rest += [f"Not read: {row['project']}{' (on hold)' if row['project'] in held else ''}: {row['why']}"
+             for row in data["unread"]]
     return "\n".join(lines + ([""] + rest if rest else []))
