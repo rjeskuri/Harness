@@ -14,9 +14,9 @@ eval, a heredoc a shell reads and substitutions) and judges each part whose comm
 A PR waits for the owner when `manual-land` is on it or on a ticket it closes (gh's closingIssuesReferences carries no
 labels, so `gh issue view N --json labels` reads each), or when it touches an owner path (merge_rule.owner_waits). It
 gets through (no decision) only when the event has no agent_id (the main session, not a subagent) and the newest
-transcript entry whose origin is {"kind": "human"} is the /harness:land command whose <command-args> start with P (the
-first whitespace-separated word, read as harness-pr reads P, so `570` is not 57); else it is denied, the reason naming
-`/harness:land P`.
+message the owner typed (harness_lib/owner_words.py: one typed while Claude works counts too) is the /harness:land
+command whose <command-args> start with P (the first whitespace-separated word, read as harness-pr reads P, so `570` is
+not 57); else it is denied, the reason naming `/harness:land P`.
 
 That question is all `harness-pr land P` is asked: the tool checks the rest itself. A plain merge gets the whole rule,
 whoever asked for it: no check at the head failed or still running (autoland.overall), then merge_rule.judge. The facts
@@ -31,9 +31,15 @@ management, dispatch, stop (#842) and provider launches. The main Claude, Codex 
 waits for the owner at ready. Unreadable labels deny finish. A direct land or merge of such a PR from `codex-main` or
 `gemini-main` is denied regardless of transcript.
 
-A part that starts a session (`claude` with --bg, -p or --print) whose prompt starts with /harness:land is denied,
-on any PR and in any session: dispatch only ever sends /harness:work N. Any of its arguments counts as the prompt,
-and so does what a heredoc, a here-string or the command piped into it puts on its stdin.
+A part that starts a session (`claude` with --bg, --background, -p or --print) whose prompt starts with /harness:land is
+denied, on any PR and in any session: dispatch only ever sends /harness:work N. Any of its arguments counts as the
+prompt, and so does what a heredoc, a here-string or the command piped into it puts on its stdin.
+
+A part that types into a terminal pane (`cmux send`, send-key, send-panel, send-key-panel, paste, paste-buffer, or
+`cmux rpc` with a call that does the same) is denied in every session: the text is stored in that pane's session as the
+owner's own. `cmux agent message` reaches another agent instead. What a cmux command is told to run in a pane
+(`--command TEXT`) is judged like a command of the session's own, in the pane's directory; there any `claude` whose
+prompt starts with /harness:land counts as started, with or without --bg.
 
 A part whose command word is anything else (git commit -m "...", echo, gh pr create --body "...") lands nothing,
 whatever its text holds. The walker runs for text naming a relevant tool; gh, git and merge_rule.py only for a landing
@@ -48,7 +54,6 @@ Standard library only; works with the python3 from Xcode's command line tools (3
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import sys
@@ -59,7 +64,7 @@ _LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__))
 if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
-    from harness_lib import roles
+    from harness_lib import owner_words, roles
     from harness_lib.cli import Problem
     from harness_lib.gh import gh_json, repo_slug
     from harness_lib.hookio import deny, hook_cwd, read_input, run_fail_open
@@ -72,7 +77,7 @@ LAND_COMMAND = "/harness:land"
 CODEX_MAIN = "codex-main"  # codex_pretool.py's agent_id for the main Codex session (a role is codex-<role>)
 GEMINI_MAIN = "gemini-main"  # gemini_pretool.py's agent_id for the main Gemini session (a role is gemini-<role>)
 MAIN_AGENTS = {CODEX_MAIN: "Codex", GEMINI_MAIN: "Gemini"}
-LANDING_WORD = re.compile(r"(?<![\w-])(?:harness-pr|harness-work|gh|claude|codex|agy|gemini)(?![\w-])")
+LANDING_WORD = re.compile(r"(?<![\w-])(?:harness-pr|harness-work|gh|claude|codex|agy|gemini|cmux)(?![\w-])")
 FINISH_VALUES = {"--pr", "--repo"}  # harness-work finish's options that take a value
 BUDGET = 25.0  # seconds for every gh and git call of all parts together; hooks.json gives the hook 30
 GH_TIMEOUT = 10.0
@@ -84,7 +89,10 @@ API_VALUES = set(
     "-X --method -f --raw-field -F --field -H --header --input -q --jq -t --template --cache -p --preview "
     "--hostname".split()
 )
-LAUNCH_FLAGS = {"--bg", "-p", "--print"}
+LAUNCH_FLAGS = {"--bg", "--background", "-p", "--print"}
+CMUX_VALUES = {"--id-format", "--password", "--socket", "--window"}  # cmux's options before the command, with a value
+TYPING = {"send", "send-key", "send-panel", "send-key-panel", "paste", "paste-buffer"}  # what types into a pane
+TYPING_CALL = re.compile(r"(?:^|\.)(?:send_text|send_key|input|paste|prompt_submit)$|^mobile\.chat\.send$")  # rpc's
 PR_NUMBER = re.compile(r"#?(\d+)$")  # harness-pr's P: 57 or #57
 PR_URL = re.compile(r"https?://([^/]+/[^/]+/[^/]+)/pull/(\d+)", re.I)  # HOST/OWNER/REPO and the number
 MERGE_PATH = re.compile(r"(?:(.*)/)?pulls/(.+)/merge/?(?:[?#].*)?$", re.S)  # what names the repository, the number
@@ -99,6 +107,12 @@ LAUNCH_REASON = (
     "A session started with a /harness:land prompt would land a pull request without the owner: only the owner's "
     "own /harness:land P, typed in the main session, lands a manual-land PR, and dispatch launches /harness:work N "
     f"only. Leave the PR in review for the owner. {BY_HAND}"
+)
+
+TYPING_REASON = (
+    "A session does not type into a terminal pane: the text would be stored there as the owner's own words, and only the "
+    'owner types those. To reach an agent in another pane use `cmux agent message <workspace or surface> "<text>"`; to '
+    'start a program in a new pane use `cmux new-split right --command "<command>"`.'
 )
 
 
@@ -233,15 +247,25 @@ def starts_land(text: str) -> bool:
     return text.split()[:1] == [LAND_COMMAND]
 
 
-def land_launch(args: list[str], part, before) -> bool:
-    """Whether a `claude` part starts a session (--bg, -p or --print) whose prompt starts with /harness:land: one of
-    its arguments, its heredocs or here-strings, or the words of the command piped into it."""
-    if not LAUNCH_FLAGS.intersection(args):
+def land_launch(args: list[str], part, before, in_pane: bool = False) -> bool:
+    """Whether a `claude` part starts a session (one of LAUNCH_FLAGS, or any that runs in a pane) whose prompt starts
+    with /harness:land: one of its arguments, its heredocs or here-strings, or the words of the command piped into it."""
+    if not in_pane and not LAUNCH_FLAGS.intersection(args):
         return False
     texts = args + part.heredocs + part.inputs
     if before is not None and before.sep == "|":
         texts += before.words[1:] + before.heredocs
     return any(starts_land(text) for text in texts)
+
+
+def types_into_a_pane(guard, args: list[str]) -> bool:
+    """Whether a `cmux` part puts text or keys into a terminal pane."""
+    if "--help" in args:
+        return False
+    words = guard.plain_args(args, CMUX_VALUES)
+    if words[:1] == ["rpc"]:
+        return bool(TYPING_CALL.search("".join(words[1:2])))
+    return words[:1] != [] and words[0] in TYPING
 
 
 # ---------- the pull request and its labels ----------
@@ -289,33 +313,15 @@ def gated(land: Land, cwd: str, deadline: float) -> tuple[int, bool, dict]:
 # ---------- the owner's prompt ----------
 
 
-def entry_text(message) -> str:
-    content = message.get("content") if isinstance(message, dict) else None
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(b["text"] for b in content if isinstance(b, dict) and isinstance(b.get("text"), str))
-    return ""
-
-
 def newest_human(path) -> str:
-    """The text of the newest transcript entry whose origin is {"kind": "human"}, "" when there is none; Unread
-    when the file cannot be read. A line that is not a JSON object (half-written, malformed) is skipped."""
+    """The text of the newest message the owner typed, "" when there is none; Unread when the transcript cannot be
+    read."""
     if not isinstance(path, str) or not path:
         raise Unread("the event names no transcript")
     text = ""
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if '"human"' not in line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                except (ValueError, RecursionError):
-                    continue
-                origin = entry.get("origin") if isinstance(entry, dict) else None
-                if isinstance(origin, dict) and origin.get("kind") == "human":
-                    text = entry_text(entry.get("message"))
+        for message in owner_words.typed_messages(path):
+            text = message["text"]
     except OSError as err:
         raise Unread(f"cannot read the transcript: {err.strerror or err}") from None
     return text
@@ -383,16 +389,16 @@ def judged(land: Land, shown: str, here: str, deadline: float, not_the_owner) ->
     return refused(number, waits, why) if why else None
 
 
-def refusal(data: dict, command: str, notes: list) -> str | None:
-    """The deny reason for `command`, or None; a land let through on an error adds its line to `notes`."""
+def refusal(data: dict, command: str, notes: list, pane: tuple | None = None) -> str | None:
+    """The deny reason for `command`, or None; a land let through on an error adds its line to `notes`. `pane` is
+    (its directory, the deadline, what moved a head before it) when `command` is what a cmux part runs in a pane."""
     guard = branch_guard()
-    cwd = hook_cwd(data)
+    # moved: the first part that moves a pull request's head, as shown
+    cwd, deadline, moved = pane or (hook_cwd(data), time.monotonic() + BUDGET, "")
     state = {"cwd": cwd}
-    deadline = time.monotonic() + BUDGET
     agent, agent_type = data.get("agent_id"), data.get("agent_type")
     subrole = bool(agent_type or (agent and agent not in MAIN_AGENTS) or roles.bound_role())
     prompt, before = [], None  # prompt: the newest human entry's text, once read
-    moved = ""  # the first part that moves a pull request's head, as shown
 
     def not_the_owner(number: int) -> str:
         if subrole:
@@ -408,8 +414,19 @@ def refusal(data: dict, command: str, notes: list) -> str | None:
             why = role_refusal(guard, name, args)
             if why:
                 return why
-        if name == "claude" and land_launch(args, part, before):
+        if name == "claude" and land_launch(args, part, before, in_pane=pane is not None):
             return LAUNCH_REASON
+        if name == "cmux":
+            if types_into_a_pane(guard, args):
+                return TYPING_REASON
+            if LAND_COMMAND in (guard.option_value(args, ("--layout",)) or ""):
+                return LAUNCH_REASON
+            told = guard.option_value(args, ("--command",))
+            folder = guard.option_value(args, ("--cwd",))
+            here = guard.absolute(folder, state["cwd"]) if folder else state["cwd"]
+            why = refusal(data, told, notes, (here, deadline, moved)) if told else None
+            if why:
+                return why
         before = part
         front = part.words[: -len(args) - 1]  # the assignments and wrappers before the command word
         if any(os.path.basename(word) == "xargs" for word in front):

@@ -921,6 +921,12 @@ class LandOwnerTests(GuardTestCase):
         for command, pr in rows:
             with self.subTest(command=command):
                 self.assert_denied(self.land_hook(command, self.loop), repr(command), pr)
+        with self.subTest("a merge in a new pane, after a push"):
+            command = "git push origin HEAD && cmux new-split right --command 'gh pr merge 57 --squash'"
+            r = self.land_hook(command, self.owner, gh=self.about())
+            self.assert_refused(r, repr(command), ALONE)
+            r = self.land_hook(command.partition("&& ")[2], self.owner, gh=self.about())
+            self.assert_no_decision(r, "the same merge without the push")
         with self.subTest("the owner's own land in a new pane"):
             r = self.land_hook("cmux new-split right --command 'harness-pr land 57 --catch-up'", self.owner)
             self.assert_no_decision(r, "a land in a new pane after the owner's /harness:land 57")
