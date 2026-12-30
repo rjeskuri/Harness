@@ -77,6 +77,7 @@ class Part:
         self.sep = ""
         self.lead = ""
         self.marker = marker
+        self.end = -1  # where it ends in the command, -1 inside a substitution
 
 
 def closing(text: str, i: int, shell: int = 0) -> int:
@@ -197,6 +198,7 @@ def split_command(command: str, depth: int = 0) -> list[Part]:
         part.text = raw.strip()
         part.sep = op
         part.lead = lead
+        part.end = end
         if part.words or part.targets:
             parts.append(part)
         # blanks, a comment, line continuations; from the raw text, as a strip
@@ -290,7 +292,9 @@ def split_command(command: str, depth: int = 0) -> list[Part]:
     if depth < MAX_DEPTH:
         for inner in nested:
             parts.append(Part(marker="("))
-            parts.extend(split_command(inner, depth + 1))
+            for each in split_command(inner, depth + 1):
+                each.end = -1
+                parts.append(each)
             parts.append(Part(marker=")"))
     return parts
 
