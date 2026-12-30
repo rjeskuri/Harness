@@ -30,6 +30,8 @@ BUDGET = 10         # seconds for one project's git and gh calls
 NEXT_SHOWN = 10     # Next in the text; the JSON has all
 WIDTH = 160         # a longer reason or question is cut in the text
 UNDATED = dt.datetime.max.replace(tzinfo=dt.timezone.utc)   # an item of unknown age comes last
+# Without the label events, which say since when a label is there: with them a project of 300 open issues needs about
+# 10 seconds, without them 6.
 QUERY = """query($owner: String!, $name: String!, $endCursor: String) {
   viewer { login }
   repository(owner: $owner, name: $name) {
@@ -41,9 +43,6 @@ QUERY = """query($owner: String!, $name: String!, $endCursor: String) {
         blockedBy(first: 50) { nodes { number state } }
         subIssuesSummary { total completed }
         comments(last: 20) { nodes { author { login } createdAt body } }
-        timelineItems(last: 20, itemTypes: [LABELED_EVENT]) {
-          nodes { ... on LabeledEvent { createdAt label { name } } }
-        }
       }
     }
   }
@@ -122,23 +121,18 @@ class Board:
             "url": clean(thing["url"]), "what": what, "suggestion": suggestion, "command": command,
             "follow_ups": list(follow_ups), "yes": yes, "frees": frees}))
 
-    def labelled(self, n, label):
-        """When `label` was last added to #n, else when #n was opened: since when it waits, without a comment that
-        says so."""
-        return max((event["createdAt"] for event in as_list(self.issues[n]["timelineItems"])
-                    if (event.get("label") or {}).get("name") == label), default=self.issues[n]["createdAt"])
-
     def question(self, n, comments):
-        """A needs-input ticket: an item until the owner has replied, then it is next."""
+        """A needs-input ticket: an item until the owner has replied to its newest question, then it is next. Without
+        a question no comment can be the reply, so it stays an item."""
         asked = next((c for c in reversed(comments) if is_question(c, self.login)), None)
-        since = asked["createdAt"] if asked else self.labelled(n, "status:needs-input")
-        if replies_since(comments, self.login, parse_iso(since)):
+        if asked and replies_since(comments, self.login, parse_iso(asked["createdAt"])):
             self.next.add(n)
             return
         said = sentences(question_text(asked["body"])) if asked else []
         advice = next((s for s in said if re.search(r"\brecommend", s, re.I)), None)
         self.add("question", n, self.issues[n], said[0] if said else "no question in its last 20 comments", advice,
-                 None, f"answers #{n} that way, then it can go on" if advice else None, since=since)
+                 None, f"answers #{n} that way, then it can go on" if advice else None,
+                 since=(asked or self.issues[n])["createdAt"])
 
     def parked(self, n, comments):
         """A parked ticket: an item, unless a follow-up is under way and none waits for approval."""
@@ -159,7 +153,7 @@ class Board:
                  f"yes: approve {names}" if proposed else "yes: try again",
                  " && ".join(self.command(f"promote {m}") for m in proposed) or self.command(f"status {n} ready"),
                  f"approves {names}, then #{n} can start again" if proposed else f"lets #{n} start again",
-                 since=mine["createdAt"] if mine else self.labelled(n, "status:blocked"), follow_ups=proposed)
+                 since=(mine or self.issues[n])["createdAt"], follow_ups=proposed)
 
     def finished(self, n, names, tasks):
         """An epic whose tasks are all closed, or an ops ticket in review."""

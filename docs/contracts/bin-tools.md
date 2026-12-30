@@ -429,7 +429,7 @@ What is in `Needs you`, by `kind`:
 - Every `harness-board` command has `--repo <path>`, quoted for the shell when the path needs it. The tool runs none of them.
 - Only what the account gh is logged in with wrote counts, and a question of the deploy guard: a reply, a `**Parked**` comment or a pull request of another account changes nothing.
 - A parked ticket with an open follow-up that is approved already, and none still proposed, is no item: it waits for that follow-up.
-- A `status:needs-input` ticket without a question among its last 20 comments is a `question` item too, which says so. It is as old as the newest time it got the label, and a comment of the owner's after that time answers it. A parked ticket without a `**Parked**` comment of the owner's there says so as well, with "try again".
+- A `status:needs-input` ticket without a question among its last 20 comments is a `question` item too, which says so, until its label changes: without a question no comment counts as the reply. A parked ticket without a `**Parked**` comment of the owner's there says so as well, with "try again". Both are as old as the ticket, which is also the time in their `id`.
 - `frees` is how many approved tickets (open, `status:ready`, no epic) have no open blocker left once the item's ticket closes, and then the tickets freed by it. The items that free the most come first, then the oldest: since the question or the parking, else since the ticket was opened. A pull request without an open ticket comes last among those that free as many.
 - `Next` holds the approved tickets without an open blocker and the `needs-input` tickets the owner has answered: `priority:high` first, then the order of the projects in the registry, then the ticket number. The text shows ten, then `N more`.
 - The numbers run from 1 over both sections in the order of that call and are kept nowhere. A number may change from call to call until the next ticket (#924) gives fixed numbers; an item's `id` stays the same.
@@ -438,7 +438,7 @@ What is in `Needs you`, by `kind`:
 
 `--json`: `{"at", "projects": [{"name", "path"}], "needs_you": [{"number", "id", "kind", "project", "ticket", "pr", "title", "url", "what", "suggestion", "command", "follow_ups", "yes", "frees"}], "next": [{"number", "id", "kind": "ticket", "project", "ticket", "title"}], "waiting": {"count", "for": ["<project>#<N>"]}, "unread": [{"project", "why"}]}`. `projects` has the unread ones too. `ticket` is null for a pull request on another branch, `pr` for every other kind; `suggestion`, `command` and `yes` are null where there is none. The ids: `question:<project>#<N>:<asked at>`, `parked:<project>#<N>:<parked at>`, `pr:<project>#<P>`, `close:<project>#<N>`, `ticket:<project>#<N>`.
 
-Limits: it reads a ticket's last 20 comments, last 20 label events, 30 labels and 50 blockers, and 100 open pull requests a project; what is beyond them is not seen. A blocker counts by its number alone, as one of the same repository.
+Limits: it reads a ticket's last 20 comments, 30 labels and 50 blockers, and 100 open pull requests a project; what is beyond them is not seen. It does not read when a label was added: with that a project of 294 open issues took 9 to 11 seconds, without it 5 to 6. A project with many more open issues than that is not read within the 10 seconds. A blocker counts by its number alone, as one of the same repository.
 
 ### harness-runner
 
