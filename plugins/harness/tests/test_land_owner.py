@@ -949,6 +949,8 @@ class LandOwnerTests(GuardTestCase):
             "gh issue comment 12 --body 'Yes, keep the old check'",
             "gh issue comment 12 -b yes",
             "gh issue comment --body=yes 12 -R o/proj",
+            "gh issue comment 12 -R o/another --body yes",
+            "cat > marked.md <<'EOF'\nYes, keep the old check\nEOF\ngh issue comment 12 --body-file marked.md",
             "gh pr comment 57 --body 'dismiss src/app.py:3 it is not a bug'",
             f"gh pr comment https://github.com/{SLUG}/pull/57 --body yes",
             "gh issue comment 12 --edit-last --body yes",

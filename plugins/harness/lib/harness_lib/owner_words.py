@@ -14,6 +14,10 @@ from __future__ import annotations
 
 import json
 
+# What the harness puts in every comment and review it posts, all of them under the owner's own login: a comment on a
+# ticket or a pull request (owner_comments.MARKER), a review and its threads (autoland.REVIEW_MARKER).
+MARKS = ("<!-- harness -->", "<!-- harness-review -->")
+
 
 def message_text(content) -> str:
     """The text of a message's content: a string, or the text blocks of a list, one to a line."""

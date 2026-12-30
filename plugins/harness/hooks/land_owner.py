@@ -41,6 +41,12 @@ owner's own. `cmux agent message` reaches another agent instead. What a cmux com
 (`--command TEXT`) is judged like a command of the session's own, in the pane's directory; there any `claude` whose
 prompt starts with /harness:land counts as started, with or without --bg.
 
+A gh part that writes a comment or a review (`gh issue comment`, `gh pr comment`, `gh pr review` with a body, a close
+with --comment, `gh api` on those paths, a GraphQL mutation) is denied in every session unless its text holds one of the
+harness's marks: without one it counts as the owner's own words (owner_comments.py), since every session posts under his
+login. `harness-board comment` adds the mark. A text the hook cannot read counts as unmarked; a repository of another
+owner is left alone.
+
 A part whose command word is anything else (git commit -m "...", echo, gh pr create --body "...") lands nothing,
 whatever its text holds. The walker runs for text naming a relevant tool; gh, git and merge_rule.py only for a landing
 part.
@@ -94,6 +100,21 @@ CMUX_VALUES = {"--id-format", "--password", "--socket", "--window"}  # cmux's op
 TYPING = {"send", "send-key", "send-panel", "send-key-panel", "paste", "paste-buffer"}  # what types into a pane
 TYPING_CALL = re.compile(r"(?:^|\.)(?:send_text|send_key|input|paste|prompt_submit)$|^mobile\.chat\.send$")  # rpc's
 PR_NUMBER = re.compile(r"#?(\d+)$")  # harness-pr's P: 57 or #57
+COMMENT_VALUES = {"-b", "--body", "-F", "--body-file", "-R", "--repo"}  # what takes a value in the first three
+CLOSE_VALUES = {"-c", "--comment", "-r", "--reason", "-R", "--repo"}
+COMMENTS = {
+    ("issue", "comment"): COMMENT_VALUES,
+    ("pr", "comment"): COMMENT_VALUES,
+    ("pr", "review"): COMMENT_VALUES,
+    ("issue", "close"): CLOSE_VALUES,
+    ("pr", "close"): CLOSE_VALUES,
+}
+COMMENT_PATH = re.compile(  # what names the repository, then the comments or reviews of an issue or a pull request
+    r"(?:(.*)/)?(?:issues|pulls)/(?:comments/[^/?#]+|[^/]+/(?:comments|reviews))(?:/[^?#]*)?(?:[?#].*)?$", re.S
+)
+COMMENT_MUTATION = re.compile(r"\b(?:add|update|submit)\w*(?:Comment|Review)\w*")
+ITEM_URL = re.compile(r"https?://([^/]+/[^/]+/[^/]+)/(?:pull|issues)/\d+", re.I)
+BODY_LIMIT = 1_000_000  # characters read of a comment's file
 PR_URL = re.compile(r"https?://([^/]+/[^/]+/[^/]+)/pull/(\d+)", re.I)  # HOST/OWNER/REPO and the number
 MERGE_PATH = re.compile(r"(?:(.*)/)?pulls/(.+)/merge/?(?:[?#].*)?$", re.S)  # what names the repository, the number
 UPDATE_PATH = re.compile(r"(?:^|/)pulls/[^/]+/update-branch/?(?:[?#].*)?$", re.S)
@@ -113,6 +134,11 @@ TYPING_REASON = (
     "A session does not type into a terminal pane: the text would be stored there as the owner's own words, and only the "
     'owner types those. To reach an agent in another pane use `cmux agent message <workspace or surface> "<text>"`; to '
     'start a program in a new pane use `cmux new-split right --command "<command>"`.'
+)
+
+COMMENT_REASON = (
+    "A comment without the harness's mark counts as the owner's own words, and only the owner writes those. Post it with "
+    "`harness-board comment <number> --body-file <file>` (a pull request's number works too), which adds the mark."
 )
 
 
@@ -268,6 +294,53 @@ def types_into_a_pane(guard, args: list[str]) -> bool:
     return words[:1] != [] and words[0] in TYPING
 
 
+# ---------- comments ----------
+
+
+def comment(guard, args: list[str], read) -> tuple[str | None, list[str]] | None:
+    """(the repository a `gh` part is told, the texts it posts) when it writes a comment or a review, else None.
+    read(path) gives a file's text, "-" being the part's stdin, and "" when it cannot be known."""
+    if "--help" in args or "-h" in args:
+        return None
+    if args[:1] != ["api"]:
+        values = COMMENTS.get(tuple(args[:2]))
+        if values is None:
+            return None
+        words, options = parsed(args, values)
+        said = ("-b", "--body") if values is COMMENT_VALUES else ("-c", "--comment")
+        texts = [value for option, value in options if option in said]
+        if values is COMMENT_VALUES:
+            texts += [read(value) for option, value in options if option in ("-F", "--body-file")]
+        url = next(filter(None, map(ITEM_URL.match, words[2:])), None)
+        return (url.group(1) if url else last(options, "-R", "--repo"), texts) if texts else None
+    words, options = parsed(args, API_VALUES)
+    fields = [value for option, value in options if option in ("-f", "--raw-field")]
+    fields += [read(value.partition("=@")[2]) if "=@" in value else value
+               for option, value in options if option in ("-F", "--field")]
+    fields += [read(value) for option, value in options if option == "--input"]
+    if words[1:2] == ["graphql"]:
+        return (None, fields) if any(map(COMMENT_MUTATION.search, fields)) else None
+    path = next(filter(None, map(COMMENT_PATH.match, words[1:])), None)
+    method = (last(options, "-X", "--method") or ("POST" if fields else "GET")).upper()
+    if path is None or method not in ("POST", "PATCH", "PUT"):
+        return None
+    return API_ROOT.sub("", path.group(1) or "", count=1), fields
+
+
+def another_owner(guard, named: str | None, *places) -> bool:
+    """Whether `named`, the repository gh is told, belongs to someone other than the owner of the first of `places`
+    (directories) that has an origin; False when that cannot be told."""
+    if not named or named in OWN_REPO:
+        return False
+    for place in filter(None, places):
+        origin = guard.git(place, "remote", "get-url", "origin")
+        slug = repo_slug(origin.stdout) if origin.returncode == 0 else None
+        if slug:
+            told = repo_slug(named) or named
+            return told.lower().split("/")[-2:-1] != slug.lower().split("/")[-2:-1]
+    return False
+
+
 # ---------- the pull request and its labels ----------
 
 
@@ -399,6 +472,7 @@ def refusal(data: dict, command: str, notes: list, pane: tuple | None = None) ->
     agent, agent_type = data.get("agent_id"), data.get("agent_type")
     subrole = bool(agent_type or (agent and agent not in MAIN_AGENTS) or roles.bound_role())
     prompt, before = [], None  # prompt: the newest human entry's text, once read
+    written = set()  # the files an earlier part writes: what they hold now is not what gh will read
 
     def not_the_owner(number: int) -> str:
         if subrole:
@@ -427,6 +501,26 @@ def refusal(data: dict, command: str, notes: list, pane: tuple | None = None) ->
             why = refusal(data, told, notes, (here, deadline, moved)) if told else None
             if why:
                 return why
+        if name == "gh":
+
+            def read(path: str, part=part, where=state["cwd"]) -> str:
+                if path == "-":
+                    return "\n".join(part.heredocs + part.inputs)
+                path = guard.absolute(path, where)
+                if path is None or path in written:
+                    return ""
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        return fh.read(BODY_LIMIT)
+                except OSError:
+                    return ""
+
+            posted = comment(guard, args, read)
+            if posted and not any(mark in text for text in posted[1] for mark in owner_words.MARKS):
+                if not another_owner(guard, posted[0], state["cwd"], cwd):
+                    return COMMENT_REASON
+        elif "gh" in command:
+            written.update(path for _, path, _, _ in guard.writes(part, name, args, state["cwd"]) if path)
         before = part
         front = part.words[: -len(args) - 1]  # the assignments and wrappers before the command word
         if any(os.path.basename(word) == "xargs" for word in front):
