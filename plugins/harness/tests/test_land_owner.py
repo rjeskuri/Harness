@@ -925,7 +925,8 @@ class LandOwnerTests(GuardTestCase):
                 "claude --from-pr 57 'go on'",
                 "echo 'go on' | claude --resume 72f5dd01",
                 "claude --resume 72f5dd01 <<'EOF'\ngo on\nEOF",
-                "claude -p --resume 72f5dd01 < answer.md",
+                "claude --resume 72f5dd01 < answer.md",
+                "for n in 1 2; do claude -p --resume 72f5dd01; done < answers.txt",
                 "cmux new-split right --command \"claude --resume 72f5dd01 'go on'\""):
             for transcript in (self.loop, self.owner):
                 with self.subTest(command=command, transcript=transcript.stem):
