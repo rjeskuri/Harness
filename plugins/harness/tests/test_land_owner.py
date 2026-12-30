@@ -58,6 +58,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -411,6 +412,7 @@ class LandOwnerTests(GuardTestCase):
             ("newest human prompt /harness:work 40", 312, "harness-pr land 312 --catch-up"),
             ("newest human prompt /harness:work 40", 312, "gh pr merge --squash 312"),
             ("newest human prompt /harness:work 40", 312, "gh api --method PUT repos/{owner}/{repo}/pulls/312/merge"),
+            ("newest human prompt /harness:work 40", 57, "gh -X PUT api repos/o/proj/pulls/57/merge"),
             ("the owner's /harness:land 58", 312, "gh pr merge 312 --merge"),
             ("a subagent in the owner's /harness:land 57 turn", 57, "gh pr merge 57 --squash"),
             ("a subagent in the owner's /harness:land 57 turn", 57, "gh api -X PUT repos/o/proj/pulls/57/merge"),
@@ -914,6 +916,14 @@ class LandOwnerTests(GuardTestCase):
             ("cmux new-workspace --name x --command=\"claude --model opus '/harness:land 58'\"", None),
             ("cmux respawn-pane --surface surface:4 --command \"claude --background '/harness:land 57'\"", None),
             ("cmux new-pane --command \"cmux send --surface surface:4 yes\"", None),
+            ("cmux respawn-pane --surface surface:4 'claude \"/harness:land 57\"'", None),
+            ("cmux respawn-pane --surface surface:4 harness-pr land 57", 57),
+            ("cmux pipe-pane --surface surface:4 'harness-pr land 57'", 57),
+            ("cmux set-hook pane-exited 'harness-pr land 57'", 57),
+            ("cmux claude-teams '/harness:land 57'", None),
+            ("cmux surface new-terminal --machine local -- claude '/harness:land 57'", None),
+            ("""cmux rpc surface.respawn '{"command": "harness-pr land 57"}'""", 57),
+            ("""cmux new-workspace --layout='{"pane": {"surfaces": [{"command": "harness-pr land 57"}]}}'""", 57),
             ("""cmux new-workspace --layout '{"panes": [{"command": "claude /harness:land 57"}]}'""", None),
             ("cmux new-split right --command 'harness-pr land 57 --catch-up'", 57),
             (f"cmux new-workspace --cwd {wt} --command 'gh pr merge 57 --squash'", 57),
@@ -921,6 +931,14 @@ class LandOwnerTests(GuardTestCase):
         for command, pr in rows:
             with self.subTest(command=command):
                 self.assert_denied(self.land_hook(command, self.loop), repr(command), pr)
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        merge, chore = "--command 'gh pr merge 57 --squash'", self.about()
+        self.assert_no_decision(self.land_hook(f"cmux new-surface {merge}", self.loop, gh=chore), "a chore's merge")
+        for option in ("--cwd", "--working-directory"):
+            with self.subTest("the pane's own folder", option=option):
+                r = self.land_hook(f"cmux new-surface {option} {elsewhere} {merge}", self.loop, gh=chore)
+                self.assert_refused(r, f"the same merge with {option} outside a checkout", RETRY)
         with self.subTest("a merge in a new pane, after a push"):
             command = "git push origin HEAD && cmux new-split right --command 'gh pr merge 57 --squash'"
             r = self.land_hook(command, self.owner, gh=self.about())
@@ -972,6 +990,28 @@ class LandOwnerTests(GuardTestCase):
             "gh api -X POST repos/o/proj/pulls/57/comments/9/replies -f body=yes",
             "gh api graphql -f query='mutation { addComment(input: {subjectId: \"I_1\", body: \"yes\"}) { clientMutationId } }'",
             "harness-board show 12 && gh issue comment 12 --body yes",
+            # the repository first, or one that only the shell knows
+            "gh -R o/proj issue comment 12 --body yes",
+            "gh issue -R o/proj comment 12 --body yes",
+            "gh pr --repo=o/proj comment 57 --body yes",
+            'REPO=o/proj; gh issue comment 12 -R "$REPO" --body yes',
+            'gh api "repos/$REPO/issues/12/comments" -f body=yes',
+            'gh issue comment 12 -R "$OWNER/proj" --body yes',
+            "gh api repos/{owner}/proj/issues/12/comments -f body=yes",
+            # the other commands that write one
+            "gh issue reopen 12 --comment 'yes, go on'",
+            "gh pr reopen 57 -c 'yes, go on'",
+            "gh pr comment 57 --attach after.png",
+            "gh api -X POST repos/o/proj/pulls/57/reviews -f event=COMMENT -f body=yes",
+            "gh api -X PUT repos/o/proj/pulls/57/reviews/9 -f body=yes",
+            "gh api graphql -f query='mutation($b: String!) { addPullRequestReviewThreadReply(input: {body: $b}) { x } }' -f b=yes",
+            "gh api graphql -f query='mutation { updateIssueComment(input: {id: \"C_1\", body: \"yes\"}) { x } }'",
+            # a text or a query that cannot be known
+            "gh api graphql -F query=@missing.graphql -f id=T -f body=yes",
+            'gh api graphql -f query="$QUERY" -f body=yes',
+            "gh api graphql --input missing.json",
+            "gh issue view 12 --json body --jq .body > marked.md && gh issue comment 13 --body-file marked.md",
+            "cat plain.md > marked.md; gh issue comment 12 --body-file marked.md",
         )
         sessions = (("the main Claude session", False), ("a subagent", True), ("the main Codex session", CODEX_MAIN),
                     ("the main Gemini session", GEMINI_MAIN))
@@ -1001,11 +1041,65 @@ class LandOwnerTests(GuardTestCase):
                 "gh pr review 57 --approve",
                 "gh pr create --title x --body 'gh issue comment 12 --body yes'",
                 "gh issue create --title x --body 'plain text'",
+                "gh issue reopen 12",
+                "gh issue comment 12 --delete-last --yes",
                 "gh issue comment 12 -R other/project --body 'thanks'",
+                "gh -R other/project issue comment 12 --body 'thanks'",
+                "gh pr comment https://github.com/other/project/pull/5 --body thanks",
+                "GH_REPO=other/project gh issue comment 12 --body thanks",
+                "cd /tmp && gh issue comment 12 -R other/project --body thanks",
+                "gh api repos/o/proj/issues/comments/9/reactions -f content=+1",
+                "cat > new.md <<'EOF'\nResults\n\n<!-- harness -->\nEOF\ngh issue comment 12 --body-file new.md",
+                "cat > q.graphql <<'EOF'\nquery { viewer { login } }\nEOF\ngh api graphql -F query=@q.graphql",
+                "gh api graphql --paginate -F query=@$DIR/q.graphql -F owner={owner} -F name={repo}",
+                'gh api graphql -f query="$QUERY" -F number=12',
                 "gh api repos/other/project/issues/12/comments -f body=thanks",
                 'echo "gh issue comment 12 --body yes"'):
             with self.subTest(command=command):
                 self.assert_no_decision(self.land_hook(command, self.loop), repr(command))
+
+    def test_the_mark_belongs_on_comments_in_the_owners_projects(self):
+        """Whose repository a comment is for is asked of the registered projects, not of the folder it is sent from: in
+        a clone of someone else's repository a plain comment there goes on, and one to the owner's project does not."""
+        registry = self.home / ".claude" / "harness" / "projects.json"
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        gone = {"path": str(self.tmp / "gone"), "name": "gone"}
+        registry.write_text(json.dumps({"version": 1, "projects": [gone, {"path": str(self.repo), "name": "proj"}]}))
+        clone = self.make_repo("tool")
+        self.git(clone, "remote", "add", "origin", "https://github.com/upstream/tool.git")
+        for command, where, refused in (
+                ("gh pr comment 5 --body thanks", clone, False),
+                ("gh api repos/{owner}/{repo}/issues/5/comments -f body=thanks", clone, False),
+                ("gh issue comment 12 -R o/proj --body yes", clone, True),
+                ("gh issue comment 12 -R upstream/tool --body thanks", self.repo, False),
+                ("gh issue comment 12 --body yes", self.repo, True),
+                ("gh issue comment 12 --body yes", self.wt, True)):
+            with self.subTest(command=command, where=where.name):
+                r = self.land_hook(command, self.owner, cwd=where)
+                if refused:
+                    self.assertIn("harness-board comment", self.assert_denied(r, f"{command!r} in {where.name}"))
+                else:
+                    self.assert_no_decision(r, f"{command!r} in {where.name}")
+
+    def test_a_slow_git_lets_no_land_through(self):
+        """git not answering whose repository a comment is for costs that comment its passage, never the check of what
+        comes after it in the command."""
+        tools, git = self.tmp / "slow-tools", shutil.which("git", path=self.env["PATH"])
+        tools.mkdir()
+        (tools / "git").write_text(f'#!/bin/sh\ncase "$*" in *get-url*) exec sleep 60;; esac\nexec {git} "$@"\n')
+        (tools / "git").chmod(0o755)
+        env = {"PATH": f"{tools}{os.pathsep}{self.env['PATH']}"}
+        marked = "gh issue comment 5 -R other/project --body 'thanks <!-- harness -->'"
+        runs = (("a comment", "gh issue comment 5 -R other/project --body thanks"),
+                ("a merge after it", f"{marked} && gh pr merge 57 --squash"),
+                ("a land after it", "gh issue comment 5 -R other/project --body thanks; harness-pr land 57 --catch-up"))
+        with ThreadPoolExecutor(len(runs)) as pool:
+            found = [pool.submit(self.hung, command, self.gh_up, None, **env) for _, command in runs]
+        for (what, command), run in zip(runs, found):
+            with self.subTest(what):
+                r, took = run.result()
+                self.assertIsNotNone(r, f"no answer in {took} s")
+                self.assert_denied(r, f"{command!r} with a git that does not answer")
 
     # ---- wiring
 
