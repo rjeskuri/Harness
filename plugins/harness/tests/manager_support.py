@@ -7,14 +7,19 @@ A project's GitHub is the two calls the list makes (#923): the page(s) of open i
 `harness-board needs-input` and `harness-board park` post them, evidence and reply line included.
 
 Each test's first run of the tool is a real process, its further runs are in this process
-(gitrepo_support.run_in_process). A module that uses ManagerTest imports setUpModule and tearDownModule with it.
+(gitrepo_support.run_in_process); `start` is always a process of its own. A module that uses ManagerTest imports
+setUpModule and tearDownModule with it.
+
+The tool keeps its state (#924) in `ManagerTest.state`, in the test's own home, so the calls of one test share it.
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import unicodedata
@@ -131,6 +136,11 @@ def ids(rows):
     return [row["id"] for row in rows]
 
 
+def numbers(data):
+    """{item id: number} of a `list --json`, its Needs you and its Next."""
+    return {row["id"]: row["number"] for row in data["needs_you"] + data["next"]}
+
+
 def strings(data):
     """Every text in a parsed JSON value."""
     if isinstance(data, str):
@@ -172,10 +182,11 @@ class ManagerTest(ProjectsTest):
     def setUp(self):
         super().setUp()
         self.manager_ran = False
+        self.state = os.path.join(self.home, ".claude", "harness", "manager")
         for name in self.PROJECTS:
             self.github(name)
 
-    # ----------------------------------------------------------- GitHub
+    # ----------------------------------------------------------- GitHub and the registry
     def github(self, name, issues=(), prs=(), per_page=100, fails=None):
         """What GitHub holds for project `name` from now on: its open issues, `per_page` a page, and its open pull
         requests. `fails` ("issues" or "prs") is the call that fails."""
@@ -195,10 +206,44 @@ class ManagerTest(ProjectsTest):
         path = self.scenario_of(name)
         write(path, json.dumps({"calls": calls + json.loads(read_text(path))["calls"]}))
 
+    def frozen(self, name):
+        """A copy of what GitHub holds for `name` now, for the `github` of `start`."""
+        path = os.path.join(self.tmp, f"{name}.frozen.json")
+        shutil.copy(self.scenario_of(name), path)
+        return path
+
+    def rename(self, name, to):
+        """Register the folder of project `name` under the name `to`; the others stay as they are."""
+        write(os.path.join(self.home, ".claude", "harness", "projects.json"), json.dumps({"version": 1, "projects": [
+            {"path": path, "name": to if n == name else n} for n, path in self.projects.items()]}))
+
     # ----------------------------------------------------------- the tool
-    def manager(self, *args):
-        """harness-manager run at NOW, from a folder in no repository, where local time is not UTC."""
-        env = self.env(HARNESS_NOW=NOW, TZ="America/New_York")
+    def at(self, now, github=None):
+        """The environment of a run at `now` (a UTC stamp), where local time is not UTC; `github` ({project: a
+        scenario file}) replaces what GitHub answers this one run."""
+        env = self.env(HARNESS_NOW=now, TZ="America/New_York")
+        table = json.loads(env["FAKEGH_PROJECTS"])
+        for name, path in (github or {}).items():
+            table[os.path.realpath(self.projects[name])]["scenario"] = path
+        env["FAKEGH_PROJECTS"] = json.dumps(table)
+        return env
+
+    def start(self, *args, now=NOW, github=None):
+        """harness-manager started at `now` in a process of its own; killed when the test ends first."""
+        p = subprocess.Popen([sys.executable, MANAGER, *args], cwd=self.elsewhere, env=self.at(now, github),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             encoding="utf-8")
+
+        def end():
+            if p.poll() is None:
+                p.kill()
+            p.communicate()
+        self.addCleanup(end)
+        return p
+
+    def manager(self, *args, now=NOW):
+        """harness-manager run at `now`, from a folder in no repository."""
+        env = self.at(now)
         if self.manager_ran:
             p = run_in_process(MANAGER, args, cwd=self.elsewhere, env=env)
         else:
@@ -208,19 +253,39 @@ class ManagerTest(ProjectsTest):
         self.assertNotIn("Traceback", p.stderr)
         return p
 
-    def ok(self, *args):
+    def ok(self, *args, now=NOW):
         """What a run that must succeed prints."""
-        p = self.manager(*args)
+        p = self.manager(*args, now=now)
         self.assertEqual(p.returncode, 0, f"harness-manager {' '.join(args)}: {p.stdout}{p.stderr}")
         return p.stdout
 
-    def listing(self):
-        """`list --json`, its items numbered from 1 in the order of this call: Needs you, then Next."""
-        data = json.loads(self.ok("list", "--json"))
-        rows = data["needs_you"] + data["next"]
-        self.assertEqual([row["number"] for row in rows], list(range(1, len(rows) + 1)), ids(rows))
-        self.assertEqual(len(set(ids(rows))), len(rows), f"two items share an id: {ids(rows)}")
+    def listing(self, now=NOW):
+        """`list --json` at `now`, once no two items share a number."""
+        return self.checked(self.ok("list", "--json", now=now))
+
+    def checked(self, out):
+        data = json.loads(out)
+        found = numbers(data)
+        self.assertEqual(len(found), len(data["needs_you"] + data["next"]), "two items share an id")
+        self.assertEqual(len(set(found.values())), len(found), f"two items share a number: {found}")
         return data
+
+    def hold_lock(self):
+        """Take the lock of the numbers as another call would; close the file returned to release it."""
+        os.makedirs(self.state, exist_ok=True)
+        lock = open(os.path.join(self.state, "numbers.lock"), "a", encoding="utf-8")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return lock
+
+    def damage(self, name, change):
+        """Put `change(what it holds)`, bytes both, into the state file `name`, which must be there."""
+        path = os.path.join(self.state, name)
+        self.assertTrue(os.path.isfile(path), f"harness-manager keeps no {name}")
+        with open(path, "rb") as fh:
+            content = fh.read()
+        with open(path, "wb") as fh:
+            fh.write(change(content))
 
     # ----------------------------------------------------------- what must hold
     def assertHas(self, item, **fields):
