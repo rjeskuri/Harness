@@ -94,12 +94,17 @@ FUNCTIONS = WALKER[1:]
 TABLES = (
     "SHELLS",
     "WRAPPERS",
+    "WRAPPER_OPTIONS",
     "KEYWORDS",
     "GIT_VALUE_OPTIONS",
     "ASSIGNMENT",
     "NUMBER",
     "PYTHON",
     "SED_IN_PLACE",
+    "HEREDOC_START",
+    "ANSI_QUOTED",
+    "ANSI_ESCAPE",
+    "ANSI_LETTERS",
     "REDIRECT",
     "REDIRECTS",
 )
@@ -327,6 +332,14 @@ QUOTING = [
     ),
     ("ls  # rm build", [(["ls"], [], [], "ls  # rm build", "")]),
     ("echo a#b", [(["echo", "a#b"], [], [], "echo a#b", "")]),
+    (
+        "echo $'it\\'s done' && rm x",
+        [(["echo", "it's done"], [], [], "echo $'it\\'s done'", "&&"), (["rm", "x"], [], [], "rm x", "")],
+    ),
+    (
+        "printf $'a\\tb\\n' x$'\\x41\\102\\u0043\\\\\\?' \"$'c'\"",
+        [(["printf", "a\tb\n", "xABC\\?", "$'c'"], [], [], "printf $'a\\tb\\n' x$'\\x41\\102\\u0043\\\\\\?' \"$'c'\"", "")],
+    ),
 ]
 
 SUBSTITUTIONS = [
@@ -432,7 +445,24 @@ SUBSTITUTIONS = [
     ),
     ("echo $((1 > 0))", [(["echo", "$((1 > 0))"], [], [], "echo $((1 > 0))", "")]),
     ("(( i++ )); ls", [(["ls"], [], [], "ls", "")]),
+    (
+        "echo $((1 << 2)); ls",
+        [(["echo", "$((1 << 2))"], [], [], "echo $((1 << 2))", ";"), (["ls"], [], [], "ls", "")],
+    ),
 ]
+# What stands in a substitution, up to its end: a quote mark or a bracket in a heredoc or a comment ends nothing.
+INSIDE = (
+    "cat <<'EOF'\nDon't stop\nEOF\n",
+    "cat <<EOF\nsay \"stop\nEOF\n",
+    "cat <<\"EOF\"\n1) stop :(\nEOF\n",
+    "cat <<\\EOF\nit's\nEOF",
+    "cat <<-'EOF'\n\tit's\n\tEOF\n",
+    "cat <<A <<'B' | sort\nit's\nA\n2)\nB\n",
+    "cat <<< EOF; echo 'EOF'",
+    "ls # don't) stop\n",
+    "echo \"$(cat <<'EOF'\nit's \"\nEOF\n)\"",
+    "echo $'it\\'s)'",
+)
 
 HEREDOCS = [
     (
@@ -660,6 +690,22 @@ class LibShellwalkTests(unittest.TestCase):
     def test_split_command_substitutions_and_subshells(self):
         self.check(SUBSTITUTIONS)
 
+    def test_a_substitution_ends_where_the_shell_ends_it(self):
+        """The command behind a substitution is read, whatever its heredocs, comments and quotes hold."""
+        for inside in INSIDE:
+            for command in (f'git commit -m "$({inside})" && rm x', f"echo $({inside}); rm x", f"diff <({inside}) b\nrm x"):
+                with self.subTest(command=command):
+                    words = [part.words for part in self.lib.split_command(command)]
+                    self.assertEqual(words[1], ["rm", "x"])
+                    nested: list = []
+                    self.lib.substitution(f"$({inside}) x", 0, nested)
+                    self.assertEqual(nested, [inside])
+
+    def test_a_heredoc_without_its_end_hides_no_more_than_before(self):
+        for command in ('echo "$(cat <<EOF)" && rm x', "echo $(cat <<EOF\nhi) && rm x", 'echo "$(cat <<EOF\nhi\nEOF)" && rm x'):
+            with self.subTest(command=command):
+                self.assertIn(["rm", "x"], [part.words for part in self.lib.split_command(command)])
+
     def test_split_command_heredocs(self):
         self.check(HEREDOCS)
 
@@ -687,13 +733,22 @@ class LibShellwalkTests(unittest.TestCase):
         for words, expected in (
             (["FOO=1", "env", "-i", "X=1", "nohup", "timeout", "5s", "rm", "x"], ["rm", "x"]),
             (["env", "-i", "X=1", "nohup", "timeout", "5s", "rm", "x"], ["rm", "x"]),
-            (["if", "!", "/usr/bin/env", "-u", "X", "sudo", "rm", "x"], ["X", "sudo", "rm", "x"]),
+            (["if", "!", "/usr/bin/env", "-u", "X", "sudo", "rm", "x"], ["sudo", "rm", "x"]),
+            (["env", "-u", "A", "-iu", "B", "--unset", "C", "-C", "dir", "X=1", "rm", "x"], ["rm", "x"]),
+            (["env", "-uA", "--unset=B", "-i", "rm", "x"], ["rm", "x"]),
             (["xargs", "-n", "1", "rm"], ["rm"]),
-            (["xargs", "-I", "{}", "rm", "{}"], ["{}", "rm", "{}"]),
+            (["xargs", "-I", "{}", "rm", "{}"], ["rm", "{}"]),
+            (["xargs", "-0I", "{}", "-P", "4", "-I{}", "--max-args", "1", "rm", "{}"], ["rm", "{}"]),
+            (["xargs", "-r", "rm"], ["rm"]),
             (["{", "ls", "}"], ["ls", "}"]),
             (["time", "pytest", "-q"], ["pytest", "-q"]),
             (["timeout", "2.5", "ls"], ["ls"]),
             (["timeout", "10m", "ls"], ["ls"]),
+            (["timeout", "-s", "KILL", "-k", "5s", "10m", "ls"], ["ls"]),
+            (["timeout", "--signal=KILL", "--kill-after", "5", "10", "ls"], ["ls"]),
+            (["exec", "-a", "name", "ls"], ["ls"]),
+            (["nice", "-n", "-5", "ls"], ["ls"]),
+            (["command", "-p", "ls"], ["ls"]),
             (["nice", "-n", "5", "ls"], ["ls"]),
             (["ls", "env", "rm"], ["ls", "env", "rm"]),
             (["rm", "x"], ["rm", "x"]),
@@ -735,6 +790,9 @@ class LibShellwalkTests(unittest.TestCase):
             ("('\\') x) y", 0, 4),
             ("x(y)", 1, 3),
             ("(unclosed", 0, 9),
+            ("($'\\')' b) c", 0, 9),
+            ("f(1 << 3)\n x)", 1, 8),  # the guards read Python code with it, where << opens no heredoc
+            ("f(a # b)\n)", 1, 7),
         ):
             with self.subTest(text=text):
                 self.assertEqual(self.lib.closing(text, i), expected)

@@ -417,6 +417,22 @@ class BranchGuardBashTests(GuardTestCase):
                     f'Refused "{command}": a force push rewrites history. {FORCE_ADVICE}',
                 )
 
+    def test_a_force_push_is_found_behind_a_commit_text_and_a_wrapper(self):
+        """What the shell runs after a commit text with an apostrophe, or through a wrapper with options, is judged."""
+        wt = self.worktree(self.repo)
+        push = f"git push --force origin {BRANCH}"
+        text = "git commit -m \"$(cat <<'EOF'\nDon't stop :(\nEOF\n)\""
+        self.assertIsNone(self.bash(text, cwd=wt))
+        for command in (
+            f"{text} && {push}",
+            f"git commit -m $'it\\'s done' && {push}",
+            f"env -u GIT_DIR {push}",
+            f"echo x | xargs -I {{}} {push}",
+            f"timeout -k 5 60 {push}",
+        ):
+            with self.subTest(command=command):
+                self.assertIn("a force push rewrites history", self.bash(command, cwd=wt) or "")
+
     def test_harness_allow_main_and_the_verify_command(self):
         self.assertIsNone(self.bash("git commit -m x", env={"HARNESS_ALLOW_MAIN": "1"}))
         self.assertIsNone(

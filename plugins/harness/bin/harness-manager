@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""
+One numbered list, over all registered projects, of what needs you and what is next. It only reads GitHub. An item keeps
+its number until it is gone. Contract: docs/contracts/bin-tools.md, harness-manager.
+
+Usage:
+    harness-manager list [--json]
+    harness-manager hold <project>        # by its name or path: one line in the list, nothing of it suggested
+    harness-manager release <project>
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+_LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+try:
+    from harness_lib import manager, manager_state
+    from harness_lib.cli import Parser, emit, run_main
+    from harness_lib.registry import find_project, load_registry
+except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
+    sys.exit(f"harness-manager: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
+
+
+def cmd_list(args):
+    data = manager.listing()
+    emit(args.json, data, manager.render(data))
+
+
+def cmd_hold(args):
+    project = find_project(load_registry(), args.project)
+    manager_state.set_hold(project, True)
+    print(f"{project.name} is on hold: this only hides it from the list, as long as no queue is on")
+
+
+def cmd_release(args):
+    project = find_project(load_registry(), args.project)
+    manager_state.set_hold(project, False)
+    print(f"{project.name} is not on hold: the list shows its tickets")
+
+
+def main():
+    parser = Parser(prog="harness-manager", description="One numbered list of what needs you and what is next, over "
+                                                        "all registered projects.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    listing = sub.add_parser("list", help="print the list")
+    listing.add_argument("--json", action="store_true", help="print JSON")
+    listing.set_defaults(func=cmd_list)
+    for name, func, text in (("hold", cmd_hold, "show a project as one line, with none of its tickets"),
+                             ("release", cmd_release, "list a project's tickets again")):
+        command = sub.add_parser(name, help=text)
+        command.add_argument("project", help="its name in the registry, or its path")
+        command.set_defaults(func=func)
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    run_main("harness-manager", main)
