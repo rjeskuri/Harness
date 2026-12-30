@@ -354,17 +354,16 @@ def land_launch(args: list[str], part, before, in_pane: bool = False) -> bool:
     return any(starts_land(text) for text in args + stdin(part, before))
 
 
-def prompts_a_chat(args: list[str], part, fed: bool) -> bool:
+def prompts_a_chat(args: list[str], fed: bool) -> bool:
     """Whether a `claude` part gives a prompt to a chat that exists already, and not to a copy of it: a word that is no
-    option's value, or what it reads on its stdin (with `-p`, whether the command shows that text or not). `fed` is
-    whether any part of the whole command gets a stdin, as a group around this one may."""
+    option's value, or what it reads on its stdin: always with `-p`, else when `fed`, that is when any part of the whole
+    command gets one, since a group around this part hands it on."""
     words, options = parsed(args, CLAUDE_VALUES, CLAUDE_LISTS, CLAUDE_MAYBE)
     names = {option for option, _ in options}
     resumed = RESUMES & names or CLOUD_CHAT.search(last(options, "--cloud", "--remote") or "")
     if not resumed or "--fork-session" in names or words[:1] in (["remote-control"], ["rc"]):
         return False
-    piped = "|" in part.lead.replace("||", "")
-    return bool(words or {"-p", "--print"} & names or part.heredocs or part.inputs or piped or fed)
+    return bool(words or {"-p", "--print"} & names or fed)
 
 
 def cmux_json(guard, args: list[str], part, before) -> list[tuple[str, object]] | None:
@@ -663,7 +662,8 @@ def refusal(data: dict, command: str, notes: list, handed: Handed | None = None)
         return NO_TIME_REASON
     cwd, deadline, moved, subrole = handed  # moved: the first part that moves a head, as shown
     state = {"cwd": cwd}
-    fed = any(each.sep == "|" or each.inputs or each.heredocs for each in guard.split_command(command))
+    parts = [each for each, _, _ in guard.walk(dict(state), command)]
+    fed = any("|" in each.lead.replace("||", "") or each.inputs or each.heredocs for each in parts)
     prompt, before = [], None  # prompt: the newest human entry's text, once read
     written = {}  # the files an earlier part writes: the text it gives them, None when only the shell knows it
 
@@ -685,7 +685,7 @@ def refusal(data: dict, command: str, notes: list, handed: Handed | None = None)
         if name == "claude":
             if land_launch(args, part, before, in_pane=not own):
                 return LAUNCH_REASON
-            if prompts_a_chat(args, part, fed):
+            if prompts_a_chat(args, fed):
                 return RESUME_REASON
             hands_on = [last(parsed(args, CLAUDE_VALUES, CLAUDE_LISTS, CLAUDE_MAYBE)[1], "--exec") or ""]
         if name == "cmux":
