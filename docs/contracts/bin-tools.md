@@ -413,6 +413,33 @@ When more than half of the registered projects could not be read (#854), the dig
 - Each project gets one line, after the digest on stdout, or on stderr with `--json`: `harness-digest: bug lines of <name>: grouped`, `nothing-new`, `not-due` or `failed: <reason>`. Output that is not harness-bugs' JSON is a failure too.
 - One or more failures send one notification, `Harness bugs: grouping failed in <n> of <m> projects`, where `<m>` counts the projects with the file. The digest's file, text and exit code stay the same.
 
+### harness-manager
+
+`harness-manager list [--json]` (#923; `harness_lib/manager.py`) prints one numbered list over all registered projects: `Needs you`, then `Next`, then one line for the approved tickets that wait and one for each project that could not be read. It only reads GitHub and exits 0 whatever it could not read there; an unreadable registry is one line, exit 1. Two gh calls a project, run in its main checkout, all projects side by side: `gh api graphql --paginate --slurp` for the open issues and `gh pr list` for the open pull requests.
+
+What is in `Needs you`, by `kind`:
+
+| Kind | What | Suggestion | Command |
+| --- | --- | --- | --- |
+| `question` | a `status:needs-input` ticket whose newest question has no reply from the owner (`owner_comments.py`) | the first sentence of the question with a word that starts with `recommend`, else none | none; the text has the ticket's URL, where he answers in a comment |
+| `parked` | a `status:blocked` ticket | approve every open follow-up that is `status:proposed`, else try again | `harness-board promote M` for each, joined with ` && `, else `harness-board status N ready` |
+| `pr` | an open pull request, no draft, with the label `manual-land`, itself or on the ticket of its branch `t/<N>-<slug>` | land it | `/harness:land P`, in a Claude chat opened in the project's folder |
+| `close` | an open epic with sub-issues, all closed, or an `ops` ticket in `status:in-review` | close it | `harness-board epic-check N`, or `harness-board close N` |
+
+- Every `harness-board` command has `--repo <path>`, quoted for the shell when the path needs it. The tool runs none of them.
+- Only what the account gh is logged in with wrote counts, and a question of the deploy guard: a reply, a `**Parked**` comment or a pull request of another account changes nothing.
+- A parked ticket with an open follow-up that is approved already, and none still proposed, is no item: it waits for that follow-up.
+- A `status:needs-input` ticket without a question among its last 20 comments is a `question` item too, which says so, until its label changes: without a question no comment counts as the reply. A parked ticket without a `**Parked**` comment of the owner's there says so as well, with "try again". Both are as old as the ticket, which is also the time in their `id`.
+- `frees` is how many approved tickets (open, `status:ready`, no epic) have no open blocker left once the item's ticket closes, and then the tickets freed by it. The items that free the most come first, then the oldest: since the question or the parking, else since the ticket was opened. A pull request without an open ticket comes last among those that free as many.
+- `Next` holds the approved tickets without an open blocker and the `needs-input` tickets the owner has answered: `priority:high` first, then the order of the projects in the registry, then the ticket number. The text shows ten, then `N more`.
+- The numbers run from 1 over both sections in the order of that call and are kept nowhere. A number may change from call to call until the next ticket (#924) gives fixed numbers; an item's `id` stays the same.
+- Each item is at most three lines: what it is, the suggestion with its command, and what a yes starts with what it frees. Escape sequences and control characters in text from GitHub are removed, in the JSON too.
+- A registered folder that is gone, is in no git repository or has no `origin` is left out everywhere, as `harness-work watchdog` does. Any other project that cannot be read, or not within 10 seconds, is one line with the reason; the others are complete.
+
+`--json`: `{"at", "projects": [{"name", "path"}], "needs_you": [{"number", "id", "kind", "project", "ticket", "pr", "title", "url", "what", "suggestion", "command", "follow_ups", "yes", "frees"}], "next": [{"number", "id", "kind": "ticket", "project", "ticket", "title"}], "waiting": {"count", "for": ["<project>#<N>"]}, "unread": [{"project", "why"}]}`. `projects` has the unread ones too. `ticket` is null for a pull request on another branch, `pr` for every other kind; `suggestion`, `command` and `yes` are null where there is none. The ids: `question:<project>#<N>:<asked at>`, `parked:<project>#<N>:<parked at>`, `pr:<project>#<P>`, `close:<project>#<N>`, `ticket:<project>#<N>`.
+
+Limits: it reads a ticket's last 20 comments, 30 labels and 50 blockers, and 100 open pull requests a project; what is beyond them is not seen. It does not read when a label was added: with that a project of 294 open issues took 9 to 11 seconds, without it 5 to 6. A project with many more open issues than that is not read within the 10 seconds. A blocker counts by its number alone, as one of the same repository.
+
 ### harness-runner
 
 Self-hosted CI on the Mac for the private registered projects (#420): GitHub bills hosted minutes on a private repository and lists self-hosted usage as free. One Linux container per repository in Docker Desktop, named `runner-<repo>` (the GitHub repository's name from the project's origin, so the containers set up by hand on 2026-11-20 keep their names), registered as `harness-mac-<repo>` with the label `harness-mac`; a private project's ci.yml runs on `[self-hosted, linux, harness-mac]` (harness-scaffold). PROJECT is a registered project's name or path (`find_project`); its origin must be on github.com. docker is `docker` on PATH, gh `HARNESS_GH` else `gh`. Failures are one line, exit 1.
