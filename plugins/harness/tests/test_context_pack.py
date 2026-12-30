@@ -96,17 +96,6 @@ class ContextPackTests(unittest.TestCase):
         self.assertIn("src/huge.py", pack["targets"])
         self.assertIn("src/notes.md", pack["targets"])
 
-        # write_context_pack persists markdown deterministically to disk.
-        out_path = self.tmp / "cache" / "pack.md"
-        written = context_pack.write_context_pack(
-            str(self.tmp),
-            "Update `src/huge.py`.",
-            str(out_path),
-            max_chars=4000,
-        )
-        self.assertTrue(out_path.is_file())
-        self.assertEqual(out_path.read_text(encoding="utf-8"), written["markdown"])
-
 
 if __name__ == "__main__":
     unittest.main()

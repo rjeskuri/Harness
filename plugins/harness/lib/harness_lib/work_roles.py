@@ -32,8 +32,6 @@ from harness_lib.work_budgets import *
 from harness_lib.work_runs import *
 from harness_lib.work_stages import *
 
-WRITER_SANDBOX = "workspace-write"
-BUNDLE_ROLES = ("reviewer", "researcher")
 BUNDLE_TIMEOUT = None
 COMMITTING_ROLES = ("test-author", "coder")   # the breaker's scratch is never committed
 GIT_LOCATION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",

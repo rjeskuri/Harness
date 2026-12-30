@@ -275,7 +275,6 @@ WORK_GH_TEXTS = {
     "failed": "gh {call} failed: {why}",
     "not_json": "gh {call} printed something other than JSON",
 }
-HANDOFF_TTL = 7200
 WRITER_ROLES = ("test-author", "coder", "test-breaker")
 
 def warn(text):
