@@ -1009,6 +1009,7 @@ class LandOwnerTests(GuardTestCase):
                 "claude -wcache --bg '/harness:work 40'",
                 "claude --cloud 'Fix the login bug'",
                 'claude --cloud "$TASK"',
+                "git log -3 | claude --cloud 'Explain these commits'",
                 "claude --bg --resume 72f5dd01 2>&1 | tail -5",
                 "claude --bg --resume 72f5dd01 < /dev/null > log.txt 2>&1",
                 "claude --resume \"$(claude agents --json | jq -r '.[0].sessionId')\" --bg",
@@ -1069,6 +1070,7 @@ class LandOwnerTests(GuardTestCase):
             ("cmux new-split right --command \"$(cat <<'EOF'\nharness-pr land 57\nEOF\n)\"", 57),
             ("claude --bg --exec $'gh pr merge 57 --squash'", 57),
             ("claude --bg --exec \"$(cat <<'EOF'\ngh pr merge 57 --squash\nEOF\n)\"", 57),
+            ('claude --bg --exec "$(cat - <<EOF\ngh pr merge 57 --squash\nEOF\n)"', 57),
             ("claude --bg \"$(cat <<'EOF'\n/harness:land 57\nEOF\n)\"", None),
             ("env -u CLAUDECODE claude --bg '/harness:land 57'", None),
         )
