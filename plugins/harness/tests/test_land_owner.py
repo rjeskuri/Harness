@@ -887,6 +887,12 @@ class LandOwnerTests(GuardTestCase):
             "cmux new-split right --command '(cd /tmp && claude)\n# yes, go on'",
             "cmux vm terminal send box 3 yes --keys enter",
             "cmux cloud terminal send box 3 --keys enter",
+            "cmux vm terminal write box 3 yes",
+            """cmux rpc vm.terminal_write '{"id": "box", "terminal_id": "3", "text": "yes", "keys": ["enter"]}'""",
+            'cmux rpc feed.permission.reply "$PARAMS"',
+            "cmux new-split right --command $'claude --resume 72f5dd01\\nyes, go on'",
+            "cmux new-split right --command \"$(cat <<'EOF'\nclaude\nyes, go on\nEOF\n)\"",
+            "cmux new-split right --command=\"$(cat <<'EOF'\nclaude\nyes, go on\nEOF\n)\"",
             'cmux --json --id-format uuids send --surface surface:4 "yes"',
             f'{app} send --surface surface:4 "yes"',
             "cd /tmp && echo ready; cmux send --surface surface:4 yes",
@@ -923,6 +929,12 @@ class LandOwnerTests(GuardTestCase):
                 "cmux new-split right --command 'echo \"a claude\"\necho done'",
                 "cmux new-split right --command \"sh -c 'claude\necho done'\"",
                 "cmux vm terminal read box 3",
+                "cmux diff --source branch --layout unified",
+                "git diff | cmux diff - --layout split",
+                "cmux vm dev box . --layout dev.json",
+                "cmux new-split right --command '# worker: claude\nclaude'",
+                "cmux new-split right --command 'claude --bg hello\necho done'",
+                "cmux new-split right --command \"$(cat <<'EOF'\nharness-agents --watch\nEOF\n)\"",
                 "cmux new-split right --command 'echo a first line that is longer\necho \"$(claude --version)\"'",
                 "cmux rename-tab send",
                 "cmux set-buffer --name reply 'yes'",
@@ -961,7 +973,16 @@ class LandOwnerTests(GuardTestCase):
                 "echo 'go on' | sh -c 'claude --continue'",
                 "sh -c \"echo 'go on' | claude --continue\"",
                 "sh -c 'claude --resume 72f5dd01 < answer.md'",
+                "(cd ../proj && claude --continue) < answer.md",
+                "(claude --resume 72f5dd01) <<'EOF'\nyes, go on\nEOF",
+                "(claude --resume 72f5dd01) <<< 'go on'",
+                "claude --resume 72f5dd01 < <(echo 'go on')",
                 "claude -p --resume 72f5dd01",
+                "claude -p --resume 72f5dd01 \"$(cat <<'EOF'\nDon't stop\nEOF\n)\"",
+                "claude -p 'go on' --cloud cse_01AbC",
+                'claude -p "go on" --cloud "$SESSION_ID"',
+                'echo "go on" | claude -p --cloud="$SESSION_ID"',
+                "env -u CLAUDECODE claude --resume 72f5dd01 'go on'",
                 "echo 'go on' | claude --resume 72f5dd01",
                 "claude --resume 72f5dd01 <<'EOF'\ngo on\nEOF",
                 "claude --resume 72f5dd01 < answer.md",
@@ -983,7 +1004,12 @@ class LandOwnerTests(GuardTestCase):
                 "claude remote-control --continue",
                 "claude -wcache --bg '/harness:work 40'",
                 "claude --cloud 'Fix the login bug'",
-                "claude -p --cloud 'Fix the login bug'",
+                'claude --cloud "$TASK"',
+                "claude --bg --resume 72f5dd01 2>&1 | tail -5",
+                "claude --bg --resume 72f5dd01 < /dev/null > log.txt 2>&1",
+                "claude --resume \"$(claude agents --json | jq -r '.[0].sessionId')\" --bg",
+                "diff <(ls a) <(ls b); claude --resume 72f5dd01",
+                "claude rc -c",
                 "claude --from-pr --model opus",
                 "git pull || claude --resume 72f5dd01",
                 "(cd ../proj && claude --resume 72f5dd01)",
@@ -1034,6 +1060,13 @@ class LandOwnerTests(GuardTestCase):
             ("jq . pane.json | cmux rpc workspace.create -", None),
             ('cmux rpc surface.respawn "$PARAMS"', None),
             ('cmux new-workspace --layout "$(cat layout.json)"', None),
+            ("head -1 pane.json | cmux rpc surface.new_terminal -", None),
+            ("cmux new-split right --command $'harness-pr land 57'", 57),
+            ("cmux new-split right --command \"$(cat <<'EOF'\nharness-pr land 57\nEOF\n)\"", 57),
+            ("claude --bg --exec $'gh pr merge 57 --squash'", 57),
+            ("claude --bg --exec \"$(cat <<'EOF'\ngh pr merge 57 --squash\nEOF\n)\"", 57),
+            ("claude --bg \"$(cat <<'EOF'\n/harness:land 57\nEOF\n)\"", None),
+            ("env -u CLAUDECODE claude --bg '/harness:land 57'", None),
         )
         for command, pr in rows:
             with self.subTest(command=command):
@@ -1055,6 +1088,11 @@ class LandOwnerTests(GuardTestCase):
         for command in ("claude --bg --exec 'pytest -x'", "claude --bg --exec 'claude mcp list\necho done'"):
             with self.subTest("an ordinary job in the background", command=command):
                 self.assert_no_decision(self.land_hook(command, self.loop), repr(command))
+        with self.subTest("a job's own folder"):
+            job = "claude --bg --exec 'gh pr merge 57 --squash'"
+            self.assert_no_decision(self.land_hook(job, self.loop, gh=chore), "a chore's merge as a job")
+            r = self.land_hook(f"cd {elsewhere} && {job}", self.loop, gh=chore)
+            self.assert_refused(r, "the same job outside a checkout", RETRY)
         with self.subTest("what a role may not run, in a new pane"):
             r = self.land_hook("cmux new-split right --command 'harness-work dispatch'", self.loop, agent=True)
             self.assert_denied(r, "a subagent's dispatch in a new pane")
