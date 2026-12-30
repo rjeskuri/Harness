@@ -1,15 +1,17 @@
-"""Tests for `harness-manager list` (ticket #923): one numbered list, over all registered projects, of what needs the
-owner and what is next.
+"""Tests for `harness-manager list`, `hold` and `release` (tickets #923 and #924): one numbered list, over all
+registered projects, of what needs the owner and what is next.
 
     python3 -m unittest discover -s plugins/harness/tests -p test_manager_list.py
 
-The fixtures are in manager_support.py; its `ManagerTest.listing` pins the numbers of every call.
+The fixtures are in manager_support.py. Which free number a new item gets is pinned in
+test_a_number_stays_with_its_item alone; the other tests only compare the numbers of several calls.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import subprocess
 import sys
 import unittest
 
@@ -19,7 +21,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from manager_support import (  # noqa: E402
     AT, BOT, EVIDENCE, MANAGER, NOW, OWNER, STRANGER, ManagerTest, asking, comment, control_characters, epic, ids,
-    issue, parked, parking, proposed, pull_request, question, ready, setUpModule, strings, task, tearDownModule)
+    issue, numbers, parked, parking, proposed, pull_request, question, ready, setUpModule, strings, task,
+    tearDownModule)
 from work_support import MARK  # noqa: E402
 
 __all__ = ["setUpModule", "tearDownModule"]
@@ -240,58 +243,222 @@ class ManagerList(ManagerTest):
             with self.subTest(count=count):
                 titles = [f"Import step {n}" for n in range(101, 101 + count)]
                 self.github("alpha", [asking(20), *(ready(int(title[-3:]), title=title) for title in titles)])
-                self.assertEqual([(item["number"], item["title"]) for item in self.listing()["next"]],
-                                 list(enumerate(titles, 2)))
+                found = [(str(item["number"]), item["title"]) for item in self.listing()["next"]]
+                self.assertEqual([title for _, title in found], titles)
                 text = self.ok("list")
                 shown = [line.split() for line in text.splitlines() if "Import step" in line]
-                self.assertEqual([(words[0], " ".join(words[-3:])) for words in shown],
-                                 [(str(n), title) for n, title in enumerate(titles[:10], 2)])
+                self.assertEqual([(words[0], " ".join(words[-3:])) for words in shown], found[:10])
                 self.assertEqual(re.findall(r"\d+ more\b", text), more)
 
     def test_an_unread_project_is_one_line(self):
-        alpha = [f"question:alpha#7:{AT}", "ticket:alpha#21"]
-        self.github("alpha", [asking(7), ready(21)])
+        alpha = [asking(7), ready(21)]
+        self.github("alpha", alpha)
 
         def beta(fails=None):
             self.github("beta", [parked(12, 44), task(41, "in-review")],
                         [pull_request(50, "t/41-columns", "manual-land")], fails=fails)
 
-        def unread(reason=""):
-            """`beta` is one line with the reason, `alpha` is complete."""
-            data = self.listing()
-            self.assertEqual(ids(data["needs_you"] + data["next"]), alpha)
+        def unread(now, tickets, reason=""):
+            """The numbers at `now`: `beta` is one line with the reason, `alpha` is complete, with its old numbers and
+            the approved `tickets`."""
+            data = self.listing(now=now)
+            found = numbers(data)
+            self.assertEqual(ids(data["needs_you"] + data["next"]),
+                             [f"question:alpha#7:{AT}", *(f"ticket:alpha#{n}" for n in tickets)])
+            self.assertEqual({i: found[i] for i in mine}, mine)
             self.assertEqual([(p["name"], p["path"]) for p in data["projects"]], list(self.projects.items()))
             self.assertEqual([row["project"] for row in data["unread"]], ["beta"])
             why = data["unread"][0]["why"]
             self.assertIn(reason, why)
             self.assertEqual((bool(why.strip()), control_characters(why)), (True, []))
-            lines = [line for line in self.ok("list").splitlines() if "beta" in line]
+            lines = [line for line in self.ok("list", now=now).splitlines() if "beta" in line]
             self.assertEqual(len(lines), 1, lines)
             self.assertIn(reason, lines[0])
+            return found
 
         beta()
         data = self.listing()
-        self.assertCountEqual(ids(data["needs_you"] + data["next"]), [*alpha, f"parked:beta#12:{AT}", "pr:beta#50"])
+        before = numbers(data)
+        self.assertCountEqual(before, [f"question:alpha#7:{AT}", "ticket:alpha#21", f"parked:beta#12:{AT}",
+                                       "pr:beta#50"])
         self.assertEqual(data["unread"], [])
-        for call in ("issues", "prs"):
-            with self.subTest(fails=call):
-                beta(fails=call)
-                unread("HTTP 502")
+        mine = {i: n for i, n in before.items() if "alpha#" in i}
+        beta(fails="issues")
+        unread("2026-12-31T10:00:00Z", [21], "HTTP 502")
+        # More than a day later the numbers of beta's items are still taken, whichever of the two calls fails.
+        beta(fails="prs")
+        self.github("alpha", [*alpha, ready(22), ready(23)])
+        late = unread("2027-01-01T11:00:00Z", [21, 22, 23], "HTTP 502")
+        self.assertFalse({late["ticket:alpha#22"], late["ticket:alpha#23"]} & set(before.values()), late)
         # A damaged repository is there to be repaired, so it is not left out.
         beta()
         head = os.path.join(self.projects["beta"], ".git", "HEAD")
         os.rename(head, head + ".off")
-        unread()
+        unread("2027-01-01T12:00:00Z", [21, 22, 23])
         os.rename(head + ".off", head)
+        self.assertEqual(numbers(self.listing(now="2027-01-02T13:00:00Z")), {**late, **before})
 
         # A folder that is gone, one in no repository and one without `origin` give no line.
         self.mk("plain")
         self.git(self.projects["beta"], "remote", "remove", "origin")
         self.register("gone", "alpha", "plain", "beta")
-        data = self.listing()
-        self.assertEqual((ids(data["needs_you"] + data["next"]), data["unread"]), (alpha, []))
-        text = self.ok("list")
+        data = self.listing(now="2027-01-02T14:00:00Z")
+        self.assertEqual((numbers(data), data["unread"]), (late, []))
+        text = self.ok("list", now="2027-01-02T14:00:00Z")
         self.assertEqual([name for name in ("gone", "plain", "beta") if name in text], [])
+
+    def test_a_number_stays_with_its_item(self):
+        """An item is gone from the first call that does not find it; a new item gets the lowest number that is free."""
+        a, b = asking(7, at="2026-12-28T08:00:00Z"), asking(8, at="2026-12-29T08:00:00Z")
+        given = {}
+
+        def call(now, *issues):
+            """(the ids of Needs you in order, {id: number}) at `now`; an item seen before has the number it had."""
+            self.github("alpha", issues)
+            data = self.listing(now=now)
+            found = numbers(data)
+            self.assertEqual({i: n for i, n in found.items() if i in given},
+                             {i: n for i, n in given.items() if i in found}, now)
+            given.update(found)
+            return ids(data["needs_you"]), found
+
+        (first, second), found = call("2026-12-30T23:40:00Z", a, b)
+        self.assertEqual(found, {first: 1, second: 2})
+        behind = ready(9, blocked_by=[8])                       # #8 frees it, so #8 comes first now
+        self.assertEqual(call("2026-12-30T23:45:00Z", a, b, behind)[0], [second, first])
+        call("2026-12-30T23:50:00Z", b, behind)                 # #7 was closed
+        # After midnight one call finds #8 gone and a new item.
+        self.assertEqual(call("2026-12-31T00:20:00Z", ready(21))[1], {"ticket:alpha#21": 3})
+        self.assertEqual(call("2026-12-31T23:45:00Z", ready(21), ready(22))[1]["ticket:alpha#22"], 4)
+        # A day after #7 was gone, and not yet a day after #8 was.
+        found = call("2026-12-31T23:55:00Z", ready(21), ready(22), ready(23), ready(24))[1]
+        self.assertEqual((found["ticket:alpha#23"], found["ticket:alpha#24"]), (1, 5))
+
+        # The same ticket asks again.
+        self.github("alpha", [ready(21)])
+        self.github("beta", [asking(5)])
+        before = numbers(self.listing(now="2027-01-02T09:00:00Z"))
+        answer, again = comment(OWNER, LATER, "ISO dates."), question(5, "And which time zone?", at=LAST)
+        self.github("beta", [asking(5, later=[answer, again])])
+        after = numbers(self.listing(now="2027-01-02T09:05:00Z"))
+        self.assertEqual(set(after), {"ticket:alpha#21", f"question:beta#5:{LAST}"})
+        self.assertEqual(after["ticket:alpha#21"], before["ticket:alpha#21"])
+        self.assertNotIn(after[f"question:beta#5:{LAST}"], before.values())
+
+    def test_two_calls_at_once_never_share_a_number(self):
+        # Both calls start on empty state, but alpha#7 is answered and alpha#21 approved between their readings of
+        # GitHub. Without one order between the calls each would give the same number to another item.
+        self.github("beta", [asking(5)])
+        self.github("alpha", [asking(7), parked(12, 44)])
+        earlier = self.frozen("alpha")
+        self.github("alpha", [parked(12, 44), ready(21)])
+
+        lock = self.hold_lock()
+        calls = [self.start("list", "--json", github={"alpha": earlier}), self.start("list", "--json")]
+        with self.assertRaises(subprocess.TimeoutExpired, msg="a call did not wait for the lock"):
+            calls[0].communicate(timeout=1)
+        self.assertIsNone(calls[1].poll(), "a call did not wait for the lock")
+        lock.close()
+
+        found = []
+        for call in calls:
+            out, err = call.communicate(timeout=60)
+            self.assertEqual(call.returncode, 0, err)
+            found.append(numbers(self.checked(out)))
+        both = {f"parked:alpha#12:{AT}", f"question:beta#5:{AT}"}
+        self.assertEqual([set(f) - both for f in found], [{f"question:alpha#7:{AT}"}, {"ticket:alpha#21"}])
+        self.assertEqual({i: found[0][i] for i in both}, {i: found[1][i] for i in both})
+        together = {**found[0], **found[1]}
+        self.assertEqual(len(set(together.values())), 4, f"two items share a number: {together}")
+
+    def test_hold_and_release(self):
+        self.github("alpha", [asking(7)])
+        self.github("beta", [
+            ready(5), ready(6), ready(8, blocked_by=[6]), parked(12, 31), asking(20),
+            proposed(31), proposed(32), proposed(33),
+            epic(30, 2, 2), epic(34, 2, 1, status="ready"), task(41, "in-review"),
+        ], [pull_request(50, "t/41-columns", "manual-land")])
+        before = numbers(self.listing())
+        self.assertEqual(len(before), 7, before)
+
+        self.assertEqual(len(self.ok("hold", "beta").splitlines()), 1)
+
+        # On hold for more than a day: one line, nothing suggested, and its numbers stay taken.
+        self.github("alpha", [asking(7), ready(21), ready(22)])
+        held = "2027-01-01T11:00:00Z"
+        data = self.listing(now=held)
+        self.assertEqual(data["projects"], [{"name": name, "path": path, "on_hold": name == "beta"}
+                                            for name, path in self.projects.items()])
+        self.assertEqual(data["on_hold"], [{"project": "beta", "tickets": 5}])
+        asked = f"question:alpha#7:{AT}"
+        found = numbers(data)
+        self.assertEqual(set(found), {asked, "ticket:alpha#21", "ticket:alpha#22"})
+        self.assertEqual(found[asked], before[asked])
+        self.assertFalse({found["ticket:alpha#21"], found["ticket:alpha#22"]} & set(before.values()), found)
+        self.assertEqual((data["waiting"], data["unread"]), ({"count": 0, "for": []}, []))
+        lines = [line.strip() for line in self.ok("list", now=held).splitlines()]
+        self.assertEqual([line for line in lines if "beta" in line], ["On hold: beta, 5 tickets"])
+
+        for verb in ("hold", "release"):
+            with self.subTest(unknown_project=verb):
+                p = self.manager(verb, "nothing")
+                self.assertOneLineError(p, "nothing")
+                self.assertEqual(p.stdout, "")
+        self.ok("release", "beta")
+        data = self.listing(now="2027-01-01T12:00:00Z")
+        self.assertEqual(numbers(data), {**found, **before})
+        self.assertEqual(([p["on_hold"] for p in data["projects"]], data["on_hold"]), ([False, False], []))
+
+        # The hold belongs to the folder, whatever its name in the registry is, and each project has its own.
+        for name in ("beta", "alpha", "beta"):
+            self.ok("hold", name)
+        self.rename("beta", "ledger")
+        renamed = "2027-01-01T13:00:00Z"
+        self.assertEqual(self.listing(now=renamed)["on_hold"],
+                         [{"project": "alpha", "tickets": 3}, {"project": "ledger", "tickets": 5}])
+        self.ok("release", "ledger")
+        self.assertEqual(self.listing(now=renamed)["on_hold"], [{"project": "alpha", "tickets": 3}])
+
+    def test_damaged_state_never_moves_a_number(self):
+        """Whatever is left of a damaged file, `list` goes on, and no item gets a number that another item had before.
+        All calls are at one time, so no number is free again."""
+        kept, owner = [asking(7), asking(8), ready(21)], {}
+        self.github("beta", [asking(5)])
+
+        def call(*issues):
+            """{id: number} with `issues` in alpha, each number that was given before with the item it was given to."""
+            self.github("alpha", issues)
+            found = numbers(self.listing())
+            self.assertEqual({n: i for i, n in found.items() if owner.get(n, i) != i}, {},
+                             f"these numbers were given to other items before: {owner}")
+            owner.update({n: i for i, n in found.items()})
+            return found
+
+        # While the file is damaged one item goes and another comes, which is first in the list: to count from 1 again,
+        # or to use a number that is no longer in the file, gives it the number of another item.
+        damaged = (("cut off", lambda old: old[:len(old) // 2]), ("empty", lambda old: b""),
+                   ("no JSON", lambda old: b"<<<<<<< HEAD\n"), ("no text", lambda old: b"\xff\xfe\x00"),
+                   ("another shape", lambda old: b"[]\n"))
+        for row, (name, change) in enumerate(damaged):
+            with self.subTest(numbers=name):
+                call(asking(50 + row, at="2026-12-20T08:00:00Z"), *kept)
+                self.damage("numbers.json", change)
+                after = [asking(60 + row, at="2026-12-10T08:00:00Z"), *kept]
+                found = call(*after)
+                self.assertEqual(len(found), 5, found)
+                self.assertEqual(call(*after), found, "the numbers are not fixed again after the damage")
+
+        # With holds.json damaged, beta may be on hold or not; every item that is listed has its old number.
+        before = call(*kept)
+        for row, (name, change) in enumerate(damaged):
+            with self.subTest(holds=name):
+                self.ok("hold", "beta")
+                self.damage("holds.json", change)
+                found = call(ready(90 + row, "priority:high"), *kept)
+                self.assertLessEqual({f"question:alpha#7:{AT}", f"question:alpha#8:{AT}", "ticket:alpha#21",
+                                      f"ticket:alpha#{90 + row}"}, set(found))
+                self.assertEqual({i: n for i, n in found.items() if before.get(i, n) != n}, {})
+                os.unlink(os.path.join(self.state, "holds.json"))
 
 
 if __name__ == "__main__":
