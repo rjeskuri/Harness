@@ -58,6 +58,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -163,6 +164,17 @@ def hand_back(text: str) -> dict:
 def notification(text: str) -> dict:
     return {"type": "user", "message": {"role": "user", "content": f"<task-notification>{text}</task-notification>"},
             "origin": {"kind": "task-notification"}, "turnOrigin": "task_notification"}
+
+
+def during_work(content: str | list, origin: str = "human") -> dict:
+    """What reached the session while Claude was working, as Claude Code 2.1.358 writes it: an attachment that carries
+    its own origin, with a string or a list of blocks as its text."""
+    mode = "task-notification" if origin == "task-notification" else "prompt"
+    queued = {"type": "queued_command", "prompt": content, "commandMode": mode, "origin": {"kind": origin},
+              "timestamp": "2026-11-24T10:00:30.000Z"}
+    if origin == "human":
+        queued["humanTurn"] = True
+    return {"type": "attachment", "attachment": queued}
 
 
 def owner_landing(pr: int) -> list:
@@ -403,6 +415,9 @@ class LandOwnerTests(GuardTestCase):
             ("newest human prompt /harness:work 40", 312, "harness-pr land 312 --catch-up"),
             ("newest human prompt /harness:work 40", 312, "gh pr merge --squash 312"),
             ("newest human prompt /harness:work 40", 312, "gh api --method PUT repos/{owner}/{repo}/pulls/312/merge"),
+            ("newest human prompt /harness:work 40", 57, "gh -X PUT api repos/o/proj/pulls/57/merge"),
+            ("newest human prompt /harness:work 40", 57, "gh -b api pr merge 57 --squash"),
+            ("newest human prompt /harness:work 40", 57, "gh -H pr api -X PUT repos/o/proj/pulls/57/merge"),
             ("the owner's /harness:land 58", 312, "gh pr merge 312 --merge"),
             ("a subagent in the owner's /harness:land 57 turn", 57, "gh pr merge 57 --squash"),
             ("a subagent in the owner's /harness:land 57 turn", 57, "gh api -X PUT repos/o/proj/pulls/57/merge"),
@@ -438,6 +453,8 @@ class LandOwnerTests(GuardTestCase):
              "claude --bg -n 'proj #40 Fix login' --permission-mode auto '/harness:land 58'"),
             ("newest human prompt /harness:work 40",
              "claude -p '/harness:land 312' --permission-mode auto --output-format json"),
+            ("newest human prompt /harness:work 40", 'claude --background "/harness:land 57"'),
+            ("newest human prompt /harness:work 40", "claude -n 'proj #40 Fix login' --background '/harness:land 58'"),
             ("a subagent", "cd /tmp && claude -p '/harness:land 58'"),
         )
         for name, command in denied:
@@ -448,6 +465,7 @@ class LandOwnerTests(GuardTestCase):
         allowed = (
             ("newest human prompt /harness:work 40",
              "claude --bg -n 'proj #40 Fix login' --permission-mode auto '/harness:work 40'"),
+            ("newest human prompt /harness:work 40", "claude --background '/harness:work 40'"),
             ("the owner's /harness:land 57",
              "claude -p '/harness:work 40' --permission-mode auto --output-format json"),
         )
@@ -593,6 +611,7 @@ class LandOwnerTests(GuardTestCase):
         moves = ("git push", "git push origin HEAD", f"git -C {shlex.quote(str(self.wt))} push",
                  "gh pr update-branch 57", "harness-pr open 40")
         denied = [(f"{move} && {land}", self.loop) for move in moves for land in MERGES]
+        denied += [(f"gh -b api pr update-branch 57 && {merge}", self.loop)]
         denied += [(command, self.loop) for command in (
             f"git push; {merge}",
             f"git push\n{merge}",
@@ -815,6 +834,449 @@ class LandOwnerTests(GuardTestCase):
             with self.subTest(who=who, command=command):
                 r = self.land_hook(command, transcript, cwd=self.wt, agent=agent)
                 self.assert_no_decision(r, f"{command!r} from {who}")
+
+    # ---- only the owner types: his newest message counts in both forms, and no session types into a pane
+
+    def test_a_message_typed_during_the_land_withdraws_it(self):
+        """A message the owner types while Claude works is his newest one, however it is written down. What a program
+        or another agent sent in the same form is not his, and neither is an older one after his /harness:land."""
+        *before, land = owner_landing(57)
+        rows = (
+            ("the owner: stop", [*before, during_work("stop, do not land it yet"), land], True),
+            ("the owner, as blocks", [*before, during_work([{"type": "text", "text": "wait"}]), land], True),
+            ("the owner, about another matter", [*before, during_work("what does the test cover?"), land], True),
+            ("a background task", [*before, during_work("Background session done", "task-notification"), land], False),
+            ("another agent", [*before, during_work("stop, do not land it", "peer"), land], False),
+            ("the owner, before his command", [during_work("not yet, wait for the check"), *before, land], False),
+        )
+        for i, (name, entries, withdrawn) in enumerate(rows):
+            transcript = self.transcript(f"during-{i}", entries)
+            for command in (LANDS[0], MERGES[0]):
+                with self.subTest(name, command=command):
+                    r = self.land_hook(command, transcript)
+                    if withdrawn:
+                        self.assert_denied(r, f"{command!r} after {name}", 57)
+                    else:
+                        self.assert_no_decision(r, f"{command!r} after {name}")
+
+    def test_no_session_types_into_a_pane(self):
+        """What a session types into a terminal pane is stored there as the owner's own words, so every way to do it is
+        refused, for every kind of session, and the reason names the way to reach another agent."""
+        app = "/Applications/cmux.app/Contents/Resources/bin/cmux"
+        commands = (
+            'cmux send --surface surface:4 "/harness:land 57"',
+            'cmux send "yes"',
+            "cmux send-key --workspace workspace:2 enter",
+            "cmux send-panel --panel panel:3 '1. yes'",
+            "cmux send-key-panel --panel panel:3 enter",
+            "cmux paste --surface surface:4 --submit 'go on'",
+            "cmux paste-buffer --name reply --surface surface:4",
+            """cmux rpc surface.send_text '{"surface_id": "4", "text": "yes"}'""",
+            """cmux rpc surface.send_key '{"surface_id": "4", "key": "enter"}'""",
+            """cmux rpc terminal.input '{"text": "yes"}'""",
+            """cmux rpc workspace.prompt_submit '{"text": "yes"}'""",
+            r"""cmux rpc surface.split '{"direction": "right", "initial_input": "yes\r"}'""",
+            """cmux rpc feed.permission.reply '{"request_id": "r1", "mode": "once"}'""",
+            """cmux rpc feed.question.reply '{"request_id": "r1", "selections": ["yes"]}'""",
+            """cmux rpc feed.exit_plan.reply '{"request_id": "r1", "mode": "auto"}'""",
+            "cmux new-split right --command 'claude --resume 72f5dd01\nyes, go on'",
+            "cmux new-split right --command 'cd /tmp\nclaude\n/harness:land 57'",
+            "cmux new-workspace --command \"claude attach 72f5dd01\n1. yes\"",
+            "cmux new-split right --command 'claude; claude --bg hello\nyes, go on'",
+            "cmux new-split right --command 'claude;\nyes, go on'",
+            "cmux new-split right --command '(cd /tmp && claude)\n# yes, go on'",
+            "cmux new-split right --command 'bash -c \"cd /tmp; claude\"\nyes, go on'",
+            "cmux new-split right --command 'eval claude --continue\nyes, go on'",
+            "cmux vm terminal send box 3 yes --keys enter",
+            "cmux cloud terminal send box 3 --keys enter",
+            "cmux vm terminal write box 3 yes",
+            """cmux rpc vm.terminal_write '{"id": "box", "terminal_id": "3", "text": "yes", "keys": ["enter"]}'""",
+            'cmux rpc feed.permission.reply "$PARAMS"',
+            "cmux new-split right --command $'claude --resume 72f5dd01\\nyes, go on'",
+            "cmux new-split right --command \"$(cat <<'EOF'\nclaude\nyes, go on\nEOF\n)\"",
+            "cmux new-split right --command=\"$(cat <<'EOF'\nclaude\nyes, go on\nEOF\n)\"",
+            'cmux --json --id-format uuids send --surface surface:4 "yes"',
+            f'{app} send --surface surface:4 "yes"',
+            "cd /tmp && echo ready; cmux send --surface surface:4 yes",
+            "sh -c 'cmux send --surface surface:4 yes'",
+            "echo yes | cmux paste --surface surface:4 -",
+            "cmux send -- --help",
+        )
+        sessions = (("the main Claude session", False), ("a subagent", True), ("the main Codex session", CODEX_MAIN),
+                    ("the main Gemini session", GEMINI_MAIN))
+        for i, command in enumerate(commands):
+            for who, agent in sessions if i < 2 else sessions[:1]:
+                with self.subTest(who=who, command=command):
+                    reason = self.assert_denied(self.land_hook(command, self.owner, agent=agent), f"{command!r}, {who}")
+                    self.assertIn("cmux agent message", reason)
+
+    def test_the_other_cmux_commands_go_on(self):
+        """Messages to an agent, reading, arranging panes and starting an ordinary program get no decision, and a text
+        that only mentions a typing command types nothing."""
+        for command in (
+                'cmux agent message workspace:4 "The handoff is in docs/agent/handoff.md"',
+                'cmux agent message --reply-to 3f2a "/harness:land 57 is for the owner to type"',
+                "cmux agent inbox --surface workspace:4",
+                "cmux read-screen --surface surface:4 --lines 40",
+                "cmux list-workspaces",
+                "cmux rpc surface.list",
+                "cmux rpc surface.input_state",
+                "cmux rpc feed.list",
+                "cmux rpc feed.list '{}' --json",
+                "echo '{}' | cmux rpc feed.list -",
+                "cmux new-workspace --layout '{\"pane\": {\"surfaces\": [{\"command\": \"vim\"}]}}'",
+                "cmux new-split right --command 'cd /tmp\nclaude'",
+                "cmux new-split right --command 'claude -p hello\necho done'",
+                "cmux new-split right --command 'claude; echo done'",
+                "cmux new-split right --command 'claude \"one\ntwo\" \\\n  --model opus\n'",
+                "cmux new-split right --command 'echo \"a claude\"\necho done'",
+                "cmux new-split right --command \"sh -c 'claude\necho done'\"",
+                "cmux vm terminal read box 3",
+                "cmux diff --source branch --layout unified",
+                "git diff | cmux diff - --layout split",
+                "cmux new-split right --command '# worker: claude\nclaude'",
+                "cmux new-split right --command 'claude --bg hello\necho done'",
+                "cmux new-split right --command 'bash -c \"claude -p hello\"\necho done'",
+                "cmux new-split right --command 'v=$(claude --version)\necho done'",
+                "cmux new-split right --command 'sh <<EOF\nclaude --version\nEOF'",
+                """cmux rpc workspace.create '{"title": "build", "command": {"nested": ["yes"]}}'""",
+                "cmux new-split right --command \"$(cat <<'EOF'\nharness-agents --watch\nEOF\n)\"",
+                "cmux new-split right --command 'echo a first line that is longer\necho \"$(claude --version)\"'",
+                "cmux rename-tab send",
+                "cmux set-buffer --name reply 'yes'",
+                'cmux notify --title "send" --body "paste the key"',
+                "cmux new-split right --workspace workspace:2 --focus false",
+                "cmux new-split right --command 'harness-agents --watch'",
+                "cmux new-workspace --name tests --command 'claude --model haiku'",
+                "cmux new-split right --command 'claude attach 72f5dd01'",
+                "cmux new-split right --command=\"claude --bg '/harness:work 40'\"",
+                "cmux claude-teams 'Look at PR 57; then gh pr merge 57 is for the owner'",
+                """cmux rpc workspace.rename '{"title": "command"}'""",
+                'echo "cmux send yes"',
+                "git commit --allow-empty -m 'cmux send is refused'"):
+            with self.subTest(command=command):
+                self.assert_no_decision(self.land_hook(command, self.loop), repr(command))
+
+    def test_no_session_puts_words_into_another_chat(self):
+        """A prompt for a chat that exists already is stored there as the owner's own words, so only he sends one. A
+        chat opened without a prompt, a copy of it and a new one go on."""
+        for command in (
+                "claude --resume 72f5dd01 --bg 'yes, go on'",
+                "claude --bg --model opus --resume=72f5dd01 'use the second one'",
+                "claude -r 72f5dd01 'go on'",
+                "claude -c -p 'go on'",
+                "claude --continue 'go on'",
+                "claude --from-pr 57 'go on'",
+                "claude --teleport session_1 'go on'",
+                "claude -cp 'go on'",
+                "claude --resume 72f5dd01 --allowedTools=Read 'go on'",
+                "claude --resume 72f5dd01 --allowedTools Read Grep -- 'go on'",
+                "claude -p 'go on' --cloud session_01AbC",
+                "claude -p 'go on' --remote https://claude.ai/code/session_01AbC",
+                "(echo 'go on') | claude --resume 72f5dd01",
+                "cat plan.md | (cd ../proj && claude --continue)",
+                "{ claude --resume 72f5dd01; } < answer.md",
+                "echo 'go on' | sh -c 'claude --continue'",
+                "sh -c \"echo 'go on' | claude --continue\"",
+                "sh -c 'claude --resume 72f5dd01 < answer.md'",
+                "(cd ../proj && claude --continue) < answer.md",
+                "(claude --resume 72f5dd01) <<'EOF'\nyes, go on\nEOF",
+                "(claude --resume 72f5dd01) <<< 'go on'",
+                "claude --resume 72f5dd01 < <(echo 'go on')",
+                "claude -p --resume 72f5dd01",
+                "claude -p --resume 72f5dd01 \"$(cat <<'EOF'\nDon't stop\nEOF\n)\"",
+                "claude -p 'go on' --cloud cse_01AbC",
+                'claude -p "go on" --cloud "$SESSION_ID"',
+                'echo "go on" | claude -p --cloud="$SESSION_ID"',
+                "env -u CLAUDECODE claude --resume 72f5dd01 'go on'",
+                "echo 'go on' | claude --resume 72f5dd01",
+                "claude --resume 72f5dd01 <<'EOF'\ngo on\nEOF",
+                "claude --resume 72f5dd01 < answer.md",
+                "for n in 1 2; do claude -p --resume 72f5dd01; done < answers.txt",
+                "cmux new-split right --command \"claude --resume 72f5dd01 'go on'\""):
+            for transcript in (self.loop, self.owner):
+                with self.subTest(command=command, transcript=transcript.stem):
+                    r = self.land_hook(command, transcript)
+                    self.assertIn("cmux agent message", self.assert_denied(r, repr(command)))
+        for command in (
+                "claude --resume 72f5dd01",
+                "claude --resume 72f5dd01 --model opus --permission-mode auto",
+                "claude --resume 72f5dd01 --allowedTools Read Grep",
+                "claude --resume 72f5dd01 --mcp-config a.json b.json --verbose",
+                "claude --resume 72f5dd01 --remote-control 'My Project'",
+                "claude --resume 72f5dd01 --append-system-prompt-file rules.md",
+                "claude --continue --add-dir ../apps ../lib",
+                "claude --teleport session_1",
+                "claude remote-control --continue",
+                "claude -wcache --bg '/harness:work 40'",
+                "claude --cloud 'Fix the login bug'",
+                'claude --cloud "$TASK"',
+                "git log -3 | claude --cloud 'Explain these commits'",
+                "claude --bg --resume 72f5dd01 2>&1 | tail -5",
+                "claude --bg --resume 72f5dd01 < /dev/null > log.txt 2>&1",
+                "claude --resume \"$(claude agents --json | jq -r '.[0].sessionId')\" --bg",
+                "diff <(ls a) <(ls b); claude --resume 72f5dd01",
+                "claude rc -c",
+                "claude --from-pr --model opus",
+                "git pull || claude --resume 72f5dd01",
+                "(cd ../proj && claude --resume 72f5dd01)",
+                "cmux new-split right --command 'claude --continue'",
+                "claude --resume 72f5dd01 --fork-session -p 'what did you change?'",
+                "claude --bg -n t-40 --model opus '/harness:work 40'",
+                "claude -p 'what does -c do?'",
+                "claude mcp add notes -- npx -y notes -c config.json",
+                "claude attach 72f5dd01",
+                "claude stop 72f5dd01"):
+            with self.subTest(command=command):
+                self.assert_no_decision(self.land_hook(command, self.loop), repr(command))
+
+    def test_a_command_for_a_new_pane_is_judged_like_any_other(self):
+        """No hook sees what a new pane runs, so its command is judged when the session asks for the pane: a session
+        started with the land prompt, with or without --bg, a land and a merge that wait for the owner."""
+        wt = shlex.quote(str(self.wt))
+        rows = (
+            ("cmux new-split right --command \"claude '/harness:land 57'\"", None),
+            ("cmux new-workspace --name x --command=\"claude --model opus '/harness:land 58'\"", None),
+            ("cmux respawn-pane --surface surface:4 --command \"claude --background '/harness:land 57'\"", None),
+            ("cmux new-pane --command \"cmux send --surface surface:4 yes\"", None),
+            ("cmux respawn-pane --surface surface:4 'claude \"/harness:land 57\"'", None),
+            ("cmux respawn-pane --surface surface:4 harness-pr land 57", 57),
+            ("cmux pipe-pane --surface surface:4 'harness-pr land 57'", 57),
+            ("cmux set-hook pane-exited 'harness-pr land 57'", 57),
+            ("cmux respawn-pane 'harness-pr land 57' --surface surface:4", 57),
+            ("cmux pipe-pane --surface surface:4 gh pr merge --squash 57", 57),
+            ("cmux pipe-pane --surface surface:4 gh issue comment 12 --body yes", None),
+            ("cmux set-hook pane-exited gh issue comment 12 --body yes", None),
+            ("cmux claude-teams '/harness:land 57'", None),
+            ("cmux surface new-terminal --machine local -- claude '/harness:land 57'", None),
+            ("cmux surface new-terminal --machine local -- sh -c 'harness-pr land 57'", 57),
+            ("cmux surface new-terminal --machine local -- 'harness-pr land 57'", 57),
+            ("""cmux rpc surface.respawn '{"command": "harness-pr land 57"}'""", 57),
+            ("""cmux rpc surface.new_terminal '{"machine": "local", "command": ["harness-pr", "land", "57"]}'""", 57),
+            ("""cmux rpc workspace.create '{"initial_command": "harness-pr land 57"}'""", 57),
+            ("""cmux rpc surface.respawn - <<'EOF'\n{"command": "harness-pr land 57"}\nEOF""", 57),
+            ("""echo '{"command": "harness-pr land 57"}' | cmux rpc surface.respawn -""", 57),
+            ("""cmux new-workspace --layout='{"pane": {"surfaces": [{"command": "harness-pr land 57"}]}}'""", 57),
+            ("""cmux new-workspace --layout '{"panes": [{"command": "claude /harness:land 57"}]}'""", None),
+            ("cmux new-split right --command 'harness-pr land 57 --catch-up'", 57),
+            ("claude --bg --exec 'harness-pr land 57'", 57),
+            ("claude --bg --exec='gh pr merge 57 --squash'", 57),
+            ("claude --bg --exec \"claude '/harness:land 57'\"", None),
+            (f"cmux new-workspace --cwd {wt} --command 'gh pr merge 57 --squash'", 57),
+            ("cmux rpc surface.new_terminal - < pane.json", None),  # what the pane would run cannot be read here
+            ("jq . pane.json | cmux rpc workspace.create -", None),
+            ('cmux rpc surface.respawn "$PARAMS"', None),
+            ('cmux new-workspace --layout "$(cat layout.json)"', None),
+            ("cmux vm dev box . --layout dev.json", None),
+            ("head -1 pane.json | cmux rpc surface.new_terminal -", None),
+            ("cmux new-split right --command $'harness-pr land 57'", 57),
+            ("cmux new-split right --command \"$(cat <<'EOF'\nharness-pr land 57\nEOF\n)\"", 57),
+            ("claude --bg --exec $'gh pr merge 57 --squash'", 57),
+            ("claude --bg --exec \"$(cat <<'EOF'\ngh pr merge 57 --squash\nEOF\n)\"", 57),
+            ('claude --bg --exec "$(cat - <<EOF\ngh pr merge 57 --squash\nEOF\n)"', 57),
+            ("claude --bg \"$(cat <<'EOF'\n/harness:land 57\nEOF\n)\"", None),
+            ("echo \"$(cat <<'EOF'\n/harness:land 57\nEOF\n)\" | claude -p", None),
+            ("sh -c \"$(cat <<'EOF'\ngh pr merge 57\nEOF\n)\"", 57),
+            ("env -u CLAUDECODE claude --bg '/harness:land 57'", None),
+        )
+        for command, pr in rows:
+            with self.subTest(command=command):
+                self.assert_denied(self.land_hook(command, self.loop), repr(command), pr)
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        merge, chore = "--command 'gh pr merge 57 --squash'", self.about()
+        self.assert_no_decision(self.land_hook(f"cmux new-surface {merge}", self.loop, gh=chore), "a chore's merge")
+        for option in ("--cwd", "--working-directory"):
+            with self.subTest("the pane's own folder", option=option):
+                r = self.land_hook(f"cmux new-surface {option} {elsewhere} {merge}", self.loop, gh=chore)
+                self.assert_refused(r, f"the same merge with {option} outside a checkout", RETRY)
+        with self.subTest("a merge in a new pane, after a push"):
+            command = "git push origin HEAD && cmux new-split right --command 'gh pr merge 57 --squash'"
+            r = self.land_hook(command, self.owner, gh=self.about())
+            self.assert_refused(r, repr(command), ALONE)
+            r = self.land_hook(command.partition("&& ")[2], self.owner, gh=self.about())
+            self.assert_no_decision(r, "the same merge without the push")
+        for command in ("claude --bg --exec 'pytest -x'", "claude --bg --exec 'claude mcp list\necho done'"):
+            with self.subTest("an ordinary job in the background", command=command):
+                self.assert_no_decision(self.land_hook(command, self.loop), repr(command))
+        with self.subTest("a job's own folder"):
+            job = "claude --bg --exec 'gh pr merge 57 --squash'"
+            self.assert_no_decision(self.land_hook(job, self.loop, gh=chore), "a chore's merge as a job")
+            r = self.land_hook(f"cd {elsewhere} && {job}", self.loop, gh=chore)
+            self.assert_refused(r, "the same job outside a checkout", RETRY)
+        with self.subTest("what a role may not run, in a new pane"):
+            r = self.land_hook("cmux new-split right --command 'harness-work dispatch'", self.loop, agent=True)
+            self.assert_denied(r, "a subagent's dispatch in a new pane")
+        with self.subTest("a pane that there is no time left to judge"):
+            r, _ = self.hung("cmux new-split right --command 'harness-agents --watch'", self.gh_up, budget=0)
+            self.assertIsNotNone(self.outcome(r, "no time left"))
+        with self.subTest("the owner's own land in a new pane"):
+            r = self.land_hook("cmux new-split right --command 'harness-pr land 57 --catch-up'", self.owner)
+            self.assert_no_decision(r, "a land in a new pane after the owner's /harness:land 57")
+
+    # ---- only the owner writes his own comments
+
+    def comment_files(self) -> dict:
+        """Bodies as files in the project: one with the harness's mark and one without."""
+        files = {"marked": "Results: 12 records\n\n<!-- harness -->\n", "plain": "Yes, keep the old check.\n"}
+        for name, body in files.items():
+            (self.repo / f"{name}.md").write_text(body, encoding="utf-8")
+        return files
+
+    def test_a_comment_without_the_harness_mark_is_refused(self):
+        """Every session posts under the owner's login, and a comment without the mark counts as his own words (an
+        answer, a dismissed finding). So a session's comment carries the mark, whichever command posts it, and one whose
+        text the hook cannot read is refused too. The reason names the command that adds the mark."""
+        self.comment_files()
+        commands = (
+            "gh issue comment 12 --body 'Yes, keep the old check'",
+            "gh issue comment 12 -b yes",
+            "gh issue comment 12 -b -h",
+            "gh issue comment 12 --body --help",
+            "gh issue comment --body=yes 12 -R o/proj",
+            "gh issue comment 12 -R o/another --body yes",
+            "cat > marked.md <<'EOF'\nYes, keep the old check\nEOF\ngh issue comment 12 --body-file marked.md",
+            "gh pr comment 57 --body 'dismiss src/app.py:3 it is not a bug'",
+            f"gh pr comment https://github.com/{SLUG}/pull/57 --body yes",
+            "gh issue comment 12 --edit-last --body yes",
+            "gh issue comment 12 --body-file plain.md",
+            f"cd /tmp && gh issue comment 12 -F {shlex.quote(str(self.repo / 'plain.md'))} -R o/proj",
+            "gh issue comment 12 --body-file missing.md",
+            "gh issue comment 12 --body-file - <<'EOF'\nYes, keep the old check\nEOF",
+            "cat plain.md | gh issue comment 12 --body-file -",
+            'gh issue comment 12 --body "$ANSWER"',
+            "gh issue close 12 --comment 'yes, close it'",
+            "gh pr close 57 -c 'not needed'",
+            "gh pr review 57 --comment --body 'dismiss src/app.py:3 fine'",
+            "gh pr review 57 --request-changes -b 'change it'",
+            "gh api repos/o/proj/issues/12/comments -f body=yes",
+            "gh api -X POST repos/{owner}/{repo}/issues/12/comments --raw-field body=yes",
+            "gh api --method PATCH /repos/o/proj/issues/comments/99 -f body=yes",
+            "gh api repos/o/proj/issues/12/comments --input answer.json",
+            "gh api repos/o/proj/issues/12/comments -F body=@plain.md",
+            "gh api -X POST repos/o/proj/pulls/57/comments/9/replies -f body=yes",
+            "gh api graphql -f query='mutation { addComment(input: {subjectId: \"I_1\", body: \"yes\"}) { clientMutationId } }'",
+            "harness-board show 12 && gh issue comment 12 --body yes",
+            # the repository first, or one that only the shell knows
+            "gh -R o/proj issue comment 12 --body yes",
+            "gh issue -R o/proj comment 12 --body yes",
+            "gh pr --repo=o/proj comment 57 --body yes",
+            'REPO=o/proj; gh issue comment 12 -R "$REPO" --body yes',
+            'gh api "repos/$REPO/issues/12/comments" -f body=yes',
+            'gh issue comment 12 -R "$OWNER/proj" --body yes',
+            'gh issue comment 12 -R "$(git -C ~/Projects/proj remote get-url origin)" --body yes',
+            'gh issue comment 12 -R "${REPO:-other/project}" --body yes',
+            "gh api repos/{owner}/proj/issues/12/comments -f body=yes",
+            # the other commands that write one
+            "gh issue reopen 12 --comment 'yes, go on'",
+            "gh pr reopen 57 -c 'yes, go on'",
+            "gh pr comment 57 --attach after.png",
+            "gh api -X POST repos/o/proj/pulls/57/reviews -f event=COMMENT -f body=yes",
+            "gh api -X PUT repos/o/proj/pulls/57/reviews/9 -f body=yes",
+            "gh api repos/o/proj/pulls/57/reviews -f event=COMMENT -f body='Summary <!-- harness -->' -f 'comments[0][body]=unmarked inline'",
+            "cat > mixed.json <<'EOF'\n{\"body\": \"Summary <!-- harness -->\", \"comments\": [{\"path\": \"a.py\", \"line\": 1, \"body\": \"unmarked\"}]}\nEOF\ngh api repos/o/proj/pulls/57/reviews --input mixed.json",
+            "gh issue comment 12 --body '<!-- harness -->' --body unmarked",
+            "gh api graphql -f query='mutation($b: String!) { addPullRequestReviewThreadReply(input: {body: $b}) { x } }' -f b=yes",
+            "gh api graphql -f query='mutation { updateIssueComment(input: {id: \"C_1\", body: \"yes\"}) { x } }'",
+            # a text or a query that cannot be known
+            "gh api graphql -F query=@missing.graphql -f id=T -f body=yes",
+            'gh api graphql -f query="$QUERY" -f body=yes',
+            "gh api graphql --input missing.json",
+            "gh issue view 12 --json body --jq .body > marked.md && gh issue comment 13 --body-file marked.md",
+            "cat plain.md > marked.md; gh issue comment 12 --body-file marked.md",
+        )
+        sessions = (("the main Claude session", False), ("a subagent", True), ("the main Codex session", CODEX_MAIN),
+                    ("the main Gemini session", GEMINI_MAIN))
+        for i, command in enumerate(commands):
+            for who, agent in sessions if i == 0 else sessions[:1]:
+                with self.subTest(who=who, command=command):
+                    reason = self.assert_denied(self.land_hook(command, self.owner, agent=agent), f"{command!r}, {who}")
+                    self.assertIn("harness-board comment", reason)
+                    self.assertIn("--repo", reason)
+
+    def test_marked_comments_reading_and_other_repositories_go_on(self):
+        self.comment_files()
+        for command in (
+                "harness-board comment 12 --body yes",
+                "gh issue comment 12 --body 'Results: 12 records\n\n<!-- harness -->'",
+                "gh pr comment 57 --body 'Fixed <!-- harness -->' --attach after.png",
+                "gh issue comment 12 --body-file marked.md",
+                "gh issue comment 12 --body-file - <<'EOF'\nResults\n\n<!-- harness -->\nEOF",
+                "gh api repos/o/proj/issues/12/comments -F body=@marked.md",
+                "gh api -X POST repos/o/proj/pulls/57/comments/9/replies -f body='Fixed. <!-- harness-review -->'",
+                "gh api repos/o/proj/pulls/57/reviews -f event=COMMENT -f body='Summary <!-- harness -->' -f 'comments[0][body]=Fixed <!-- harness-review -->'",
+                "cat > allmarked.json <<'EOF'\n{\"body\": \"Summary <!-- harness -->\", \"comments\": [{\"path\": \"a.py\", \"line\": 1, \"body\": \"Note <!-- harness-review -->\"}]}\nEOF\ngh api repos/o/proj/pulls/57/reviews --input allmarked.json",
+                "gh api repos/o/proj/issues/12/comments",
+                "gh api repos/o/proj/issues/12/comments --paginate --jq '.[].body'",
+                "gh api -X GET repos/o/proj/issues/12/comments -f per_page=100",
+                "gh api graphql -f query='query { viewer { login } }'",
+                "gh issue view 12 --comments",
+                "gh issue comment --help",
+                "gh issue close 12",
+                "gh issue close 12 --reason 'not planned'",
+                "gh pr review 57 --approve",
+                "gh pr create --title x --body 'gh issue comment 12 --body yes'",
+                "gh issue create --title x --body 'plain text'",
+                "gh issue reopen 12",
+                "gh issue comment 12 --delete-last --yes",
+                "gh issue comment 12 -R other/project --body 'thanks'",
+                "gh -R other/project issue comment 12 --body 'thanks'",
+                'gh issue comment 12 -R "other/$NAME" --body thanks',
+                "gh pr comment https://github.com/other/project/pull/5 --body thanks",
+                "GH_REPO=other/project gh issue comment 12 --body thanks",
+                "cd /tmp && gh issue comment 12 -R other/project --body thanks",
+                "gh api repos/o/proj/issues/comments/9/reactions -f content=+1",
+                "cat > new.md <<'EOF'\nResults\n\n<!-- harness -->\nEOF\ngh issue comment 12 --body-file new.md",
+                "cat > q.graphql <<'EOF'\nquery { viewer { login } }\nEOF\ngh api graphql -F query=@q.graphql",
+                "gh api graphql --paginate -F query=@$DIR/q.graphql -F owner={owner} -F name={repo}",
+                'gh api graphql -f query="$QUERY" -F number=12',
+                "gh api repos/other/project/issues/12/comments -f body=thanks",
+                'echo "gh issue comment 12 --body yes"'):
+            with self.subTest(command=command):
+                self.assert_no_decision(self.land_hook(command, self.loop), repr(command))
+
+    def test_the_mark_belongs_on_comments_in_the_owners_projects(self):
+        """Whose repository a comment is for is asked of the registered projects, not of the folder it is sent from: in
+        a clone of someone else's repository a plain comment there goes on, and one to the owner's project does not."""
+        registry = self.home / ".claude" / "harness" / "projects.json"
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        gone = {"path": str(self.tmp / "gone"), "name": "gone"}
+        registry.write_text(json.dumps({"version": 1, "projects": [gone, {"path": str(self.repo), "name": "proj"}]}))
+        clone = self.make_repo("tool")
+        self.git(clone, "remote", "add", "origin", "https://github.com/upstream/tool.git")
+        for command, where, refused in (
+                ("gh pr comment 5 --body thanks", clone, False),
+                ("gh api repos/{owner}/{repo}/issues/5/comments -f body=thanks", clone, False),
+                ("gh issue comment 12 -R o/proj --body yes", clone, True),
+                ("gh issue comment 12 -R upstream/tool --body thanks", self.repo, False),
+                ("gh issue comment 12 --body yes", self.repo, True),
+                ("gh issue comment 12 --body yes", self.wt, True)):
+            with self.subTest(command=command, where=where.name):
+                r = self.land_hook(command, self.owner, cwd=where)
+                if refused:
+                    self.assertIn("harness-board comment", self.assert_denied(r, f"{command!r} in {where.name}"))
+                else:
+                    self.assert_no_decision(r, f"{command!r} in {where.name}")
+
+    def test_a_slow_git_lets_no_land_through(self):
+        """git not answering whose repository a comment is for costs that comment its passage, never the check of what
+        comes after it in the command."""
+        tools, git = self.tmp / "slow-tools", shutil.which("git", path=self.env["PATH"])
+        tools.mkdir()
+        (tools / "git").write_text(f'#!/bin/sh\ncase "$*" in *get-url*) exec sleep 60;; esac\nexec {git} "$@"\n')
+        (tools / "git").chmod(0o755)
+        env = {"PATH": f"{tools}{os.pathsep}{self.env['PATH']}"}
+        marked = "gh issue comment 5 -R other/project --body 'thanks <!-- harness -->'"
+        runs = (("a comment", "gh issue comment 5 -R other/project --body thanks"),
+                ("a merge after it", f"{marked} && gh pr merge 57 --squash"),
+                ("a land after it", "gh issue comment 5 -R other/project --body thanks; harness-pr land 57 --catch-up"))
+        with ThreadPoolExecutor(len(runs)) as pool:
+            found = [pool.submit(self.hung, command, self.gh_up, None, **env) for _, command in runs]
+        for (what, command), run in zip(runs, found):
+            with self.subTest(what):
+                r, took = run.result()
+                self.assertIsNotNone(r, f"no answer in {took} s")
+                self.assert_denied(r, f"{command!r} with a git that does not answer")
 
     # ---- wiring
 

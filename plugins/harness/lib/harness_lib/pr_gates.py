@@ -14,6 +14,7 @@ import tempfile
 import time
 import uuid
 
+from harness_lib import owner_words
 from harness_lib.merge_rule import owner_waits, path_facts
 from harness_lib.pr_core import *
 from harness_lib.pr_core import _host_fn
@@ -364,11 +365,14 @@ def newer(node, since):
 
 
 def conversation(pr, since=None, unresolved=False):
-    """Threads, reviews and comments without the harness's own (the marker) and, with `since`, only the newer
+    """Threads, reviews and comments without the harness's own (its marks) and, with `since`, only the newer
     ones (a thread is kept whole when any comment in it is newer)."""
+    def ours(node):
+        return any(mark in (node.get("body") or "") for mark in owner_words.MARKS)
+
     threads = []
     for t in as_list(pr.get("reviewThreads")):
-        nodes = [c for c in as_list(t.get("comments")) if MARKER not in (c.get("body") or "")]
+        nodes = [c for c in as_list(t.get("comments")) if not ours(c)]
         if not nodes or (unresolved and t.get("isResolved")) or not any(newer(c, since) for c in nodes):
             continue
         anchor = next((c for c in nodes if c.get("path")), nodes[0])
@@ -377,9 +381,9 @@ def conversation(pr, since=None, unresolved=False):
     if unresolved:
         return {"threads": threads, "reviews": [], "comments": []}
     reviews = [dict(entry(r), state=r.get("state") or "") for r in as_list(pr.get("reviews"))
-               if (r.get("body") or "").strip() and MARKER not in r.get("body") and newer(r, since)]
+               if (r.get("body") or "").strip() and not ours(r) and newer(r, since)]
     comments = [entry(c) for c in as_list(pr.get("comments"))
-                if MARKER not in (c.get("body") or "") and newer(c, since)]
+                if not ours(c) and newer(c, since)]
     return {"threads": threads, "reviews": reviews, "comments": comments}
 
 

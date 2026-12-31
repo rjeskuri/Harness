@@ -161,7 +161,8 @@ class Rules(unittest.TestCase):
 
     def test_bot_harness_and_other_accounts_are_never_answers(self):
         harness = ["**Needs your input**\n\nWhich base?", "Started on t/12-x (mac.local)", "PR #4 ready: https://x",
-                   "Landed in abc1234", "\n  Started on t/12-y", "Use main." + MARK, "a <!-- harness --> b"]
+                   "Landed in abc1234", "\n  Started on t/12-y", "Use main." + MARK, "a <!-- harness --> b",
+                   "Fixed in abc1234.\n\n<!-- harness-review -->"]
         mine = ["Use main.", "I started on it.", "See PR #4.", "It landed in main.", "**Note** use develop", ""]
         for body in harness:
             self.assertTrue(self.oc.by_harness(body), repr(body))
