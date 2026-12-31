@@ -1215,10 +1215,15 @@ class TestPromptLog(unittest.TestCase):
                 merged_overlap = prompt_log.load_events(days=7, include_transcripts=True, path=log_overlap)
             self.assertEqual(len(merged_overlap), 2, merged_overlap)
 
-            # Truncated JSON Unicode escapes (`\u00e9`) decode cleanly for reconciliation.
+            # Truncated JSON Unicode escapes (`\u00e9`) decode cleanly, and an unpaired high surrogate
+            # truncated mid-emoji is dropped cleanly without UnicodeEncodeError.
             unicode_cmd, unicode_trunc = prompt_log._decode_agy_command('"curl https://example.com/caf\\u00e9/')
             self.assertTrue(unicode_trunc)
             self.assertEqual(unicode_cmd, "curl https://example.com/café/")
+            surr_cmd, surr_trunc = prompt_log._decode_agy_command('"curl https://example.com/\\ud83d\\ude')
+            self.assertTrue(surr_trunc)
+            self.assertEqual(surr_cmd, "curl https://example.com/")
+            surr_cmd.encode("utf-8")
 
     def test_expired_hook_does_not_suppress_current_transcript(self):
         import datetime as dt
@@ -1290,8 +1295,11 @@ class TestPromptLog(unittest.TestCase):
             self.assertTrue(prompt_log.is_ask_first("sudo /usr/sbin/sendmail -t"))
             self.assertTrue(prompt_log.is_ask_first("sudo -u root mail -s hi user@example.com"))
             self.assertTrue(prompt_log.is_ask_first("sudo -nu root mail -s hi user@example.com"))
+            self.assertTrue(prompt_log.is_ask_first("sudo -nD /tmp mail -s hi user@example.com"))
             self.assertTrue(prompt_log.is_ask_first("sudo sh -c 'sendmail -t < /tmp/body'"))
             self.assertTrue(prompt_log.is_ask_first("bash -lc 'echo hi | mail -s hi user@example.com'"))
+            self.assertTrue(prompt_log.is_ask_first("bash -euo pipefail -c 'echo hi | mail -s hi user@example.com'"))
+            self.assertTrue(prompt_log.is_ask_first("bash -ce 'mail -s hi user@example.com'"))
             self.assertTrue(prompt_log.is_ask_first("eval mail -s hi user@example.com"))
             self.assertTrue(prompt_log.is_ask_first('eval "mail -s hi user@example.com"'))
 

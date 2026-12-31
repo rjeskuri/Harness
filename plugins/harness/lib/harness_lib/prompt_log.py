@@ -231,15 +231,16 @@ def _strip_unquoted_pipe(segment: str) -> str:
 
 
 _SUDO_VALUE_OPTS = frozenset({
-    "-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-T",
-    "--user", "--group", "--host", "--prompt", "--role", "--type", "--other-user", "--close-from", "--command-timeout",
+    "-u", "-g", "-C", "-D", "-h", "-p", "-r", "-R", "-t", "-U", "-T",
+    "--user", "--group", "--chdir", "--chroot", "--host", "--prompt", "--role", "--type", "--other-user",
+    "--close-from", "--command-timeout",
 })
 _SHELL_WRAPPER_BINS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 
 
 def _unwrap_extra_wrappers(words: list[str]) -> tuple[list[str], str | None]:
-    """Unwrap `sudo`, `eval`, and child shells (`sh -c`, `bash -lc`, ...) on top of `shellwalk.command_words`,
-    returning `(words, nested_command)`."""
+    """Unwrap `sudo`, `eval`, and child shells (`sh -c`, `bash -euo pipefail -c`, ...) on top of
+    `shellwalk.command_words`, returning `(words, nested_command)`."""
     cur = command_words(words)
     while cur:
         head = os.path.basename(cur[0]).lower()
@@ -266,17 +267,26 @@ def _unwrap_extra_wrappers(words: list[str]) -> tuple[list[str], str | None]:
             return [], " ".join(rest) if rest else None
         if head in _SHELL_WRAPPER_BINS:
             i = 1
+            saw_c = False
             while i < len(cur):
                 tok = cur[i]
                 if tok == "--":
+                    i += 1
                     break
-                if tok.startswith("-"):
-                    opt, val, next_i = option_at(cur, i, {"-c"})
-                    if opt == "-c":
-                        return [], val or None
-                    i = next_i
+                if tok in ("-", "+") or not tok.startswith(("-", "+")):
+                    break
+                if tok.startswith("--"):
+                    i += 1
                     continue
-                break
+                body = tok[1:]
+                if tok.startswith("-") and "c" in body:
+                    saw_c = True
+                if body.endswith(("o", "O")):
+                    i += 2
+                else:
+                    i += 1
+            if saw_c and i < len(cur):
+                return [], cur[i]
         break
     return cur, None
 
@@ -803,17 +813,27 @@ def _unescape_truncated_json_string(raw: str) -> str:
                 continue
             if nxt == "u":
                 if i + 6 <= n and all(c in hex_digits for c in raw[i + 2 : i + 6]):
-                    span = 6
-                    if (
-                        i + 12 <= n
-                        and raw[i + 6 : i + 8] == "\\u"
-                        and all(c in hex_digits for c in raw[i + 8 : i + 12])
-                        and 0xD800 <= int(raw[i + 2 : i + 6], 16) <= 0xDBFF
-                    ):
-                        span = 12
+                    code = int(raw[i + 2 : i + 6], 16)
+                    if 0xD800 <= code <= 0xDBFF:
+                        if (
+                            i + 12 <= n
+                            and raw[i + 6 : i + 8] == "\\u"
+                            and all(c in hex_digits for c in raw[i + 8 : i + 12])
+                            and 0xDC00 <= int(raw[i + 8 : i + 12], 16) <= 0xDFFF
+                        ):
+                            try:
+                                out.append(json.loads(f'"{raw[i : i + 12]}"'))
+                                i += 12
+                                continue
+                            except ValueError:
+                                pass
+                        # Truncated right after high surrogate or mid-low-surrogate: drop incomplete pair.
+                        break
+                    if 0xDC00 <= code <= 0xDFFF:
+                        break
                     try:
-                        out.append(json.loads(f'"{raw[i : i + span]}"'))
-                        i += span
+                        out.append(json.loads(f'"{raw[i : i + 6]}"'))
+                        i += 6
                         continue
                     except ValueError:
                         pass
