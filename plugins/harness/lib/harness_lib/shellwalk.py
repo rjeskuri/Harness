@@ -39,7 +39,7 @@ NUMBER = re.compile(r"\d+(\.\d+)?[smhd]?$")
 PYTHON = re.compile(r"python[0-9.]*$")
 SED_IN_PLACE = re.compile(r"-[nrsuzE]*i|--in-place(=|$)")
 HEREDOC_START = re.compile(r"""(?<!<)<<(-?)[ \t]*((?:\\.|'[^']*'|"[^"]*"|[^\s;|&()<>'"\\])+)""", re.S)
-HASH_IN_PATTERN = re.compile(r"(?<=\()#[^\s'\"]+\)")  # (#i) or (#|x), no comment
+HASH_IN_PATTERN = re.compile(r"(?<=\()#[^\s'\"]*\)")  # (#i), (#) or (#|x), no comment
 ANSI_QUOTED = re.compile(r"\$'((?:[^'\\]|\\.)*)'?", re.S)  # $'...'
 ANSI_ESCAPE = re.compile(
     r"\\(?:x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})|([0-7]{1,3})|(.))", re.S
