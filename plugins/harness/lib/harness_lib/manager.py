@@ -19,12 +19,14 @@ import threading
 import time
 
 from harness_lib import manager_state
+from harness_lib.autoland import git_call
 from harness_lib.bugs import UNWRITABLE, counted
 from harness_lib.cli import Problem, warn
 from harness_lib.drivers import DATA_OPT_INS, PROVIDER_NAMES, active_cli, data_refusal
 from harness_lib.gh import GhBatch, gh_binary, gh_exe
 from harness_lib.issues import Issues, Rest
 from harness_lib.manager_runs import Machine, last_answer, ticket_record
+from harness_lib.merge_rule import main_env
 from harness_lib.owner_comments import (MARKER, NEEDS_INPUT, author_login, fetch, is_question, question_text,
                                         replies_since)
 from harness_lib.paths import canonical_path
@@ -228,16 +230,27 @@ def read_project(project, gh):
         batch.close()
 
 
+def committed_settings(main):
+    """The `env` that the project commits at HEAD; {} only when it commits no settings, or has no commit yet. Problem
+    when that cannot be read."""
+    deadline = time.monotonic() + BUDGET
+    if git_call(main, "rev-parse", "-q", "--verify", "HEAD", ok=(0, 1), deadline=deadline).returncode:
+        # 1 for a branch without a commit and for a damaged one, whose name git then cannot tell.
+        git_call(main, "symbolic-ref", "-q", "HEAD", deadline=deadline)
+        return {}
+    return main_env(main, deadline, ref="HEAD")
+
+
 def is_private(folder, tool):
     """Whether what is in `folder` may not go to `tool`. The environment is that of the session's own project, so only
-    the settings that this folder's project has committed count. It is private too when git cannot tell."""
+    the settings that this folder's project has committed count. It is private too when they cannot be read."""
     try:
         while not os.path.isdir(folder) and folder != os.path.dirname(folder):
             folder = os.path.dirname(folder)        # the worktree of an ended chat can be gone
         main = main_checkout(folder, raise_timeout=True)
         if main is None:        # no repository, or one that git cannot read
             return os.path.lexists(os.path.join(folder, ".git"))
-        return data_refusal(main, tool, environment=False) is not None
+        return data_refusal(main, tool, committed=committed_settings(main)) is not None
     except Exception:
         return True
 

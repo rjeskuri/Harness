@@ -19,10 +19,13 @@ all at times relative to NOW (`ago`, `ahead`). `sessions` sets what `claude agen
 
 What `show` reads (#926): `github` serves each open issue through REST too, as harness_lib.issues reads it, and the
 issues `closed` through REST alone. `tool_env` holds what the session that runs the tool adds to its environment.
+The committed settings that say whether a project is private cannot be read after `damage_settings`, where git itself
+fails, or inside `git_fails`, where git gives no answer.
 """
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import fcntl
 import json
@@ -32,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import unicodedata
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -241,6 +245,24 @@ def strings(data):
     return [text for part in data for text in strings(part)] if isinstance(data, list) else []
 
 
+@contextlib.contextmanager
+def git_fails(folder, error):
+    """In this process, a git call that asks for something committed in the repository `folder` ends in `error` (it
+    timed out, or could not start). Every other call runs, those that find the main checkout among them."""
+    class Popen(subprocess.Popen):
+        def __init__(self, args, *more, **options):
+            words = [args] if isinstance(args, str) else [os.fspath(word) for word in args]
+            words = " ".join(words).split()
+            if (os.path.basename(words[0]) == "git" and folder in [*words, str(options.get("cwd"))]
+                    and any(word in ("show", "cat-file", "ls-tree") or re.search(r"\bHEAD\b|settings\.json", word)
+                            for word in words)):
+                raise error
+            super().__init__(args, *more, **options)
+
+    with mock.patch.object(subprocess, "Popen", Popen):
+        yield
+
+
 def control_characters(text):
     return sorted({c for c in text if unicodedata.category(c) == "Cc"})
 
@@ -327,6 +349,21 @@ class ManagerTest(ProjectsTest):
         """Register the folder of project `name` under the name `to`; the others stay as they are."""
         write(os.path.join(self.home, ".claude", "harness", "projects.json"), json.dumps({"version": 1, "projects": [
             {"path": path, "name": to if n == name else n} for n, path in self.projects.items()]}))
+
+    def commit_settings_text(self, name, text):
+        """Project `name`'s .claude/settings.json with this text, committed."""
+        write(os.path.join(self.projects[name], ".claude", "settings.json"), text)
+        self.git(self.projects[name], "add", "-A")
+        self.git(self.projects[name], "commit", "-q", "-m", "Settings")
+
+    def damage_settings(self, name):
+        """Empty the object of project `name`'s committed .claude/settings.json, as a full disk can leave it: git
+        still lists the file, and exits with 128 when it has to read it."""
+        main = self.projects[name]
+        blob = self.git(main, "rev-parse", "HEAD:.claude/settings.json")
+        path = os.path.join(main, ".git", "objects", blob[:2], blob[2:])
+        os.chmod(path, 0o644)
+        write(path, "")
 
     # ----------------------------------------------------------- this machine
     def run_of(self, name, ticket, started, **fields):

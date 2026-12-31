@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 import unittest
 
@@ -23,8 +24,8 @@ sys.path.insert(0, HERE)
 import fakegh  # noqa: E402
 from manager_support import (  # noqa: E402
     EVIDENCE, OWNER, STRANGER, ManagerTest, ago, ahead, answered, asking, by_hand, chat, comment,
-    control_characters, failing_claude, issue, moment, numbered, numbers, parked, question, ready, setUpModule,
-    squeezed, strings, task, tearDownModule, tool_result)
+    control_characters, failing_claude, git_fails, issue, moment, numbered, numbers, parked, question, ready,
+    setUpModule, squeezed, strings, task, tearDownModule, tool_result)
 from work_support import prompted, write  # noqa: E402
 
 __all__ = ["setUpModule", "tearDownModule"]
@@ -249,6 +250,26 @@ class ManagerWaiting(ManagerTest):
         self.assertEqual({call["argv"][0] for call in self.claude_calls()}, {"agents"}, "a model was called")
         self.assertEqual(self.started_in("alpha"), [])
 
+    def assertBetaLeftOut(self, mine, theirs=()):
+        """Every text of beta has the word Payroll, and none is printed: the list has the question of alpha, whose
+        number is `mine`, and one line that names beta, and `show` refuses the numbers `theirs`."""
+        data = self.listing()
+        self.assertEqual([row["title"] for row in numbered(data)], ["Read the dates"])
+        self.assertEmpty(data, "forgotten")
+        self.assertEqual([text for text in strings(data) if "Payroll" in text or "beta#" in text], [])
+        for args, here in ((["list"], "Read the dates"), (["show", str(mine)], "Which date format")):
+            p = self.manager(*args)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn(here, p.stdout)
+            self.assertNotIn("Payroll", p.stdout + p.stderr)
+            named = [line for line in (p.stdout + p.stderr).splitlines() if "beta" in line]
+            self.assertEqual(len(named), 1, p.stdout + p.stderr)
+        for number in theirs:
+            p = self.manager("show", str(number))
+            self.assertOneLineError(p)
+            self.assertEqual(p.stdout, "")
+            self.assertNotIn("Payroll", p.stderr)
+
     def test_a_private_project_stays_out_of_other_tools(self):
         """Every text of beta has the word Payroll."""
         beta, private = self.projects["beta"], {"HARNESS_SENSITIVE_PATHS": "data/**"}
@@ -280,18 +301,7 @@ class ManagerWaiting(ManagerTest):
 
         def beta_is_left_out(**env):
             self.tool_env = env
-            data = self.listing()
-            self.assertEqual([row["title"] for row in numbered(data)], ["Read the dates"])
-            self.assertEmpty(data, "forgotten")
-            self.assertEqual([text for text in strings(data) if "Payroll" in text or "beta#" in text], [])
-            for args, here in ((["list"], "Read the dates"), (["show", str(mine)], "Which date format")):
-                p = self.manager(*args)
-                self.assertEqual(p.returncode, 0, p.stderr)
-                self.assertIn(here, p.stdout)
-                self.assertNotIn("Payroll", p.stdout + p.stderr)
-                named = [line for line in (p.stdout + p.stderr).splitlines() if "beta" in line]
-                self.assertEqual(len(named), 1, p.stdout + p.stderr)
-            return data
+            self.assertBetaLeftOut(mine)
 
         beta_is_listed()
         beta_is_listed(HARNESS_ACTIVE_CLI="claude")
@@ -300,11 +310,7 @@ class ManagerWaiting(ManagerTest):
             with self.subTest(**env):
                 beta_is_left_out(**env)
         self.tool_env = {"HARNESS_ACTIVE_CLI": "codex"}
-        for number in theirs:
-            p = self.manager("show", str(number))
-            self.assertOneLineError(p)
-            self.assertEqual(p.stdout, "")
-            self.assertNotIn("Payroll", p.stderr)
+        self.assertBetaLeftOut(mine, theirs)
 
         # The project's consent counts once it is committed, and for the tool that it names.
         consent = {**private, "HARNESS_CODEX_DATA": "allow"}
@@ -313,6 +319,35 @@ class ManagerWaiting(ManagerTest):
         self.commit_settings("beta", consent)
         beta_is_listed(HARNESS_ACTIVE_CLI="codex")
         beta_is_left_out(HARNESS_ACTIVE_CLI="gemini")
+
+    def test_a_project_whose_settings_cannot_be_read_is_private(self):
+        """Every text of beta has the word Payroll. Alpha has no commit, and that is no failed read: it is listed all
+        the time."""
+        beta = self.projects["beta"]
+        self.git(self.projects["alpha"], "update-ref", "-d", "HEAD")
+        self.github("alpha", [asking(7, title="Read the dates")])
+        self.github("beta", [asking(5, "Which Payroll file comes first?", title="Payroll dates")])
+        self.transcript("c0000001", *answered("1", ago(minutes=30), "Shall I keep both Payroll files?"))
+        self.sessions(chat("c0000001", "blocked", beta, "Payroll questions"))
+        self.tool_env = {"HARNESS_ACTIVE_CLI": "codex"}
+
+        # No settings are committed: the file on the disk is not in HEAD.
+        write(os.path.join(beta, ".claude", "settings.json"), "{}")
+        rows = {row["title"]: row["number"] for row in numbered(self.listing())}
+        self.assertEqual(set(rows), {"Read the dates", "Payroll dates", "Payroll questions"})
+        mine = rows.pop("Read the dates")
+
+        self.commit_settings_text("beta", '{"env": {"HARNESS_SENSITIVE_PATHS": "data/**"},}')
+        with self.subTest("the settings are not JSON"):
+            self.assertBetaLeftOut(mine, rows.values())
+
+        self.commit_settings("beta", {"HARNESS_SENSITIVE_PATHS": "data/**"})
+        for error in (subprocess.TimeoutExpired(["git"], 10), BlockingIOError(35, "Resource temporarily unavailable")):
+            with self.subTest(error=type(error).__name__), git_fails(beta, error):
+                self.assertBetaLeftOut(mine, rows.values())
+        self.damage_settings("beta")
+        with self.subTest("git fails"):
+            self.assertBetaLeftOut(mine, rows.values())
 
     def test_a_chat_keeps_its_number_when_claude_does_not_answer(self):
         self.github("alpha", [asking(7)])

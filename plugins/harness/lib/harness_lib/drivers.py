@@ -136,14 +136,14 @@ def resolve_driver_order(main):
     return {"order": order, "from": source, "value": raw, "problem": None, "legacy": False}
 
 
-def data_refusal(main, provider, *, private=False, environment=True):
+def data_refusal(main, provider, *, private=False, committed=None):
     """None when `provider` (codex or gemini) may receive this project's data, else the reason naming its opt-in. A
     project that declares sensitive data requires that provider's own `allow`: consent to one provider never authorizes
     another. Explicit private attachments require the same opt-in even without a project marker. Each name is read
-    from the environment, then the settings committed at the main checkout's HEAD; without `environment` from the
-    committed settings alone, for a session that reads other projects than its own (#926)."""
-    project = committed_env(main, "HEAD")
-    read = setting if environment else setting_from
+    from the environment, then the settings committed at the main checkout's HEAD; or from `committed` alone, their
+    `env` as the caller has read it, for a session that reads other projects than its own (#926)."""
+    project = committed_env(main, "HEAD") if committed is None else committed
+    read = setting if committed is None else setting_from
     opt_in = DATA_OPT_INS[provider]
     if read(opt_in, project) == "allow":
         return None
