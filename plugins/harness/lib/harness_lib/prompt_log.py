@@ -207,7 +207,9 @@ def _quote_and_env_state_at(text: str, pos: int) -> tuple[str | None, bool, bool
     return None, False, len(rest) == 0
 
 
-_QUERY_DELIM_RE = re.compile(r"(?:&\s*[A-Za-z_][A-Za-z0-9_]*=|;\s*[A-Za-z_][A-Za-z0-9_]*=)")
+_QUERY_DELIM_RE = re.compile(
+    r"(?:&\s*[A-Za-z_][A-Za-z0-9_]*=(?!=)[^&;\s'\"]|;\s*[A-Za-z_][A-Za-z0-9_]*=(?!=)[^&;\s'\"])"
+)
 
 
 def _scan_secret_value_end(
@@ -940,8 +942,55 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                     return -1
             return _pipe_syntax_after_close(close_idx)
 
+        def _heredoc_overridden_by_fd0(p_text: str) -> bool:
+            """True when an unquoted FD-0 redirection (`</dev/null`, `<&-`, ...) appears AFTER the last
+            unquoted `<<` / `<<<` in `p_text`, overriding the heredoc/here-string."""
+            quote: str | None = None
+            escaped = False
+            last_hd = -1
+            ii = 0
+            nn = len(p_text)
+            while ii < nn:
+                c = p_text[ii]
+                if quote == "'":
+                    if c == "'":
+                        quote = None
+                    ii += 1
+                    continue
+                if escaped:
+                    escaped = False
+                    ii += 1
+                    continue
+                if c == "\\":
+                    escaped = True
+                    ii += 1
+                    continue
+                if quote == '"':
+                    if c == '"':
+                        quote = None
+                    ii += 1
+                    continue
+                if c in ("'", '"'):
+                    quote = c
+                    ii += 1
+                    continue
+                if p_text.startswith("<<<", ii):
+                    last_hd = ii + 3
+                    ii += 3
+                    continue
+                if p_text.startswith("<<-", ii):
+                    last_hd = ii + 3
+                    ii += 3
+                    continue
+                if p_text.startswith("<<", ii):
+                    last_hd = ii + 2
+                    ii += 2
+                    continue
+                ii += 1
+            return last_hd != -1 and _text_has_non_stdin_fd0_redir(p_text[last_hd:])
+
         has_herestring = "<<<" in part.text and bool(part.inputs)
-        if part.heredocs or has_herestring:
+        if (part.heredocs or has_herestring) and not _heredoc_overridden_by_fd0(part.text):
             feeds_shell = reads_stdin_shell
             if not feeds_shell and not _text_has_stdout_redir(part.text):
                 scan_start = -1
@@ -1005,8 +1054,13 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                                 if nxt_after != -1:
                                     j = nxt_after
                                     continue
-                                if j + 1 < len(parts) and parts[j + 1].marker == ")":
-                                    j += 1
+                                k_next = j + 1
+                                if k_next < len(parts) and not parts[k_next].marker and not parts[k_next].words:
+                                    if _text_has_stdout_redir(parts[k_next].text):
+                                        break
+                                    k_next += 1
+                                if k_next < len(parts) and parts[k_next].marker == ")":
+                                    j = k_next
                                     continue
                                 break
                             child_out = bool(

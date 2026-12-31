@@ -2445,6 +2445,31 @@ class TestPromptLog(unittest.TestCase):
             self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | ( (cat) ) | bash /dev/fd/0</dev/null"))
             self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | ( (cat) ) | (bash /dev/stdin) <&-"))
 
+    def test_codex_round20_edge_cases(self):
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            # 1) Base64-padded value after `&&` (`env 'PASSWORD=&&DEMO_VALUE==' tool`) must not split at `&DEMO_VALUE==`.
+            self.assertEqual(
+                prompt_log.redact_text("env 'PASSWORD=&&DEMO_VALUE==' tool", shell_command=True),
+                "env 'PASSWORD=<redacted-secret>' tool",
+            )
+            self.assertEqual(
+                prompt_log.redact_text("env 'PASSWORD=&YWJjZGU=' tool", shell_command=True),
+                "env 'PASSWORD=<redacted-secret>' tool",
+            )
+
+            # 2) Stderr-only redir between nested closing parens preserves pipe connectivity.
+            self.assertTrue(prompt_log.is_ask_first("( (cat <<< 'mail demo' | cat) 2>/dev/null ) | bash /dev/stdin"))
+            self.assertFalse(prompt_log.is_ask_first("( (cat <<< 'mail demo' | cat) 1>/dev/null ) | bash /dev/stdin"))
+
+            # 3) Subsequent FD-0 override (`</dev/null` or `<&-`) after `<<<` overrides the here-string,
+            # while a preceding `</dev/null` before `<<<` does not.
+            self.assertFalse(prompt_log.is_ask_first("bash /dev/fd/0 <<< 'mail demo' </dev/null"))
+            self.assertFalse(prompt_log.is_ask_first("bash /dev/stdin <<< 'mail demo' <&-"))
+            self.assertTrue(prompt_log.is_ask_first("bash /dev/stdin </dev/null <<< 'mail demo'"))
+
 
 if __name__ == "__main__":
     unittest.main()
