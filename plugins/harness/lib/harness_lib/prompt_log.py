@@ -253,7 +253,8 @@ def _unquoted_shell_flags(command: str) -> set[str]:
             continue
         if ch == "&":
             prev = command[i - 1] if i > 0 else ""
-            if prev not in (">", "<"):
+            nxt = command[i + 1 : i + 2]
+            if prev not in (">", "<") and nxt != ">":
                 flags.add("chain_and")
         elif ch == ";":
             flags.add("chain_semi")
@@ -370,8 +371,7 @@ def analyze_command(command: str) -> tuple[str, list[str]]:
         flags.add("brace_expand")
     if re.match(r"^\s*cd\s+", cmd):
         flags.add("leading_cd")
-    if "chain_newline" in _unquoted_shell_flags(cmd):
-        flags.add("chain_newline")
+    flags.update(_unquoted_shell_flags(cmd) & _METACHAR_FLAGS)
 
     primary = _strip_unquoted_pipe(_extract_primary_segment(cmd))
 
@@ -1043,10 +1043,16 @@ def load_events(
 
     if path is None:
         events.extend(scan_codex_approvals(since_days=days))
+
+    def _in_window(ev: dict[str, Any]) -> bool:
+        when = parse_iso(ev.get("ts"))
+        return when is None or when >= cutoff
+
+    events = [ev for ev in events if _in_window(ev)]
     if include_transcripts:
         hook_counts: dict[tuple[str, str, str], int] = {}
         for ev in events:
-            if _is_guard_refusal(ev):
+            if _is_guard_refusal(ev) or _is_noisy_event(ev):
                 continue
             sess = str(ev.get("session_id") or "")
             cmd = str(ev.get("redacted_command") or "")
@@ -1054,6 +1060,8 @@ def load_events(
                 k = (str(ev.get("cli") or "").lower(), sess, cmd)
                 hook_counts[k] = hook_counts.get(k, 0) + 1
         for ev in scan_transcripts(since_days=days):
+            if not _in_window(ev):
+                continue
             sess = str(ev.get("session_id") or "")
             cmd = str(ev.get("redacted_command") or "")
             k = (str(ev.get("cli") or "").lower(), sess, cmd)

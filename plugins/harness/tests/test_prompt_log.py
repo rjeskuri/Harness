@@ -610,17 +610,25 @@ class TestPromptLog(unittest.TestCase):
                 "gh pr list --jq '.[] | .number'",
                 'pgrep -af "foo|bar"',
                 r'gh pr create --body "Fix \`foo\` and bar"',
+                "git status &>/dev/null",
+                "git status &>>out.log",
             ):
                 with self.subTest(allowed=allowed_cmd):
                     self.assertTrue(prompt_log.is_auto_allowed(allowed_cmd), allowed_cmd)
+
+            for ask_first_cmd in (
+                "git -C /tmp/project push --force origin feature",
+                "gh -R owner/project secret set PROD_KEY",
+                "gh --repo=owner/project repo delete owner/project",
+            ):
+                with self.subTest(ask_first=ask_first_cmd):
+                    self.assertTrue(prompt_log.is_ask_first(ask_first_cmd), ask_first_cmd)
+                    self.assertFalse(prompt_log.is_auto_allowed(ask_first_cmd), ask_first_cmd)
 
             for prompted_cmd in (
                 "make lint",
                 "gcloud compute instances start vm-1 --zone us-central1-a",
                 "gcloud projects create new-proj",
-                "git -C /tmp/project push --force origin feature",
-                "gh -R owner/project secret set PROD_KEY",
-                "gh --repo=owner/project repo delete owner/project",
                 "gh run view 123 --log-failed | tail -n 60",
                 "git add -A && git status",
                 "git status & wait",
@@ -637,10 +645,12 @@ class TestPromptLog(unittest.TestCase):
                 with self.subTest(prompted=prompted_cmd):
                     self.assertFalse(prompt_log.is_auto_allowed(prompted_cmd), prompted_cmd)
 
-            # Chained multi-word default-allow and manifest-allow commands classify as shell_metacharacter_chain.
+            # Chained/expanding allowlisted commands classify consistently as shell_metacharacter_chain.
             for chained_cmd in (
                 "gcloud storage ls -lh gs://my-bucket/ | head -n 40",
                 "make lint check | tail -n 3",
+                "git status & wait",
+                'echo "$?"',
             ):
                 with self.subTest(chained=chained_cmd):
                     prefix, flags = prompt_log.analyze_command(chained_cmd)
@@ -857,6 +867,30 @@ class TestPromptLog(unittest.TestCase):
         self.assertEqual(len(starts), 2, starts)
         self.assertEqual(sum(e["repo"] == "RealRepo" for e in starts), 1, starts)
         self.assertEqual(sum(e["source"] == "transcript" for e in starts), 1, starts)
+
+        # An expired transcript event outside the report window must NOT consume today's hook match.
+        import datetime as dt
+        now = dt.datetime.now(dt.timezone.utc)
+        today_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        old_iso = (now - dt.timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        log_file2 = self.home / ".claude" / "harness" / "prompts" / "events-cutoff.jsonl"
+        prompt_log.record_prompt(
+            "gemini",
+            repo="RealRepo",
+            session_id=conv_id,
+            source="sandbox_bypass",
+            tool="run_command",
+            command="gcloud compute instances start vm-1 --zone us-central1-a",
+            reason="BypassSandbox approval requested",
+            ts=today_iso,
+            path=log_file2,
+        )
+        base_tr = next(e for e in events if "gcloud compute instances start" in e["redacted_command"])
+        cutoff_transcript = [dict(base_tr, ts=old_iso), dict(base_tr, ts=today_iso)]
+        with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=cutoff_transcript):
+            merged_7d = prompt_log.load_events(days=7, include_transcripts=True, path=log_file2)
+        self.assertEqual(len(merged_7d), 1, merged_7d)
+        self.assertEqual(merged_7d[0]["repo"], "RealRepo")
 
     def test_scan_codex_approvals_prefers_newest_logs_db_and_reads_patch_approval(self):
         import sqlite3
