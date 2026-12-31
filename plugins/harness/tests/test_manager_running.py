@@ -19,9 +19,9 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from manager_support import (  # noqa: E402
-    AT, NOW, OWNER, ManagerTest, ago, ahead, asking, by_hand, chat, comment, control_characters, epic, failing_claude,
-    ids, issue, numbers, parked, places, proposed, pull_request, ready, sections, setUpModule, squeezed, strings, task,
-    tearDownModule)
+    AT, NOW, OWNER, ManagerTest, ago, ahead, answered, asking, by_hand, chat, comment, control_characters, epic,
+    failing_claude, ids, issue, numbers, parked, places, proposed, pull_request, ready, sections, setUpModule, squeezed,
+    strings, task, tearDownModule)
 from work_support import prompted, said  # noqa: E402
 
 __all__ = ["setUpModule", "tearDownModule"]
@@ -87,8 +87,9 @@ class ManagerRunning(ManagerTest):
             self.assertRegex(self.assertLine(text, "Running", row), RESET)
 
         # After the reset both wait like any other session.
+        both = [("run", "Split the importer"), ("chat", "Look at the logs")]
         data = self.listing(now=ahead(minutes=61))
-        self.assertEqual([(row["id"], row["kind"]) for row in data["needs_you"]], [("ticket:alpha#21", "run")])
+        self.assertCountEqual([(row["kind"], row["title"]) for row in data["needs_you"]], both)
         self.assertEmpty(data, "running", "done", "forgotten")
 
         # Both went on before the reset and then asked something.
@@ -96,7 +97,7 @@ class ManagerRunning(ManagerTest):
             self.limited(short, ahead(hours=1), prompted("Go on.", ago(minutes=20).replace("Z", ".000Z")),
                          said("Shall I keep both files?", ago(minutes=19).replace("Z", ".000Z")))
         data = self.listing()
-        self.assertEqual([(row["id"], row["kind"]) for row in data["needs_you"]], [("ticket:alpha#21", "run")])
+        self.assertCountEqual([(row["kind"], row["title"]) for row in data["needs_you"]], both)
         self.assertEmpty(data, "running", "done", "forgotten")
 
         # The list only reads: a dispatch's sweep is what writes a limit down.
@@ -334,23 +335,28 @@ class ManagerRunning(ManagerTest):
 
     def test_lists_only_background_chats_that_work(self):
         alpha, beta = self.projects["alpha"], self.projects["beta"]
-        others = ("blocked", "waiting", "idle", "needs-input", "done", "stopped", "failed")
+        waiting, ended = ("blocked", "waiting", "idle", "needs-input"), ("done", "stopped", "failed")
+        for i in range(len(waiting), len(waiting + ended)):
+            self.transcript(f"c000001{i}", *answered("1", ago(hours=25), "It is over."))
         self.sessions(
             chat("c0000001", "working", alpha, "Look\x07 at\x1b[31m the\x9b logs"),
             chat("c0000002", "working", beta, "Sort the papers"),
             chat("c0000003", "working", os.path.join(beta, ".claude", "worktrees", "papers"), "Sort the papers"),
             chat("c0000004", "working", alpha + "-notes", "Write the notes"),
-            *(chat(f"c000001{i}", state, alpha, f"Quiet {state}") for i, state in enumerate(others)),
+            *(chat(f"c000001{i}", state, alpha, f"Quiet {state}", ago(hours=30))
+              for i, state in enumerate(waiting + ended)),
             *(by_hand(alpha, f"Quiet {status} terminal", status) for status in ("busy", "idle", "waiting")))
         data = self.listing()
         shown = {name: [row["title"] for row in data["running"] if row["project"] == name] for name in self.projects}
         self.assertEqual(shown, {"alpha": ["Look at the logs"], "beta": ["Sort the papers"] * 2})
         self.assertEqual({row["kind"] for row in data["running"]}, {"chat"})
-        self.assertEmpty(data, "needs_you", "next", "done", "forgotten")
-        self.assertEqual([part for part in strings(data) if "Quiet" in part], [])
+        self.assertCountEqual([row["title"] for row in data["needs_you"]], [f"Quiet {state}" for state in waiting])
+        self.assertEmpty(data, "next", "done", "forgotten")
+        self.assertEqual([part for part in strings(data) if "terminal" in part], [])
         self.assertEqual(control_characters("".join(strings(data))), [])
         text = self.ok("list")
-        self.assertNotIn("Quiet", text)
+        self.assertNotIn("Quiet", "\n".join(sections(text)["Running"]))
+        self.assertNotIn("terminal", text)
         self.assertEqual(control_characters(text), ["\n"])
 
         # A chat keeps its number while others come and go.
@@ -385,7 +391,9 @@ class ManagerRunning(ManagerTest):
         lines = [line for line in text.splitlines() if line.startswith("On hold: ")]
         self.assertEqual(len(lines), 1, text)
         self.assertTrue(lines[0].startswith("On hold: beta, 2 tickets"), lines[0])
-        self.assertRegex(lines[0], r"\b1 chat\b")
+        # The one that works and the one that waits, as one count or as two.
+        counts = [int(count) for count in re.findall(r"\b(\d+) (?:[a-z]+ )?chats?\b", lines[0])]
+        self.assertEqual(sum(counts), 2, lines[0])
         for name in ("Sort the papers", "Keep both files", "Name the files", "Type along"):
             self.assertNotIn(name, text)
 
