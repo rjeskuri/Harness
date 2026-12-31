@@ -444,6 +444,7 @@ class BranchGuardBashTests(GuardTestCase):
                 self.assertIn("a force push rewrites history", self.bash(command, cwd=wt) or "")
         self.assertIsNone(self.bash(f"env -S echo {push}", cwd=wt))
         self.assertIsNone(self.bash("env -S git status", cwd=wt))
+        self.assertIn("xargs touch changes files", self.bash("env -S 'xargs -0 touch'", cwd=self.repo) or "")
 
     def test_a_commit_behind_env_is_judged_in_the_folder_env_names(self):
         wt = self.worktree(self.repo)
