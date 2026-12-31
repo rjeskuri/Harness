@@ -207,11 +207,6 @@ def _quote_and_env_state_at(text: str, pos: int) -> tuple[str | None, bool, bool
     return None, False, len(rest) == 0
 
 
-_QUERY_DELIM_RE = re.compile(
-    r"(?:&\s*[A-Za-z_][A-Za-z0-9_]*=(?!=)[^&;\s'\"]|;\s*[A-Za-z_][A-Za-z0-9_]*=(?!=)[^&;\s'\"])"
-)
-
-
 def _scan_secret_value_end(
     text: str, start: int, outer_quote: str | None, *, is_flag: bool = False
 ) -> tuple[int, str]:
@@ -237,7 +232,7 @@ def _scan_secret_value_end(
                     i += 1
                     continue
                 break
-            if not is_flag and (ch.isspace() or (i > start and ch in (";", "&") and _QUERY_DELIM_RE.match(text, i))):
+            if not is_flag and ch.isspace():
                 break
             if not is_flag and ch == '"':
                 i += 1
@@ -264,7 +259,7 @@ def _scan_secret_value_end(
                     i += 1
                     continue
                 break
-            if not is_flag and (ch.isspace() or (i > start and ch in (";", "&") and _QUERY_DELIM_RE.match(text, i))):
+            if not is_flag and ch.isspace():
                 break
             if not is_flag and ch == "'":
                 i += 1
@@ -650,13 +645,75 @@ def _unwrap_extra_wrappers(words: list[str]) -> tuple[list[str], str | None]:
     return cur, None
 
 
-def _text_has_non_stdin_fd0_redir(text: str, *, stop_at_sep: bool = False) -> bool:
-    """True if `text` contains an unquoted FD-0 `< target` or `0< target` redirection whose target is
-    not a stdin path (`-`, `/dev/stdin`, ...). Ignores heredocs (`<<`, `<<<`), `<&`, and FD >= 1 (`3<`)."""
+def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str | int | None]:
+    """Evaluate unquoted input redirections in `text` left to right and return `(fd0_kind, payload)`,
+    where `fd0_kind` is `"stdin"`, `"heredoc"` (with heredoc index), `"herestring"` (with decoded text),
+    `"file"`, `"closed"`, or `"other_fd"`."""
+    fd_map: dict[str, tuple[str, str | int | None]] = {"0": ("stdin", None)}
+    hd_idx = 0
     quote: str | None = None
     escaped = False
     i = 0
     n = len(text)
+
+    def _read_word(start: int) -> tuple[str, int]:
+        j = start
+        while j < n and text[j] in " \t":
+            j += 1
+        buf: list[str] = []
+        wq: str | None = None
+        w_esc = False
+        while j < n:
+            tc = text[j]
+            if wq == "'":
+                if tc == "'":
+                    wq = None
+                else:
+                    buf.append(tc)
+                j += 1
+                continue
+            if wq == "$'":
+                if w_esc:
+                    buf.append(tc)
+                    w_esc = False
+                elif tc == "\\":
+                    w_esc = True
+                elif tc == "'":
+                    wq = None
+                else:
+                    buf.append(tc)
+                j += 1
+                continue
+            if w_esc:
+                buf.append(tc)
+                w_esc = False
+                j += 1
+                continue
+            if tc == "\\":
+                w_esc = True
+                j += 1
+                continue
+            if wq == '"':
+                if tc == '"':
+                    wq = None
+                else:
+                    buf.append(tc)
+                j += 1
+                continue
+            if text.startswith("$'", j):
+                wq = "$'"
+                j += 2
+                continue
+            if tc in ("'", '"'):
+                wq = tc
+                j += 1
+                continue
+            if tc in " \t\r\n;|&()<>":
+                break
+            buf.append(tc)
+            j += 1
+        return "".join(buf), j
+
     while i < n:
         ch = text[i]
         if quote == "'":
@@ -691,7 +748,7 @@ def _text_has_non_stdin_fd0_redir(text: str, *, stop_at_sep: bool = False) -> bo
             break
         if ch == "<":
             nxt = text[i + 1 : i + 2]
-            if nxt in ("<", "("):
+            if nxt == "(":
                 i += 2
                 continue
             fd_start = i
@@ -699,46 +756,43 @@ def _text_has_non_stdin_fd0_redir(text: str, *, stop_at_sep: bool = False) -> bo
                 fd_start -= 1
             fd_str = text[fd_start:i]
             preceded_by_word = fd_start > 0 and text[fd_start - 1] not in " \t\r\n;|&()"
-            is_fd0 = (not fd_str) or preceded_by_word or (fd_str == "0")
-            if nxt == "&":
-                if is_fd0:
-                    j = i + 2
-                    while j < n and text[j] in " \t":
-                        j += 1
-                    if text[j : j + 1] == "-":
-                        return True
-                i += 2
-                continue
-            if is_fd0:
-                j = i + 1
-                while j < n and text[j] in " \t":
-                    j += 1
-                t_buf: list[str] = []
-                t_q: str | None = None
-                while j < n:
-                    tc = text[j]
-                    if t_q:
-                        if tc == t_q:
-                            t_q = None
-                        else:
-                            t_buf.append(tc)
-                        j += 1
-                        continue
-                    if tc in ("'", '"'):
-                        t_q = tc
-                        j += 1
-                        continue
-                    if tc in " \t\r\n;|&()<>":
-                        break
-                    t_buf.append(tc)
-                    j += 1
-                target = "".join(t_buf)
-                if target and target not in _STDIN_SCRIPT_PATHS:
-                    return True
+            lhs = "0" if (not fd_str or preceded_by_word) else fd_str
+            if text.startswith("<<<", i):
+                val, j = _read_word(i + 3)
+                fd_map[lhs] = ("herestring", val)
                 i = j
                 continue
+            if text.startswith(("<<-", "<<"), i):
+                op_len = 3 if text.startswith("<<-", i) else 2
+                _, j = _read_word(i + op_len)
+                fd_map[lhs] = ("heredoc", hd_idx)
+                hd_idx += 1
+                i = j
+                continue
+            if nxt == "&":
+                rhs, j = _read_word(i + 2)
+                if rhs == "-":
+                    fd_map[lhs] = ("closed", None)
+                elif rhs.isascii() and rhs.isdigit():
+                    fd_map[lhs] = fd_map.get(rhs, ("other_fd", None))
+                else:
+                    fd_map[lhs] = ("file", None)
+                i = j
+                continue
+            target, j = _read_word(i + 1)
+            if target in _STDIN_SCRIPT_PATHS:
+                fd_map[lhs] = ("stdin", None)
+            elif target:
+                fd_map[lhs] = ("file", None)
+            i = j
+            continue
         i += 1
-    return False
+    return fd_map.get("0", ("stdin", None))
+
+
+def _text_has_non_stdin_fd0_redir(text: str, *, stop_at_sep: bool = False) -> bool:
+    """True if `text` leaves FD 0 pointing away from inherited stdin (`</dev/null`, `<&-`, `3</dev/null <&3`, ...)."""
+    return _eval_fd0_redirs(text, stop_at_sep=stop_at_sep)[0] != "stdin"
 
 
 def _text_has_stdout_redir(text: str, *, stop_at_sep: bool = False) -> bool:
@@ -942,55 +996,13 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                     return -1
             return _pipe_syntax_after_close(close_idx)
 
-        def _heredoc_overridden_by_fd0(p_text: str) -> bool:
-            """True when an unquoted FD-0 redirection (`</dev/null`, `<&-`, ...) appears AFTER the last
-            unquoted `<<` / `<<<` in `p_text`, overriding the heredoc/here-string."""
-            quote: str | None = None
-            escaped = False
-            last_hd = -1
-            ii = 0
-            nn = len(p_text)
-            while ii < nn:
-                c = p_text[ii]
-                if quote == "'":
-                    if c == "'":
-                        quote = None
-                    ii += 1
-                    continue
-                if escaped:
-                    escaped = False
-                    ii += 1
-                    continue
-                if c == "\\":
-                    escaped = True
-                    ii += 1
-                    continue
-                if quote == '"':
-                    if c == '"':
-                        quote = None
-                    ii += 1
-                    continue
-                if c in ("'", '"'):
-                    quote = c
-                    ii += 1
-                    continue
-                if p_text.startswith("<<<", ii):
-                    last_hd = ii + 3
-                    ii += 3
-                    continue
-                if p_text.startswith("<<-", ii):
-                    last_hd = ii + 3
-                    ii += 3
-                    continue
-                if p_text.startswith("<<", ii):
-                    last_hd = ii + 2
-                    ii += 2
-                    continue
-                ii += 1
-            return last_hd != -1 and _text_has_non_stdin_fd0_redir(p_text[last_hd:])
-
-        has_herestring = "<<<" in part.text and bool(part.inputs)
-        if (part.heredocs or has_herestring) and not _heredoc_overridden_by_fd0(part.text):
+        fd0_kind, fd0_val = _eval_fd0_redirs(part.text)
+        active_payloads: list[str] = []
+        if fd0_kind == "heredoc" and isinstance(fd0_val, int) and fd0_val < len(part.heredocs):
+            active_payloads.append(part.heredocs[fd0_val])
+        elif fd0_kind == "herestring" and isinstance(fd0_val, str):
+            active_payloads.append(fd0_val)
+        if active_payloads:
             feeds_shell = reads_stdin_shell
             if not feeds_shell and not _text_has_stdout_redir(part.text):
                 scan_start = -1
@@ -1059,8 +1071,23 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                                     if _text_has_stdout_redir(parts[k_next].text):
                                         break
                                     k_next += 1
-                                if k_next < len(parts) and parts[k_next].marker == ")":
-                                    j = k_next
+                                # Earlier stdout inside an enclosing subshell still flows out of its closing `)`,
+                                # even if later commands (e.g. `; echo done >&2`) run before the outer `)`.
+                                inner_d = 0
+                                outer_close = -1
+                                while k_next < len(parts):
+                                    mk = parts[k_next].marker
+                                    if mk == "(":
+                                        inner_d += 1
+                                    elif mk == ")":
+                                        if inner_d > 0:
+                                            inner_d -= 1
+                                        else:
+                                            outer_close = k_next
+                                            break
+                                    k_next += 1
+                                if outer_close != -1:
+                                    j = outer_close
                                     continue
                                 break
                             child_out = bool(
@@ -1116,13 +1143,9 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                                 frame[1] = True
                         j += 1
             if feeds_shell:
-                for body in part.heredocs:
+                for body in active_payloads:
                     if _has_command_binary(body, binaries, _depth=_depth + 1):
                         return True
-                if has_herestring:
-                    for inp in part.inputs:
-                        if _has_command_binary(inp, binaries, _depth=_depth + 1):
-                            return True
     return False
 
 

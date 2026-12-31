@@ -2432,12 +2432,11 @@ class TestPromptLog(unittest.TestCase):
         from harness_lib import prompt_log
 
         with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
-            # 1) Quoted KV containing `&&` or `&` not followed by `key=` redacts completely,
-            # while query params (`password=ONE&user=demo`) still stop at `&user=`.
+            # 1) Quoted KV containing `&&` or `&` redacts the full quoted value (no splitting on `&` inside quotes).
             amp2 = prompt_log.redact_text("env 'PASSWORD=&&DEMO_VALUE' tool", shell_command=True)
             self.assertEqual(amp2, "env 'PASSWORD=<redacted-secret>' tool")
             qs = prompt_log.redact_text("curl --data 'password=ONE&user=demo'", shell_command=True)
-            self.assertEqual(qs, "curl --data 'password=<redacted-secret>&user=demo'")
+            self.assertEqual(qs, "curl --data 'password=<redacted-secret>'")
 
             # 2) Doubly-nested source pipeline, inner `1>&2` disconnect, adjacent `/dev/fd/0</dev/null`, and `<&-`.
             self.assertTrue(prompt_log.is_ask_first("( (cat <<< 'mail demo' | cat) ) | bash /dev/stdin"))
@@ -2469,6 +2468,29 @@ class TestPromptLog(unittest.TestCase):
             self.assertFalse(prompt_log.is_ask_first("bash /dev/fd/0 <<< 'mail demo' </dev/null"))
             self.assertFalse(prompt_log.is_ask_first("bash /dev/stdin <<< 'mail demo' <&-"))
             self.assertTrue(prompt_log.is_ask_first("bash /dev/stdin </dev/null <<< 'mail demo'"))
+
+    def test_codex_round21_edge_cases(self):
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            # 1) Quoted env value containing `&tag=...` must redact completely without splitting on `&`.
+            self.assertEqual(
+                prompt_log.redact_text("env 'PASSWORD=abc&tag=DEMO_VALUE' tool", shell_command=True),
+                "env 'PASSWORD=<redacted-secret>' tool",
+            )
+
+            # 2) Left-to-right FD-0 evaluation: last `<<<` wins, `3<&0 </dev/null <&3` restores stdin,
+            # `3</dev/null <&3` overrides stdin, and `3<<<` leaves FD 0 connected.
+            self.assertFalse(prompt_log.is_ask_first("bash /dev/stdin <<< 'mail demo' <<< 'echo ok'"))
+            self.assertTrue(prompt_log.is_ask_first("bash /dev/stdin <<< 'mail demo' 3<&0 </dev/null <&3"))
+            self.assertFalse(prompt_log.is_ask_first("bash /dev/stdin <<< 'mail demo' 3</dev/null <&3"))
+            self.assertTrue(prompt_log.is_ask_first("cat <<< 'mail demo' | bash /dev/stdin 3<<< 'notes'"))
+
+            # 3) Intervening command after inner subshell inside outer piped subshell still forwards earlier stdout.
+            self.assertTrue(
+                prompt_log.is_ask_first("( (cat <<< 'mail demo' | cat) 2>/dev/null; echo done >&2 ) | bash /dev/stdin")
+            )
 
 
 if __name__ == "__main__":
