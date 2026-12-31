@@ -207,6 +207,9 @@ def _quote_and_env_state_at(text: str, pos: int) -> tuple[str | None, bool, bool
     return None, False, len(rest) == 0
 
 
+_QUERY_DELIM_RE = re.compile(r"(?:&\s*[A-Za-z_][A-Za-z0-9_]*=|;\s*[A-Za-z_][A-Za-z0-9_]*=)")
+
+
 def _scan_secret_value_end(
     text: str, start: int, outer_quote: str | None, *, is_flag: bool = False
 ) -> tuple[int, str]:
@@ -232,7 +235,7 @@ def _scan_secret_value_end(
                     i += 1
                     continue
                 break
-            if not is_flag and (ch.isspace() or (i > start and ch in (";", "&"))):
+            if not is_flag and (ch.isspace() or (i > start and ch in (";", "&") and _QUERY_DELIM_RE.match(text, i))):
                 break
             if not is_flag and ch == '"':
                 i += 1
@@ -259,7 +262,7 @@ def _scan_secret_value_end(
                     i += 1
                     continue
                 break
-            if not is_flag and (ch.isspace() or (i > start and ch in (";", "&"))):
+            if not is_flag and (ch.isspace() or (i > start and ch in (";", "&") and _QUERY_DELIM_RE.match(text, i))):
                 break
             if not is_flag and ch == "'":
                 i += 1
@@ -686,7 +689,7 @@ def _text_has_non_stdin_fd0_redir(text: str, *, stop_at_sep: bool = False) -> bo
             break
         if ch == "<":
             nxt = text[i + 1 : i + 2]
-            if nxt in ("<", "&", "("):
+            if nxt in ("<", "("):
                 i += 2
                 continue
             fd_start = i
@@ -694,7 +697,16 @@ def _text_has_non_stdin_fd0_redir(text: str, *, stop_at_sep: bool = False) -> bo
                 fd_start -= 1
             fd_str = text[fd_start:i]
             preceded_by_word = fd_start > 0 and text[fd_start - 1] not in " \t\r\n;|&()"
-            is_fd0 = (not fd_str) or (not preceded_by_word and fd_str == "0")
+            is_fd0 = (not fd_str) or preceded_by_word or (fd_str == "0")
+            if nxt == "&":
+                if is_fd0:
+                    j = i + 2
+                    while j < n and text[j] in " \t":
+                        j += 1
+                    if text[j : j + 1] == "-":
+                        return True
+                i += 2
+                continue
             if is_fd0:
                 j = i + 1
                 while j < n and text[j] in " \t":
@@ -948,6 +960,8 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                             if inner_depth > 0:
                                 inner_depth -= 1
                             else:
+                                if close_marker_stdout_redir.get(k, False):
+                                    break
                                 nxt_after = _pipe_after_close(k)
                                 if nxt_after != -1:
                                     scan_start = nxt_after
@@ -985,11 +999,16 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                             if not sub_stack:
                                 if closed_frame is not None and not closed_frame[1]:
                                     break
-                                nxt_after = _pipe_after_close(j)
-                                if nxt_after == -1:
+                                if close_marker_stdout_redir.get(j, False):
                                     break
-                                j = nxt_after
-                                continue
+                                nxt_after = _pipe_after_close(j)
+                                if nxt_after != -1:
+                                    j = nxt_after
+                                    continue
+                                if j + 1 < len(parts) and parts[j + 1].marker == ")":
+                                    j += 1
+                                    continue
+                                break
                             child_out = bool(
                                 closed_frame is not None
                                 and closed_frame[1]

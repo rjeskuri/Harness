@@ -2427,6 +2427,24 @@ class TestPromptLog(unittest.TestCase):
             self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | ((cat) | bash /dev/stdin) </dev/null"))
             self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | ( (cat) 1>&2 | (bash /dev/stdin))"))
 
+    def test_codex_round19_edge_cases(self):
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            # 1) Quoted KV containing `&&` or `&` not followed by `key=` redacts completely,
+            # while query params (`password=ONE&user=demo`) still stop at `&user=`.
+            amp2 = prompt_log.redact_text("env 'PASSWORD=&&DEMO_VALUE' tool", shell_command=True)
+            self.assertEqual(amp2, "env 'PASSWORD=<redacted-secret>' tool")
+            qs = prompt_log.redact_text("curl --data 'password=ONE&user=demo'", shell_command=True)
+            self.assertEqual(qs, "curl --data 'password=<redacted-secret>&user=demo'")
+
+            # 2) Doubly-nested source pipeline, inner `1>&2` disconnect, adjacent `/dev/fd/0</dev/null`, and `<&-`.
+            self.assertTrue(prompt_log.is_ask_first("( (cat <<< 'mail demo' | cat) ) | bash /dev/stdin"))
+            self.assertFalse(prompt_log.is_ask_first("( (cat <<< 'mail demo') 1>&2 ) | bash /dev/stdin"))
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | ( (cat) ) | bash /dev/fd/0</dev/null"))
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | ( (cat) ) | (bash /dev/stdin) <&-"))
+
 
 if __name__ == "__main__":
     unittest.main()
