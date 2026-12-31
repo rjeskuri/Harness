@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """
-One numbered list, over all registered projects, of what needs you, what runs, what is next and what is done. It only
-reads: GitHub, the run records and Claude's background sessions with their transcripts. An item keeps its number until
-it is gone. Contract: docs/contracts/bin-tools.md, harness-manager.
+One numbered list, over all registered projects, of what needs you, what runs, what is next and what is done, with what
+is left of the approved work and of the subscriptions. It only reads: GitHub, the run records and Claude's background
+sessions with their transcripts. An item keeps its number until it is gone. Contract: docs/contracts/bin-tools.md,
+harness-manager.
 
 Usage:
     harness-manager list [--json]
+    harness-manager list --watch          # keep it on the screen: `r` reads GitHub again, `q` or Ctrl-C ends it
+    harness-manager list --evening        # with up to ten small proposals, as from 18:00 on; also with the other two
+    harness-manager read-usage            # read what is left of the subscriptions; list starts it once an hour
     harness-manager show <number>         # the full text behind a number of the list
     harness-manager hold <project>        # by its name or path: one line in the list, nothing of it suggested
     harness-manager release <project>
@@ -19,15 +23,20 @@ _LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__))
 if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
-    from harness_lib import manager, manager_state
-    from harness_lib.cli import Parser, emit, issue_number, run_main
+    from harness_lib import manager, manager_pane, manager_state, manager_usage
+    from harness_lib.cli import Parser, Problem, emit, issue_number, run_main
     from harness_lib.registry import find_project, load_registry
 except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
     sys.exit(f"harness-manager: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
 
 
 def cmd_list(args):
-    data = manager.listing()
+    if args.watch and args.json:
+        raise Problem("--watch keeps the list on the screen, so it does not go with --json")
+    if args.watch:
+        manager_pane.watch(args.evening)
+        return
+    data = manager.listing(args.evening)
     emit(args.json, data, manager.render(data))
 
 
@@ -56,6 +65,8 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     listing = sub.add_parser("list", help="print the list")
     listing.add_argument("--json", action="store_true", help="print JSON")
+    listing.add_argument("--watch", action="store_true", help="keep the list on the screen: r reads GitHub, q ends it")
+    listing.add_argument("--evening", action="store_true", help="with the small proposals, as from 18:00 on")
     listing.set_defaults(func=cmd_list)
     show = sub.add_parser("show", help="print the full text behind a number of the list")
     show.add_argument("number", type=issue_number, help="the number of an item")
@@ -65,6 +76,8 @@ def main():
         command = sub.add_parser(name, help=text)
         command.add_argument("project", help="its name in the registry, or its path")
         command.set_defaults(func=func)
+    usage = sub.add_parser("read-usage", help="read what is left of the subscriptions; list does it once an hour")
+    usage.set_defaults(func=lambda args: manager_usage.read())
     args = parser.parse_args()
     args.func(args)
 

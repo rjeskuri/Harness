@@ -12,15 +12,18 @@ from __future__ import annotations
 
 import json
 import os
+import statistics
 
 from harness_lib.fleet import ACTIVE_STATES, WAITING_STATES
 from harness_lib.paths import canonical_path, path_key
 from harness_lib.text import as_list, harness_home, parse_iso, read_json
 from harness_lib.work_core import ENDED_STATES, RECENT, USAGE_LIMIT_ERROR, iso, now
+from harness_lib.work_dispatch import machine_capacity
 from harness_lib.work_runs import (is_bg, latest_runs, load_runs, mtime_iso, refusal_reset, run_live,
                                    session_transcript, tail_lines, usage_limit_refusal)
 
 BLOCK = 64 * 1024       # bytes of a transcript read at once
+NEWEST, FEWEST = 20, 3  # runs that say how long a ticket takes: the newest so many, and never fewer than three
 
 
 def ticket_record(main, n):
@@ -101,9 +104,9 @@ def last_answer(short):
 
 
 class Machine:
-    """The run records and the sessions, each read once: `records`, those of each main checkout; `sessions`, what
-    `claude agents` lists, by short id; `read`, whether Claude answered; `resets`, for each session that waits, when
-    the usage limit it stopped at resets, or None when it waits for the owner."""
+    """The run records and the sessions, each read once: `runs`, all records; `records`, those of each main checkout;
+    `sessions`, what `claude agents` lists, by short id; `read`, whether Claude answered; `resets`, for each session
+    that waits, when the usage limit it stopped at resets, or None when it waits for the owner."""
 
     def __init__(self, agents):
         found = agents.get(include_done=True)
@@ -111,12 +114,27 @@ class Machine:
         self.agents, self.read, self.sessions = agents, found is not None, found or {}
         self.resets = {short: limit_reset(short) for short, session in self.sessions.items()
                        if session.get("state") in WAITING_STATES}
-        self.records, mains = {}, {}
-        for record in load_runs():
+        self.runs, self.records, mains = load_runs(), {}, {}
+        for record in self.runs:
             repo = record.get("repo")
             if isinstance(repo, str) and repo:
                 main = mains[repo] = mains.get(repo) or canonical_path(repo)
                 self.records.setdefault(main, []).append(record)
+
+    def workers(self):
+        """The workers in use on this Mac and their limit, counted as a dispatch does."""
+        found = machine_capacity({record["id"]: record for record in self.runs if run_live(record, self.agents)})
+        return {"used": found["live"], "max": found["max"]}
+
+    def ticket_hours(self):
+        """How long a ticket takes: the median of the newest runs that ended `ok`, in any project; None when they are
+        too few to tell."""
+        times = [(parse_iso(record.get("ended_at")), parse_iso(record.get("started_at"))) for record in self.runs
+                 if record.get("outcome") == "ok"]
+        newest = sorted((pair for pair in times if all(pair)), reverse=True)[:NEWEST]
+        if len(newest) < FEWEST:
+            return None
+        return statistics.median((end - start).total_seconds() / 3600 for end, start in newest)
 
     def session(self, record):
         return self.sessions.get(str(record.get("bg_id")), {})
