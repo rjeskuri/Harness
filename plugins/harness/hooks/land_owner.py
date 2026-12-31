@@ -500,7 +500,9 @@ def comment(args: list[str], read) -> tuple[str | None, list[str | None], bool] 
         texts = [value for option, value in options if option in said]
         if values is BODY_VALUES:
             texts += [read(value) for option, value in options if option in ("-F", "--body-file")]
-            texts += [None for option, _ in options if option in ("--attach", "-e", "--editor")]
+            texts += [None for option, _ in options if option in ("-e", "--editor")]
+            if not texts and any(option == "--attach" for option, _ in options):
+                texts.append(None)
         url = next(filter(None, map(ITEM_URL.match, words[2:])), None)
         return (url.group(1) if url else last(options, "-R", "--repo"), texts, True) if texts else None
     words, options = parsed(args, API_VALUES)
