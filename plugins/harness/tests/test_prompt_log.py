@@ -2052,6 +2052,105 @@ class TestPromptLog(unittest.TestCase):
             # 4) Redirected subshell stdin (`</dev/null`) does NOT read piped here-string as script.
             self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail reminder' | (bash /dev/stdin </dev/null)"))
 
+    def test_codex_round11_edge_cases(self):
+        import datetime as dt
+        from itertools import permutations
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # 1) Base64-padded secret value (`GH_TOKEN=DEMO_VALUE==`) must redact cleanly.
+            self.assertEqual(
+                prompt_log.redact_text("GH_TOKEN=DEMO_VALUE== git status"),
+                "GH_TOKEN=<redacted-secret> git status",
+            )
+
+            # 2) Quoted `&` inside URL query string must NOT trick empty-env check (`password= DEMO_VALUE`).
+            self.assertEqual(
+                prompt_log.redact_text("curl --data 'user=demo&password= DEMO_VALUE'"),
+                "curl --data 'user=demo&password= <redacted-secret>'",
+            )
+
+            # 3) `env GH_TOKEN= git status` preserves `git status` prefix (empty env assignment behind `env`).
+            self.assertEqual(prompt_log.analyze_command("env GH_TOKEN= git status")[0], "git status")
+
+            # 4) SPFA cost-improving eviction: hooks [A, B] + identical truncated [A, A, B] -> {A: 2, B: 1}
+            # for every permutation of hooks and transcripts (and ask_first never double-counts).
+            c_base = "curl https://example.com/long"
+            ev_sess = "round11-evict-repo"
+            hook_recs = [
+                ("RepoA", c_base + "-endpoint"),
+                ("RepoB", c_base + "-endpoint"),
+            ]
+            tr_specs = [
+                ("RepoA", c_base),
+                ("RepoA", c_base),
+                ("RepoB", c_base),
+            ]
+            for h_idx, h_perm in enumerate(permutations(hook_recs)):
+                h_log = self.home / ".claude" / "harness" / "prompts" / f"events-r11-repo-{h_idx}.jsonl"
+                for h_repo, h_cmd in h_perm:
+                    prompt_log.record_prompt(
+                        "gemini", repo=h_repo, session_id=ev_sess, source="sandbox_bypass",
+                        tool="run_command", command=h_cmd, ts=now_iso, path=h_log,
+                    )
+                for t_perm in permutations(tr_specs):
+                    trs = [
+                        {
+                            "ts": now_iso, "cli": "gemini", "repo": tr_repo, "session_id": ev_sess,
+                            "source": "transcript", "tool": "run_command", "prefix": "curl",
+                            "shape_flags": [], "ask_first": False, "redacted_command": tr_cmd,
+                            "reason": "BypassSandbox approval requested", "_truncated_command": True,
+                        }
+                        for tr_repo, tr_cmd in t_perm
+                    ]
+                    with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=trs):
+                        rep = prompt_log.build_report(days=7, include_transcripts=True, path=h_log)
+                    self.assertEqual(rep["by_repo"], {"RepoA": 2, "RepoB": 1}, (h_perm, t_perm, rep))
+
+            ask_sess = "round11-evict-ask"
+            f_cmd = "/bin/echo mail demo"
+            t_cmd = "/bin/echo\nmail demo"
+            ask_log = self.home / ".claude" / "harness" / "prompts" / "events-r11-ask.jsonl"
+            for h_cmd in (f_cmd + " --extra", t_cmd + " --extra"):
+                prompt_log.record_prompt(
+                    "gemini", repo="RepoA", session_id=ask_sess, source="sandbox_bypass",
+                    tool="run_command", command=h_cmd, ts=now_iso, path=ask_log,
+                )
+            ask_trs = [
+                {
+                    "ts": now_iso, "cli": "gemini", "repo": "RepoA", "session_id": ask_sess,
+                    "source": "transcript", "tool": "run_command", "prefix": "echo",
+                    "shape_flags": ["abs_bin_path"], "ask_first": False, "redacted_command": f_cmd,
+                    "reason": "BypassSandbox approval requested", "_truncated_command": True,
+                },
+                {
+                    "ts": now_iso, "cli": "gemini", "repo": "RepoA", "session_id": ask_sess,
+                    "source": "transcript", "tool": "run_command", "prefix": "echo",
+                    "shape_flags": ["abs_bin_path"], "ask_first": False, "redacted_command": f_cmd,
+                    "reason": "BypassSandbox approval requested", "_truncated_command": True,
+                },
+                {
+                    "ts": now_iso, "cli": "gemini", "repo": "RepoA", "session_id": ask_sess,
+                    "source": "transcript", "tool": "run_command", "prefix": "echo",
+                    "shape_flags": ["abs_bin_path", "chain_newline"], "ask_first": True, "redacted_command": f_cmd,
+                    "reason": "BypassSandbox approval requested", "_truncated_command": True,
+                },
+            ]
+            for seq in permutations(ask_trs):
+                with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=list(seq)):
+                    rep_a = prompt_log.build_report(days=7, include_transcripts=True, path=ask_log)
+                causes = sorted((c["cause"], c["count"]) for c in rep_a["clusters"])
+                self.assertEqual(causes, [("abs_bin_path", 2), ("ask_first_boundary", 1)], rep_a)
+
+            # 5) FD 3 redirection leaves stdin connected; subshell-wrapped source feeds pipe;
+            # trailing `</dev/null` on subshell disconnects stdin.
+            self.assertTrue(prompt_log.is_ask_first("cat <<< 'mail demo' | (bash /dev/stdin 3</dev/null)"))
+            self.assertTrue(prompt_log.is_ask_first("(cat <<< 'mail demo') | (bash /dev/stdin)"))
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | (bash /dev/stdin) </dev/null"))
+
 
 if __name__ == "__main__":
     unittest.main()

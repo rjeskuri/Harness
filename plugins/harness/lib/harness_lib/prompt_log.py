@@ -24,7 +24,14 @@ from typing import Any, Iterable
 from harness_lib.azure_compute import redact as redact_azure
 from harness_lib.paths import canonical_path
 from harness_lib.perms_sync import DEFAULT_ALLOW, DEFAULT_ASK, DEFAULT_DENY, covers
-from harness_lib.shellwalk import NUMBER, WRAPPER_OPTIONS, command_words, option_at, split_command
+from harness_lib.shellwalk import (
+    NUMBER,
+    WRAPPER_OPTIONS,
+    closing,
+    command_words,
+    option_at,
+    split_command,
+)
 from harness_lib.text import harness_home, now_iso, parse_iso
 
 MAX_LOG_BYTES = 2 * 1024 * 1024  # 2 MiB rotation threshold
@@ -44,11 +51,8 @@ _BEARER_RE = re.compile(r"(\bBearer\s+)[^\s'\"\\]+", re.IGNORECASE)
 _URL_CRED_RE = re.compile(r"(https?://[^/\s:@'\"\\]+:)([^/\s@'\"\\]+)(@)", re.IGNORECASE)
 _KV_SECRET_RE = re.compile(
     r"(\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH_KEY|PRIVATE_KEY|ACCESS_KEY)\s*=\s*)"
-    r"('[^']*(?:'|$)|\"(?:\\[\s\S]|[^\"\\])*(?:\\)?(?:\"|$)|(?![A-Za-z_][A-Za-z0-9_]*=)[^\s;'\"`]+)",
+    r"('[^']*(?:'|$)|\"(?:\\[\s\S]|[^\"\\])*(?:\\)?(?:\"|$)|[^\s;'\"`]+)",
     re.IGNORECASE,
-)
-_SHELL_ENV_PREFIX_RE = re.compile(
-    r"(?:^|[;&|(\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"(?:\\[\s\S]|[^\"\\])*\"|[^\s;'\"`]*)\s+)*$"
 )
 _FLAG_SECRET_RE = re.compile(
     r"(--(?:token|password|passwd|secret|api-key|auth-token)(?:=|\s+))"
@@ -123,6 +127,65 @@ def _strip_surrogates(text: str) -> str:
     return "".join(ch for ch in text if not (0xD800 <= ord(ch) <= 0xDFFF))
 
 
+def _is_unquoted_shell_env_pos(text: str, pos: int) -> bool:
+    """True when byte offset `pos` is outside quotes and preceded in the current shell command segment
+    only by `env` (with options) and/or `VAR=...` assignments."""
+    quote: str | None = None
+    escaped = False
+    seg_start = 0
+    for i in range(pos):
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            continue
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if quote == '"':
+            if ch == '"':
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            continue
+        if ch in (";", "&", "|", "\n", "("):
+            seg_start = i + 1
+    if quote is not None:
+        return False
+    seg = text[seg_start:pos].strip()
+    if not seg:
+        return True
+    try:
+        tokens = shlex.split(seg)
+    except ValueError:
+        tokens = seg.split()
+    idx = 0
+    env_opts = WRAPPER_OPTIONS.get("env", set())
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if _ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        if os.path.basename(tok) == "env":
+            idx += 1
+            while idx < len(tokens):
+                t = tokens[idx]
+                if t == "--":
+                    idx += 1
+                    break
+                if t.startswith("-"):
+                    _, _, idx = option_at(tokens, idx, env_opts)
+                    continue
+                break
+            continue
+        return False
+    return True
+
+
 def _scrub_kv_secrets(text: str) -> str:
     """Redact KEY=VALUE secret assignments while preserving empty shell env prefixes like `GH_TOKEN= git status`."""
     out: list[str] = []
@@ -140,7 +203,7 @@ def _scrub_kv_secrets(text: str) -> str:
             and not prefix[eq_idx - 1].isspace()
             and len(prefix) > eq_idx + 1
             and not val.startswith(("'", '"'))
-            and _SHELL_ENV_PREFIX_RE.search(text[: match.start()]) is not None
+            and _is_unquoted_shell_env_pos(text, match.start())
         )
         if is_empty_shell_env:
             end_eq = match.start() + eq_idx + 1
@@ -441,6 +504,132 @@ def _unwrap_extra_wrappers(words: list[str]) -> tuple[list[str], str | None]:
     return cur, None
 
 
+def _text_has_non_stdin_fd0_redir(text: str, *, stop_at_sep: bool = False) -> bool:
+    """True if `text` contains an unquoted FD-0 `< target` or `0< target` redirection whose target is
+    not a stdin path (`-`, `/dev/stdin`, ...). Ignores heredocs (`<<`, `<<<`), `<&`, and FD >= 1 (`3<`)."""
+    quote: str | None = None
+    escaped = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if quote == '"':
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if stop_at_sep and ch in (";", "|", "&", "\n", "(", ")"):
+            break
+        if ch == "<":
+            nxt = text[i + 1 : i + 2]
+            if nxt in ("<", "&", "("):
+                i += 2
+                continue
+            fd_start = i
+            while fd_start > 0 and text[fd_start - 1].isascii() and text[fd_start - 1].isdigit():
+                fd_start -= 1
+            fd_str = text[fd_start:i]
+            preceded_by_word = fd_start > 0 and text[fd_start - 1] not in " \t\r\n;|&()"
+            is_fd0 = (not fd_str) or (not preceded_by_word and fd_str == "0")
+            if is_fd0:
+                j = i + 1
+                while j < n and text[j] in " \t":
+                    j += 1
+                t_buf: list[str] = []
+                t_q: str | None = None
+                while j < n:
+                    tc = text[j]
+                    if t_q:
+                        if tc == t_q:
+                            t_q = None
+                        else:
+                            t_buf.append(tc)
+                        j += 1
+                        continue
+                    if tc in ("'", '"'):
+                        t_q = tc
+                        j += 1
+                        continue
+                    if tc in " \t\r\n;|&()<>":
+                        break
+                    t_buf.append(tc)
+                    j += 1
+                target = "".join(t_buf)
+                if target and target not in _STDIN_SCRIPT_PATHS:
+                    return True
+                i = j
+                continue
+        i += 1
+    return False
+
+
+def _top_level_subshell_stdin_redirected(command: str) -> list[bool]:
+    """For each top-level subshell `(...)` in `command` (matching `split_command`'s top-level `(` markers
+    in order), report whether its closing `)` is immediately followed by an FD-0 `< non_stdin` redirection."""
+    flags: list[bool] = []
+    quote: str | None = None
+    escaped = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if quote == '"':
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or command[i - 1] in " \t\n;|&("):
+            nl = command.find("\n", i)
+            i = n if nl < 0 else nl + 1
+            continue
+        if command.startswith(("$(", "<(", ">("), i):
+            i = closing(command, i + 1, shell=1) + 1
+            continue
+        if command.startswith("((", i):
+            i = closing(command, i, shell=0) + 1
+            continue
+        if ch == "(":
+            close_pos = closing(command, i, shell=1)
+            suffix = command[close_pos + 1 :] if close_pos < n else ""
+            flags.append(_text_has_non_stdin_fd0_redir(suffix, stop_at_sep=True))
+        i += 1
+    return flags
+
+
 def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int = 0) -> bool:
     """True when any command part (unwrapping wrappers including timeout/xargs/env/sudo/eval/uv run/
     gcloud compute ssh/child shells and shell heredocs) invokes a binary in `binaries`."""
@@ -449,6 +638,14 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
     sanitized = _REDACTED_PLACEHOLDER_RE.sub("REDACTED", command)
     parts = split_command(sanitized)
     unwrapped = [_unwrap_extra_wrappers(part.words) for part in parts]
+    subshell_redir = _top_level_subshell_stdin_redirected(sanitized)
+    open_marker_redir: dict[int, bool] = {}
+    open_seen = 0
+    for p_idx, p_obj in enumerate(parts):
+        if p_obj.marker == "(":
+            open_marker_redir[p_idx] = subshell_redir[open_seen] if open_seen < len(subshell_redir) else False
+            open_seen += 1
+
     for idx, (part, (words, nested_body)) in enumerate(zip(parts, unwrapped)):
         if nested_body and _has_command_binary(nested_body, binaries, _depth=_depth + 1):
             return True
@@ -459,10 +656,11 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
             (head in _SHELL_WRAPPER_BINS and _parse_shell_invocation(words)[1])
             or (bool(nested_body) and _command_reads_stdin_shell(nested_body, _depth=_depth + 1))
         )
+
         def _reads_upstream_stdin(p_obj: Any, p_words: list[str], p_nested: str | None) -> bool:
-            # If the downstream command explicitly redirects stdin from a non-stdin path (e.g. `</dev/null`),
+            # If the downstream command explicitly redirects FD 0 (`<` or `0<`, not `3<`) away from stdin,
             # it does not read the upstream pipe as its script.
-            if p_obj.inputs and not all(inp in _STDIN_SCRIPT_PATHS for inp in p_obj.inputs):
+            if p_obj.inputs and _text_has_non_stdin_fd0_redir(p_obj.text):
                 return False
             p_head = os.path.basename(p_words[0]).lower() if p_words else ""
             return (
@@ -470,40 +668,55 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                 or (bool(p_nested) and _command_reads_stdin_shell(p_nested, _depth=_depth + 1))
             )
 
+        def _continues_pipe_after_close(close_idx: int) -> bool:
+            k = close_idx + 1
+            while k < len(parts) and parts[k].marker:
+                k += 1
+            if k >= len(parts):
+                return False
+            after_close = parts[k].lead.lstrip(")")
+            return after_close.startswith("|") and not after_close.startswith("||")
+
         has_herestring = "<<<" in part.text and bool(part.inputs)
         if part.heredocs or has_herestring:
             feeds_shell = reads_stdin_shell
-            if not feeds_shell and part.sep == "|":
-                j = idx + 1
-                sub_depth = 0
-                while j < len(parts):
-                    marker = parts[j].marker
-                    if marker == "(":
-                        sub_depth += 1
-                        j += 1
-                        continue
-                    if marker == ")":
-                        sub_depth = max(0, sub_depth - 1)
-                        if sub_depth == 0:
-                            # Closing marker parts have empty `sep`; inspect the next real command's `lead`
-                            # to tell whether a pipe (`|`, not `||`) continues past the subshell.
-                            k = j + 1
-                            while k < len(parts) and parts[k].marker:
-                                k += 1
-                            if k >= len(parts):
+            if not feeds_shell:
+                scan_start = -1
+                if part.sep == "|":
+                    scan_start = idx + 1
+                elif part.sep == ")":
+                    # Source command may be at the end of a subshell like `(cat <<< 'mail demo') | bash`.
+                    k = idx + 1
+                    while k < len(parts) and parts[k].marker == ")":
+                        if _continues_pipe_after_close(k):
+                            scan_start = k + 1
+                            break
+                        k += 1
+                if scan_start != -1:
+                    j = scan_start
+                    sub_stack: list[bool] = []
+                    while j < len(parts):
+                        marker = parts[j].marker
+                        if marker == "(":
+                            parent_redir = bool(sub_stack and sub_stack[-1])
+                            sub_stack.append(parent_redir or open_marker_redir.get(j, False))
+                            j += 1
+                            continue
+                        if marker == ")":
+                            if sub_stack:
+                                sub_stack.pop()
+                            if not sub_stack and not _continues_pipe_after_close(j):
                                 break
-                            after_close = parts[k].lead.lstrip(")")
-                            if not (after_close.startswith("|") and not after_close.startswith("||")):
+                            j += 1
+                            continue
+                        if not (sub_stack and sub_stack[-1]):
+                            down_words, down_nested = unwrapped[j]
+                            if _reads_upstream_stdin(parts[j], down_words, down_nested):
+                                feeds_shell = True
                                 break
+                        if not sub_stack and parts[j].sep != "|":
+                            break
                         j += 1
-                        continue
-                    down_words, down_nested = unwrapped[j]
-                    if _reads_upstream_stdin(parts[j], down_words, down_nested):
-                        feeds_shell = True
-                        break
-                    if sub_depth == 0 and parts[j].sep != "|":
-                        break
-                    j += 1
             if feeds_shell:
                 for body in part.heredocs:
                     if _has_command_binary(body, binaries, _depth=_depth + 1):
@@ -1773,6 +1986,25 @@ def load_events(
                         match_slot[v] = u
                         match_left[u] = v
                         v = prev_v
+                else:
+                    # All reachable slots are occupied: allow a strictly cost-improving swap (evicting the
+                    # weakest matched left node with minimum negative `dist_left[u] < 0`) so cardinality stays
+                    # maximal while total affinity cost strictly decreases.
+                    best_evict = -1
+                    best_evict_dist = 0
+                    for u_cand in range(len(item_edges)):
+                        if u_cand != u_start and match_left[u_cand] != -1 and dist_left[u_cand] <= best_evict_dist and dist_left[u_cand] < 0:
+                            best_evict_dist = dist_left[u_cand]
+                            best_evict = u_cand
+                    if best_evict != -1:
+                        v = match_left[best_evict]
+                        match_left[best_evict] = -1
+                        while v != -1:
+                            u = parent_slot[v]
+                            prev_v = match_left[u]
+                            match_slot[v] = u
+                            match_left[u] = v
+                            v = prev_v
             for u, rec in enumerate(item_edges):
                 if match_left[u] == -1:
                     kept_indices.add(rec[0])
