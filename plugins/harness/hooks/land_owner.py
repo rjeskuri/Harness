@@ -425,7 +425,7 @@ def runs_a_chat(guard, parts, depth: int = 0) -> bool:
         name, args = (os.path.basename(words[0]), words[1:]) if words else ("", [])
         if name == "claude" and not LAUNCH_FLAGS.intersection(args):
             return True
-        script = guard.shell_script(name, args, part)
+        script = guard.shell_script(name, args, guard.Part())
         if script is not None and runs_a_chat(guard, [p for p in guard.split_command(script) if p.end >= 0], depth + 1):
             return True
     return False
