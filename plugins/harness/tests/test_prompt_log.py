@@ -2825,6 +2825,49 @@ class TestPromptLog(unittest.TestCase):
             self.assertFalse(prompt_log.is_ask_first('(echo "$(cat /dev/null | bash)") <<< \'mail demo\''))
             self.assertTrue(prompt_log.is_ask_first('(echo "$(cat | bash)") <<< \'mail demo\''))
 
+    def test_codex_round28_edge_cases(self):
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            # 1) Hyphenated possessive (`end-user's`) before quoted secret in comment/heredoc/reason must redact fully.
+            for cmd, is_shell in (
+                ("tool # don't log the end-user's 'PASSWORD=abc DEMO_TAIL'", True),
+                ("cat <<'EOF'\ndon't log the end-user's 'PASSWORD=abc DEMO_TAIL'\nEOF", True),
+                ("don't log the end-user's 'PASSWORD=abc DEMO_TAIL'", False),
+            ):
+                red = prompt_log.redact_text(cmd, shell_command=is_shell)
+                self.assertNotIn("DEMO_TAIL", red, (cmd, red))
+                self.assertIn("<redacted-secret>", red, (cmd, red))
+
+            # 2) `#` inside `${...}` must NOT start a comment in heredoc/substitution/quote scanners.
+            hd_brace = ": ${label:-issue #42}; cat <<'END'\nPASSWORD= 'abc DEMO_TAIL'\nEND"
+            hd_brace_red = prompt_log.redact_text(hd_brace, shell_command=True)
+            self.assertNotIn("DEMO_TAIL", hd_brace_red, hd_brace_red)
+            self.assertIn("<redacted-secret>", hd_brace_red, hd_brace_red)
+            self.assertTrue(
+                prompt_log.is_ask_first('(echo ${label:-issue #42} "$(bash)") <<< \'mail demo\'')
+            )
+            self.assertTrue(
+                prompt_log.is_ask_first("(echo ${label:-issue #42}; bash) <<'END'\nmail demo\nEND")
+            )
+
+            # 3) Wrapped pipeline passthrough tracks inner pipe connectivity accurately.
+            self.assertFalse(prompt_log.is_ask_first("sh -c 'cat /dev/null | cat' <<< 'mail demo' | bash"))
+            self.assertFalse(prompt_log.is_ask_first("sh -c 'cat | true' <<< 'mail demo' | bash"))
+            self.assertFalse(prompt_log.is_ask_first("sh -c 'true | cat' <<< 'mail demo' | bash"))
+            self.assertTrue(prompt_log.is_ask_first("sh -c 'cat | cat' <<< 'mail demo' | bash"))
+
+            # 4) Subshell inside piped command substitution preserves disconnected stdin state.
+            self.assertFalse(prompt_log.is_ask_first('(echo "$(cat /dev/null | (bash))") <<< \'mail demo\''))
+            self.assertTrue(prompt_log.is_ask_first('(echo "$(cat | (bash))") <<< \'mail demo\''))
+
+            # 5) Redirection-target substitutions evaluate left-to-right with preceding redirections.
+            self.assertTrue(prompt_log.is_ask_first(': <<< \'mail demo\' 3<"/dev/null$(bash >&2)"'))
+            self.assertFalse(prompt_log.is_ask_first(': 3<"/dev/null$(bash >&2)" <<< \'mail demo\''))
+            self.assertFalse(prompt_log.is_ask_first('(echo </dev/null 3<"/dev/null$(bash >&2)") <<< \'mail demo\''))
+            self.assertTrue(prompt_log.is_ask_first('(echo 3<"/dev/null$(bash >&2)" </dev/null) <<< \'mail demo\''))
+
 
 if __name__ == "__main__":
     unittest.main()
