@@ -175,7 +175,7 @@ def steps(guard, command, cwd, moves):
     """(part, name, args, its directory or None, run by xargs) for each simple command, in the walker's order. After
     a cd or pushd the walker's directory is kept only where `landing` gives it (each such folder goes into `moves`);
     otherwise, and after popd, it is unknown until the subshell or child shell holding the cd ends. A removal or a git
-    part inside a loop is unknown too: a later pass may run it elsewhere."""
+    part inside a loop is unknown too: a later pass may run it elsewhere. So is what runs behind `env -C`."""
     state = {"cwd": cwd, "repos": {}}
     opened = []  # the compound commands open around this part
     for part, name, args in guard.walk(state, command):
@@ -184,10 +184,13 @@ def steps(guard, command, cwd, moves):
                 opened.append(word)
             elif word in CLOSERS and opened:
                 opened.pop()
-        here = None if name in REMOVERS | {"git"} and LOOPS.intersection(opened) else state["cwd"]
+        moved = guard.wrapped(part.words)[1]
+        here = None if moved or name in REMOVERS | {"git"} and LOOPS.intersection(opened) else state["cwd"]
         wrappers = part.words[: max(len(part.words) - len(args) - 1, 0)]
         yield part, name, args, here, any(os.path.basename(w) == "xargs" for w in wrappers)
-        if name in ("cd", "pushd", "popd"):
+        if moved:
+            state["cwd"] = None  # for a child shell of this part; the walker then puts it back
+        elif name in ("cd", "pushd", "popd"):
             folder = landing(part, name, args, here, opened, wrappers)
             if folder is None:
                 state["cwd"] = None  # the walker's cd_target(None, ...) keeps it None
