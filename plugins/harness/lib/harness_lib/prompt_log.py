@@ -43,7 +43,8 @@ _TOKEN_RE = re.compile(
 _BEARER_RE = re.compile(r"(\bBearer\s+)[^\s'\"\\]+", re.IGNORECASE)
 _URL_CRED_RE = re.compile(r"(https?://[^/\s:@'\"\\]+:)([^/\s@'\"\\]+)(@)", re.IGNORECASE)
 _KV_SECRET_RE = re.compile(
-    r"(\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH_KEY|PRIVATE_KEY|ACCESS_KEY)(?:=|\s+=\s+))"
+    r"(\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH_KEY|PRIVATE_KEY|ACCESS_KEY)"
+    r"(?:\s*=\s*(?=['\"])|\s+=\s+|\s*=))"
     r"(?:'[^']*(?:'|$)|\"(?:\\[\s\S]|[^\"\\])*(?:\\)?(?:\"|$)|[^\s;]+)",
     re.IGNORECASE,
 )
@@ -430,7 +431,19 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
             feeds_shell = reads_stdin_shell
             if not feeds_shell and part.sep == "|":
                 j = idx + 1
+                sub_depth = 0
                 while j < len(parts):
+                    marker = parts[j].marker
+                    if marker == "(":
+                        sub_depth += 1
+                        j += 1
+                        continue
+                    if marker == ")":
+                        sub_depth = max(0, sub_depth - 1)
+                        if sub_depth == 0 and parts[j].sep != "|":
+                            break
+                        j += 1
+                        continue
                     down_words, down_nested = unwrapped[j]
                     down_head = os.path.basename(down_words[0]).lower() if down_words else ""
                     if (
@@ -439,7 +452,7 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                     ):
                         feeds_shell = True
                         break
-                    if parts[j].sep != "|":
+                    if sub_depth == 0 and parts[j].sep != "|":
                         break
                     j += 1
             if feeds_shell:
@@ -1451,9 +1464,26 @@ def load_events(
         when = parse_iso(ev.get("ts"))
         return when is None or when >= cutoff
 
+    def _prefer_repo_spelling(existing: str | None, candidate: str) -> str:
+        if not existing:
+            return candidate
+        return min(existing, candidate, key=lambda s: (not any(c.isupper() for c in s), s))
+
+    def _event_sort_key(ev: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            str(ev.get("redacted_command") or ""),
+            str(ev.get("repo") or "").lower(),
+            str(ev.get("repo") or ""),
+            bool(ev.get("ask_first")),
+            tuple(str(f) for f in (ev.get("shape_flags") or ())),
+            str(ev.get("prefix") or ""),
+            str(ev.get("ts") or ""),
+        )
+
     events = [ev for ev in events if _in_window(ev)]
     if include_transcripts:
-        hook_counts: dict[tuple[str, str, str], int] = {}
+        # Map `(cli, session_id, redacted_command)` to available hook metadata `(repo_low, ask_first)`.
+        hook_pool: dict[tuple[str, str, str], list[tuple[str, bool]]] = {}
         for ev in events:
             if _is_guard_refusal(ev) or _is_noisy_event(ev):
                 continue
@@ -1461,7 +1491,11 @@ def load_events(
             cmd = str(ev.get("redacted_command") or "")
             if sess and cmd:
                 k = (str(ev.get("cli") or "").lower(), sess, cmd)
-                hook_counts[k] = hook_counts.get(k, 0) + 1
+                h_repo = str(ev.get("repo") or "unknown").lower()
+                h_ask = bool(ev.get("ask_first"))
+                hook_pool.setdefault(k, []).append((h_repo, h_ask))
+        for meta_list in hook_pool.values():
+            meta_list.sort()
         tr_window = [ev for ev in scan_transcripts(since_days=days) if _in_window(ev)]
         if _session_transcript_repos is not None:
             for ev in tr_window:
@@ -1469,7 +1503,47 @@ def load_events(
                 sess = str(ev.get("session_id") or "")
                 ev_repo = str(ev.get("repo") or "")
                 if sess and ev_repo and ev_repo != "unknown":
-                    _session_transcript_repos.setdefault((ev_cli, sess), {}).setdefault(ev_repo.lower(), ev_repo)
+                    bucket = _session_transcript_repos.setdefault((ev_cli, sess), {})
+                    low = ev_repo.lower()
+                    bucket[low] = _prefer_repo_spelling(bucket.get(low), ev_repo)
+
+        def _consume_exact_batch(candidates: list[tuple[int, dict[str, Any]]]) -> list[tuple[int, dict[str, Any]]]:
+            """Match exact `(cli, session_id, redacted_command)` transcript candidates against `hook_pool`
+            in deterministic priority order: same repo + same ask_first, then same repo, then same ask_first,
+            then any remaining matching command."""
+            remaining = list(candidates)
+            for tier in (0, 1, 2, 3):
+                next_rem: list[tuple[int, dict[str, Any]]] = []
+                for idx, ev in remaining:
+                    ev_cli = str(ev.get("cli") or "").lower()
+                    sess = str(ev.get("session_id") or "")
+                    cmd = str(ev.get("redacted_command") or "")
+                    k = (ev_cli, sess, cmd)
+                    avail = hook_pool.get(k) if (sess and cmd) else None
+                    if not avail:
+                        next_rem.append((idx, ev))
+                        continue
+                    ev_repo = str(ev.get("repo") or "unknown").lower()
+                    ev_ask = bool(ev.get("ask_first"))
+                    pick = -1
+                    for j, (h_repo, h_ask) in enumerate(avail):
+                        same_repo = h_repo != "unknown" and ev_repo != "unknown" and h_repo == ev_repo
+                        same_ask = h_ask == ev_ask
+                        if (
+                            (tier == 0 and same_repo and same_ask)
+                            or (tier == 1 and same_repo)
+                            or (tier == 2 and same_ask)
+                            or tier == 3
+                        ):
+                            pick = j
+                            break
+                    if pick != -1:
+                        avail.pop(pick)
+                    else:
+                        next_rem.append((idx, ev))
+                remaining = next_rem
+            return remaining
+
         # Two-pass reconciliation: reserve exact matches first (in deterministic content order)
         # so a compact-truncated prefix never steals a hook record needed by a subsequent exact occurrence.
         kept_indices: set[int] = set()
@@ -1480,22 +1554,8 @@ def load_events(
                 deferred_truncated.append((idx, ev))
             else:
                 exact_candidates.append((idx, ev))
-        exact_candidates.sort(
-            key=lambda pair: (
-                str(pair[1].get("redacted_command") or ""),
-                str(pair[1].get("repo") or ""),
-                str(pair[1].get("ts") or ""),
-                pair[0],
-            )
-        )
-        for idx, ev in exact_candidates:
-            ev_cli = str(ev.get("cli") or "").lower()
-            sess = str(ev.get("session_id") or "")
-            cmd = str(ev.get("redacted_command") or "")
-            k = (ev_cli, sess, cmd)
-            if sess and cmd and hook_counts.get(k, 0) > 0:
-                hook_counts[k] -= 1
-                continue
+        exact_candidates.sort(key=lambda pair: (_event_sort_key(pair[1]), pair[0]))
+        for idx, _ in _consume_exact_batch(exact_candidates):
             kept_indices.add(idx)
 
         def _trunc_prefix(cmd_text: str) -> str:
@@ -1551,26 +1611,21 @@ def load_events(
                 return True
             return False
 
-        # Exact matches first (in deterministic content order), then order-independent maximum bipartite
-        # matching per (cli, session_id) prioritizing longest prefixes and exact startswith over partial-redaction.
+        # Exact matches first (in deterministic content + affinity order), then order-independent maximum
+        # bipartite matching per (cli, session_id) prioritizing longest prefixes and best affinity.
         deferred_truncated.sort(
             key=lambda pair: (
                 -len(_trunc_prefix(str(pair[1].get("redacted_command") or ""))),
-                str(pair[1].get("redacted_command") or ""),
-                str(pair[1].get("repo") or ""),
-                str(pair[1].get("ts") or ""),
+                _event_sort_key(pair[1]),
                 pair[0],
             )
         )
+        unmatched_trunc = _consume_exact_batch(deferred_truncated)
         by_session: dict[tuple[str, str], list[tuple[int, dict[str, Any]]]] = {}
-        for idx, ev in deferred_truncated:
+        for idx, ev in unmatched_trunc:
             ev_cli = str(ev.get("cli") or "").lower()
             sess = str(ev.get("session_id") or "")
             cmd = str(ev.get("redacted_command") or "")
-            k = (ev_cli, sess, cmd)
-            if sess and cmd and hook_counts.get(k, 0) > 0:
-                hook_counts[k] -= 1
-                continue
             if not sess or not cmd:
                 kept_indices.add(idx)
                 continue
@@ -1580,17 +1635,15 @@ def load_events(
             group_items.sort(
                 key=lambda pair: (
                     -len(_trunc_prefix(str(pair[1].get("redacted_command") or ""))),
-                    str(pair[1].get("redacted_command") or ""),
-                    str(pair[1].get("repo") or ""),
-                    str(pair[1].get("ts") or ""),
+                    _event_sort_key(pair[1]),
                     pair[0],
                 )
             )
-            slots = [
-                hk
-                for hk in sorted(hook_counts)
+            slots: list[tuple[tuple[str, str, str], str, bool]] = [
+                (hk, h_repo, h_ask)
+                for hk in sorted(hook_pool)
                 if hk[0] == ev_cli and hk[1] == sess
-                for _ in range(hook_counts[hk])
+                for (h_repo, h_ask) in hook_pool[hk]
             ]
             if not slots:
                 for idx, _ in group_items:
@@ -1599,15 +1652,22 @@ def load_events(
             adj: list[list[int]] = []
             for _, ev in group_items:
                 prefix_cmd = _trunc_prefix(str(ev.get("redacted_command") or ""))
-                exact_edges: list[int] = []
-                redacted_edges: list[int] = []
+                ev_repo = str(ev.get("repo") or "unknown").lower()
+                ev_ask = bool(ev.get("ask_first"))
+                ranked_edges: list[tuple[int, int, int, int]] = []
                 if prefix_cmd:
-                    for slot_idx, hk in enumerate(slots):
+                    for slot_idx, (hk, h_repo, h_ask) in enumerate(slots):
                         if hk[2].startswith(prefix_cmd):
-                            exact_edges.append(slot_idx)
+                            kind = 0
                         elif _matches_truncated_redacted_prefix(prefix_cmd, hk[2]):
-                            redacted_edges.append(slot_idx)
-                adj.append(exact_edges + redacted_edges)
+                            kind = 1
+                        else:
+                            continue
+                        same_repo = 0 if (h_repo != "unknown" and ev_repo != "unknown" and h_repo == ev_repo) else 1
+                        same_ask = 0 if h_ask == ev_ask else 1
+                        ranked_edges.append((kind, same_repo, same_ask, slot_idx))
+                ranked_edges.sort()
+                adj.append([slot_idx for _, _, _, slot_idx in ranked_edges])
             match_slot = [-1] * len(slots)
             match_left = [-1] * len(group_items)
             for u_start in range(len(group_items)):
@@ -1637,9 +1697,6 @@ def load_events(
                         match_slot[v] = u
                         match_left[u] = v
                         v = prev_v
-            for slot_idx, owner in enumerate(match_slot):
-                if owner != -1:
-                    hook_counts[slots[slot_idx]] -= 1
             for u, (idx, _) in enumerate(group_items):
                 if match_left[u] == -1:
                     kept_indices.add(idx)
@@ -1757,9 +1814,22 @@ def build_report(
         if not sess or not ev_repo or ev_repo == "unknown":
             continue
         if ev.get("source") != "transcript":
-            hook_session_repos.setdefault((ev_cli, sess), ev_repo)
+            existing = hook_session_repos.get((ev_cli, sess))
+            if not existing:
+                hook_session_repos[(ev_cli, sess)] = ev_repo
+            elif existing.lower() == ev_repo.lower():
+                hook_session_repos[(ev_cli, sess)] = min(
+                    existing, ev_repo, key=lambda s: (not any(c.isupper() for c in s), s)
+                )
         else:
-            transcript_session_repos.setdefault((ev_cli, sess), {}).setdefault(ev_repo.lower(), ev_repo)
+            bucket = transcript_session_repos.setdefault((ev_cli, sess), {})
+            low = ev_repo.lower()
+            existing = bucket.get(low)
+            bucket[low] = (
+                ev_repo
+                if not existing
+                else min(existing, ev_repo, key=lambda s: (not any(c.isupper() for c in s), s))
+            )
     session_repos = dict(hook_session_repos)
     for key, found in transcript_session_repos.items():
         if key not in session_repos and len(found) == 1:

@@ -1866,6 +1866,107 @@ class TestPromptLog(unittest.TestCase):
             # 4) Piped here-string into stdin-reading shell detects ask-first mail command.
             self.assertTrue(prompt_log.is_ask_first("cat <<< 'mail -s hi user@example.com' | bash /dev/stdin"))
 
+    def test_codex_round9_edge_cases(self):
+        import datetime as dt
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # 1) Assignments with whitespace on one side of `=` must still redact while empty `GH_TOKEN= ` stays intact.
+            self.assertEqual(prompt_log.redact_text('password= "DEMO_VALUE"'), "password= <redacted-secret>")
+            self.assertEqual(prompt_log.redact_text("API_KEY =DEMO_VALUE"), "API_KEY =<redacted-secret>")
+            self.assertEqual(prompt_log.redact_text("API_KEY = DEMO_VALUE"), "API_KEY = <redacted-secret>")
+            self.assertEqual(prompt_log.analyze_command("GH_TOKEN= git status")[0], "git status")
+
+            # 2) Same-command/repo/ts events differing in ask_first/shape_flags reconcile deterministically and preserve ask_first.
+            eq_sess = "round9-ask-order"
+            eq_log = self.home / ".claude" / "harness" / "prompts" / "events-r9-ask.jsonl"
+            prompt_log.record_prompt(
+                "gemini",
+                repo="Workspace",
+                session_id=eq_sess,
+                source="sandbox_bypass",
+                tool="run_command",
+                command="/bin/echo mail -s hi user@example.com",
+                ts=now_iso,
+                path=eq_log,
+            )
+            tr_plain = {
+                "ts": now_iso, "cli": "gemini", "repo": "Workspace", "session_id": eq_sess,
+                "source": "transcript", "tool": "run_command", "prefix": "echo",
+                "shape_flags": ["abs_bin_path"], "ask_first": False,
+                "redacted_command": "/bin/echo mail -s hi user@example.com",
+                "reason": "BypassSandbox approval requested",
+            }
+            tr_ml = {
+                "ts": now_iso, "cli": "gemini", "repo": "Workspace", "session_id": eq_sess,
+                "source": "transcript", "tool": "run_command", "prefix": "echo",
+                "shape_flags": ["abs_bin_path", "chain_newline"], "ask_first": True,
+                "redacted_command": "/bin/echo mail -s hi user@example.com",
+                "reason": "BypassSandbox approval requested",
+            }
+            for seq in ([tr_plain, tr_ml], [tr_ml, tr_plain]):
+                with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=seq):
+                    rep = prompt_log.build_report(days=7, include_transcripts=True, path=eq_log)
+                causes = sorted((c["cause"], c["count"]) for c in rep["clusters"])
+                self.assertEqual(causes, [("abs_bin_path", 1), ("ask_first_boundary", 1)], rep)
+
+            # 3) RepoB hook + RepoA/RepoB identically redacted transcripts matches RepoB to RepoB (keeping RepoA).
+            rep_sess = "round9-repo-affinity"
+            rep_log = self.home / ".claude" / "harness" / "prompts" / "events-r9-repo.jsonl"
+            prompt_log.record_prompt(
+                "gemini",
+                repo="RepoB",
+                session_id=rep_sess,
+                source="sandbox_bypass",
+                tool="run_command",
+                command="curl --password dummy",
+                ts=now_iso,
+                path=rep_log,
+            )
+            tr_a = {
+                "ts": now_iso, "cli": "gemini", "repo": "RepoA", "session_id": rep_sess,
+                "source": "transcript", "tool": "run_command", "prefix": "curl", "shape_flags": [],
+                "ask_first": False, "redacted_command": "curl --password <redacted-secret>",
+                "reason": "BypassSandbox approval requested",
+            }
+            tr_b = {
+                "ts": now_iso, "cli": "gemini", "repo": "RepoB", "session_id": rep_sess,
+                "source": "transcript", "tool": "run_command", "prefix": "curl", "shape_flags": [],
+                "ask_first": False, "redacted_command": "curl --password <redacted-secret>",
+                "reason": "BypassSandbox approval requested",
+            }
+            for seq in ([tr_a, tr_b], [tr_b, tr_a]):
+                with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=seq):
+                    rep_aff = prompt_log.build_report(days=7, include_transcripts=True, path=rep_log)
+                self.assertEqual(rep_aff["by_repo"], {"RepoA": 1, "RepoB": 1}, rep_aff)
+
+            # 3b) Case-variant transcript repos (`RepoA` vs `repoa`) with unknown hook prefer mixed-case deterministically.
+            case_sess = "round9-case-order"
+            case_log = self.home / ".claude" / "harness" / "prompts" / "events-r9-case.jsonl"
+            prompt_log.record_prompt(
+                "gemini",
+                repo="unknown",
+                session_id=case_sess,
+                source="sandbox_bypass",
+                tool="run_command",
+                command="curl --password dummy",
+                ts=now_iso,
+                path=case_log,
+            )
+            tr_upper = dict(tr_a, session_id=case_sess, repo="RepoA")
+            tr_lower = dict(tr_a, session_id=case_sess, repo="repoa")
+            for seq in ([tr_upper, tr_lower], [tr_lower, tr_upper]):
+                with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=seq):
+                    rep_case = prompt_log.build_report(days=7, include_transcripts=True, path=case_log)
+                self.assertEqual(rep_case["by_repo"], {"RepoA": 2}, rep_case)
+
+            # 4) Piped here-string into subshell running stdin-reading shell detects mail, while unrelated `; bash` does not.
+            self.assertTrue(prompt_log.is_ask_first("cat <<< 'mail -s hi user@example.com' | (bash /dev/stdin)"))
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail reminder' | (echo a); bash /dev/stdin"))
+
 
 if __name__ == "__main__":
     unittest.main()
