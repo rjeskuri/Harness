@@ -349,17 +349,21 @@ def positive_limit(value):
         return None
 
 
+def machine_capacity(active, preview=0):
+    """The local workers among the `active` runs of this machine, and their limit."""
+    limit = positive_limit(setting_from("HARNESS_MACHINE_MAX",
+                                        settings_env(os.path.expanduser("~"), ("settings.json",)))) or MACHINE_MAX
+    return {"live": sum(not is_cloud(r) for r in active.values()) + preview, "max": limit}
+
+
 def dispatch_capacity(repo, args, active, env_limit, preview=0):
-    machine_limit = positive_limit(setting_from("HARNESS_MACHINE_MAX",
-                                   settings_env(os.path.expanduser("~"), ("settings.json",)))) or MACHINE_MAX
+    machine = machine_capacity(active, preview)
     project_limit = positive_limit(setting_from("HARNESS_DISPATCH_MAX", settings_env(repo.main)))
     if env_limit is not None:
         project_limit = min(project_limit or env_limit, env_limit)
-    local = [r for r in active.values() if not is_cloud(r)]
-    machine = len(local) + preview
-    project = sum(of_repo(r, repo) for r in local)
-    return {"machine": {"live": machine, "max": machine_limit}, "project": {"live": project, "max": project_limit},
-            "invocation": {"live": machine if args.all_projects else project, "max": args.max,
+    project = sum(of_repo(r, repo) for r in active.values() if not is_cloud(r))
+    return {"machine": machine, "project": {"live": project, "max": project_limit},
+            "invocation": {"live": machine["live"] if args.all_projects else project, "max": args.max,
                            "scope": "machine" if args.all_projects else "project"}}
 
 

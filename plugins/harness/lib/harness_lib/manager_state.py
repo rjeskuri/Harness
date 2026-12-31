@@ -1,11 +1,14 @@
-"""What harness-manager keeps in ~/.claude/harness/manager/ (#924): the number of each item and the projects on hold.
-Every write is made under the lock file numbers.lock.
+"""What harness-manager keeps in ~/.claude/harness/manager/ (#924): the number of each item, the projects on hold, and the
+last readings of GitHub and of the subscriptions (#915). Every write is made under the lock file numbers.lock and
+replaces the file in one step.
 
 numbers.json, {"items": [{"number", "project", "item", "given_at", "gone_at"}]}: `project` is the folder's real path
 and `item` the id without the project's name, so a renamed project keeps its numbers. `gone_at` is null while the item
 is there, then the time of the first call that did not find it; the entry stays for KEEP after that, so that no other
 item gets the number. highest.json, {"highest"}: the highest number ever given. It is written before numbers.json, so
 that it tells which numbers may be taken when that file is damaged. holds.json, {"projects": [<real path>]}.
+github.json is written by manager.py (read_github) and usage.json by manager_usage.py. Both can be read again, so a
+damaged one counts as missing.
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -49,10 +52,21 @@ def _lock():
         yield
 
 
-def _field(name, key):
+def field(name, key):
     """The value under `key` in the state file `name`; None when the file is missing or damaged."""
     data = read_json(path_of(name))
     return data.get(key) if isinstance(data, dict) else None
+
+
+def update(name, change):
+    """Write what `change` makes of the content of the state file `name` ({} when that is missing or damaged) and return
+    it, with no other writer in between; when it makes None, the file stays as it is."""
+    with _lock():
+        data = read_json(path_of(name))
+        data = change(data if isinstance(data, dict) else {})
+        if data is not None:
+            write_json(path_of(name), data)
+        return data
 
 
 def _is_number(value):
@@ -74,7 +88,7 @@ def _load(at):
     """(the entries of numbers.json, the highest number ever given). When numbers.json is damaged or lost, nobody
     knows whose the numbers up to the highest were: each counts as gone at `at`."""
     path, mark = path_of("numbers.json"), path_of("highest.json")
-    entries, highest = _field("numbers.json", "items"), _field("highest.json", "highest")
+    entries, highest = field("numbers.json", "items"), field("highest.json", "highest")
     if _whole(entries):
         return entries, max([highest if _is_number(highest) else 0, *(e["number"] for e in entries)])
     if not os.path.lexists(path) and not os.path.lexists(mark):
@@ -87,13 +101,14 @@ def _load(at):
             for n in range(1, highest + 1)], highest
 
 
-def number(items, kept, at, keep_chats=False):
+def number(items, kept, at, keep_chats=False, unlisted=()):
     """The numbers of `items` ((project folder, item) pairs), in their order, at the UTC stamp `at`: an item keeps the
     one it has, a new item gets the lowest free one. An item that is not among them is gone, unless its folder is in
-    `kept` (a project on hold, or one that was not read), or `keep_chats` and it is a chat (Claude did not answer)."""
+    `kept` (a project on hold, or one that was not read), or `keep_chats` and it is a chat (Claude did not answer), or
+    it is one of `unlisted`, the pairs that are there but not in the list."""
     with _lock():
         entries, highest = _load(at)
-        there = set(items)
+        there = {*items, *unlisted}
         for entry in entries:
             unseen = entry["project"] in kept or (keep_chats and entry["item"].startswith(CHATS))
             if (entry["project"], entry["item"]) in there:
@@ -110,7 +125,7 @@ def number(items, kept, at, keep_chats=False):
                 entries.append({"number": numbers[item], "project": item[0], "item": item[1], "given_at": at,
                                 "gone_at": None})
         highest = max([highest, *numbers.values()])
-        if highest and highest != _field("highest.json", "highest"):
+        if highest and highest != field("highest.json", "highest"):
             write_json(path_of("highest.json"), {"highest": highest})
         write_json(path_of("numbers.json"), {"items": entries})
     return [numbers[item] for item in items]
@@ -118,7 +133,7 @@ def number(items, kept, at, keep_chats=False):
 
 def folder_behind(n):
     """The project folder of the item with the number `n`; None without one."""
-    return next((entry["project"] for entry in _field("numbers.json", "items") or [] if entry["number"] == n), None)
+    return next((entry["project"] for entry in field("numbers.json", "items") or [] if entry["number"] == n), None)
 
 
 def holds():
@@ -126,7 +141,7 @@ def holds():
     path = path_of("holds.json")
     if not os.path.lexists(path):
         return set()
-    folders = _field("holds.json", "projects")
+    folders = field("holds.json", "projects")
     if not isinstance(folders, list) or not all(isinstance(folder, str) for folder in folders):
         raise Problem(f"{path} is damaged; fix it, or remove it and put the projects on hold again")
     return set(folders)
