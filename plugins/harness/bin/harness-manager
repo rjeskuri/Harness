@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-One numbered list, over all registered projects, of what needs you and what is next. It only reads GitHub. An item keeps
-its number until it is gone. Contract: docs/contracts/bin-tools.md, harness-manager.
+One numbered list, over all registered projects, of what needs you, what runs, what is next and what is done. It only
+reads: GitHub, the run records and Claude's background sessions. An item keeps its number until it is gone. Contract:
+docs/contracts/bin-tools.md, harness-manager.
 
 Usage:
     harness-manager list [--json]
@@ -42,8 +43,8 @@ def cmd_release(args):
 
 
 def main():
-    parser = Parser(prog="harness-manager", description="One numbered list of what needs you and what is next, over "
-                                                        "all registered projects.")
+    parser = Parser(prog="harness-manager", description="One numbered list of what needs you, what runs, what is next "
+                                                        "and what is done, over all registered projects.")
     sub = parser.add_subparsers(dest="command", required=True)
     listing = sub.add_parser("list", help="print the list")
     listing.add_argument("--json", action="store_true", help="print JSON")
