@@ -78,6 +78,7 @@ try:
     from harness_lib.shellwalk import (
         ASSIGNMENT,
         GIT_VALUE_OPTIONS,
+        MANAGER_PUBLIC_SUBS,
         MAX_DEPTH,
         NUMBER,
         PYTHON,
@@ -86,6 +87,9 @@ try:
         Part,
         closing,
         command_words,
+        is_manager_agent,
+        is_manager_chat,
+        parse_plain_manager_command,
         split_command,
         stdin_program,
     )
@@ -504,20 +508,139 @@ def refusal(command: str, depth: int = 0, void: str = "") -> tuple[str, str] | N
     return None
 
 
+# ---------- manager guard ----------
+
+
+def _manager_words_refusal(words: list[str], depth: int, *, via_xargs: bool = False) -> str | None:
+    """Why `words` invokes a mutating `harness-manager` command in a non-manager session, or None."""
+    name, args = os.path.basename(words[0]), words[1:]
+    if name == "harness-manager":
+        if not args:
+            if via_xargs:
+                return (
+                    "harness-manager behind xargs may run mutating subcommands, which may only run "
+                    "in the manager chat or the owner's own terminal"
+                )
+            return None  # bare `harness-manager` (alias for open) is judged by the tool itself
+        if args[0] not in MANAGER_PUBLIC_SUBS:
+            return (
+                f"harness-manager {args[0]} may only run in the manager chat or the owner's own terminal"
+            )
+        return None
+    if name == "find":
+        for k, a in enumerate(args):
+            if a in ("-exec", "-execdir", "-ok", "-okdir"):
+                sub = []
+                for b in args[k + 1 :]:
+                    if b in (";", "+"):
+                        break
+                    sub.append(b)
+                sub_words = command_words(sub)
+                why = _manager_words_refusal(sub_words, depth + 1) if sub_words else None
+                if why:
+                    return why
+        return None
+    if name in PACKAGE_TOOLS:
+        plain = [a for a in args if not a.startswith("-")]
+        if plain[:1] in (["run"], ["exec"]):
+            rest = args[args.index(plain[0]) + 1 :]
+            while rest and rest[0].startswith("-"):
+                rest = rest[1:]
+            sub_words = command_words(rest)
+            return _manager_words_refusal(sub_words, depth + 1) if sub_words else None
+        return None
+    if name in SHELLS or name == "eval":
+        if name == "eval":
+            script: str | None = " ".join(args)
+        else:
+            flags = [
+                k
+                for k, a in enumerate(args)
+                if a.startswith("-") and not a.startswith("--") and "c" in a[1:]
+            ]
+            script = args[flags[0] + 1] if flags and flags[0] + 1 < len(args) else None
+        found = manager_mutation_refusal(script, depth + 1) if script is not None else None
+        return found[1] if found else None
+    return None
+
+
+def manager_mutation_refusal(command: str, depth: int = 0) -> tuple[str, str] | None:
+    """First simple command in `command` that runs a mutating `harness-manager` subcommand."""
+    if depth > MAX_DEPTH:
+        return None
+    for part in split_command(command):
+        words = command_words(part.words)
+        if not words:
+            continue
+        via_xargs = any(os.path.basename(w) == "xargs" for w in part.words)
+        why = _manager_words_refusal(words, depth, via_xargs=via_xargs)
+        if why:
+            return part.text, why
+        name, args = os.path.basename(words[0]), words[1:]
+        if name in SHELLS and stdin_program(args):
+            for body in part.heredocs:
+                found = manager_mutation_refusal(body, depth + 1)
+                if found:
+                    return part.text, found[1]
+    return None
+
+
 # ---------- main ----------
 
 
 def main() -> int:
     data = read_input()
-    agent = data.get("agent_type")
-    if not isinstance(agent, str) or agent not in GUARDED:
-        return 0  # the main session, or an agent that may write
     if data.get("tool_name") != "Bash":
         return 0
     tool_input = data.get("tool_input")
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
     if not isinstance(command, str):
         return 0
+
+    agent = data.get("agent_type")
+    if is_manager_chat(data):
+        _, why = parse_plain_manager_command(command)
+        if why is None:
+            return 0
+        shown = command.strip()
+        if len(shown) > MAX_SHOWN:
+            shown = shown[: MAX_SHOWN - 1] + "\u2026"
+        deny(
+            f'Refused "{shown}": {why}. The manager chat may only run one plain '
+            "harness-manager command or harness-board show, ready, board or answers at a time."
+        )
+        return 0
+
+    # Every non-manager session (Claude main, Codex, Gemini, and every subagent including a
+    # manager subagent) is denied mutating harness-manager commands.
+    mutating = manager_mutation_refusal(command)
+    if mutating is not None:
+        text, why = mutating
+        if len(text) > MAX_SHOWN:
+            text = text[: MAX_SHOWN - 1] + "\u2026"
+        deny(
+            f'Refused "{text}": {why}. Only harness-manager list, show, open and watch '
+            "are allowed outside the manager chat and the owner's own terminal."
+        )
+        return 0
+
+    # A manager subagent (agent_type manager with a non-empty agent_id) stays restricted to
+    # one plain allowed command rather than falling through as an unguarded session.
+    if is_manager_agent(agent):
+        _, why = parse_plain_manager_command(command)
+        if why is None:
+            return 0
+        shown = command.strip()
+        if len(shown) > MAX_SHOWN:
+            shown = shown[: MAX_SHOWN - 1] + "\u2026"
+        deny(
+            f'Refused "{shown}": {why}. A manager subagent may only run one plain '
+            "reading harness-manager command or harness-board show, ready, board or answers."
+        )
+        return 0
+
+    if not isinstance(agent, str) or agent not in GUARDED:
+        return 0  # the main session, or an agent that may write
     found = refusal(command)
     if found is None:
         return 0

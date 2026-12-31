@@ -17,6 +17,10 @@ import shlex
 
 MAX_DEPTH = 8  # how deep substitutions and child shells are followed
 
+MANAGER_AGENTS = {"harness:manager", "manager"}
+MANAGER_BOARD_READS = {"show", "ready", "board", "answers"}
+MANAGER_PUBLIC_SUBS = {"list", "show", "open", "watch"}
+
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 WRAPPERS = set(
     "env command builtin exec nohup nice timeout time caffeinate noglob nocorrect coproc xargs".split()
@@ -429,3 +433,187 @@ def stdin_program(args: list[str]) -> bool:
         if not a.startswith("-") or a.startswith(("-c", "-m")):
             return False
     return True
+
+
+def is_manager_agent(agent_type: object) -> bool:
+    """True when `agent_type` names the manager agent (plugin-qualified or bare)."""
+    return isinstance(agent_type, str) and agent_type in MANAGER_AGENTS
+
+
+def is_manager_chat(data: dict) -> bool:
+    """True for the interactive manager chat (`agent_type` is manager with no `agent_id`)."""
+    agent_id = data.get("agent_id")
+    has_id = isinstance(agent_id, str) and bool(agent_id.strip())
+    return is_manager_agent(data.get("agent_type")) and not has_id
+
+
+def parse_plain_manager_command(command: str) -> tuple[list[str] | None, str | None]:
+    """Strict quote-aware parser for one plain command allowed in the manager chat:
+    `harness-manager` with any words, or `harness-board` whose first argument is one of
+    `show`, `ready`, `board`, `answers`. Allows literal shell punctuation and backticks /
+    `$(...)` inside single quotes (and escaped backticks inside double quotes), and rejects
+    any second command, pipe, subshell, brace group/expansion, redirection, substitution,
+    leading assignment, wrapper/keyword, or disallowed binary/subcommand.
+
+    Returns `(words, None)` when allowed, else `(None, reason)` naming the rejected part.
+    """
+    text = command.strip(" \t")
+    if not text:
+        return None, "empty command is not allowed"
+    words: list[str] = []
+    buf: list[str] | None = None
+    i, n = 0, len(text)
+
+    def flush() -> None:
+        nonlocal buf
+        if buf is not None:
+            words.append("".join(buf))
+            buf = None
+
+    while i < n:
+        c = text[i]
+        if c in " \t":
+            flush()
+            i += 1
+        elif c == "\r":
+            return None, "carriage return is not allowed"
+        elif c == "\n":
+            rest = text[i + 1 :].strip()[:60]
+            if rest:
+                return None, f"newline / second command {rest!r} is not allowed"
+            return None, "newline is not allowed"
+        elif c == "#" and buf is None:
+            return None, f"comment {text[i : i + 40]!r} is not allowed"
+        elif c == "'":
+            if buf is None:
+                buf = []
+            j = text.find("'", i + 1)
+            if j < 0:
+                return None, "unclosed single quote is not allowed"
+            buf.append(text[i + 1 : j])
+            i = j + 1
+        elif text.startswith("$'", i):
+            if buf is None:
+                buf = []
+            j = i + 2
+            while j < n and text[j] != "'":
+                if text[j] == "\\":
+                    if j + 1 >= n:
+                        return None, "unclosed $'...' quote is not allowed"
+                    j += 2
+                else:
+                    j += 1
+            if j >= n:
+                return None, "unclosed $'...' quote is not allowed"
+            buf.append(unescaped(ANSI_QUOTED.match(text, i)))
+            i = j + 1
+        elif c == '"':
+            if buf is None:
+                buf = []
+            j = i + 1
+            while j < n and text[j] != '"':
+                if text[j] == "\\":
+                    if j + 1 >= n:
+                        return None, "unclosed double quote is not allowed"
+                    nxt = text[j + 1]
+                    if nxt == "\n":
+                        return None, "line continuation is not allowed"
+                    buf.append(nxt if nxt in '"\\$`' else text[j : j + 2])
+                    j += 2
+                elif text[j] == "`":
+                    end = text.find("`", j + 1)
+                    snippet = text[j : (end + 1 if end >= 0 else n)][:60]
+                    return None, f"command substitution {snippet!r} is not allowed"
+                elif text.startswith("$(", j):
+                    end = closing(text, j + 1, MAX_DEPTH)
+                    snippet = text[j : min(end + 1, n)][:60]
+                    kind = "arithmetic expansion" if text.startswith("$((", j) else "command substitution"
+                    return None, f"{kind} {snippet!r} is not allowed"
+                elif text.startswith("$[", j):
+                    return None, f"arithmetic expansion {text[j : j + 40]!r} is not allowed"
+                else:
+                    buf.append(text[j])
+                    j += 1
+            if j >= n:
+                return None, "unclosed double quote is not allowed"
+            i = j + 1
+        elif c == "\\":
+            if i + 1 >= n:
+                return None, "trailing backslash is not allowed"
+            if text[i + 1] == "\n":
+                return None, "line continuation is not allowed"
+            if buf is None:
+                buf = []
+            buf.append(text[i + 1])
+            i += 2
+        elif c == "`":
+            end = text.find("`", i + 1)
+            snippet = text[i : (end + 1 if end >= 0 else n)][:60]
+            return None, f"command substitution {snippet!r} is not allowed"
+        elif text.startswith("$(", i):
+            end = closing(text, i + 1, MAX_DEPTH)
+            snippet = text[i : min(end + 1, n)][:60]
+            kind = "arithmetic expansion" if text.startswith("$((", i) else "command substitution"
+            return None, f"{kind} {snippet!r} is not allowed"
+        elif text.startswith("$[", i):
+            return None, f"arithmetic expansion {text[i : i + 40]!r} is not allowed"
+        elif c in "<>" and text.startswith("(", i + 1):
+            end = closing(text, i + 1, MAX_DEPTH)
+            snippet = text[i : min(end + 1, n)][:60]
+            return None, f"process substitution {snippet!r} is not allowed"
+        elif c in "<>" or text.startswith("&>", i):
+            op = REDIRECT.match(text, i).group(0)
+            fd_prefix = "".join(buf) if buf is not None and "".join(buf).isdigit() and c != "&" else ""
+            after = text[i + len(op) :].lstrip(" \t")
+            target_tok = after.split()[0][:40] if after.split() else ""
+            if op in ("<<", "<<-"):
+                return None, f"heredoc redirection {fd_prefix}{op}{target_tok} is not allowed"
+            if op in (">&", "<&"):
+                return None, f"redirection {fd_prefix}{op}{target_tok} is not allowed"
+            shown = f"{fd_prefix}{op} {target_tok}".rstrip()
+            return None, f"redirection {shown} is not allowed"
+        elif text.startswith(("&&", "||"), i):
+            op = text[i : i + 2]
+            rest = text[i + 2 :].strip()[:60]
+            return None, f"second command after {op} ({rest!r}) is not allowed"
+        elif c == ";":
+            rest = text[i + 1 :].strip()[:60]
+            return None, f"second command after ; ({rest!r}) is not allowed"
+        elif c == "&":
+            rest = text[i + 1 :].strip()[:60]
+            detail = f" ({rest!r})" if rest else ""
+            return None, f"background / second command operator &{detail} is not allowed"
+        elif c == "|":
+            rest = text[i + 1 :].strip()[:60]
+            return None, f"pipe | to {rest!r} is not allowed"
+        elif c in "()":
+            return None, f"subshell operator {c!r} is not allowed"
+        elif c in "{}":
+            return None, f"brace group / expansion {c!r} is not allowed"
+        else:
+            if buf is None:
+                buf = []
+            buf.append(c)
+            i += 1
+    flush()
+    if not words:
+        return None, "empty command is not allowed"
+    first = words[0]
+    if ASSIGNMENT.match(first):
+        return None, f"leading assignment {first!r} is not allowed"
+    if first in WRAPPERS or os.path.basename(first) in WRAPPERS:
+        return None, f"wrapper {first!r} is not allowed"
+    if first in KEYWORDS:
+        return None, f"shell keyword {first!r} is not allowed"
+    if first == "harness-manager":
+        return words, None
+    if first == "harness-board":
+        if len(words) < 2:
+            return None, "harness-board requires one of: show, ready, board, answers"
+        if words[1] not in MANAGER_BOARD_READS:
+            return (
+                None,
+                f"harness-board {words[1]} is not allowed; only show, ready, board and answers are allowed",
+            )
+        return words, None
+    return None, f"command {first!r} is not allowed"

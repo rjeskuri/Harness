@@ -112,7 +112,8 @@ DEFAULT_ALLOW = (
     "harness-agents",
     "harness-compute",
     "harness-deadcode",
-    "harness-manager",
+    "harness-manager list",
+    "harness-manager show",
     "harness-runner",
     "az",
     "gcloud --version",
@@ -154,6 +155,7 @@ DEFAULT_DENY = (
 # with the words of a retired allow stays.
 RETIRED_ALLOW = frozenset({
     "harness-perms",
+    "harness-manager",
 })
 RETIRED_ASK = frozenset({"harness-pr land", "harness-pr autoland", "gh pr merge"})
 # Gemini-only allow entries whose safety is enforced per-call by gemini_pretool.py + backup_gate.py
