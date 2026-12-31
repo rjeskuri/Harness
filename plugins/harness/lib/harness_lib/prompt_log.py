@@ -17,6 +17,7 @@ import re
 import shlex
 import sqlite3
 import tempfile
+from collections import deque
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -43,12 +44,12 @@ _BEARER_RE = re.compile(r"(\bBearer\s+)[^\s'\"\\]+", re.IGNORECASE)
 _URL_CRED_RE = re.compile(r"(https?://[^/\s:@'\"\\]+:)([^/\s@'\"\\]+)(@)", re.IGNORECASE)
 _KV_SECRET_RE = re.compile(
     r"(\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH_KEY|PRIVATE_KEY|ACCESS_KEY)\s*=\s*)"
-    r"(?:'[^']*(?:'|$)|\"(?:\\.|[^\"\\])*(?:\"|$)|[^\s;]+)",
+    r"(?:'[^']*(?:'|$)|\"(?:\\[\s\S]|[^\"\\])*(?:\\)?(?:\"|$)|[^\s;]+)",
     re.IGNORECASE,
 )
 _FLAG_SECRET_RE = re.compile(
     r"(--(?:token|password|passwd|secret|api-key|auth-token)(?:=|\s+))"
-    r"(?:'[^']*(?:'|$)|\"(?:\\.|[^\"\\])*(?:\"|$)|\S+)",
+    r"(?:'[^']*(?:'|$)|\"(?:\\[\s\S]|[^\"\\])*(?:\\)?(?:\"|$)|\S+)",
     re.IGNORECASE,
 )
 _PRIVKEY_RE = re.compile(
@@ -119,15 +120,21 @@ def _strip_surrogates(text: str) -> str:
     return "".join(ch for ch in text if not (0xD800 <= ord(ch) <= 0xDFFF))
 
 
-def redact_text(text: Any, *, max_chars: int | None = None) -> str:
-    """Scrub secrets, tokens, URL passwords, UUIDs, and IPv4 addresses before persistence."""
-    cleaned = _strip_surrogates(str(text or ""))
+def _scrub_secrets(text: str) -> str:
+    """Replace secrets, tokens, URL credentials, and private keys without collapsing whitespace."""
+    cleaned = _strip_surrogates(text)
     cleaned = _PRIVKEY_RE.sub("<redacted-key>", cleaned)
     cleaned = _KV_SECRET_RE.sub(r"\1<redacted-secret>", cleaned)
     cleaned = _FLAG_SECRET_RE.sub(r"\1<redacted-secret>", cleaned)
     cleaned = _URL_CRED_RE.sub(r"\1<redacted-secret>\3", cleaned)
     cleaned = _BEARER_RE.sub(r"\1<redacted-secret>", cleaned)
     cleaned = _TOKEN_RE.sub("<redacted-secret>", cleaned)
+    return cleaned
+
+
+def redact_text(text: Any, *, max_chars: int | None = None) -> str:
+    """Scrub secrets, tokens, URL passwords, UUIDs, and IPv4 addresses before persistence."""
+    cleaned = _scrub_secrets(str(text or ""))
     cleaned = redact_azure(cleaned)
     cleaned = " ".join(cleaned.split())
     if max_chars is not None and len(cleaned) > max_chars:
@@ -249,16 +256,21 @@ _SUDO_VALUE_OPTS = frozenset({
 _SHELL_WRAPPER_BINS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 _SHELL_LONG_VALUE_OPTS = frozenset({"--rcfile", "--init-file"})
 _UV_GLOBAL_VALUE_OPTS = frozenset({
-    "-C", "--directory", "--project", "--config-file", "--cache-dir", "--color",
-    "--python-preference", "--python-downloads", "--index", "--default-index",
-    "--index-url", "--extra-index-url", "--index-strategy", "--keyring-provider",
-    "--allow-insecure-host", "--max-concurrency", "--link-mode", "--exclude-newer",
+    "-C", "--config-setting", "--directory", "--project", "--config-file", "--cache-dir",
+    "--color", "--python-preference", "--python-downloads", "--index", "--default-index",
+    "-i", "--index-url", "--extra-index-url", "-f", "--find-links", "--index-strategy",
+    "--keyring-provider", "--allow-insecure-host", "--max-concurrency", "--link-mode",
+    "--exclude-newer",
 })
 _UV_RUN_VALUE_OPTS = _UV_GLOBAL_VALUE_OPTS | frozenset({
-    "-p", "--python", "--with", "--with-editable", "--with-requirements",
-    "--with-requirements-file", "--extra", "--group", "--only-group", "--no-group",
-    "--package", "--script", "--env-file", "-m", "--module", "--resolution",
-    "--prerelease", "--fork-strategy",
+    "-p", "--python", "-w", "--with", "--with-editable", "--with-requirements",
+    "--with-requirements-file", "--extra", "--no-extra", "--group", "--only-group",
+    "--no-group", "--no-editable-package", "--package", "--env-file", "--python-platform",
+    "-P", "--upgrade-package", "--upgrade-group", "--resolution", "--prerelease",
+    "--prerelease-package", "--fork-strategy", "--exclude-newer-package",
+    "--no-sources-package", "--reinstall-package", "--config-settings-package",
+    "--no-build-isolation-package", "--no-build-package", "--no-binary-package",
+    "--refresh-package",
 })
 _GCLOUD_VALUE_OPTS = frozenset({
     "--project", "--account", "--configuration", "--impersonate-service-account",
@@ -268,6 +280,9 @@ _GCLOUD_VALUE_OPTS = frozenset({
 })
 
 
+_STDIN_SCRIPT_PATHS = frozenset({"-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"})
+
+
 def _parse_shell_invocation(words: list[str]) -> tuple[str | None, bool]:
     """Parse a child-shell invocation (`sh`/`bash`/`zsh`/`dash`/`ksh`), returning `(c_command, reads_stdin)`."""
     i = 1
@@ -275,11 +290,9 @@ def _parse_shell_invocation(words: list[str]) -> tuple[str | None, bool]:
     saw_s = False
     while i < len(words):
         tok = words[i]
-        if tok == "--":
+        if tok in ("--", "-"):
             i += 1
             break
-        if tok == "-":
-            return None, True
         if tok == "+" or not tok.startswith(("-", "+")):
             break
         if tok.startswith("--"):
@@ -297,7 +310,7 @@ def _parse_shell_invocation(words: list[str]) -> tuple[str | None, bool]:
         return (words[i] if i < len(words) else None), False
     if saw_s:
         return None, True
-    if i >= len(words) or words[i] == "-":
+    if i >= len(words) or words[i] in _STDIN_SCRIPT_PATHS:
         return None, True
     return None, False
 
@@ -631,7 +644,7 @@ def analyze_command(command: str) -> tuple[str, list[str]]:
         flags.add("leading_cd")
     flags.update(_unquoted_shell_flags(cmd) & _METACHAR_FLAGS)
 
-    primary = _strip_unquoted_pipe(_extract_primary_segment(cmd))
+    primary = _strip_unquoted_pipe(_extract_primary_segment(_scrub_secrets(cmd)))
 
     try:
         tokens = shlex.split(primary)
@@ -1405,6 +1418,7 @@ def load_events(
     cli: str | None = None,
     include_transcripts: bool = False,
     path: str | os.PathLike[str] | None = None,
+    _session_transcript_repos: dict[tuple[str, str], dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Load redacted prompt events from the last `days` days (optionally merging transcript scans)."""
     now = dt.datetime.now(dt.timezone.utc)
@@ -1448,6 +1462,13 @@ def load_events(
                 k = (str(ev.get("cli") or "").lower(), sess, cmd)
                 hook_counts[k] = hook_counts.get(k, 0) + 1
         tr_window = [ev for ev in scan_transcripts(since_days=days) if _in_window(ev)]
+        if _session_transcript_repos is not None:
+            for ev in tr_window:
+                ev_cli = str(ev.get("cli") or "").lower()
+                sess = str(ev.get("session_id") or "")
+                ev_repo = str(ev.get("repo") or "")
+                if sess and ev_repo and ev_repo != "unknown":
+                    _session_transcript_repos.setdefault((ev_cli, sess), {}).setdefault(ev_repo.lower(), ev_repo)
         # Two-pass reconciliation: reserve exact matches first so a compact-truncated prefix
         # never steals a hook record needed by a subsequent exact transcript occurrence.
         kept_indices: set[int] = set()
@@ -1493,7 +1514,7 @@ def load_events(
             for part in octets:
                 if part == "":
                     continue
-                if not part.isdigit() or len(part) > 3 or int(part) > 255:
+                if not (part.isascii() and part.isdigit()) or len(part) > 3 or int(part) > 255:
                     return False
             return True
 
@@ -1535,7 +1556,15 @@ def load_events(
             by_session.setdefault((ev_cli, sess), []).append((idx, ev))
 
         for (ev_cli, sess), group_items in by_session.items():
-            group_items.sort(key=lambda pair: (-len(_trunc_prefix(str(pair[1].get("redacted_command") or ""))), pair[0]))
+            group_items.sort(
+                key=lambda pair: (
+                    -len(_trunc_prefix(str(pair[1].get("redacted_command") or ""))),
+                    str(pair[1].get("redacted_command") or ""),
+                    str(pair[1].get("repo") or ""),
+                    str(pair[1].get("ts") or ""),
+                    pair[0],
+                )
+            )
             slots = [
                 hk
                 for hk in sorted(hook_counts)
@@ -1559,26 +1588,39 @@ def load_events(
                             redacted_edges.append(slot_idx)
                 adj.append(exact_edges + redacted_edges)
             match_slot = [-1] * len(slots)
-            matched_left: set[int] = set()
-
-            def _augment(u: int, visited: set[int]) -> bool:
-                for v in adj[u]:
-                    if v in visited:
-                        continue
-                    visited.add(v)
-                    if match_slot[v] == -1 or _augment(match_slot[v], visited):
+            match_left = [-1] * len(group_items)
+            for u_start in range(len(group_items)):
+                direct = next((v for v in adj[u_start] if match_slot[v] == -1), -1)
+                if direct != -1:
+                    match_slot[direct] = u_start
+                    match_left[u_start] = direct
+                    continue
+                parent_slot: dict[int, int] = {}
+                queue: deque[int] = deque([u_start])
+                found_slot = -1
+                while queue and found_slot == -1:
+                    u = queue.popleft()
+                    for v in adj[u]:
+                        if v in parent_slot:
+                            continue
+                        parent_slot[v] = u
+                        if match_slot[v] == -1:
+                            found_slot = v
+                            break
+                        queue.append(match_slot[v])
+                if found_slot != -1:
+                    v = found_slot
+                    while v != -1:
+                        u = parent_slot[v]
+                        prev_v = match_left[u]
                         match_slot[v] = u
-                        return True
-                return False
-
-            for u in range(len(group_items)):
-                if _augment(u, set()):
-                    matched_left.add(u)
+                        match_left[u] = v
+                        v = prev_v
             for slot_idx, owner in enumerate(match_slot):
                 if owner != -1:
                     hook_counts[slots[slot_idx]] -= 1
             for u, (idx, _) in enumerate(group_items):
-                if u not in matched_left:
+                if match_left[u] == -1:
                     kept_indices.add(idx)
 
         for idx, ev in enumerate(tr_window):
@@ -1677,9 +1719,16 @@ def build_report(
     path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Rank the recent events where a person was asked, and total the guard refusals."""
-    events = load_events(days=days, repo=None, cli=cli, include_transcripts=include_transcripts, path=path)
-    hook_session_repos: dict[tuple[str, str], str] = {}
     transcript_session_repos: dict[tuple[str, str], dict[str, str]] = {}
+    events = load_events(
+        days=days,
+        repo=None,
+        cli=cli,
+        include_transcripts=include_transcripts,
+        path=path,
+        _session_transcript_repos=transcript_session_repos,
+    )
+    hook_session_repos: dict[tuple[str, str], str] = {}
     for ev in events:
         ev_cli = str(ev.get("cli") or "").lower()
         sess = str(ev.get("session_id") or "")

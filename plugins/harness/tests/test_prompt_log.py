@@ -1661,6 +1661,154 @@ class TestPromptLog(unittest.TestCase):
                 rep_ambig,
             )
 
+    def test_codex_round7_edge_cases(self):
+        import datetime as dt
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # 1) Truncated multiline env secret must NOT leak second line into `prefix`.
+            env_prefix, _ = prompt_log.analyze_command('TOOL_SECRET="first\nsecond')
+            self.assertNotIn("second", env_prefix)
+            self.assertNotIn("first", env_prefix)
+
+            # 2) Backslash before newline or at truncation boundary must not break double-quoted redaction.
+            self.assertEqual(
+                prompt_log.redact_text('curl --password "first\nsecond\\'),
+                "curl --password <redacted-secret>",
+            )
+            self.assertEqual(
+                prompt_log.redact_text('curl --password "first\\\nsecond" https://example.org'),
+                "curl --password <redacted-secret> https://example.org",
+            )
+
+            # 3) uv run short/index value flags (-w, --find-links) unwrap to sendmail.
+            for uv_cmd in (
+                "uv run -w requests sendmail -t",
+                "uv run --find-links /tmp/wheels sendmail -t",
+            ):
+                with self.subTest(cmd=uv_cmd):
+                    self.assertTrue(prompt_log.is_ask_first(uv_cmd), uv_cmd)
+                    self.assertFalse(prompt_log.is_auto_allowed(uv_cmd), uv_cmd)
+
+            # 4) bash /dev/stdin executes mail heredoc; bash - /dev/null does NOT.
+            self.assertTrue(prompt_log.is_ask_first("bash /dev/stdin <<EOF\nmail -s hi user@example.com\nEOF"))
+            self.assertFalse(prompt_log.is_ask_first("bash - /dev/null <<EOF\nmail reminder\nEOF"))
+
+            # 5) Equal-length truncated prefixes must reconcile identically regardless of transcript order.
+            eq_sess = "round7-eq-order"
+            eq_log = self.home / ".claude" / "harness" / "prompts" / "events-r7-eq.jsonl"
+            prompt_log.record_prompt(
+                "gemini",
+                repo="Harness",
+                session_id=eq_sess,
+                source="sandbox_bypass",
+                tool="run_command",
+                command="curl https://10.20.30.40/api",
+                ts=now_iso,
+                path=eq_log,
+            )
+            eq_tr_a = {
+                "ts": now_iso, "cli": "gemini", "repo": "RepoA", "session_id": eq_sess,
+                "source": "transcript", "tool": "run_command", "prefix": "curl", "shape_flags": [],
+                "ask_first": False, "redacted_command": "curl https://10.20.30",
+                "reason": "BypassSandbox approval requested", "_truncated_command": True,
+            }
+            eq_tr_b = {
+                "ts": now_iso, "cli": "gemini", "repo": "RepoB", "session_id": eq_sess,
+                "source": "transcript", "tool": "run_command", "prefix": "curl", "shape_flags": [],
+                "ask_first": False, "redacted_command": "curl https://20.30.40",
+                "reason": "BypassSandbox approval requested", "_truncated_command": True,
+            }
+            with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=[eq_tr_a, eq_tr_b]):
+                rep_fwd = prompt_log.build_report(days=7, repo="RepoB", include_transcripts=True, path=eq_log)
+            with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=[eq_tr_b, eq_tr_a]):
+                rep_rev = prompt_log.build_report(days=7, repo="RepoB", include_transcripts=True, path=eq_log)
+            self.assertEqual(rep_fwd["total_events"], rep_rev["total_events"], (rep_fwd, rep_rev))
+
+            # 6) Reconciled transcript repo evidence must NOT be lost before session inheritance.
+            ev_sess = "round7-repo-evidence"
+            ev_log = self.home / ".claude" / "harness" / "prompts" / "events-r7-ev.jsonl"
+            prompt_log.record_prompt(
+                "gemini",
+                repo="unknown",
+                session_id=ev_sess,
+                source="sandbox_bypass",
+                tool="run_command",
+                command="curl https://a.example",
+                ts=now_iso,
+                path=ev_log,
+            )
+            ev_tr = [
+                {"ts": now_iso, "cli": "gemini", "repo": "RepoA", "session_id": ev_sess,
+                 "source": "transcript", "tool": "run_command", "prefix": "curl", "shape_flags": [],
+                 "ask_first": False, "redacted_command": "curl https://a.example",
+                 "reason": "BypassSandbox approval requested"},
+                {"ts": now_iso, "cli": "gemini", "repo": "RepoB", "session_id": ev_sess,
+                 "source": "transcript", "tool": "run_command", "prefix": "curl", "shape_flags": [],
+                 "ask_first": False, "redacted_command": "curl https://b.example",
+                 "reason": "BypassSandbox approval requested"},
+                {"ts": now_iso, "cli": "gemini", "repo": "unknown", "session_id": ev_sess,
+                 "source": "transcript", "tool": "run_command", "prefix": "curl", "shape_flags": [],
+                 "ask_first": False, "redacted_command": "curl https://c.example",
+                 "reason": "BypassSandbox approval requested"},
+            ]
+            with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=ev_tr):
+                rep_ev = prompt_log.build_report(days=7, include_transcripts=True, path=ev_log)
+            self.assertNotEqual(rep_ev["by_repo"], {"RepoB": 3}, rep_ev)
+            self.assertEqual(rep_ev["by_repo"], {"RepoB": 1, "unknown": 2}, rep_ev)
+
+            # 7) Non-ASCII superscript digit (`²`) must not crash IPv4 prefix reconciliation.
+            uni_sess = "round7-unicode-digit"
+            uni_log = self.home / ".claude" / "harness" / "prompts" / "events-r7-uni.jsonl"
+            prompt_log.record_prompt(
+                "gemini",
+                repo="Harness",
+                session_id=uni_sess,
+                source="sandbox_bypass",
+                tool="run_command",
+                command="curl https://10.20.30.40/api",
+                ts=now_iso,
+                path=uni_log,
+            )
+            uni_tr = [{
+                "ts": now_iso, "cli": "gemini", "repo": "Harness", "session_id": uni_sess,
+                "source": "transcript", "tool": "run_command", "prefix": "curl", "shape_flags": [],
+                "ask_first": False, "redacted_command": "curl https://²",
+                "reason": "BypassSandbox approval requested", "_truncated_command": True,
+            }]
+            with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=uni_tr):
+                merged_uni = prompt_log.load_events(days=7, include_transcripts=True, path=uni_log)
+            self.assertEqual(len(merged_uni), 2, merged_uni)
+
+            # 8) 1,050 repeated matching truncated prefixes in one session must not hit RecursionError.
+            big_sess = "round7-large-bipartite"
+            big_log = self.home / ".claude" / "harness" / "prompts" / "events-r7-big.jsonl"
+            big_lines = []
+            big_tr = []
+            for n in range(1050):
+                big_lines.append(json.dumps({
+                    "ts": now_iso, "cli": "gemini", "repo": "Harness", "session_id": big_sess,
+                    "source": "sandbox_bypass", "tool": "run_command", "prefix": "curl",
+                    "shape_flags": [], "ask_first": False,
+                    "redacted_command": f"curl https://example.com/item/{n}",
+                    "reason": "BypassSandbox approval requested",
+                }))
+                big_tr.append({
+                    "ts": now_iso, "cli": "gemini", "repo": "Harness", "session_id": big_sess,
+                    "source": "transcript", "tool": "run_command", "prefix": "curl",
+                    "shape_flags": [], "ask_first": False,
+                    "redacted_command": "curl https://example.com/item/",
+                    "reason": "BypassSandbox approval requested", "_truncated_command": True,
+                })
+            big_log.parent.mkdir(parents=True, exist_ok=True)
+            big_log.write_text("\n".join(big_lines) + "\n", encoding="utf-8")
+            with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=big_tr):
+                merged_big = prompt_log.load_events(days=7, include_transcripts=True, path=big_log)
+            self.assertEqual(len(merged_big), 1050)
+
 
 if __name__ == "__main__":
     unittest.main()
