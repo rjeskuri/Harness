@@ -25,6 +25,7 @@ WRAPPER_OPTIONS = {  # their options that take the next word
     "exec": {"-a"},
     "nice": {"-n", "--adjustment"},
     "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "time": {"-o", "--output", "-f", "--format"},
     "caffeinate": {"-t", "-w"},
     "xargs": set(
         "-a --arg-file -d --delimiter -E -I -J -L -n --max-args -P --max-procs -R -S -s --max-chars".split()
@@ -109,9 +110,13 @@ def closing(text: str, i: int, shell: int = 0) -> int:
                 j += 1
             elif ch == quote[-1]:
                 quote = ""
+            elif shell and quote == '"' and text.startswith("$$", j):
+                j += 1
             elif shell and quote == '"' and text.startswith("$(", j):
-                j = closing(text, j + 1, shell - 1)
+                j = closing(text, j + 1, 0 if text.startswith("$((", j) and arithmetic(text, j + 1) else shell - 1)
         elif ch == "\\":
+            j += 1
+        elif text.startswith("$$", j):
             j += 1
         elif text.startswith("$'", j):
             quote = "$'"
@@ -119,7 +124,9 @@ def closing(text: str, i: int, shell: int = 0) -> int:
         elif ch in "'\"":
             quote = ch
         elif shell and text.startswith("${", j) or braces and text.startswith("$(", j):
-            j = closing(text, j + 1, max(shell - 1, 0))
+            j = closing(text, j + 1, 0 if text.startswith("$((", j) and arithmetic(text, j + 1) else max(shell - 1, 0))
+        elif comments and text.startswith(("$((", "(("), j) and j > i and arithmetic(text, j + (ch == "$")):
+            j = closing(text, j + (ch == "$"))
         elif (
             comments and ch == "#" and text[j - 1] in " \t\n;|&(" and text[j - 2 : j - 1] != "\\"
             and not HASH_IN_PATTERN.match(text, j)
@@ -148,8 +155,8 @@ def closing(text: str, i: int, shell: int = 0) -> int:
 
 def arithmetic(text: str, i: int) -> bool:
     """Whether the brackets of the ((...)) at text[i] close together; else it holds commands, as ((a); b) does."""
-    j = closing(text, i)
-    return j == len(text) or closing(text, i + 1) == j - 1
+    k = closing(text, i + 1)
+    return k == len(text) or text[k + 1 : k + 2] == ")"
 
 
 def substitution(text: str, i: int, nested: list[str]) -> int:
@@ -240,6 +247,9 @@ def split_command(command: str, depth: int = 0) -> list[Part]:
             braces -= c == "}"
             word = (word or "") + c
             i += 1
+        elif command.startswith("$$", i):
+            word = (word or "") + "$$"
+            i += 2
         elif command.startswith("${", i):
             braces += 1
             word = (word or "") + "${"
@@ -286,6 +296,9 @@ def split_command(command: str, depth: int = 0) -> list[Part]:
                         buf.append(command[j + 1])
                     elif command[j + 1] != "\n":
                         buf.append(command[j : j + 2])
+                    j += 2
+                elif command.startswith("$$", j):
+                    buf.append("$$")
                     j += 2
                 elif command[j] == "`" or command.startswith("$(", j):
                     k = substitution(command, j, nested)
@@ -348,21 +361,18 @@ def option_at(words: list[str], k: int, valued: set) -> tuple[str, str, int]:
 
 def wrapped(words: list[str]) -> tuple[int, list[str]]:
     """Where the command's name stands in `words`, behind assignments, keywords and wrappers, and the folders that each
-    `env -C` before it moves the command to, one after the other. `env -S` makes the command itself, from its text, so
-    the name is env then."""
+    `env -C` before it moves the command to, one after the other."""
     k, folders = 0, []
     while k < len(words):
         w, name = words[k], os.path.basename(words[k])
         if ASSIGNMENT.match(w) or (w in KEYWORDS and w not in WRAPPERS):  # time is both, and may take options
             k += 1
         elif name in WRAPPERS:
-            start, valued, moves = k, WRAPPER_OPTIONS.get(name, set()), []
+            valued, moves = WRAPPER_OPTIONS.get(name, set()), []
             k += 1
             while k < len(words):
                 if words[k].startswith("-"):
                     option, value, k = option_at(words, k, valued)
-                    if name == "env" and option in ("-S", "--split-string"):
-                        return start, folders
                     moves += [value] if option in ("-C", "--chdir") else []
                 elif ASSIGNMENT.match(words[k]) or NUMBER.match(words[k]):
                     k += 1
