@@ -238,9 +238,9 @@ def _line_quote_state(text: str, start: int, pos: int) -> str | None:
         if hc == "'":
             w_start = k
             while w_start > start:
-                if text[w_start - 1].isalpha():
+                if text[w_start - 1].isalnum():
                     w_start -= 1
-                elif text[w_start - 1] == "-" and w_start >= start + 2 and text[w_start - 2].isalpha():
+                elif text[w_start - 1] == "-" and w_start >= start + 2 and text[w_start - 2].isalnum():
                     w_start -= 1
                 else:
                     break
@@ -297,6 +297,15 @@ def _quote_and_env_state_at(text: str, pos: int) -> tuple[str | None, bool, bool
             i += 1
             continue
         if quote == '"':
+            if text.startswith("$$", i):
+                i += 2
+                continue
+            if text.startswith("${", i):
+                end_b = closing(text, i + 1, MAX_DEPTH)
+                if end_b >= pos:
+                    return '"', False, False
+                i = end_b + 1
+                continue
             if ch == '"':
                 quote = None
             i += 1
@@ -805,6 +814,12 @@ def _text_substitutions_read_stdin(text: str, *, skip_redirs: bool = True, _dept
             if text.startswith("$$", i):
                 i += 2
                 continue
+            if text.startswith("${", i):
+                end_b = closing(text, i + 1, MAX_DEPTH)
+                if _text_substitutions_read_stdin(text[i + 2 : end_b], skip_redirs=False, _depth=_depth + 1):
+                    return True
+                i = end_b + 1
+                continue
             if ch == "`" or text.startswith("$(", i):
                 i = substitution(text, i, substs)
                 continue
@@ -837,10 +852,12 @@ def _text_substitutions_read_stdin(text: str, *, skip_redirs: bool = True, _dept
                 break
             i = nl + 1
             continue
+        if not braces and text.startswith(("<(", ">("), i):
+            end_ps = closing(text, i + 1, MAX_DEPTH)
+            substs.append(text[i + 2 : end_ps])
+            i = end_ps + 1
+            continue
         if skip_redirs and not braces and ch in "<>":
-            if text.startswith(("<(", ">("), i):
-                i = closing(text, i + 1, shell=1) + 1
-                continue
             op_len = 3 if text.startswith(("<<<", "<<-"), i) else (2 if text.startswith(("<<", "<&", "<>", ">>", ">|", ">&"), i) else 1)
             i = _skip_redir_word(text, i + op_len)
             continue
@@ -861,23 +878,49 @@ def _command_reads_stdin_shell(command: str, *, _depth: int = 0) -> bool:
     # Each subshell frame stores `[stdin_alive, forwarded_to_stdout, inner_pipe_alive, close_stdout_redir]`.
     sub_stack: list[list[bool]] = []
     top_pipe_alive = False
-    for idx, part in enumerate(parts):
+    idx = 0
+    while idx < len(parts):
+        part = parts[idx]
         if part.marker == "(":
-            in_r, out_r, _ = sub_redirs[open_seen] if open_seen < len(sub_redirs) else (False, False, None)
+            in_r, out_r, _, _ = sub_redirs[open_seen] if open_seen < len(sub_redirs) else (False, False, None, ())
             open_seen += 1
             prev_p = parts[idx - 1] if idx > 0 else None
-            from_pipe = bool(prev_p is not None and prev_p.sep == "|")
+            from_pipe = False
+            if prev_p is not None:
+                if prev_p.sep == "|":
+                    from_pipe = True
+                elif prev_p.marker == ")":
+                    k_look = idx
+                    while k_look < len(parts) and parts[k_look].marker == "(":
+                        k_look += 1
+                    if k_look < len(parts) and parts[k_look].marker != ")":
+                        after_c = parts[k_look].lead.rsplit(")", 1)[-1]
+                        from_pipe = after_c.startswith("|") and not after_c.startswith("||")
             if not sub_stack:
                 parent_alive = top_pipe_alive if from_pipe else True
             else:
                 parent_alive = sub_stack[-1][2] if from_pipe else sub_stack[-1][0]
             sub_stack.append([parent_alive and not in_r, False, False, out_r])
+            idx += 1
             continue
         if part.marker == ")":
             closed = sub_stack.pop() if sub_stack else None
             child_out = bool(closed is not None and closed[1] and not closed[3])
-            nxt_p = parts[idx + 1] if idx + 1 < len(parts) else None
-            piped = bool(nxt_p is not None and nxt_p.lead.rsplit(")", 1)[-1].startswith("|") and not nxt_p.lead.rsplit(")", 1)[-1].startswith("||"))
+            piped = False
+            nxt_idx = idx + 1
+            if nxt_idx < len(parts) and not parts[nxt_idx].marker and not parts[nxt_idx].words:
+                if _text_has_stdout_redir(parts[nxt_idx].text):
+                    child_out = False
+                piped = parts[nxt_idx].sep == "|"
+                idx = nxt_idx + 1
+            else:
+                k_look = nxt_idx
+                while k_look < len(parts) and parts[k_look].marker == "(":
+                    k_look += 1
+                if k_look < len(parts) and parts[k_look].marker != ")":
+                    after_c = parts[k_look].lead.rsplit(")", 1)[-1]
+                    piped = after_c.startswith("|") and not after_c.startswith("||")
+                idx += 1
             if not sub_stack:
                 top_pipe_alive = child_out if piped else False
             else:
@@ -924,6 +967,7 @@ def _command_reads_stdin_shell(command: str, *, _depth: int = 0) -> bool:
                 sub_stack[-1][2] = False
                 if forwards:
                     sub_stack[-1][1] = True
+        idx += 1
     return False
 
 
@@ -1140,6 +1184,12 @@ def _eval_fd0_redirs(
             i += 1
             continue
         if quote == '"':
+            if text.startswith("$$", i):
+                i += 2
+                continue
+            if text.startswith("${", i):
+                i = closing(text, i + 1, MAX_DEPTH) + 1
+                continue
             if text.startswith("$(", i):
                 i = closing(text, i + 1, shell=1) + 1
                 continue
@@ -1296,6 +1346,12 @@ def _text_has_stdout_redir(text: str, *, stop_at_sep: bool = False) -> bool:
             i += 1
             continue
         if quote == '"':
+            if text.startswith("$$", i):
+                i += 2
+                continue
+            if text.startswith("${", i):
+                i = closing(text, i + 1, MAX_DEPTH) + 1
+                continue
             if text.startswith("$(", i):
                 i = closing(text, i + 1, shell=1) + 1
                 continue
@@ -1421,12 +1477,74 @@ def _command_forwards_stdin(words: list[str], nested_body: str | None, *, _depth
     if words:
         return _reads_stdin_passthrough(words)
     if nested_body and _depth <= 3:
-        pipe_carries_stdin = False
-        for p_inner in split_command(nested_body):
-            if p_inner.marker:
+        parts = split_command(nested_body)
+        sub_redirs = _top_level_subshell_redirs(nested_body)
+        open_seen = 0
+        sub_stack: list[list[bool]] = []
+        top_pipe_alive = False
+        idx = 0
+        while idx < len(parts):
+            p_inner = parts[idx]
+            if p_inner.marker == "(":
+                in_r, out_r, _, _ = sub_redirs[open_seen] if open_seen < len(sub_redirs) else (False, False, None, ())
+                open_seen += 1
+                prev_p = parts[idx - 1] if idx > 0 else None
+                from_pipe = False
+                if prev_p is not None:
+                    if prev_p.sep == "|":
+                        from_pipe = True
+                    elif prev_p.marker == ")":
+                        k_look = idx
+                        while k_look < len(parts) and parts[k_look].marker == "(":
+                            k_look += 1
+                        if k_look < len(parts) and parts[k_look].marker != ")":
+                            after_c = parts[k_look].lead.rsplit(")", 1)[-1]
+                            from_pipe = after_c.startswith("|") and not after_c.startswith("||")
+                if not sub_stack:
+                    parent_alive = top_pipe_alive if from_pipe else True
+                else:
+                    parent_alive = sub_stack[-1][2] if from_pipe else sub_stack[-1][0]
+                sub_stack.append([parent_alive and not in_r, False, False, out_r])
+                idx += 1
+                continue
+            if p_inner.marker == ")":
+                closed = sub_stack.pop() if sub_stack else None
+                child_out = bool(closed is not None and closed[1] and not closed[3])
+                piped = False
+                nxt_idx = idx + 1
+                if nxt_idx < len(parts) and not parts[nxt_idx].marker and not parts[nxt_idx].words:
+                    if _text_has_stdout_redir(parts[nxt_idx].text):
+                        child_out = False
+                    piped = parts[nxt_idx].sep == "|"
+                    idx = nxt_idx + 1
+                else:
+                    k_look = nxt_idx
+                    while k_look < len(parts) and parts[k_look].marker == "(":
+                        k_look += 1
+                    if k_look < len(parts) and parts[k_look].marker != ")":
+                        after_c = parts[k_look].lead.rsplit(")", 1)[-1]
+                        piped = after_c.startswith("|") and not after_c.startswith("||")
+                    idx += 1
+                if not sub_stack:
+                    if piped:
+                        top_pipe_alive = child_out
+                    else:
+                        top_pipe_alive = False
+                        if child_out:
+                            return True
+                else:
+                    if piped:
+                        sub_stack[-1][2] = child_out
+                    else:
+                        sub_stack[-1][2] = False
+                        if child_out:
+                            sub_stack[-1][1] = True
                 continue
             from_pipe = p_inner.lead.endswith("|") and not p_inner.lead.endswith("||")
-            stage_alive = pipe_carries_stdin if from_pipe else True
+            if not sub_stack:
+                stage_alive = top_pipe_alive if from_pipe else True
+            else:
+                stage_alive = sub_stack[-1][2] if from_pipe else sub_stack[-1][0]
             gets_stdin = stage_alive and not _text_has_non_stdin_fd0_redir(p_inner.text)
             w_inner, n_inner = _unwrap_extra_wrappers(p_inner.words)
             forwards = (
@@ -1434,12 +1552,21 @@ def _command_forwards_stdin(words: list[str], nested_body: str | None, *, _depth
                 and _command_forwards_stdin(w_inner, n_inner, _depth=_depth + 1)
                 and not _text_has_stdout_redir(p_inner.text)
             )
-            if p_inner.sep == "|":
-                pipe_carries_stdin = forwards
+            if not sub_stack:
+                if p_inner.sep == "|":
+                    top_pipe_alive = forwards
+                else:
+                    top_pipe_alive = False
+                    if forwards:
+                        return True
             else:
-                pipe_carries_stdin = False
-                if forwards:
-                    return True
+                if p_inner.sep == "|":
+                    sub_stack[-1][2] = forwards
+                else:
+                    sub_stack[-1][2] = False
+                    if forwards:
+                        sub_stack[-1][1] = True
+            idx += 1
     return False
 
 
@@ -1479,6 +1606,9 @@ def _closing_shell(command: str, open_idx: int) -> int:
         if quote == '"':
             if command.startswith("$$", j):
                 j += 2
+                continue
+            if command.startswith("${", j):
+                j = closing(command, j + 1, MAX_DEPTH) + 1
                 continue
             if command.startswith("$(", j):
                 j = closing(command, j + 1, 0 if command.startswith("$((", j) and arithmetic(command, j + 1) else MAX_DEPTH) + 1
@@ -1584,6 +1714,12 @@ def _extract_subshell_heredoc(command: str, line_start: int, suffix_start: int, 
             i += 1
             continue
         if quote == '"':
+            if command.startswith("$$", i):
+                i += 2
+                continue
+            if command.startswith("${", i):
+                i = min(closing(command, i + 1, MAX_DEPTH) + 1, nl)
+                continue
             if ch == '"':
                 quote = None
             i += 1
@@ -1637,11 +1773,14 @@ def _extract_subshell_heredoc(command: str, line_start: int, suffix_start: int, 
     return None
 
 
-def _top_level_subshell_redirs(command: str, *, _depth: int = 0) -> list[tuple[bool, bool, str | None]]:
+def _top_level_subshell_redirs(
+    command: str, *, _depth: int = 0
+) -> list[tuple[bool, bool, str | None, tuple[str, ...]]]:
     """For each subshell `(...)` in `command` (matching `split_command`'s `(` markers in exact order,
     including those inside command/process substitutions and backticks), report
-    `(stdin_redirected, stdout_redirected, stdin_payload)` from redirections immediately following `)`."""
-    flags: list[tuple[bool, bool, str | None]] = []
+    `(stdin_redirected, stdout_redirected, stdin_payload, eager_redir_payloads)` from redirections
+    immediately following `)`."""
+    flags: list[tuple[bool, bool, str | None, tuple[str, ...]]] = []
     nested: list[str] = []
     quote: str | None = None
     escaped = False
@@ -1675,6 +1814,9 @@ def _top_level_subshell_redirs(command: str, *, _depth: int = 0) -> list[tuple[b
         if quote == '"':
             if command.startswith("$$", i):
                 i += 2
+                continue
+            if command.startswith("${", i):
+                i = closing(command, i + 1, MAX_DEPTH) + 1
                 continue
             if ch == "`" or command.startswith("$(", i):
                 i = substitution(command, i, nested)
@@ -1737,22 +1879,34 @@ def _top_level_subshell_redirs(command: str, *, _depth: int = 0) -> list[tuple[b
         if ch == "(":
             close_pos = _closing_shell(command, i)
             suffix = command[close_pos + 1 :] if close_pos < n else ""
-            fd0_kind, fd0_val = _eval_fd0_redirs(suffix, stop_at_sep=True)
+            redir_substs: list[tuple[str, str | int | None]] = []
+            fd0_kind, fd0_val = _eval_fd0_redirs(
+                suffix, stop_at_sep=True, collect_redir_subst_fd0=redir_substs
+            )
+            line_start = command.rfind("\n", 0, close_pos + 1) + 1 if close_pos < n else 0
             sub_payload: str | None = None
             if fd0_kind == "herestring" and isinstance(fd0_val, str):
                 sub_payload = fd0_val
             elif fd0_kind == "heredoc" and isinstance(fd0_val, int) and close_pos < n:
-                line_start = command.rfind("\n", 0, close_pos + 1) + 1
                 sub_payload = _extract_subshell_heredoc(command, line_start, close_pos + 1, fd0_val)
+            eager: list[str] = []
+            for rs_k, rs_v in redir_substs:
+                if rs_k == "herestring" and isinstance(rs_v, str):
+                    eager.append(rs_v)
+                elif rs_k == "heredoc" and isinstance(rs_v, int) and close_pos < n:
+                    body_s = _extract_subshell_heredoc(command, line_start, close_pos + 1, rs_v)
+                    if body_s is not None:
+                        eager.append(body_s)
             flags.append((
                 fd0_kind != "stdin",
                 _text_has_stdout_redir(suffix, stop_at_sep=True),
                 sub_payload,
+                tuple(eager),
             ))
         i += 1
     if _depth < MAX_DEPTH:
         for inner in nested:
-            flags.append((False, False, None))
+            flags.append((False, False, None, ()))
             flags.extend(_top_level_subshell_redirs(inner, _depth=_depth + 1))
     return flags
 
@@ -1774,9 +1928,12 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
     for p_idx, p_obj in enumerate(parts):
         if p_obj.marker == "(":
             if open_seen < len(subshell_redirs):
-                in_r, out_r, sub_pay = subshell_redirs[open_seen]
+                in_r, out_r, sub_pay, eager_pays = subshell_redirs[open_seen]
             else:
-                in_r, out_r, sub_pay = False, False, None
+                in_r, out_r, sub_pay, eager_pays = False, False, None, ()
+            for e_pay in eager_pays:
+                if _has_command_binary(e_pay, binaries, _depth=_depth + 1):
+                    return True
             open_marker_stdin_redir[p_idx] = in_r
             if sub_pay is not None:
                 open_marker_stdin_payload[p_idx] = sub_pay

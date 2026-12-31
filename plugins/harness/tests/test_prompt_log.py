@@ -2868,6 +2868,46 @@ class TestPromptLog(unittest.TestCase):
             self.assertFalse(prompt_log.is_ask_first('(echo </dev/null 3<"/dev/null$(bash >&2)") <<< \'mail demo\''))
             self.assertTrue(prompt_log.is_ask_first('(echo 3<"/dev/null$(bash >&2)" </dev/null) <<< \'mail demo\''))
 
+    def test_codex_round29_edge_cases(self):
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            # 1) Alphanumeric hyphenated possessives (`3rd-party's`) before quoted secrets redact fully.
+            for cmd, is_shell in (
+                ("tool # 3rd-party's 'PASSWORD=abc DEMO_TAIL'", True),
+                ("cat <<'EOF'\n3rd-party's 'PASSWORD=abc DEMO_TAIL'\nEOF", True),
+                ("3rd-party's 'PASSWORD=abc DEMO_TAIL'", False),
+            ):
+                red = prompt_log.redact_text(cmd, shell_command=is_shell)
+                self.assertNotIn("DEMO_TAIL", red, (cmd, red))
+                self.assertIn("<redacted-secret>", red, (cmd, red))
+
+            # 2) Double-quoted parameter expansions with inner quotes (`"${label:-"issue #42"}"`)
+            # must NOT close the outer double quote early or turn `#42` into a comment.
+            dq_hd = ': "${label:-"issue #42"}"; cat <<\'END\'\nPASSWORD= \'abc DEMO_TAIL\'\nEND'
+            dq_hd_red = prompt_log.redact_text(dq_hd, shell_command=True)
+            self.assertNotIn("DEMO_TAIL", dq_hd_red, dq_hd_red)
+            self.assertIn("<redacted-secret>", dq_hd_red, dq_hd_red)
+            self.assertTrue(
+                prompt_log.is_ask_first('(echo "${label:-"issue #42"}" "$(bash)") <<< \'mail demo\'')
+            )
+
+            # 3) Wrapped pipelines with subshells (`sh -c 'cat /dev/null | (cat)'`) track subshell stdin.
+            self.assertFalse(prompt_log.is_ask_first("sh -c 'cat /dev/null | (cat)' <<< 'mail demo' | bash"))
+            self.assertTrue(prompt_log.is_ask_first("sh -c 'cat | (cat)' <<< 'mail demo' | bash"))
+
+            # 4) Subshell pipes inside command substitutions (`(cat /dev/null) | (bash)` and `(cat) 2>/dev/null | bash`).
+            self.assertFalse(prompt_log.is_ask_first('(echo "$( (cat /dev/null) | (bash))") <<< \'mail demo\''))
+            self.assertTrue(prompt_log.is_ask_first('(echo "$( (cat) 2>/dev/null | bash)") <<< \'mail demo\''))
+
+            # 5) Subshell suffix redirection-target substitutions (`(:) <<< 'mail demo' 3<"/dev/null$(bash >&2)"`).
+            self.assertTrue(prompt_log.is_ask_first('(:) <<< \'mail demo\' 3<"/dev/null$(bash >&2)"'))
+            self.assertFalse(prompt_log.is_ask_first('(:) 3<"/dev/null$(bash >&2)" <<< \'mail demo\''))
+
+            # 6) Process substitutions inside subshells (`(cat <(echo "$(bash)")) <<< 'mail demo'`) still inspect nested shells.
+            self.assertTrue(prompt_log.is_ask_first('(cat <(echo "$(bash)")) <<< \'mail demo\''))
+
 
 if __name__ == "__main__":
     unittest.main()
