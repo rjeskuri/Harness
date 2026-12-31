@@ -748,6 +748,7 @@ class LibShellwalkTests(unittest.TestCase):
             ("[[ $x =~ ^(#|a) ]] && rm y", [["[[", "$x", "=~", "^"], ["#"], ["a"], ["]]"], ["rm", "y"]]),
             ("[[ $x == (#i)a ]] && rm y", [["[[", "$x", "=="], ["#i"], ["a", "]]"], ["rm", "y"]]),
             ("(# it's\nrm y)", [["rm", "y"]]),
+            ("(#TODO: don't forget\nrm y)", [["rm", "y"]]),
             ("((rm y); ls) && ls", [["rm", "y"], ["ls"], ["ls"]]),
             ('echo "$(echo $(( #a )))"; rm y', [["echo", '$(echo $(( #a )))'], ["rm", "y"], ["echo", "$(( #a ))"]]),
             (
