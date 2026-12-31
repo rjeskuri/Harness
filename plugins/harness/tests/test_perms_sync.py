@@ -894,7 +894,12 @@ class OneToolEntriesTest(PermsHome):
     def test_readonly_gcloud_and_harness_manager_defaults_sync_everywhere(self):
         new_defaults = (
             "gcloud compute instances describe",
+            "gcloud compute instances get-serial-port-output",
+            "gcloud compute images list",
+            "gcloud compute firewall-rules list",
+            "gcloud compute firewall-rules describe",
             "gcloud billing projects describe",
+            "gcloud billing projects list",
             "gcloud storage ls",
             "gcloud storage buckets list",
             "harness-manager",
