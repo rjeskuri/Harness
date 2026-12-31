@@ -69,6 +69,7 @@ import re
 import shlex
 import sys
 import time
+from collections import deque
 from typing import NamedTuple
 
 _LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
@@ -235,11 +236,11 @@ def parsed(
     """(the words, [(option, its value or "")]) of `args` as gh, argparse and claude read them: an option in `values`
     takes what follows its `=` or the rest of its own word (-Rx, also behind short flags, -sdRx), else the next word;
     one in `maybe` only a word that is no option, one in `lists` also those after it up to the next option."""
-    words, options, rest = [], [], list(args)
+    words, options, rest = [], [], deque(args)
     while rest:
-        word = rest.pop(0)
+        word = rest.popleft()
         if word == "--":
-            return words + rest, options
+            return words + list(rest), options
         if word == "-" or not word.startswith("-"):
             words.append(word)
             continue
@@ -251,9 +252,9 @@ def parsed(
             option, given = "-" + word[at], word[at + 1 :]
             value = given[1:] if given.startswith("=") else given
         if option in values and not given and rest and not (option in maybe and rest[0].startswith("-")):
-            value = rest.pop(0)
+            value = rest.popleft()
             while option in lists and rest and not rest[0].startswith("-"):
-                rest.pop(0)
+                rest.popleft()
         options.append((option, value))
     return words, options
 
@@ -671,7 +672,7 @@ def refusal(data: dict, command: str, notes: list, handed: Handed | None = None)
         return NO_TIME_REASON
     cwd, deadline, moved, subrole = handed  # moved: the first part that moves a head, as shown
     state = {"cwd": cwd}
-    fed = bool(INPUT.search(command))
+    fed, may_post = bool(INPUT.search(command)), "gh" in command
     prompt, before = [], None  # prompt: the newest human entry's text, once read
     written = {}  # the files an earlier part writes: the text it gives them, None when only the shell knows it
 
@@ -734,7 +735,7 @@ def refusal(data: dict, command: str, notes: list, handed: Handed | None = None)
                 named = gh_repo if not posted[0] or posted[0] in OWN_REPO else posted[0]
                 if not someone_elses(guard, named, state["cwd"], cwd, deadline):
                     return COMMENT_REASON
-        if "gh" in command:
+        if may_post:
             text = "\n".join(part.heredocs) if name in ("cat", "tee") else ""
             written.update((path, text or None) for _, path, _, _ in guard.writes(part, name, args, state["cwd"]) if path)
         before = part
