@@ -387,7 +387,7 @@ def unwrap(words: list[str]) -> tuple[list[str], list[str], int]:
                     option, value, next_k = option_at([x for x, _ in cur], k, valued)
                     if name == "env" and option in ("-S", "--split-string") and splits < MAX_DEPTH:
                         splits += 1
-                        after = cur[next_k - 1][1] + 1
+                        after = cur[min(next_k, len(cur)) - 1][1] + 1
                         cur[k:next_k] = [(part, after) for part in split_env_value(value)]
                         continue
                     moves += [value] if option in ("-C", "--chdir") else []
@@ -400,7 +400,7 @@ def unwrap(words: list[str]) -> tuple[list[str], list[str], int]:
         else:
             break
     prefix = cur[k][1] if k < len(cur) else len(words)
-    return (prefix, folders), [w for w, _ in cur[k:]]
+    return (prefix, folders), [w for w, _ in cur[k:]], [w for w, _ in cur[:k]]
 
 
 def wrapped(words: list[str]) -> tuple[int, list[str]]:
