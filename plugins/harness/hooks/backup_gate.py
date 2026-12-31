@@ -204,12 +204,12 @@ def steps(guard, command, cwd, moves):
                 opened.append(word)
             elif word in CLOSERS and opened:
                 opened.pop()
-        moved = guard.wrapped(part.words)[1]
-        wrappers = part.words[: max(len(part.words) - len(args) - 1, 0)]
+        prefix, moved = guard.wrapped(part.words)
+        wrappers = part.words[:prefix]
         unsafe = unsafe_wrapper(wrappers)
         here = None if moved or unsafe or name in REMOVERS | {"git"} and LOOPS.intersection(opened) else state["cwd"]
         yield part, name, args, here, any(os.path.basename(w) == "xargs" for w in wrappers)
-        if moved or (unsafe or name == "env") and guard.shell_script(name, args, part) is not None:
+        if moved or unsafe and guard.shell_script(name, args, part) is not None:
             state["cwd"] = None  # for a child shell of this part; the walker then puts it back
         elif name in ("cd", "pushd", "popd"):
             folder = landing(part, name, args, here, opened, wrappers)
@@ -337,7 +337,7 @@ def harmless(guard, part, name, args, form):
     bare keyword such as fi) redirecting to nothing but /dev/null or a descriptor, and behind no `env -S` or `time -o`."""
     if not all(QUIET.match(target) for target in part.targets):
         return False
-    wrappers = part.words[: max(len(part.words) - len(args) - 1, 0)]
+    wrappers = part.words[: guard.wrapped(part.words)[0]]
     if unsafe_wrapper(wrappers):
         return False
     if name:

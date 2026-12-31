@@ -106,11 +106,9 @@ try:
         PYTHON,
         SED_IN_PLACE,
         SHELLS,
-        WRAPPER_OPTIONS,
         Part,
         closing,
         command_words,
-        option_at,
         redirected,
         split_command,
         stdin_program,
@@ -428,28 +426,10 @@ def cd_target(cwd: str | None, target: str, sep: str) -> str | None:
     return path if sep == "&&" else cwd
 
 
-def env_split_script(args: list[str]) -> str | None:
-    """When `env` is given `-S`/`--split-string`, the equivalent command with that string split into words."""
-    k, before = 0, []
-    while k < len(args) and args[k].startswith("-"):
-        option, value, next_k = option_at(args, k, WRAPPER_OPTIONS["env"])
-        if option in ("-S", "--split-string"):
-            try:
-                inner = shlex.split(value)
-            except ValueError:
-                inner = value.split()
-            return shlex.join(["env", *before, *inner, *args[next_k:]])
-        before.extend(args[k:next_k])
-        k = next_k
-    return None
-
-
 def shell_script(name: str, args: list[str], part: Part) -> str | None:
-    """The program a shell, `eval`, or `env -S` runs: its -c/-S string or the heredoc it reads."""
+    """The program a shell, or eval, runs: its -c string or the heredoc it reads."""
     if name == "eval":
         return " ".join(args)
-    if name == "env":
-        return env_split_script(args)
     if name not in SHELLS:
         return None
     flags = [

@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import os
 import re
+import shlex
 
 MAX_DEPTH = 8  # how deep substitutions and child shells are followed
 
@@ -359,37 +360,58 @@ def option_at(words: list[str], k: int, valued: set) -> tuple[str, str, int]:
     return name, value, k + 1
 
 
-def wrapped(words: list[str]) -> tuple[int, list[str]]:
-    """Where the command's name stands in `words`, behind assignments, keywords and wrappers, and the folders that each
-    `env -C` before it moves the command to, one after the other. `env -S` makes the command itself, from its text, so
-    the name is env then (and `branch_guard.walk` splits and walks it)."""
-    k, folders = 0, []
-    while k < len(words):
-        w, name = words[k], os.path.basename(words[k])
+def split_env_value(value: str) -> list[str]:
+    """Words inside an `env -S`/`--split-string` value, falling back to plain whitespace on broken quotes."""
+    try:
+        return shlex.split(value)
+    except ValueError:
+        return value.split()
+
+
+def unwrap(words: list[str]) -> tuple[list[str], list[str], int]:
+    """(words from the command's name on, `env -C` folders, wrapper prefix length in `words`).
+    `env -S`/`--split-string` splits its string in place (up to MAX_DEPTH times) so every consumer sees the command."""
+    cur = [(w, idx) for idx, w in enumerate(words)]
+    k, folders, splits = 0, [], 0
+    while k < len(cur):
+        w, _ = cur[k]
+        name = os.path.basename(w)
         if ASSIGNMENT.match(w) or (w in KEYWORDS and w not in WRAPPERS):  # time is both, and may take options
             k += 1
         elif name in WRAPPERS:
-            start, valued, moves = k, WRAPPER_OPTIONS.get(name, set()), []
+            valued, moves = WRAPPER_OPTIONS.get(name, set()), []
             k += 1
-            while k < len(words):
-                if words[k].startswith("-"):
-                    option, value, k = option_at(words, k, valued)
-                    if name == "env" and option in ("-S", "--split-string"):
-                        return start, folders
+            while k < len(cur):
+                w, _ = cur[k]
+                if w.startswith("-"):
+                    option, value, next_k = option_at([x for x, _ in cur], k, valued)
+                    if name == "env" and option in ("-S", "--split-string") and splits < MAX_DEPTH:
+                        splits += 1
+                        after = cur[next_k - 1][1] + 1
+                        cur[k:next_k] = [(part, after) for part in split_env_value(value)]
+                        continue
                     moves += [value] if option in ("-C", "--chdir") else []
-                elif ASSIGNMENT.match(words[k]) or NUMBER.match(words[k]):
+                    k = next_k
+                elif ASSIGNMENT.match(w) or NUMBER.match(w):
                     k += 1
                 else:
                     break
             folders += moves[-1:]
         else:
             break
-    return k, folders
+    prefix = cur[k][1] if k < len(cur) else len(words)
+    return (prefix, folders), [w for w, _ in cur[k:]]
+
+
+def wrapped(words: list[str]) -> tuple[int, list[str]]:
+    """Where the command's name stands in `words` (the wrapper prefix length), behind assignments, keywords and
+    wrappers, and the folders that each `env -C` before it moves the command to, one after the other."""
+    return unwrap(words)[0]
 
 
 def command_words(words: list[str]) -> list[str]:
-    """`words` from the command's name on: assignments, keywords and wrappers skipped."""
-    return words[wrapped(words)[0] :]
+    """`words` from the command's name on: assignments, keywords and wrappers (including `env -S`) skipped."""
+    return unwrap(words)[1]
 
 
 def redirected(part: Part, path) -> Part:
