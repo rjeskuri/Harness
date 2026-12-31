@@ -1263,6 +1263,7 @@ class Directory(GateTest):
             ("env -u X -C{sub} rm -rf {d}; rm -f {x}", "", ["{sub}/{d}", "{x}"], True),
             ("cd {sub} && env -C .. rm -rf {d}", "", ["{d}"], True),
             ("env -C {nope} rm -f {x}", "", [], False),
+            ("time for i in 1 2; do rm -rf {d}; cd {sub}; done", "", ["{d}", "{sub}/{d}"], False),
         )
         main, wt, n = self.scene()
         for shape, where, removed, backed_up in cases:

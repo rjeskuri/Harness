@@ -599,7 +599,8 @@ class LibShellwalkTests(unittest.TestCase):
         self.assertEqual(lib.SHELLS, {"sh", "bash", "zsh", "dash", "ksh"})
         self.assertEqual(
             lib.WRAPPERS,
-            {"env", "command", "builtin", "exec", "nohup", "nice", "timeout", "xargs"},
+            {"env", "command", "builtin", "exec", "nohup", "nice", "timeout", "time", "caffeinate", "noglob",
+             "nocorrect", "xargs"},
         )
         self.assertEqual(
             lib.KEYWORDS,
@@ -736,6 +737,12 @@ class LibShellwalkTests(unittest.TestCase):
             (["if", "!", "/usr/bin/env", "-u", "X", "sudo", "rm", "x"], ["sudo", "rm", "x"]),
             (["env", "-u", "A", "-iu", "B", "--unset", "C", "-C", "dir", "X=1", "rm", "x"], ["rm", "x"]),
             (["env", "-uA", "--unset=B", "-i", "rm", "x"], ["rm", "x"]),
+            (["time", "-p", "rm", "x"], ["rm", "x"]),
+            (["/usr/bin/time", "-l", "-o", "f", "rm", "x"], ["rm", "x"]),
+            (["time", "{", "time", "rm", "x"], ["rm", "x"]),
+            (["nohup", "caffeinate", "-i", "-t", "60", "-w", "1", "rm", "x"], ["rm", "x"]),
+            (["noglob", "nocorrect", "rm", "x"], ["rm", "x"]),
+            (["X=/usr/bin/env", "-u", "x"], ["-u", "x"]),
             (["xargs", "-n", "1", "rm"], ["rm"]),
             (["xargs", "-I", "{}", "rm", "{}"], ["rm", "{}"]),
             (["xargs", "-0I", "{}", "-P", "4", "-I{}", "--max-args", "1", "rm", "{}"], ["rm", "{}"]),

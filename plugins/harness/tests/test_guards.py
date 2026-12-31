@@ -429,6 +429,8 @@ class BranchGuardBashTests(GuardTestCase):
             f"env -u GIT_DIR {push}",
             f"echo x | xargs -I {{}} {push}",
             f"timeout -k 5 60 {push}",
+            f"/usr/bin/time -l {push}",
+            f"caffeinate -i {push}",
         ):
             with self.subTest(command=command):
                 self.assertIn("a force push rewrites history", self.bash(command, cwd=wt) or "")
