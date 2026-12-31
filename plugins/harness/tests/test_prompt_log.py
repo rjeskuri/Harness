@@ -2376,6 +2376,32 @@ class TestPromptLog(unittest.TestCase):
             self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | (cat 1>/dev/null;) | bash /dev/stdin"))
             self.assertTrue(prompt_log.is_ask_first("cat <<< 'mail demo' | (cat | bash /dev/stdin)"))
 
+    def test_codex_round17_edge_cases(self):
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            # 1) Mid-word closing quote (`'password='DEMO_VALUE`) must preserve balanced quotes so later `--token` redacts.
+            two_tok = "tool --data 'password='DEMO_VALUE --data 'user=demo' --token '&DEMO_OTHER'"
+            two_red = prompt_log.redact_text(two_tok, shell_command=True)
+            self.assertNotIn("DEMO_VALUE", two_red, two_red)
+            self.assertNotIn("DEMO_OTHER", two_red, two_red)
+
+            # 2) Quoted flag values containing whitespace (`--password=& DEMO_VALUE` and `--password= &DEMO_VALUE`) redact fully.
+            for cmd in ("mysql '--password=& DEMO_VALUE'", "mysql '--password= &DEMO_VALUE'"):
+                red = prompt_log.redact_text(cmd, shell_command=True)
+                self.assertNotIn("DEMO_VALUE", red, (cmd, red))
+                self.assertIn("<redacted-secret>", red, (cmd, red))
+
+            # 3) Left-to-right FD duplication: `2>&1 1>&2` and `1>&1` keep stdout connected to the pipe.
+            self.assertTrue(prompt_log.is_ask_first("(cat <<< 'mail demo') 2>&1 1>&2 | bash /dev/stdin"))
+            self.assertTrue(prompt_log.is_ask_first("(cat <<< 'mail demo') 1>&1 | bash /dev/stdin"))
+
+            # 4) Nested subshells and `||` inside subshells track pipe connectivity accurately.
+            self.assertTrue(prompt_log.is_ask_first("cat <<< 'mail demo' | ( (cat) | bash /dev/stdin )"))
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | (cat 0</dev/null | (bash /dev/stdin))"))
+            self.assertTrue(prompt_log.is_ask_first("cat <<< 'mail demo' | (false || bash /dev/stdin)"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -206,12 +206,15 @@ def _quote_and_env_state_at(text: str, pos: int) -> tuple[str | None, bool, bool
     return None, False, len(rest) == 0
 
 
-def _scan_secret_value_end(text: str, start: int, outer_quote: str | None, *, is_flag: bool = False) -> int:
-    """Return the exclusive end index of a secret value beginning at `start`, respecting `outer_quote`
-    so nested/concatenated/truncated values are fully redacted without crossing outer quote boundaries."""
+def _scan_secret_value_end(
+    text: str, start: int, outer_quote: str | None, *, is_flag: bool = False
+) -> tuple[int, str]:
+    """Return `(val_end, closed_outer_quote)` for a secret value beginning at `start`, respecting
+    `outer_quote` so nested/concatenated/truncated values are fully redacted without unbalancing quotes."""
     n = len(text)
     i = start
     quote = outer_quote
+    closed_outer = ""
     while i < n:
         ch = text[i]
         if quote in ("'", "$'"):
@@ -221,15 +224,14 @@ def _scan_secret_value_end(text: str, start: int, outer_quote: str | None, *, is
             if ch == "'":
                 nxt = text[i + 1 : i + 2]
                 # If the outer quote closes mid-word (e.g. `'password='DEMO_VALUE`), continue scanning
-                # the remainder of the concatenated shell word outside quotes.
+                # the remainder of the concatenated shell word and report the closed quote so quotes stay balanced.
                 if nxt and not nxt.isspace() and nxt not in (";", "&", "|", ")", "\n"):
+                    closed_outer = "'"
                     quote = None
                     i += 1
                     continue
                 break
-            if not is_flag and ch in (";", "&"):
-                break
-            if ch.isspace():
+            if not is_flag and (ch in (";", "&") or ch.isspace()):
                 break
             if ch == '"':
                 i += 1
@@ -251,13 +253,12 @@ def _scan_secret_value_end(text: str, start: int, outer_quote: str | None, *, is
             if ch == '"':
                 nxt = text[i + 1 : i + 2]
                 if nxt and not nxt.isspace() and nxt not in (";", "&", "|", ")", "\n"):
+                    closed_outer = '"'
                     quote = None
                     i += 1
                     continue
                 break
-            if not is_flag and ch in (";", "&"):
-                break
-            if ch.isspace():
+            if not is_flag and (ch in (";", "&") or ch.isspace()):
                 break
             if ch == "'":
                 i += 1
@@ -306,7 +307,7 @@ def _scan_secret_value_end(text: str, start: int, outer_quote: str | None, *, is
                 i += 1
             continue
         i += 1
-    return i
+    return i, closed_outer
 
 
 def _scrub_prefixed_secrets(
@@ -340,13 +341,14 @@ def _scrub_prefixed_secrets(
                 out.append(text[pos:end_eq])
                 pos = end_eq
                 continue
-        val_end = _scan_secret_value_end(text, match.end(), outer_quote, is_flag=is_flag)
+        val_end, closed_outer = _scan_secret_value_end(text, match.end(), outer_quote, is_flag=is_flag)
         if val_end == match.end():
             out.append(text[pos : match.end()])
             pos = match.end()
             continue
         out.append(text[pos : match.start()])
         out.append(prefix)
+        out.append(closed_outer)
         out.append("<redacted-secret>")
         pos = val_end
     return "".join(out)
@@ -722,7 +724,9 @@ def _text_has_non_stdin_fd0_redir(text: str, *, stop_at_sep: bool = False) -> bo
 
 
 def _text_has_stdout_redir(text: str, *, stop_at_sep: bool = False) -> bool:
-    """True if `text` contains an unquoted FD-1 (`>`, `1>`, `>>`, `1>>`, `&>`, `>|`, `1>&2`) stdout redirection."""
+    """True if `text` diverts FD 1 away from the pipe after evaluating unquoted output redirections
+    left to right (so `2>&1 1>&2` and `1>&1` keep FD 1 connected, while `1>&2` and `1>/dev/null` divert it)."""
+    fd_map: dict[str, str] = {"1": "pipe", "2": "stderr"}
     quote: str | None = None
     escaped = False
     i = 0
@@ -761,23 +765,40 @@ def _text_has_stdout_redir(text: str, *, stop_at_sep: bool = False) -> bool:
             break
         if ch == ">":
             prev = text[i - 1] if i > 0 else ""
-            if prev == "&":
-                return True
             if prev == "<":
                 i += 1
+                continue
+            if prev == "&":
+                fd_map["1"] = "file"
+                fd_map["2"] = "file"
+                i += 2 if text[i + 1 : i + 2] == ">" else 1
                 continue
             fd_start = i
             while fd_start > 0 and text[fd_start - 1].isascii() and text[fd_start - 1].isdigit():
                 fd_start -= 1
             fd_str = text[fd_start:i]
             preceded_by_word = fd_start > 0 and text[fd_start - 1] not in " \t\r\n;|&()"
-            if (not fd_str) or (not preceded_by_word and fd_str == "1"):
-                return True
-            if text[i + 1 : i + 2] == ">":
-                i += 2
+            lhs = "1" if (not fd_str or preceded_by_word) else fd_str
+            nxt = text[i + 1 : i + 2]
+            if nxt == "&":
+                j = i + 2
+                while j < n and text[j] in " \t":
+                    j += 1
+                k = j
+                while k < n and text[k].isascii() and text[k].isdigit():
+                    k += 1
+                if k > j and (k == n or text[k] in " \t\r\n;|&()<>"):
+                    rhs = text[j:k]
+                    fd_map[lhs] = fd_map.get(rhs, f"fd{rhs}")
+                else:
+                    fd_map[lhs] = "file"
+                i = max(k, i + 2)
                 continue
+            fd_map[lhs] = "file"
+            i += 2 if nxt in (">", "|") else 1
+            continue
         i += 1
-    return False
+    return fd_map.get("1") != "pipe"
 
 
 def _top_level_subshell_redirs(command: str) -> list[tuple[bool, bool]]:
@@ -929,10 +950,23 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                         marker = parts[j].marker
                         if marker == "(":
                             is_redir = open_marker_stdin_redir.get(j, False)
-                            if not sub_stack and is_redir:
-                                break
-                            parent_redir = bool(sub_stack and sub_stack[-1][0])
-                            sub_stack.append([parent_redir or is_redir, False, False])
+                            if not sub_stack:
+                                if is_redir:
+                                    break
+                                sub_stack.append([False, False, False])
+                            else:
+                                # Determine if this nested subshell receives stdin from the parent's internal pipe.
+                                prev_p = parts[j - 1] if j > 0 else None
+                                from_parent_pipe = bool(
+                                    prev_p is not None
+                                    and (
+                                        prev_p.sep == "|"
+                                        or (prev_p.marker == ")" and _pipe_after_close(j - 1) != -1)
+                                    )
+                                )
+                                parent_frame = sub_stack[-1]
+                                parent_blocks = (not parent_frame[2]) if from_parent_pipe else parent_frame[0]
+                                sub_stack.append([parent_blocks or is_redir, False, False])
                             j += 1
                             continue
                         if marker == ")":
@@ -945,7 +979,18 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                                     break
                                 j = nxt_after
                                 continue
-                            if closed_frame is not None and closed_frame[1] and not close_marker_stdout_redir.get(j, False):
+                            child_out = bool(
+                                closed_frame is not None
+                                and closed_frame[1]
+                                and not close_marker_stdout_redir.get(j, False)
+                            )
+                            nxt_after = _pipe_after_close(j)
+                            if nxt_after != -1:
+                                sub_stack[-1][2] = child_out
+                                j = nxt_after
+                                continue
+                            sub_stack[-1][2] = False
+                            if child_out:
                                 sub_stack[-1][1] = True
                             j += 1
                             continue
@@ -971,7 +1016,7 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                             break
                         # Inside a subshell: track exact stdin -> inner pipe -> subshell stdout flow.
                         frame = sub_stack[-1]
-                        from_inner_pipe = parts[j].lead.endswith("|")
+                        from_inner_pipe = parts[j].lead.endswith("|") and not parts[j].lead.endswith("||")
                         reads_here = (frame[2] if from_inner_pipe else not frame[0]) and not cmd_disconnects_stdin
                         if reads_here:
                             down_words, down_nested = unwrapped[j]
