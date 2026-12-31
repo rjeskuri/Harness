@@ -900,6 +900,7 @@ class LandOwnerTests(GuardTestCase):
             "cd /tmp && echo ready; cmux send --surface surface:4 yes",
             "sh -c 'cmux send --surface surface:4 yes'",
             "echo yes | cmux paste --surface surface:4 -",
+            "cmux send -- --help",
         )
         sessions = (("the main Claude session", False), ("a subagent", True), ("the main Codex session", CODEX_MAIN),
                     ("the main Gemini session", GEMINI_MAIN))
@@ -933,10 +934,10 @@ class LandOwnerTests(GuardTestCase):
                 "cmux vm terminal read box 3",
                 "cmux diff --source branch --layout unified",
                 "git diff | cmux diff - --layout split",
-                "cmux vm dev box . --layout dev.json",
                 "cmux new-split right --command '# worker: claude\nclaude'",
                 "cmux new-split right --command 'claude --bg hello\necho done'",
                 "cmux new-split right --command 'bash -c \"claude -p hello\"\necho done'",
+                "cmux new-split right --command 'v=$(claude --version)\necho done'",
                 """cmux rpc workspace.create '{"title": "build", "command": {"nested": ["yes"]}}'""",
                 "cmux new-split right --command \"$(cat <<'EOF'\nharness-agents --watch\nEOF\n)\"",
                 "cmux new-split right --command 'echo a first line that is longer\necho \"$(claude --version)\"'",
@@ -1065,6 +1066,7 @@ class LandOwnerTests(GuardTestCase):
             ("jq . pane.json | cmux rpc workspace.create -", None),
             ('cmux rpc surface.respawn "$PARAMS"', None),
             ('cmux new-workspace --layout "$(cat layout.json)"', None),
+            ("cmux vm dev box . --layout dev.json", None),
             ("head -1 pane.json | cmux rpc surface.new_terminal -", None),
             ("cmux new-split right --command $'harness-pr land 57'", 57),
             ("cmux new-split right --command \"$(cat <<'EOF'\nharness-pr land 57\nEOF\n)\"", 57),
@@ -1072,6 +1074,8 @@ class LandOwnerTests(GuardTestCase):
             ("claude --bg --exec \"$(cat <<'EOF'\ngh pr merge 57 --squash\nEOF\n)\"", 57),
             ('claude --bg --exec "$(cat - <<EOF\ngh pr merge 57 --squash\nEOF\n)"', 57),
             ("claude --bg \"$(cat <<'EOF'\n/harness:land 57\nEOF\n)\"", None),
+            ("echo \"$(cat <<'EOF'\n/harness:land 57\nEOF\n)\" | claude -p", None),
+            ("sh -c \"$(cat <<'EOF'\ngh pr merge 57\nEOF\n)\"", 57),
             ("env -u CLAUDECODE claude --bg '/harness:land 57'", None),
         )
         for command, pr in rows:
@@ -1126,6 +1130,8 @@ class LandOwnerTests(GuardTestCase):
         commands = (
             "gh issue comment 12 --body 'Yes, keep the old check'",
             "gh issue comment 12 -b yes",
+            "gh issue comment 12 -b -h",
+            "gh issue comment 12 --body --help",
             "gh issue comment --body=yes 12 -R o/proj",
             "gh issue comment 12 -R o/another --body yes",
             "cat > marked.md <<'EOF'\nYes, keep the old check\nEOF\ngh issue comment 12 --body-file marked.md",
