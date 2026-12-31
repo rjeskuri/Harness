@@ -105,7 +105,7 @@ LAUNCH_FLAGS = {"--bg", "--background", "-p", "--print"}
 RESUMES = {"-r", "--resume", "-c", "--continue", "--from-pr", "--teleport"}  # claude's ways into a chat that exists
 INPUT = re.compile(r"<(?!\(|\s*/dev/null\b)")  # what gives some part of a command a stdin, beside a pipe
 HEREDOC_TEXT = re.compile(r"(--[\w-]+=)?\$\((.*)\)$", re.S)  # an argument that may be a "$(cat <<EOF ...)"
-PLAIN_WORD = re.compile(r"[\w./~:-]+$")  # no JSON, as in `cmux diff --layout unified`
+DIFF_LAYOUTS = {"split", "unified"}  # cmux diff's --layout modes, not JSON workspace layouts
 CLAUDE_LISTS = set(  # claude's options that take every word up to the next option
     "--add-dir --allowedTools --allowed-tools --betas --channels --dangerously-load-development-channels "
     "--disallowedTools --disallowed-tools --file --mcp-config --tools".split()
@@ -342,19 +342,19 @@ def starts_land(text: str) -> bool:
     return text.split()[:1] == [LAND_COMMAND]
 
 
-def stdin(part, before) -> list[str]:
+def stdin(part, before, before_args: list[str] = ()) -> list[str]:
     """What the command shows of a part's stdin: its heredocs and here-strings, and the words and heredocs of the
     command piped into it."""
-    piped = before.words[1:] + before.heredocs if before is not None and before.sep == "|" else []
+    piped = list(before_args) + before.heredocs if before is not None and before.sep == "|" else []
     return part.heredocs + part.inputs + piped
 
 
-def land_launch(args: list[str], part, before, in_pane: bool = False) -> bool:
+def land_launch(args: list[str], part, before, before_args: list[str] = (), in_pane: bool = False) -> bool:
     """Whether a `claude` part starts a session (one of LAUNCH_FLAGS, or any that runs in a pane) whose prompt starts
     with /harness:land: one of its arguments, its heredocs or here-strings, or the words of the command piped into it."""
     if not in_pane and not LAUNCH_FLAGS.intersection(args):
         return False
-    return any(starts_land(text) for text in args + stdin(part, before))
+    return any(starts_land(text) for text in args + stdin(part, before, before_args))
 
 
 def prompts_a_chat(args: list[str], fed: bool) -> bool:
@@ -387,22 +387,26 @@ def read_object(text: str, found: list) -> bool:
         return False
 
 
-def cmux_json(guard, args: list[str], part, before) -> list[tuple[str, object]] | None:
-    """Each (key, value) in the JSON a `cmux` part passes on: a `--layout`, the words of an rpc call, and for its `-`
-    what the command shows of its stdin. None when one of them cannot be read here; a plain word is none."""
+def cmux_json(guard, args: list[str], part, before, before_args: list[str] = ()) -> list[tuple[str, object]] | None:
+    """Each (key, value) in the JSON a `cmux` part passes on: a `--layout` (not `cmux diff`'s split/unified mode),
+    the words of an rpc call, and for its `-` what the command shows of its stdin. None when one of them cannot be
+    read here."""
     words = guard.plain_args(args, CMUX_VALUES)
-    texts = [guard.option_value(args, ("--layout",)), *(words[2:] if words[:1] == ["rpc"] else [])]
+    layout = guard.option_value(args, ("--layout",))
+    if words[:1] == ["diff"] and layout in DIFF_LAYOUTS:
+        layout = None
+    texts = [layout, *(words[2:] if words[:1] == ["rpc"] else [])]
     found: list = []
     for text in filter(None, texts):
-        read = [read_object(shown, found) for shown in (stdin(part, before) if text == "-" else [text])]
-        if not any(read) and (text == "-" or not PLAIN_WORD.match(text)):
+        read = [read_object(shown, found) for shown in (stdin(part, before, before_args) if text == "-" else [text])]
+        if not any(read):
             return None
     return found
 
 
 def types_into_a_pane(guard, args: list[str], told: list[tuple[str, object]]) -> bool:
     """Whether a `cmux` part puts text or keys into a terminal pane; `told` is its cmux_json."""
-    if "--help" in args:
+    if "--help" in (args[: args.index("--")] if "--" in args else args):
         return False
     words = guard.plain_args(args, CMUX_VALUES)
     if words[:1] == ["rpc"]:
@@ -412,13 +416,27 @@ def types_into_a_pane(guard, args: list[str], told: list[tuple[str, object]]) ->
     return words[:1] != [] and words[0] in TYPING
 
 
+def runs_a_chat(guard, parts, depth: int = 0) -> bool:
+    """Whether any top-level part in `parts`, or a child shell it starts, runs an interactive `claude`."""
+    if depth > guard.MAX_DEPTH:
+        return False
+    for part in parts:
+        words = guard.command_words(part.words)
+        name, args = (os.path.basename(words[0]), words[1:]) if words else ("", [])
+        if name == "claude" and not LAUNCH_FLAGS.intersection(args):
+            return True
+        script = guard.shell_script(name, args, part)
+        if script is not None and runs_a_chat(guard, [p for p in guard.split_command(script) if p.end >= 0], depth + 1):
+            return True
+    return False
+
+
 def types_into_a_chat(guard, text: str) -> bool:
     """Whether a terminal that `text` is typed into passes a line of it on to a chat: one below a `claude` without
     LAUNCH_FLAGS, which another shell may run, a comment too."""
     last_break = text.rstrip().rfind("\n")
-    above = [part.text for part in guard.split_command(text) if 0 <= part.end <= last_break]
-    run = (step for each in above for step in guard.walk({"cwd": None}, each))
-    return any(name == "claude" and not LAUNCH_FLAGS.intersection(args) for _, name, args in run)
+    above = [part for part in guard.split_command(text) if 0 <= part.end <= last_break]
+    return runs_a_chat(guard, above)
 
 
 def last_words(args: list[str], skip: int) -> list[str]:
@@ -461,12 +479,12 @@ def comment(args: list[str], read) -> tuple[str | None, list[str | None]] | None
     repository is None for the checkout's own. read(path) gives a file's text, "-" being the part's stdin; None is a
     text that cannot be known. A GraphQL query like that counts as writing one when the call passes a `body` too, or its
     whole request as such a text."""
-    if "--help" in args or "-h" in args:
-        return None
     for name, values in COMMENTS.items():
         words, options = parsed(args, values)
         if tuple(words[:2]) != name:
             continue
+        if asks_for_help(options):
+            return None
         said = ("-b", "--body") if values is BODY_VALUES else ("-c", "--comment")
         texts = [value for option, value in options if option in said]
         if values is BODY_VALUES:
@@ -475,7 +493,7 @@ def comment(args: list[str], read) -> tuple[str | None, list[str | None]] | None
         url = next(filter(None, map(ITEM_URL.match, words[2:])), None)
         return (url.group(1) if url else last(options, "-R", "--repo"), texts) if texts else None
     words, options = parsed(args, API_VALUES)
-    if words[:1] != ["api"]:
+    if words[:1] != ["api"] or asks_for_help(options):
         return None
     fields = []
     for option, value in options:
@@ -673,7 +691,7 @@ def refusal(data: dict, command: str, notes: list, handed: Handed | None = None)
     cwd, deadline, moved, subrole = handed  # moved: the first part that moves a head, as shown
     state = {"cwd": cwd}
     fed, may_post = bool(INPUT.search(command)), "gh" in command
-    prompt, before = [], None  # prompt: the newest human entry's text, once read
+    prompt, before, before_args = [], None, []  # prompt: the newest human entry's text, once read
     written = {}  # the files an earlier part writes: the text it gives them, None when only the shell knows it
 
     def not_the_owner(number: int) -> str:
@@ -686,6 +704,7 @@ def refusal(data: dict, command: str, notes: list, handed: Handed | None = None)
         return "" if lands(prompt[0], number) else f"the newest prompt the owner typed is not /harness:land {number}"
 
     for part, name, args in guard.walk(state, command):
+        raw_args = args
         args = [spelled_out(guard, word) for word in args]
         fed = fed or "|" in part.lead.replace("||", "")
         if subrole:
@@ -693,14 +712,16 @@ def refusal(data: dict, command: str, notes: list, handed: Handed | None = None)
             if why:
                 return why
         hands_on, here = [], state["cwd"]
+        if args != raw_args and name in guard.SHELLS | {"eval"}:
+            hands_on = [guard.shell_script(name, args, part) or ""]
         if name == "claude":
-            if land_launch(args, part, before, in_pane=not own):
+            if land_launch(args, part, before, before_args, in_pane=not own):
                 return LAUNCH_REASON
             if prompts_a_chat(args, fed):
                 return RESUME_REASON
             hands_on = [last(parsed(args, CLAUDE_VALUES, CLAUDE_LISTS, CLAUDE_MAYBE)[1], "--exec") or ""]
         if name == "cmux":
-            told = cmux_json(guard, args, part, before)
+            told = cmux_json(guard, args, part, before, before_args)
             if types_into_a_pane(guard, args, told or []):
                 return TYPING_REASON
             if told is None:
@@ -738,7 +759,7 @@ def refusal(data: dict, command: str, notes: list, handed: Handed | None = None)
         if may_post:
             text = "\n".join(part.heredocs) if name in ("cat", "tee") else ""
             written.update((path, text or None) for _, path, _, _ in guard.writes(part, name, args, state["cwd"]) if path)
-        before = part
+        before, before_args = part, args
         if any(os.path.basename(word) == "xargs" for word in front):
             args = [*args, "$(xargs)"]  # it adds words only the shell knows
         land = finishing(guard, name, args) or landing(guard, name, args)
