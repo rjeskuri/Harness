@@ -921,6 +921,7 @@ class Parts(GateTest):
             ("rm -rf {d} >/dev/null 2>&1; echo ok 2>&1", ""),
             ("ls {d} > /dev/null && rm -rf {d}", ""),
             ("cd sub && rm -rf {d} && git status", "sub"),          # a read-only git part is harmless (#328)
+            ("env -uSHELL rm -rf {d}", ""),                         # -u's value holding S is not -S
         )
         undecided = (
             ("rm -rf {d} && python3 build.py", ""),
@@ -931,6 +932,8 @@ class Parts(GateTest):
             ("cat {d}/keep.bin && rm -rf {d}", ""),
             ("cd sub && rm -rf {d} && git add -A", "sub"),
             ("rm -rf {d} && echo built >> out-{w}.log", ""),
+            ("env -S 'X=1' true; rm -rf {d}", ""),                  # env -S keeps the folder for later parts
+            ("/usr/bin/time -o /dev/null true; rm -rf {d}", ""),    # time -o keeps the folder for later parts
         )
         store = self.global_store()
         for k, (shape, where) in enumerate(allowed + undecided):
