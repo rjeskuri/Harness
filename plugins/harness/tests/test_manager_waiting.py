@@ -66,7 +66,7 @@ class ManagerWaiting(ManagerTest):
         self.assertHas(item, kind="chat", project="alpha", title="Look at the logs")
         self.assertIn("permission", item["what"])
         self.assertIn("open", item["suggestion"])
-        self.assertIn("claude attach c0000001", item["command"])
+        self.assertEqual(item["command"], f"harness-manager watch {item['number']}")
         self.assertNotIn(KEEP, " ".join(strings(item)) + text)
         self.assertPrinted(data, text)
 

@@ -825,5 +825,176 @@ class OpsBeforeValuesTests(GuardTestCase):
         self.assertEqual(self.decide("branch_guard.py", "Write", inside), f"On main in proj. {ADVICE}")
 
 
+class ManagerGuardTests(GuardTestCase):
+    """#916: readonly_bash.py limits the manager chat to one plain harness-manager or reading harness-board command,
+    and denies mutating harness-manager commands in every other session (Claude, Codex, Gemini, and subagents)."""
+
+    def guard(self, command: str, *, agent_type: str | None = None, agent_id: str | None = None) -> str | None:
+        payload = self.payload("Bash", {"command": command}, self.tmp)
+        if agent_type is not None:
+            payload["agent_type"] = agent_type
+        if agent_id is not None:
+            payload["agent_id"] = agent_id
+        return self.decision(self.run_hook("readonly_bash.py", payload))
+
+    def test_the_manager_runs_only_its_own_tools(self):
+        # Manager chat: agent_type is harness:manager with NO agent_id.
+        allowed = (
+            "harness-manager show 3",
+            "harness-manager list",
+            "harness-manager list --json",
+            "harness-manager hold beta",
+            "harness-manager release beta",
+            "harness-manager watch 4",
+            'harness-manager add --project alpha --code --words "add a dark mode"',
+            "harness-manager add --project alpha --code --words 'fix `foo` in parser'",
+            "harness-manager future-subcommand --flag 1",
+            "harness-board show 12 --markdown --repo /tmp/alpha",
+            "harness-board ready --repo /tmp/alpha",
+            "harness-board board --repo /tmp/alpha",
+            "harness-board answers 12 --repo /tmp/alpha",
+        )
+        for command in allowed:
+            with self.subTest(allowed=command):
+                self.assertIsNone(self.guard(command, agent_type="harness:manager"))
+
+        # Denied: anything else, or any chaining, pipe, substitution, redirection, assignment or wrapper.
+        denied = (
+            ("git status", ("git status",)),
+            ("ls -la", ("ls",)),
+            ("harness-board promote 12", ("harness-board promote 12", "promote")),
+            ("harness-board status 12 ready", ("harness-board status", "status")),
+            ("harness-board park 12 --reason stuck", ("harness-board park", "park")),
+            ("harness-board --repo show promote 12", ("harness-board",)),
+            ("harness-board", ("harness-board",)),
+            ("harness-manager list > /tmp/x", ("/tmp/x", ">", "redirect")),
+            ("harness-manager list >> /tmp/x", ("/tmp/x", ">>", "redirect")),
+            ("harness-manager list 2>&1", ("2>&1", "redirect", "harness-manager list")),
+            ("harness-manager list < /tmp/x", ("/tmp/x", "<", "redirect")),
+            ("harness-manager list <<< hi", ("hi", "<<<", "redirect")),
+            ("harness-manager list <<EOF\nhi\nEOF", ("EOF", "heredoc", "here-doc", "redirect")),
+            ("harness-manager list; rm x", ("rm x", ";", "second")),
+            ("harness-manager list && harness-manager show 1", ("harness-manager show 1", "&&", "second")),
+            ("harness-manager list || harness-manager show 1", ("harness-manager show 1", "||", "second")),
+            ("harness-manager list\nharness-manager show 1", ("harness-manager show 1", "second", "newline")),
+            ("harness-manager list &", ("&", "background", "second", "harness-manager list")),
+            ("harness-manager list | sh", ("sh", "|", "pipe")),
+            ("harness-manager list | head -5", ("head -5", "|", "pipe")),
+            ("(harness-manager list)", ("(", "subshell", "harness-manager list")),
+            ("X=1 harness-manager list", ("X=1", "assignment")),
+            ("env X=1 harness-manager list", ("env", "X=1", "wrapper")),
+            ('harness-manager show "$(harness-board promote 12)"', ("harness-board promote 12", "substitution", "$(")),
+            ('harness-manager show "`harness-board promote 12`"', ("harness-board promote 12", "substitution", "`")),
+            ('harness-manager show "$(harness-manager list)"', ("harness-manager list", "substitution", "$(")),
+            ("harness-manager show <(harness-manager list)", ("harness-manager list", "substitution", "<(")),
+            ('bash -c "harness-board promote 12"', ("bash",)),
+            ('bash -c "harness-manager list"', ("bash",)),
+            ("harness-manager add --words `id`", ("id", "`", "substitution")),
+            ('harness-manager add --words "fix `id`"', ("id", "`", "substitution")),
+        )
+        for command, needles in denied:
+            with self.subTest(denied=command):
+                reason = self.guard(command, agent_type="harness:manager")
+                self.assertIsNotNone(reason, f"expected deny for {command!r}")
+                low = reason.lower()
+                self.assertTrue(
+                    any(needle.lower() in low for needle in needles),
+                    f"reason for {command!r} should name the part ({needles!r}), got: {reason!r}",
+                )
+
+    def test_changes_belong_to_the_manager_chat(self):
+        non_manager_sessions = (
+            ("main", None, None),
+            ("coder subagent", "harness:coder", "agent-1"),
+            ("reviewer subagent", "harness:reviewer", "agent-1"),
+            ("planner", "harness:planner", None),
+            ("manager subagent", "harness:manager", "agent-1"),
+            ("codex main", None, "codex-main"),
+            ("gemini main", None, "gemini-main"),
+        )
+        mutating = (
+            "harness-manager release beta",
+            "harness-manager hold beta",
+            'harness-manager add --project alpha --code --words "x"',
+            "true; harness-manager start",
+            "harness-manager read-usage",
+            "harness-manager future-cmd 99",
+            "/usr/local/bin/harness-manager release beta",
+            "FOO=1 harness-manager release beta",
+            "env harness-manager start",
+            'bash -c "harness-manager release beta"',
+            'echo "$(harness-manager hold beta)"',
+        )
+        for label, agent_type, agent_id in non_manager_sessions:
+            for command in mutating:
+                with self.subTest(session=label, denied=command):
+                    reason = self.guard(command, agent_type=agent_type, agent_id=agent_id)
+                    self.assertIsNotNone(reason, f"expected deny for {command!r} in {label}")
+                    low = reason.lower()
+                    self.assertIn("manager", low, f"reason must name manager chat: {reason!r}")
+                    self.assertIn("terminal", low, f"reason must name owner's terminal: {reason!r}")
+
+        # Allowed reading/opening commands and unrelated commands keep today's behavior.
+        for label, agent_type, agent_id in non_manager_sessions:
+            if agent_type == "harness:manager":
+                # A manager subagent is still restricted from git, while reading harness-manager stays allowed.
+                for command in ("harness-manager list", "harness-manager show 3", "harness-manager watch 2"):
+                    with self.subTest(session=label, allowed=command):
+                        self.assertIsNone(self.guard(command, agent_type=agent_type, agent_id=agent_id))
+                continue
+            for command in (
+                "harness-manager list",
+                "harness-manager list --json",
+                "harness-manager show 3",
+                "harness-manager open",
+                "harness-manager watch 2",
+                "git status",
+            ):
+                with self.subTest(session=label, allowed=command):
+                    self.assertIsNone(self.guard(command, agent_type=agent_type, agent_id=agent_id))
+            # Other commands are judged as before: writes allowed in main/coder/codex/gemini, denied in reviewer/planner.
+            write_reason = self.guard("echo hi > /tmp/x", agent_type=agent_type, agent_id=agent_id)
+            if agent_type in ("harness:reviewer", "harness:planner"):
+                self.assertIsNotNone(write_reason, f"{label} should still deny writes")
+            else:
+                self.assertIsNone(write_reason, f"{label} should still allow unrelated commands")
+
+        # End-to-end through the Codex and Gemini adapters (which send codex-main and gemini-main).
+        codex_deny = self.run_hook(
+            "codex_pretool.py",
+            {"tool_name": "Bash", "tool_input": {"command": "harness-manager release beta"}, "cwd": str(self.tmp)},
+        )
+        codex_reason = self.decision(codex_deny)
+        self.assertIsNotNone(codex_reason, "codex_pretool.py should deny harness-manager release")
+        self.assertIn("manager", codex_reason.lower())
+        self.assertIn("terminal", codex_reason.lower())
+        codex_allow = self.run_hook(
+            "codex_pretool.py",
+            {"tool_name": "Bash", "tool_input": {"command": "harness-manager list"}, "cwd": str(self.tmp)},
+        )
+        self.assertIsNone(self.decision(codex_allow))
+
+        gemini_deny = self.run_hook(
+            "gemini_pretool.py",
+            {
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "harness-manager release beta"}},
+                "cwd": str(self.tmp),
+            },
+        )
+        self.assertTrue(gemini_deny.stdout.strip(), "gemini_pretool.py should deny harness-manager release")
+        gemini_out = json.loads(gemini_deny.stdout)
+        self.assertEqual(gemini_out.get("decision"), "deny", gemini_out)
+        self.assertIn("manager", gemini_out.get("reason", "").lower())
+        self.assertIn("terminal", gemini_out.get("reason", "").lower())
+        gemini_allow = self.run_hook(
+            "gemini_pretool.py",
+            {
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "harness-manager list"}},
+                "cwd": str(self.tmp),
+            },
+        )
+        self.assertEqual(gemini_allow.stdout.strip(), "")
+
+
 if __name__ == "__main__":
     unittest.main()
