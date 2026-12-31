@@ -197,7 +197,8 @@ def _is_comment_hash(text: str, i: int) -> bool:
 
 
 def _line_quote_state(text: str, start: int, pos: int) -> str | None:
-    """Return active quote (`'`, `"`, `$'`, or `None`) across `text[start:pos]`."""
+    """Return active quote (`'`, `"`, `$'`, or `None`) across `text[start:pos]`,
+    ignoring English contractions/possessives (`don't`, `users'`, `I'm`) while keeping option quotes (`-d'...'`)."""
     q: str | None = None
     esc = False
     k = start
@@ -234,8 +235,22 @@ def _line_quote_state(text: str, start: int, pos: int) -> str | None:
             q = "$'"
             k += 2
             continue
-        if hc in ("'", '"'):
-            q = hc
+        if hc == "'":
+            w_start = k
+            while w_start > start and text[w_start - 1].isalpha():
+                w_start -= 1
+            if (
+                k > w_start
+                and (w_start == start or text[w_start - 1] in ' \t(["\u201c\u201d')
+                and ((k - w_start >= 2) or (text[w_start] == "I" and text[k + 1 : k + 2].isalpha()))
+            ):
+                k += 1
+                continue
+            q = "'"
+            k += 1
+            continue
+        if hc == '"':
+            q = '"'
             k += 1
             continue
         k += 1
@@ -415,6 +430,7 @@ def _scrub_prefixed_secrets(
     prefix_re: re.Pattern[str],
     *,
     allow_empty_shell_env: bool = False,
+    shell_command: bool = True,
 ) -> str:
     """Redact values following `prefix_re` using quote-aware value scanning."""
     out: list[str] = []
@@ -425,7 +441,13 @@ def _scrub_prefixed_secrets(
             out.append(text[pos:])
             break
         prefix = match.group(0)
-        outer_quote, in_heredoc, is_env_pos = _quote_and_env_state_at(text, match.start())
+        if shell_command:
+            outer_quote, in_heredoc, is_env_pos = _quote_and_env_state_at(text, match.start())
+        else:
+            line_start = text.rfind("\n", 0, match.start()) + 1
+            outer_quote = _line_quote_state(text, line_start, match.start())
+            in_heredoc = True
+            is_env_pos = False
         if allow_empty_shell_env:
             eq_idx = prefix.find("=")
             if (
@@ -474,8 +496,12 @@ def _scrub_secrets(text: str, *, shell_command: bool = False) -> str:
     """Replace secrets, tokens, URL credentials, and private keys without collapsing whitespace."""
     cleaned = _strip_surrogates(text)
     cleaned = _PRIVKEY_RE.sub("<redacted-key>", cleaned)
-    cleaned = _scrub_prefixed_secrets(cleaned, _KV_SECRET_PREFIX_RE, allow_empty_shell_env=shell_command)
-    cleaned = _scrub_prefixed_secrets(cleaned, _FLAG_SECRET_PREFIX_RE, allow_empty_shell_env=False)
+    cleaned = _scrub_prefixed_secrets(
+        cleaned, _KV_SECRET_PREFIX_RE, allow_empty_shell_env=shell_command, shell_command=shell_command
+    )
+    cleaned = _scrub_prefixed_secrets(
+        cleaned, _FLAG_SECRET_PREFIX_RE, allow_empty_shell_env=False, shell_command=shell_command
+    )
     cleaned = _URL_CRED_RE.sub(r"\1<redacted-secret>\3", cleaned)
     cleaned = _BEARER_RE.sub(r"\1<redacted-secret>", cleaned)
     cleaned = _TOKEN_RE.sub("<redacted-secret>", cleaned)
@@ -733,20 +759,31 @@ def _text_substitutions_read_stdin(text: str, *, _depth: int = 0) -> bool:
 
 
 def _command_reads_stdin_shell(command: str, *, _depth: int = 0) -> bool:
-    """True when `command` invokes a shell (`sh`, `bash -s`, ...) that executes commands from stdin."""
+    """True when `command` invokes a shell (`sh`, `bash -s`, ...) that executes commands from inherited stdin."""
     if _depth > 3 or not command:
         return False
+    pipe_carries_stdin = False
     for part in split_command(command):
-        if _text_has_non_stdin_fd0_redir(part.text):
+        if part.marker:
             continue
+        from_pipe = part.lead.endswith("|") and not part.lead.endswith("||")
+        stage_stdin_alive = pipe_carries_stdin if from_pipe else True
+        if stage_stdin_alive and _text_substitutions_read_stdin(part.text, _depth=_depth + 1):
+            return True
+        gets_stdin = stage_stdin_alive and not _text_has_non_stdin_fd0_redir(part.text)
         words, nested_body = _unwrap_extra_wrappers(part.words)
-        if words and os.path.basename(words[0]).lower() in _SHELL_WRAPPER_BINS:
-            if _parse_shell_invocation(words)[1]:
+        if gets_stdin:
+            if words and os.path.basename(words[0]).lower() in _SHELL_WRAPPER_BINS:
+                if _parse_shell_invocation(words)[1]:
+                    return True
+            if nested_body and _command_reads_stdin_shell(nested_body, _depth=_depth + 1):
                 return True
-        if nested_body and _command_reads_stdin_shell(nested_body, _depth=_depth + 1):
-            return True
-        if _text_substitutions_read_stdin(part.text, _depth=_depth + 1):
-            return True
+        forwards = (
+            gets_stdin
+            and _command_forwards_stdin(words, nested_body, _depth=_depth + 1)
+            and not _text_has_stdout_redir(part.text)
+        )
+        pipe_carries_stdin = forwards if part.sep == "|" else False
     return False
 
 
@@ -852,6 +889,7 @@ def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str 
     hd_idx = 0
     quote: str | None = None
     escaped = False
+    braces = 0
     i = 0
     n = len(text)
 
@@ -966,6 +1004,20 @@ def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str 
                 quote = None
             i += 1
             continue
+        if text.startswith("$$", i):
+            i += 2
+            continue
+        if text.startswith("${", i):
+            braces += 1
+            i += 2
+            continue
+        if braces and ch == "}":
+            braces -= 1
+            i += 1
+            continue
+        if braces and ch in "()<>#;|&":
+            i += 1
+            continue
         if text.startswith("$'", i):
             quote = "$'"
             i += 2
@@ -980,7 +1032,7 @@ def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str 
             quote = ch
             i += 1
             continue
-        if ch == "#" and _is_comment_hash(text, i):
+        if ch == "#" and not braces and _is_comment_hash(text, i):
             nl = text.find("\n", i)
             if nl < 0:
                 break
@@ -1053,6 +1105,7 @@ def _text_has_stdout_redir(text: str, *, stop_at_sep: bool = False) -> bool:
     fd_map: dict[str, str] = {"1": "pipe", "2": "stderr"}
     quote: str | None = None
     escaped = False
+    braces = 0
     i = 0
     n = len(text)
     while i < n:
@@ -1089,6 +1142,20 @@ def _text_has_stdout_redir(text: str, *, stop_at_sep: bool = False) -> bool:
                 quote = None
             i += 1
             continue
+        if text.startswith("$$", i):
+            i += 2
+            continue
+        if text.startswith("${", i):
+            braces += 1
+            i += 2
+            continue
+        if braces and ch == "}":
+            braces -= 1
+            i += 1
+            continue
+        if braces and ch in "()<>#;|&":
+            i += 1
+            continue
         if text.startswith("$'", i):
             quote = "$'"
             i += 2
@@ -1103,7 +1170,7 @@ def _text_has_stdout_redir(text: str, *, stop_at_sep: bool = False) -> bool:
             quote = ch
             i += 1
             continue
-        if ch == "#" and _is_comment_hash(text, i):
+        if ch == "#" and not braces and _is_comment_hash(text, i):
             nl = text.find("\n", i)
             if nl < 0:
                 break
@@ -1185,6 +1252,22 @@ def _reads_stdin_passthrough(words: list[str]) -> bool:
     return True
 
 
+def _command_forwards_stdin(words: list[str], nested_body: str | None, *, _depth: int = 0) -> bool:
+    """True when `(words, nested_body)` can plausibly forward inherited stdin to stdout."""
+    if words:
+        return _reads_stdin_passthrough(words)
+    if nested_body and _depth <= 3:
+        for p_inner in split_command(nested_body):
+            if p_inner.marker:
+                continue
+            if _text_has_non_stdin_fd0_redir(p_inner.text) or _text_has_stdout_redir(p_inner.text):
+                continue
+            w_inner, n_inner = _unwrap_extra_wrappers(p_inner.words)
+            if _command_forwards_stdin(w_inner, n_inner, _depth=_depth + 1):
+                return True
+    return False
+
+
 def _closing_shell(command: str, open_idx: int) -> int:
     """Find the closing `)` for `(` at `open_idx`, skipping quotes, comments, substitutions, and
     heredocs (including ANSI-C `<<$'EOF'` delimiters with exact line matching)."""
@@ -1254,7 +1337,7 @@ def _closing_shell(command: str, open_idx: int) -> int:
             quote = ch
             j += 1
             continue
-        if ch == "#" and _is_comment_hash(command, j):
+        if ch == "#" and not braces and _is_comment_hash(command, j):
             nl = command.find("\n", j)
             if nl < 0:
                 break
@@ -1435,7 +1518,7 @@ def _top_level_subshell_redirs(command: str, *, _depth: int = 0) -> list[tuple[b
             quote = ch
             i += 1
             continue
-        if ch == "#" and _is_comment_hash(command, i):
+        if ch == "#" and not braces and _is_comment_hash(command, i):
             nl = command.find("\n", i)
             if nl < 0:
                 break
@@ -1524,7 +1607,6 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
         return (
             (p_head in _SHELL_WRAPPER_BINS and _parse_shell_invocation(p_words)[1])
             or (bool(p_nested) and _command_reads_stdin_shell(p_nested, _depth=_depth + 1))
-            or _text_substitutions_read_stdin(p_obj.text, _depth=_depth + 1)
         )
 
     def _enclosing_close(start_idx: int) -> int:
@@ -1640,11 +1722,13 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
             )
             down_words, down_nested = unwrapped[j]
             if not sub_stack:
+                if _text_substitutions_read_stdin(parts[j].text, _depth=_depth + 1):
+                    return True
                 if cmd_disconnects_stdin:
                     break
                 if _reads_upstream_stdin(parts[j], down_words, down_nested):
                     return True
-                if not _reads_stdin_passthrough(down_words):
+                if not _command_forwards_stdin(down_words, down_nested, _depth=_depth + 1):
                     break
                 if parts[j].words and _text_has_stdout_redir(parts[j].text):
                     break
@@ -1659,13 +1743,16 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
             # Inside a subshell: track exact stdin -> inner pipe -> subshell stdout flow.
             frame = sub_stack[-1]
             from_inner_pipe = parts[j].lead.endswith("|") and not parts[j].lead.endswith("||")
-            reads_here = (frame[2] if from_inner_pipe else not frame[0]) and not cmd_disconnects_stdin
+            stage_stdin_alive = frame[2] if from_inner_pipe else not frame[0]
+            if stage_stdin_alive and _text_substitutions_read_stdin(parts[j].text, _depth=_depth + 1):
+                return True
+            reads_here = stage_stdin_alive and not cmd_disconnects_stdin
             if reads_here and _reads_upstream_stdin(parts[j], down_words, down_nested):
                 return True
             writes_stdout = (
                 reads_here
                 and bool(parts[j].words)
-                and _reads_stdin_passthrough(down_words)
+                and _command_forwards_stdin(down_words, down_nested, _depth=_depth + 1)
                 and not _text_has_stdout_redir(parts[j].text)
             )
             if parts[j].sep == "|":
@@ -1691,7 +1778,6 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
         reads_stdin_shell = (
             (head in _SHELL_WRAPPER_BINS and _parse_shell_invocation(words)[1])
             or (bool(nested_body) and _command_reads_stdin_shell(nested_body, _depth=_depth + 1))
-            or _text_substitutions_read_stdin(part.text, _depth=_depth + 1)
         )
         fd0_kind, fd0_val = _eval_fd0_redirs(part.text)
         active_payloads: list[str] = []
@@ -1701,7 +1787,11 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
             active_payloads.append(fd0_val)
         if active_payloads and part.words:
             feeds_shell = reads_stdin_shell
-            if not feeds_shell and _reads_stdin_passthrough(words) and not _text_has_stdout_redir(part.text):
+            if (
+                not feeds_shell
+                and _command_forwards_stdin(words, nested_body, _depth=_depth + 1)
+                and not _text_has_stdout_redir(part.text)
+            ):
                 scan_start = -1
                 if part.sep == "|":
                     scan_start = idx + 1

@@ -2785,6 +2785,46 @@ class TestPromptLog(unittest.TestCase):
             self.assertTrue(prompt_log.is_ask_first(r"bash -s -- issue\ #42 <<< 'mail demo'"))
             self.assertFalse(prompt_log.is_ask_first(r"bash -s -- issue\\ #42 <<< 'mail demo'"))
 
+    def test_codex_round27_edge_cases(self):
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            # 1) Contractions before quoted secrets in comments, heredocs, and free-form approval reasons
+            # must NOT leak trailing words while preserving attached option quote redaction (`curl -d'...'`).
+            for cmd, is_shell in (
+                ("tool # don't log 'PASSWORD=abc DEMO_TAIL'", True),
+                ("cat <<'EOF'\ndon't log 'PASSWORD=abc DEMO_TAIL'\nEOF", True),
+                ("don't log PASSWORD='abc DEMO_TAIL'", False),
+                ("don't log 'PASSWORD=abc DEMO_TAIL'", False),
+                ("tool # curl -d'password=abc DEMO_TAIL'", True),
+            ):
+                red = prompt_log.redact_text(cmd, shell_command=is_shell)
+                self.assertNotIn("DEMO_TAIL", red, (cmd, red))
+                self.assertIn("<redacted-secret>", red, (cmd, red))
+
+            # 2) `#` inside `${...}` parameter expansion is NOT a comment.
+            self.assertTrue(
+                prompt_log.is_ask_first("(echo ${label:-(#42)}; bash) <<< 'mail demo'")
+            )
+            self.assertTrue(
+                prompt_log.is_ask_first("(echo ${label:-issue #42}; bash) <<< 'mail demo'")
+            )
+
+            # 3) Wrapped stdin passthrough (`sh -c cat <<< 'mail demo' | bash`) still forwards stdin,
+            # while `sh -c true` and `sh -c 'cat /dev/null'` do not.
+            self.assertTrue(prompt_log.is_ask_first("sh -c cat <<< 'mail demo' | bash"))
+            self.assertFalse(prompt_log.is_ask_first("sh -c true <<< 'mail demo' | bash"))
+            self.assertFalse(prompt_log.is_ask_first("sh -c 'cat /dev/null' <<< 'mail demo' | bash"))
+
+            # 4) POSIX substitution expansion order: word expansion runs before the command's own redirs
+            # (so `(echo "$(bash)" </dev/null) <<< 'mail demo'` inherits subshell stdin, while
+            # `echo "$(bash)" <<< 'mail demo'` does not, and `$(cat /dev/null | bash)` disconnects stdin).
+            self.assertTrue(prompt_log.is_ask_first('(echo "$(bash)" </dev/null) <<< \'mail demo\''))
+            self.assertFalse(prompt_log.is_ask_first('echo "$(bash)" <<< \'mail demo\''))
+            self.assertFalse(prompt_log.is_ask_first('(echo "$(cat /dev/null | bash)") <<< \'mail demo\''))
+            self.assertTrue(prompt_log.is_ask_first('(echo "$(cat | bash)") <<< \'mail demo\''))
+
 
 if __name__ == "__main__":
     unittest.main()
