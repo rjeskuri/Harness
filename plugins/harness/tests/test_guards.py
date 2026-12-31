@@ -433,6 +433,7 @@ class BranchGuardBashTests(GuardTestCase):
             f"/usr/bin/time -o /dev/null {push}",
             f"env -S 'X=1' {push}",
             f"env -S '{push}'",
+            f"env -S 'X=1' sh <<'EOF'\n{push}\nEOF",
             f"caffeinate -i {push}",
             f'echo "$(echo $(( #a )))"; {push}',
             f'echo "$(echo $(( 1 << 2 )))"; {push}',
