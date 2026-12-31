@@ -2733,6 +2733,58 @@ class TestPromptLog(unittest.TestCase):
                 prompt_log.is_ask_first("(cat <<< 'mail demo' # >/dev/null\n) | bash /dev/stdin")
             )
 
+    def test_codex_round26_edge_cases(self):
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            # 1) Attached quotes (`curl -d'...'`) and stray apostrophes with truncated/ANSI-C secrets
+            # inside comments/heredocs must all redact without leaking trailing words.
+            for cmd in (
+                "tool # curl -d'password=abc DEMO_TAIL'",
+                "cat <<'EOF'\ncurl -d'password=abc DEMO_TAIL'\nEOF",
+                "tool # curl -d' password=abc DEMO_TAIL'",
+                "cat <<'EOF'\ncurl -d' password=abc DEMO_TAIL'\nEOF",
+                "tool # curl -d'--password=abc DEMO_TAIL'",
+                "tool # 'stray PASSWORD='abc DEMO_TAIL",
+                "tool # 'stray PASSWORD=$'abc DEMO_TAIL'",
+                "tool # users' PASSWORD='abc DEMO_TAIL'",
+            ):
+                red = prompt_log.redact_text(cmd, shell_command=True)
+                self.assertNotIn("DEMO_TAIL", red, (cmd, red))
+                self.assertIn("<redacted-secret>", red, (cmd, red))
+
+            # 2) Parentheses inside `${label:-(none)}` must NOT shift subsequent subshell markers.
+            self.assertTrue(
+                prompt_log.is_ask_first("echo ${label:-(none)}; (bash) <<< 'mail demo'")
+            )
+
+            # 3) `cat` with explicit non-stdin file operands (`/dev/null`) does not forward stdin,
+            # while `cat -` and `cat -n` still do.
+            self.assertFalse(
+                prompt_log.is_ask_first("(cat /dev/null) <<< 'mail demo' | bash /dev/stdin")
+            )
+            self.assertTrue(
+                prompt_log.is_ask_first("(cat - /dev/null) <<< 'mail demo' | bash /dev/stdin")
+            )
+            self.assertTrue(
+                prompt_log.is_ask_first("(cat -n) <<< 'mail demo' | bash /dev/stdin")
+            )
+
+            # 4) Command substitution inheriting subshell stdin (`(echo "$(bash)") <<< 'mail demo'`) detects ask-first,
+            # while `$(bash </dev/null)` does not.
+            self.assertTrue(prompt_log.is_ask_first('(echo "$(bash)") <<< \'mail demo\''))
+            self.assertFalse(prompt_log.is_ask_first('(echo "$(bash </dev/null)") <<< \'mail demo\''))
+
+            # 5) Subshell containing ANSI-C heredoc with unmatched `)` still attaches trailing `<<< 'mail demo'`.
+            self.assertTrue(
+                prompt_log.is_ask_first("(cat <<$'EOF'\n)\nEOF\nbash\n) <<< 'mail demo'")
+            )
+
+            # 6) Escaped whitespace before `#` (`arg\ #1`) is NOT a comment; trailing `<<< 'mail demo'` still runs.
+            self.assertTrue(prompt_log.is_ask_first(r"bash -s -- issue\ #42 <<< 'mail demo'"))
+            self.assertFalse(prompt_log.is_ask_first(r"bash -s -- issue\\ #42 <<< 'mail demo'"))
+
 
 if __name__ == "__main__":
     unittest.main()
