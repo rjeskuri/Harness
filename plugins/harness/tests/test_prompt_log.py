@@ -2492,6 +2492,47 @@ class TestPromptLog(unittest.TestCase):
                 prompt_log.is_ask_first("( (cat <<< 'mail demo' | cat) 2>/dev/null; echo done >&2 ) | bash /dev/stdin")
             )
 
+    def test_codex_round22_edge_cases(self):
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            # 1) Whitespace inside quoted KV secret values (`env 'PASSWORD=abc&tag= DEMO_VALUE' tool`)
+            # must redact the full quoted value without leaking trailing tokens.
+            self.assertEqual(
+                prompt_log.redact_text("env 'PASSWORD=abc&tag= DEMO_VALUE' tool", shell_command=True),
+                "env 'PASSWORD=<redacted-secret>' tool",
+            )
+            self.assertEqual(
+                prompt_log.redact_text('env "PASSWORD=abc&tag= DEMO_VALUE" tool', shell_command=True),
+                'env "PASSWORD=<redacted-secret>" tool',
+            )
+
+            # 2) ANSI-C here-strings (`<<< $'echo ok\nmail demo'`) decode `\n` escapes properly.
+            self.assertTrue(prompt_log.is_ask_first("bash /dev/stdin <<< $'echo ok\\nmail demo'"))
+
+            # 3) Reopening `/dev/stdin` (`<<< 'mail demo' </dev/stdin`) preserves current FD 0 instead of dropping it,
+            # while `</dev/null </dev/stdin` keeps FD 0 on `/dev/null`.
+            self.assertTrue(prompt_log.is_ask_first("bash /dev/stdin <<< 'mail demo' </dev/stdin"))
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | bash /dev/stdin </dev/null </dev/stdin"))
+
+            # 4) Heredoc FD-0 override on downstream shell (`cat <<< 'mail demo' | bash /dev/stdin <<'EOF'\necho ok\nEOF`)
+            # disconnects upstream pipe, while non-FD-0 heredoc (`3<<'EOF'`) preserves it.
+            self.assertFalse(
+                prompt_log.is_ask_first("cat <<< 'mail demo' | bash /dev/stdin <<'EOF'\necho ok\nEOF")
+            )
+            self.assertTrue(
+                prompt_log.is_ask_first("cat <<< 'mail demo' | bash /dev/stdin 3<<'EOF'\necho ok\nEOF")
+            )
+
+            # 5) Intervening command after a piped command inside an enclosing subshell still forwards earlier stdout.
+            self.assertTrue(
+                prompt_log.is_ask_first("(cat <<< 'mail demo' | cat; echo done >&2) | bash /dev/stdin")
+            )
+            self.assertFalse(
+                prompt_log.is_ask_first("cat <<< 'mail demo' | cat; (bash /dev/stdin)")
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

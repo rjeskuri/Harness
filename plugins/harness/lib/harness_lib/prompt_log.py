@@ -25,6 +25,7 @@ from harness_lib.azure_compute import redact as redact_azure
 from harness_lib.paths import canonical_path
 from harness_lib.perms_sync import DEFAULT_ALLOW, DEFAULT_ASK, DEFAULT_DENY, covers
 from harness_lib.shellwalk import (
+    ANSI_QUOTED,
     HEREDOC_START,
     NUMBER,
     WRAPPER_OPTIONS,
@@ -34,6 +35,7 @@ from harness_lib.shellwalk import (
     command_words,
     option_at,
     split_command,
+    unescaped,
 )
 from harness_lib.text import harness_home, now_iso, parse_iso
 
@@ -207,9 +209,7 @@ def _quote_and_env_state_at(text: str, pos: int) -> tuple[str | None, bool, bool
     return None, False, len(rest) == 0
 
 
-def _scan_secret_value_end(
-    text: str, start: int, outer_quote: str | None, *, is_flag: bool = False
-) -> tuple[int, str]:
+def _scan_secret_value_end(text: str, start: int, outer_quote: str | None) -> tuple[int, str]:
     """Return `(val_end, closed_outer_quote)` for a secret value beginning at `start`, respecting
     `outer_quote` so nested/concatenated/truncated values are fully redacted without unbalancing quotes."""
     n = len(text)
@@ -232,24 +232,11 @@ def _scan_secret_value_end(
                     i += 1
                     continue
                 break
-            if not is_flag and ch.isspace():
-                break
-            if not is_flag and ch == '"':
-                i += 1
-                while i < n and text[i] != "'":
-                    if text[i] == "\\" and i + 1 < n and text[i + 1] != "'":
-                        i += 2
-                        continue
-                    if text[i] == '"':
-                        i += 1
-                        break
-                    i += 1
-                continue
             i += 1
             continue
         if quote == '"':
-            if ch == "\\" and i + 1 < n:
-                i += 2
+            if ch == "\\":
+                i += 2 if i + 1 < n else 1
                 continue
             if ch == '"':
                 nxt = text[i + 1 : i + 2]
@@ -259,19 +246,6 @@ def _scan_secret_value_end(
                     i += 1
                     continue
                 break
-            if not is_flag and ch.isspace():
-                break
-            if not is_flag and ch == "'":
-                i += 1
-                while i < n and text[i] != '"':
-                    if text[i] == "\\" and i + 1 < n:
-                        i += 2
-                        continue
-                    if text[i] == "'":
-                        i += 1
-                        break
-                    i += 1
-                continue
             i += 1
             continue
         # Top-level shell word or free-form text (`quote` is None).
@@ -319,7 +293,6 @@ def _scrub_prefixed_secrets(
     prefix_re: re.Pattern[str],
     *,
     allow_empty_shell_env: bool = False,
-    is_flag: bool = False,
 ) -> str:
     """Redact values following `prefix_re` using quote-aware value scanning."""
     out: list[str] = []
@@ -345,7 +318,7 @@ def _scrub_prefixed_secrets(
                 out.append(text[pos:end_eq])
                 pos = end_eq
                 continue
-        val_end, closed_outer = _scan_secret_value_end(text, match.end(), outer_quote, is_flag=is_flag)
+        val_end, closed_outer = _scan_secret_value_end(text, match.end(), outer_quote)
         if val_end == match.end():
             out.append(text[pos : match.end()])
             pos = match.end()
@@ -362,8 +335,8 @@ def _scrub_secrets(text: str, *, shell_command: bool = False) -> str:
     """Replace secrets, tokens, URL credentials, and private keys without collapsing whitespace."""
     cleaned = _strip_surrogates(text)
     cleaned = _PRIVKEY_RE.sub("<redacted-key>", cleaned)
-    cleaned = _scrub_prefixed_secrets(cleaned, _KV_SECRET_PREFIX_RE, allow_empty_shell_env=shell_command, is_flag=False)
-    cleaned = _scrub_prefixed_secrets(cleaned, _FLAG_SECRET_PREFIX_RE, allow_empty_shell_env=False, is_flag=True)
+    cleaned = _scrub_prefixed_secrets(cleaned, _KV_SECRET_PREFIX_RE, allow_empty_shell_env=shell_command)
+    cleaned = _scrub_prefixed_secrets(cleaned, _FLAG_SECRET_PREFIX_RE, allow_empty_shell_env=False)
     cleaned = _URL_CRED_RE.sub(r"\1<redacted-secret>\3", cleaned)
     cleaned = _BEARER_RE.sub(r"\1<redacted-secret>", cleaned)
     cleaned = _TOKEN_RE.sub("<redacted-secret>", cleaned)
@@ -649,6 +622,8 @@ def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str 
     """Evaluate unquoted input redirections in `text` left to right and return `(fd0_kind, payload)`,
     where `fd0_kind` is `"stdin"`, `"heredoc"` (with heredoc index), `"herestring"` (with decoded text),
     `"file"`, `"closed"`, or `"other_fd"`."""
+    if "<" not in text:
+        return ("stdin", None)
     fd_map: dict[str, tuple[str, str | int | None]] = {"0": ("stdin", None)}
     hd_idx = 0
     quote: str | None = None
@@ -672,20 +647,24 @@ def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str 
                     buf.append(tc)
                 j += 1
                 continue
-            if wq == "$'":
-                if w_esc:
-                    buf.append(tc)
-                    w_esc = False
-                elif tc == "\\":
-                    w_esc = True
-                elif tc == "'":
+            if wq == '"':
+                if tc == "\\" and j + 1 < n:
+                    nxt_c = text[j + 1]
+                    if nxt_c in '"\\$`':
+                        buf.append(nxt_c)
+                    elif nxt_c != "\n":
+                        buf.append(text[j : j + 2])
+                    j += 2
+                    continue
+                if tc == '"':
                     wq = None
                 else:
                     buf.append(tc)
                 j += 1
                 continue
             if w_esc:
-                buf.append(tc)
+                if tc != "\n":
+                    buf.append(tc)
                 w_esc = False
                 j += 1
                 continue
@@ -693,17 +672,12 @@ def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str 
                 w_esc = True
                 j += 1
                 continue
-            if wq == '"':
-                if tc == '"':
-                    wq = None
-                else:
-                    buf.append(tc)
-                j += 1
-                continue
             if text.startswith("$'", j):
-                wq = "$'"
-                j += 2
-                continue
+                quoted = ANSI_QUOTED.match(text, j)
+                if quoted is not None:
+                    buf.append(_strip_surrogates(unescaped(quoted)))
+                    j += len(quoted.group(0))
+                    continue
             if tc in ("'", '"'):
                 wq = tc
                 j += 1
@@ -721,6 +695,14 @@ def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str 
                 quote = None
             i += 1
             continue
+        if quote == "$'":
+            if ch == "\\":
+                i += 2 if i + 1 < n else 1
+                continue
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
         if escaped:
             escaped = False
             i += 1
@@ -733,6 +715,10 @@ def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str 
             if ch == '"':
                 quote = None
             i += 1
+            continue
+        if text.startswith("$'", i):
+            quote = "$'"
+            i += 2
             continue
         if ch in ("'", '"'):
             quote = ch
@@ -779,9 +765,11 @@ def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str 
                     fd_map[lhs] = ("file", None)
                 i = j
                 continue
-            target, j = _read_word(i + 1)
+            target, j = _read_word(i + 2 if nxt == ">" else i + 1)
             if target in _STDIN_SCRIPT_PATHS:
-                fd_map[lhs] = ("stdin", None)
+                fd_map[lhs] = fd_map.get("0", ("stdin", None))
+            elif (fd_ref := re.fullmatch(r"/(?:dev|proc/self)/fd/(\d+)", target)):
+                fd_map[lhs] = fd_map.get(fd_ref.group(1), ("other_fd", None))
             elif target:
                 fd_map[lhs] = ("file", None)
             i = j
@@ -810,6 +798,14 @@ def _text_has_stdout_redir(text: str, *, stop_at_sep: bool = False) -> bool:
                 quote = None
             i += 1
             continue
+        if quote == "$'":
+            if ch == "\\":
+                i += 2 if i + 1 < n else 1
+                continue
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
         if escaped:
             escaped = False
             i += 1
@@ -822,6 +818,10 @@ def _text_has_stdout_redir(text: str, *, stop_at_sep: bool = False) -> bool:
             if ch == '"':
                 quote = None
             i += 1
+            continue
+        if text.startswith("$'", i):
+            quote = "$'"
+            i += 2
             continue
         if ch in ("'", '"'):
             quote = ch
@@ -960,15 +960,31 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
         )
 
         def _reads_upstream_stdin(p_obj: Any, p_words: list[str], p_nested: str | None) -> bool:
-            # If the downstream command explicitly redirects FD 0 (`<` or `0<`, not `3<`) away from stdin,
+            # If the downstream command explicitly redirects FD 0 (`<`, `0<`, `<<`, `<<<`, `<&-`) away from stdin,
             # it does not read the upstream pipe as its script.
-            if p_obj.inputs and _text_has_non_stdin_fd0_redir(p_obj.text):
+            if _text_has_non_stdin_fd0_redir(p_obj.text):
                 return False
             p_head = os.path.basename(p_words[0]).lower() if p_words else ""
             return (
                 (p_head in _SHELL_WRAPPER_BINS and _parse_shell_invocation(p_words)[1])
                 or (bool(p_nested) and _command_reads_stdin_shell(p_nested, _depth=_depth + 1))
             )
+
+        def _enclosing_close(start_idx: int) -> int:
+            """Return the index of the closing `)` for the subshell enclosing `start_idx`, or -1 if top-level."""
+            depth = 0
+            k = start_idx
+            while k < len(parts):
+                mk = parts[k].marker
+                if mk == "(":
+                    depth += 1
+                elif mk == ")":
+                    if depth > 0:
+                        depth -= 1
+                    else:
+                        return k
+                k += 1
+            return -1
 
         def _pipe_syntax_after_close(close_idx: int) -> int:
             """Return the part index where a pipe (`|`, not `||`) syntactically follows closing `)` at
@@ -1073,19 +1089,7 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                                     k_next += 1
                                 # Earlier stdout inside an enclosing subshell still flows out of its closing `)`,
                                 # even if later commands (e.g. `; echo done >&2`) run before the outer `)`.
-                                inner_d = 0
-                                outer_close = -1
-                                while k_next < len(parts):
-                                    mk = parts[k_next].marker
-                                    if mk == "(":
-                                        inner_d += 1
-                                    elif mk == ")":
-                                        if inner_d > 0:
-                                            inner_d -= 1
-                                        else:
-                                            outer_close = k_next
-                                            break
-                                    k_next += 1
+                                outer_close = _enclosing_close(k_next)
                                 if outer_close != -1:
                                     j = outer_close
                                     continue
@@ -1106,7 +1110,7 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                             j += 1
                             continue
                         cmd_disconnects_stdin = bool(
-                            parts[j].words and parts[j].inputs and _text_has_non_stdin_fd0_redir(parts[j].text)
+                            parts[j].words and _text_has_non_stdin_fd0_redir(parts[j].text)
                         )
                         if not sub_stack:
                             if cmd_disconnects_stdin:
@@ -1117,12 +1121,12 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                                 break
                             if parts[j].words and _text_has_stdout_redir(parts[j].text):
                                 break
-                            sep = parts[j].sep
-                            if sep == "|" or sep == ")":
+                            if parts[j].sep == "|":
                                 j += 1
                                 continue
-                            if sep in ("", ";") and j + 1 < len(parts) and parts[j + 1].marker == ")":
-                                j += 1
+                            outer_close = _enclosing_close(j + 1)
+                            if outer_close != -1:
+                                j = outer_close
                                 continue
                             break
                         # Inside a subshell: track exact stdin -> inner pipe -> subshell stdout flow.
