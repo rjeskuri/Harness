@@ -436,6 +436,7 @@ class BranchGuardBashTests(GuardTestCase):
             f'echo "$(echo $(( #a )))"; {push}',
             f'echo "$(echo $(( 1 << 2 )))"; {push}',
             f"sh -c 'true $${{; {push}'",
+            f"(#TODO: don't forget\n true) && {push}",
         ):
             with self.subTest(command=command):
                 self.assertIn("a force push rewrites history", self.bash(command, cwd=wt) or "")
