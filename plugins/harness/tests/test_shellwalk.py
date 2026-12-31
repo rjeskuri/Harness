@@ -89,7 +89,7 @@ READONLY_TAIL = (
 )
 
 GUARDS = ("branch_guard.py", "readonly_bash.py")
-WALKER = ("Part", "closing", "substitution", "split_command", "command_words", "stdin_program")
+WALKER = ("Part", "closing", "substitution", "split_command", "command_words", "wrapped", "stdin_program")
 FUNCTIONS = WALKER[1:]
 TABLES = (
     "SHELLS",
@@ -758,6 +758,28 @@ class LibShellwalkTests(unittest.TestCase):
         ):
             with self.subTest(words=words):
                 self.assertEqual(self.lib.command_words(words), expected)
+
+    def test_wrapped(self):
+        """Where the command's name stands behind its wrappers, and the folder that `env -C` runs it in."""
+        for command, name, folders in (
+            ("rm -C x", 0, []),
+            ("X=1 env -u A rm x", 4, []),
+            ("env -C sub rm x", 3, ["sub"]),
+            ("env -Csub rm x", 2, ["sub"]),
+            ("env -iC sub A=1 rm -C x", 4, ["sub"]),
+            ("env --chdir sub rm x", 3, ["sub"]),
+            ("env --chdir=sub -u A rm x", 4, ["sub"]),
+            ("env -u -C rm x", 3, []),
+            ("env -C a -C b rm x", 5, ["b"]),
+            ("env -C a nohup /usr/bin/env -Cb rm x", 6, ["a", "b"]),
+            ("nice -n 5 timeout -k 5 60 rm x", 7, []),
+            ("env -C sub", 3, ["sub"]),
+            ("env -C", 2, [""]),
+        ):
+            with self.subTest(command=command):
+                k, found = self.lib.wrapped(command.split())
+                self.assertEqual((min(k, len(command.split())), found), (min(name, len(command.split())), folders))
+                self.assertEqual(self.lib.command_words(command.split()), command.split()[name:])
 
     def test_stdin_program(self):
         for args, expected in (

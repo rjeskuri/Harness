@@ -433,6 +433,19 @@ class BranchGuardBashTests(GuardTestCase):
             with self.subTest(command=command):
                 self.assertIn("a force push rewrites history", self.bash(command, cwd=wt) or "")
 
+    def test_a_commit_behind_env_is_judged_in_the_folder_env_names(self):
+        wt = self.worktree(self.repo)
+        commit = "git commit -m x"
+        for command, cwd, refused in (
+            (f"env -C {self.repo} {commit}", wt, True),
+            (f"env -C {self.repo} sh -c '{commit}'", wt, True),
+            (f"env -C {wt} {commit}", self.repo, False),
+            (f"env -C {wt} true; {commit}", self.repo, True),
+            (f"env -C {self.repo} true; {commit}", wt, False),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual("git commit changes main" in (self.bash(command, cwd=cwd) or ""), refused)
+
     def test_harness_allow_main_and_the_verify_command(self):
         self.assertIsNone(self.bash("git commit -m x", env={"HARNESS_ALLOW_MAIN": "1"}))
         self.assertIsNone(
