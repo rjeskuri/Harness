@@ -209,7 +209,7 @@ def steps(guard, command, cwd, moves):
         unsafe = unsafe_wrapper(wrappers)
         here = None if moved or unsafe or name in REMOVERS | {"git"} and LOOPS.intersection(opened) else state["cwd"]
         yield part, name, args, here, any(os.path.basename(w) == "xargs" for w in wrappers)
-        if moved or unsafe and guard.shell_script(name, args, part) is not None:
+        if moved or (unsafe or name == "env") and guard.shell_script(name, args, part) is not None:
             state["cwd"] = None  # for a child shell of this part; the walker then puts it back
         elif name in ("cd", "pushd", "popd"):
             folder = landing(part, name, args, here, opened, wrappers)

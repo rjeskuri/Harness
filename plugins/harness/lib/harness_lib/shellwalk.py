@@ -361,18 +361,21 @@ def option_at(words: list[str], k: int, valued: set) -> tuple[str, str, int]:
 
 def wrapped(words: list[str]) -> tuple[int, list[str]]:
     """Where the command's name stands in `words`, behind assignments, keywords and wrappers, and the folders that each
-    `env -C` before it moves the command to, one after the other."""
+    `env -C` before it moves the command to, one after the other. `env -S` makes the command itself, from its text, so
+    the name is env then (and `branch_guard.walk` splits and walks it)."""
     k, folders = 0, []
     while k < len(words):
         w, name = words[k], os.path.basename(words[k])
         if ASSIGNMENT.match(w) or (w in KEYWORDS and w not in WRAPPERS):  # time is both, and may take options
             k += 1
         elif name in WRAPPERS:
-            valued, moves = WRAPPER_OPTIONS.get(name, set()), []
+            start, valued, moves = k, WRAPPER_OPTIONS.get(name, set()), []
             k += 1
             while k < len(words):
                 if words[k].startswith("-"):
                     option, value, k = option_at(words, k, valued)
+                    if name == "env" and option in ("-S", "--split-string"):
+                        return start, folders
                     moves += [value] if option in ("-C", "--chdir") else []
                 elif ASSIGNMENT.match(words[k]) or NUMBER.match(words[k]):
                     k += 1
