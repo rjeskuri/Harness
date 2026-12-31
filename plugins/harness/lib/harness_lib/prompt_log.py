@@ -26,7 +26,7 @@ from harness_lib.paths import canonical_path
 from harness_lib.perms_sync import DEFAULT_ALLOW, DEFAULT_ASK, DEFAULT_DENY, covers
 from harness_lib.shellwalk import (
     ANSI_QUOTED,
-    HEREDOC_START,
+    MAX_DEPTH,
     NUMBER,
     WRAPPER_OPTIONS,
     after_bodies,
@@ -35,6 +35,7 @@ from harness_lib.shellwalk import (
     command_words,
     option_at,
     split_command,
+    substitution,
     unescaped,
 )
 from harness_lib.text import harness_home, now_iso, parse_iso
@@ -130,8 +131,56 @@ def _strip_surrogates(text: str) -> str:
     return "".join(ch for ch in text if not (0xD800 <= ord(ch) <= 0xDFFF))
 
 
+_HEREDOC_START_RE = re.compile(
+    r"""(?<!<)<<(-?)[ \t]*((?:\\.|(?:\$'(?:\\.|[^'\\])*')|'[^']*'|"[^"]*"|[^\s;|&()<>'"\\])+)""",
+    re.S,
+)
+
+
+def _decode_heredoc_delim(raw: str) -> str:
+    """Decode shell quotes/escapes (including ANSI-C `$'...'`) in a heredoc delimiter word."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        if raw.startswith("$'", i):
+            quoted = ANSI_QUOTED.match(raw, i)
+            if quoted is not None:
+                out.append(_strip_surrogates(unescaped(quoted)))
+                i += len(quoted.group(0))
+                continue
+        ch = raw[i]
+        if ch == "'":
+            j = raw.find("'", i + 1)
+            if j < 0:
+                out.append(raw[i + 1 :])
+                break
+            out.append(raw[i + 1 : j])
+            i = j + 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n and raw[i] != '"':
+                if raw[i] == "\\" and i + 1 < n and raw[i + 1] in '"\\$`':
+                    out.append(raw[i + 1])
+                    i += 2
+                    continue
+                out.append(raw[i])
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(raw[i + 1])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _line_quote_state(text: str, start: int, pos: int) -> str | None:
-    """Return active quote (`'`, `"`, `$'`, or `None`) across `text[start:pos]`, ignoring contractions like `don't`."""
+    """Return active quote (`'`, `"`, `$'`, or `None`) across `text[start:pos]`, ignoring contractions/possessives."""
     q: str | None = None
     esc = False
     k = start
@@ -169,8 +218,8 @@ def _line_quote_state(text: str, start: int, pos: int) -> str | None:
             k += 2
             continue
         if hc == "'":
-            # Ignore English contractions (`don't`, `it's`) inside comments/heredocs.
-            if k > start and text[k - 1].isalnum() and text[k + 1 : k + 2].isalpha():
+            # Ignore English contractions/possessives (`don't`, `users'`, `90's`) inside comments/heredocs.
+            if k > start and text[k - 1].isalnum():
                 k += 1
                 continue
             q = "'"
@@ -237,8 +286,8 @@ def _quote_and_env_state_at(text: str, pos: int) -> tuple[str | None, bool, bool
             # Stop at `\n` (not `nl + 1`) so pending heredocs attached to this line still consume their bodies.
             i = nl
             continue
-        if ch == "<" and (hd_match := HEREDOC_START.match(text, i)):
-            delim = re.escape(re.sub(r"\\(.)|['\"]", r"\1", hd_match.group(2)))
+        if ch == "<" and (hd_match := _HEREDOC_START_RE.match(text, i)):
+            delim = re.escape(_decode_heredoc_delim(hd_match.group(2)))
             pending_heredocs.append(re.compile(("^\t*" if hd_match.group(1) else "^") + delim + r"$", re.M))
             i = hd_match.end()
             continue
@@ -382,6 +431,14 @@ def _scrub_prefixed_secrets(
                 out.append(text[pos:end_eq])
                 pos = end_eq
                 continue
+        if in_heredoc and outer_quote is not None:
+            q_char = outer_quote[-1]
+            if text[match.end() : match.end() + 1] == q_char:
+                line_end = text.find("\n", match.end() + 1)
+                if line_end < 0:
+                    line_end = len(text)
+                if text.find(q_char, match.end() + 1, line_end) != -1:
+                    outer_quote = None
         val_end, closed_outer = _scan_secret_value_end(text, match.end(), outer_quote)
         if val_end == match.end():
             out.append(text[pos : match.end()])
@@ -834,6 +891,12 @@ def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str 
             quote = ch
             i += 1
             continue
+        if ch == "#" and (i == 0 or text[i - 1] in " \t\n;|&("):
+            nl = text.find("\n", i)
+            if nl < 0:
+                break
+            i = nl
+            continue
         if stop_at_sep and ch in (";", "|", "&", "\n", "(", ")"):
             if ch == "&":
                 prev = text[i - 1] if i > 0 else ""
@@ -951,6 +1014,12 @@ def _text_has_stdout_redir(text: str, *, stop_at_sep: bool = False) -> bool:
             quote = ch
             i += 1
             continue
+        if ch == "#" and (i == 0 or text[i - 1] in " \t\n;|&("):
+            nl = text.find("\n", i)
+            if nl < 0:
+                break
+            i = nl
+            continue
         if stop_at_sep and ch in (";", "|", "&", "\n", "(", ")"):
             if ch == "&":
                 prev = text[i - 1] if i > 0 else ""
@@ -1053,8 +1122,8 @@ def _extract_subshell_heredoc(command: str, line_start: int, suffix_start: int, 
             continue
         if ch == "#" and (i == line_start or command[i - 1] in " \t;|&("):
             break
-        if ch == "<" and (hd := HEREDOC_START.match(command, i)):
-            delim = re.sub(r"\\(.)|['\"]", r"\1", hd.group(2))
+        if ch == "<" and (hd := _HEREDOC_START_RE.match(command, i)):
+            delim = _decode_heredoc_delim(hd.group(2))
             specs.append((delim, bool(hd.group(1))))
             if i < suffix_start:
                 pre_count += 1
@@ -1081,11 +1150,12 @@ def _extract_subshell_heredoc(command: str, line_start: int, suffix_start: int, 
     return None
 
 
-def _top_level_subshell_redirs(command: str) -> list[tuple[bool, bool, str | None]]:
-    """For each top-level subshell `(...)` in `command` (matching `split_command`'s top-level `(` markers
-    in order), report `(stdin_redirected, stdout_redirected, stdin_payload)` from redirections immediately
-    following `)`."""
+def _top_level_subshell_redirs(command: str, *, _depth: int = 0) -> list[tuple[bool, bool, str | None]]:
+    """For each subshell `(...)` in `command` (matching `split_command`'s `(` markers in exact order,
+    including those inside command/process substitutions and backticks), report
+    `(stdin_redirected, stdout_redirected, stdin_payload)` from redirections immediately following `)`."""
     flags: list[tuple[bool, bool, str | None]] = []
+    nested: list[str] = []
     quote: str | None = None
     escaped = False
     pending_heredocs: list[re.Pattern[str]] = []
@@ -1115,15 +1185,18 @@ def _top_level_subshell_redirs(command: str) -> list[tuple[bool, bool, str | Non
             i += 1
             continue
         if quote == '"':
-            if command.startswith("$(", i):
-                i = closing(command, i + 1, shell=1) + 1
+            if command.startswith("$$", i):
+                i += 2
                 continue
-            if ch == "`":
-                i = _skip_backtick(command, i)
+            if ch == "`" or command.startswith("$(", i):
+                i = substitution(command, i, nested)
                 continue
             if ch == '"':
                 quote = None
             i += 1
+            continue
+        if command.startswith("$$", i):
+            i += 2
             continue
         if command.startswith("$'", i):
             quote = "$'"
@@ -1139,8 +1212,8 @@ def _top_level_subshell_redirs(command: str) -> list[tuple[bool, bool, str | Non
                 break
             i = nl
             continue
-        if ch == "<" and (hd_match := HEREDOC_START.match(command, i)):
-            delim = re.escape(re.sub(r"\\(.)|['\"]", r"\1", hd_match.group(2)))
+        if ch == "<" and (hd_match := _HEREDOC_START_RE.match(command, i)):
+            delim = re.escape(_decode_heredoc_delim(hd_match.group(2)))
             pending_heredocs.append(re.compile(("^\t*" if hd_match.group(1) else "^") + delim + r"$", re.M))
             i = hd_match.end()
             continue
@@ -1151,11 +1224,13 @@ def _top_level_subshell_redirs(command: str) -> list[tuple[bool, bool, str | Non
                 break
             i = end_j
             continue
-        if command.startswith(("$(", "<(", ">("), i):
-            i = closing(command, i + 1, shell=1) + 1
+        if ch == "`" or command.startswith("$(", i):
+            i = substitution(command, i, nested)
             continue
-        if ch == "`":
-            i = _skip_backtick(command, i)
+        if ch in "<>" and command.startswith("(", i + 1):
+            k = closing(command, i + 1, MAX_DEPTH)
+            nested.append(command[i + 2 : k])
+            i = k + 1
             continue
         if command.startswith("((", i) and arithmetic(command, i):
             i = closing(command, i, shell=0) + 1
@@ -1176,6 +1251,10 @@ def _top_level_subshell_redirs(command: str) -> list[tuple[bool, bool, str | Non
                 sub_payload,
             ))
         i += 1
+    if _depth < MAX_DEPTH:
+        for inner in nested:
+            flags.append((False, False, None))
+            flags.extend(_top_level_subshell_redirs(inner, _depth=_depth + 1))
     return flags
 
 

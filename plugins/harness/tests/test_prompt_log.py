@@ -2691,6 +2691,48 @@ class TestPromptLog(unittest.TestCase):
                 prompt_log.is_ask_first("cat <<EOF # note\nprint(1)\nEOF\n(bash) <<< 'mail demo'")
             )
 
+    def test_codex_round25_edge_cases(self):
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            # 1) Possessive/stray apostrophes inside comments or heredocs must NOT leak quoted secret suffixes.
+            for cmd in (
+                "tool # users' PASSWORD='abc DEMO_TAIL'",
+                "cat <<'EOF' # note\n# users' PASSWORD='abc DEMO_TAIL'\nEOF",
+                "tool # 'stray PASSWORD='abc DEMO_TAIL'",
+            ):
+                red = prompt_log.redact_text(cmd, shell_command=True)
+                self.assertNotIn("DEMO_TAIL", red, (cmd, red))
+                self.assertIn("<redacted-secret>", red, (cmd, red))
+
+            # 2) Subshell here-string payloads inside command substitutions `$(...)` track passthrough accurately.
+            self.assertTrue(
+                prompt_log.is_ask_first("out=$( (cat) <<< 'mail demo' 2>/dev/null | bash )")
+            )
+            self.assertFalse(
+                prompt_log.is_ask_first("out=$( (true) <<< 'mail demo' 2>/dev/null | bash )")
+            )
+            self.assertTrue(
+                prompt_log.is_ask_first("out=$( (bash) <<< 'mail demo' )")
+            )
+            self.assertFalse(
+                prompt_log.is_ask_first("out=$( cat <<< 'mail demo' | (bash) </dev/null )")
+            )
+
+            # 3) ANSI-C heredoc delimiters (`<<$'EOF'`) decode to `EOF` so subsequent subshells are found.
+            self.assertTrue(
+                prompt_log.is_ask_first("cat <<$'EOF' # note\nok\nEOF\n(bash) <<< 'mail demo'")
+            )
+
+            # 4) Redirections inside opener-line comments (`# note </dev/null` / `# >/dev/null`) are ignored.
+            self.assertTrue(
+                prompt_log.is_ask_first("bash <<EOF # note </dev/null\nmail demo\nEOF")
+            )
+            self.assertTrue(
+                prompt_log.is_ask_first("(cat <<< 'mail demo' # >/dev/null\n) | bash /dev/stdin")
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
