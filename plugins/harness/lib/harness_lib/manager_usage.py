@@ -31,7 +31,7 @@ from harness_lib.work_runs import epoch_time
 
 EVERY = dt.timedelta(hours=1)
 CLAUDE_SECONDS = 60     # /usage needs several
-CODEX_FILES = 10        # the newest session files, of which one has the newest limits
+CODEX_FILES = 10        # newest session files with limits to compare, so empty sessions never hide a reading
 WEEK = re.compile(r"Current week \(all models\): ([\d.]+)% used(?:.*?\bresets ([^\n(]+))?")
 RESET = re.compile(r"(?:(\w{3} \d+)(?:, (\d{4}))?(?: at|,) )?(\d+)(:\d\d)?([ap]m)")
 
@@ -91,18 +91,39 @@ def reset_time(text):
 def gemini():
     """The limit of agy that has the least left. One that has not begun to run has a reset in 1970."""
     buckets = [bucket for group in as_list(availability("gemini")[2]) for bucket in as_list(group.get("buckets"))]
-    least = min((bucket for bucket in buckets if "remaining_fraction" in bucket), key=lambda b: b["remaining_fraction"])
+    least = min((bucket for bucket in buckets
+                 if isinstance(bucket, dict) and isinstance(bucket.get("remaining_fraction"), (int, float))
+                 and not isinstance(bucket.get("remaining_fraction"), bool)),
+                key=lambda b: b["remaining_fraction"])
     reset = parse_iso(least.get("reset_time"))
-    reset = reset if reset and reset.timestamp() > 0 else None
+    if reset is None:
+        raise ValueError("missing or unreadable Gemini reset_time")
+    reset = reset if reset.timestamp() > 0 else None
     return 100 * least["remaining_fraction"], reset and iso(reset), reset, now()
 
 
 def codex():
-    """The newest limits in the newest session files."""
+    """The newest limits in the session files."""
     home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
     files = glob.glob(os.path.join(glob.escape(home), "sessions", "**", "*.jsonl"), recursive=True)
-    at, limit = max((found for found in map(last_limit, sorted(files, key=os.path.getmtime)[-CODEX_FILES:]) if found),
-                    key=lambda found: found[0])
+
+    def mtime(path):
+        try:
+            return os.path.getmtime(path)
+        except OSError:
+            return -1
+
+    found = []
+    for path in sorted(files, key=mtime, reverse=True):
+        try:
+            reading = last_limit(path)
+        except OSError:
+            continue
+        if reading:
+            found.append(reading)
+            if len(found) >= CODEX_FILES:
+                break
+    at, limit = max(found, key=lambda item: item[0])
     reset = epoch_time(limit["resets_at"])
     return 100 - limit["used_percent"], iso(reset), reset, at
 

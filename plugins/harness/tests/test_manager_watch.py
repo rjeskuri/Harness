@@ -565,6 +565,61 @@ class ManagerPane(WatchTest):
         self.assertNotIn("Payroll", pane.text())
         self.assertEqual(self.readings()[1], 1, "GitHub was asked about beta")
 
+    def test_the_pane_drops_a_cached_private_project_whose_checkout_is_gone(self):
+        """A deleted sensitive checkout must not be restored from github.json for Codex or Gemini."""
+        self.github("alpha", [asking(7, title="Read the dates")])
+        self.github("beta", [asking(5, "Which Payroll file comes first?", title="Payroll dates"),
+                             ready(9, title="Payroll names")])
+        self.commit_settings("beta", {"HARNESS_SENSITIVE_PATHS": "data/**"})
+        self.assertIn("Payroll dates", self.ok("list"))
+        shutil.rmtree(self.projects["beta"])
+
+        self.tool_env = {"HARNESS_ACTIVE_CLI": "codex"}
+        pane = self.pane(now=ahead(minutes=2), waits="0.05,300")
+        pane.shows("Read the dates")
+        pane.more(2)
+        self.assertNotIn("Payroll", pane.text())
+
+    def test_a_narrow_pane_keeps_the_omitted_count_on_collapsed_sections(self):
+        """A collapsed section with a long heading still ends with `N more` in a 48-column pane."""
+        self.github("alpha", [
+            *(asking(n, title=f"Question {n}") for n in range(101, 108)),
+            *(proposal(50 + n, title=f"Proposal {n}") for n in range(1, 6)),
+        ])
+        self.tool_env = {"LINES": "14", "COLUMNS": "48"}
+        pane = self.pane("--evening")
+        draw = pane.shows("Question 101")
+        drawn = draw.rstrip().splitlines()
+        self.assertLessEqual(len(drawn), 14, draw)
+        self.assertLessEqual(max(map(len, drawn)), 48, draw)
+        self.assertNotIn("Proposal 1", draw)
+        proposal_lines = [line for line in drawn if "Proposals" in line]
+        self.assertEqual(len(proposal_lines), 1, draw)
+        self.assertRegex(proposal_lines[0], r"5 more$")
+
+
+class ThreeProjectsPane(WatchTest):
+    PROJECTS = {"alpha": None, "beta": None, "gamma": None}
+
+    def test_every_unread_project_keeps_its_warning_line_in_a_small_pane(self):
+        """Three unread projects with cached questions all show their Not read line and age in 24x80."""
+        self.github("alpha", [asking(1, title="Alpha Q1"), asking(2, title="Alpha Q2"), asking(3, title="Alpha Q3")])
+        self.github("beta", [asking(4, title="Beta Q1"), asking(5, title="Beta Q2"), asking(6, title="Beta Q3")])
+        self.github("gamma", [asking(7, title="Gamma Q1"), asking(8, title="Gamma Q2")])
+        self.listing()
+        for name in ("alpha", "beta", "gamma"):
+            self.github(name, fails="issues")
+        self.tool_env = {"LINES": "24", "COLUMNS": "80"}
+        pane = self.pane(now=ahead(minutes=12))
+        draw = pane.shows("Alpha Q1", "Beta Q1")
+        drawn = draw.rstrip().splitlines()
+        self.assertLessEqual(len(drawn), 24, draw)
+        self.assertLessEqual(max(map(len, drawn)), 80, draw)
+        for name in ("alpha", "beta", "gamma"):
+            matching = [line for line in drawn if line.startswith(f"Not read: {name}")]
+            self.assertEqual(len(matching), 1, f"missing Not read line for {name} in:\n{draw}")
+            self.assertRegex(matching[0], r"\b12 ?min\b")
+
 
 class ManagerFooter(WatchTest):
     def test_footer_hours(self):
@@ -753,6 +808,32 @@ class ManagerFooter(WatchTest):
                            ("2027-01-05T10:00:00Z", [])):
             with self.subTest(now=now):
                 self.assertEqual(sorted(self.left(now=now)), tools)
+
+    def test_codex_scans_past_newer_sessions_without_limits(self):
+        """More than ten newer session files without rate_limits do not hide an older valid reading."""
+        self.reads_usage = True
+        self.codex_session("valid", 15, limits(2.0, ahead(days=2)))
+        for i in range(12):
+            self.codex_session(f"empty-{i:02d}", 1 + i, '{"type": "session_meta", "payload": {}}')
+        self.listing()
+        self.settle()
+        self.assertEqual(self.left().get("codex"), 98)
+
+    def test_gemini_with_unreadable_reset_time_is_left_out(self):
+        """An unreadable reset_time omits Gemini rather than treating it as non-expiring; 1970 stays valid."""
+        self.reads_usage = True
+        self.answers("agy", quota_answer(0.64, reset="not-a-timestamp"))
+        self.listing()
+        self.settle()
+        self.assertNotIn("gemini", self.left())
+
+        shutil.rmtree(self.state, ignore_errors=True)
+        self.answers("agy", quota_answer(0.5, reset="1970-01-01T00:00:00Z"))
+        self.listing()
+        self.settle()
+        row = self.listing()["footer"]["usage"].get("gemini")
+        self.assertEqual((row or {}).get("left"), 50)
+        self.assertIsNone((row or {}).get("resets"))
 
 
 class ManagerEvening(WatchTest):

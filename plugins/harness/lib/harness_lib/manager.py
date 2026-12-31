@@ -347,14 +347,20 @@ def saved_github(projects, tool, seconds):
     saved, rows, tried = manager_state.field("github.json", "projects"), [], [now()]
     try:
         for project in projects:
+            if not os.path.isdir(project.path):
+                rows.append((project, None, None, None))
+                continue
             if tool and is_private(project.path, tool):
                 rows.append((project, PRIVATE, None, None))
+                continue
+            if registered_repo(project.path) is None:
+                rows.append((project, None, None, None))
                 continue
             entry = saved[manager_state.folder_of(project)]
             tried.append(parse_iso(entry["tried_at"]))
             rows.append((project, last_board(project, entry), entry["why"], entry.get("at")))
         return {"at": iso(min(tried)), "rows": rows} if seconds_since(min(tried)) < seconds else None
-    except (KeyError, TypeError, ValueError):       # not there, or damaged
+    except (KeyError, TypeError, ValueError, Problem):       # not there, unreadable or damaged
         return None
 
 
@@ -581,7 +587,23 @@ def running_line(row, at):
                    row["resets_at"] and f"usage limit until {clock(row['resets_at'], at)}")
 
 
-def section(heading, blocks, most=None, room=None):
+def display_width(text):
+    """Columns of a terminal that `text` takes."""
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def collapsed(heading, more, columns=None):
+    """One-line summary of a section with no room for items, keeping `N more` visible within `columns`."""
+    label, tail = heading or "Notes", f"{more} more" if more else "nothing"
+    line = f"{label}: {tail}"
+    if columns is None or display_width(line) <= columns:
+        return line
+    suffix = f": {tail}"
+    room = columns - display_width(suffix)
+    return cut(label, room) + suffix if room >= 2 else cut(tail, columns)
+
+
+def section(heading, blocks, most=None, room=None, columns=None):
     """The lines of a section: its heading and its first items, each a block of lines, at most `most` of them and in at
     most `room` lines; then how many more there are. The notes below the list have no heading."""
     shown = blocks[:most]
@@ -592,21 +614,29 @@ def section(heading, blocks, most=None, room=None):
         if not shown or room is None or len(lines) <= room:
             break
         shown.pop()
-    return lines if shown else [f"{heading or 'Notes'}: {f'{more} more' if more else 'nothing'}"]
+    return lines if shown else [collapsed(heading, more, columns)]
 
 
-def fitted(parts, room):
+def note_reserve(rows):
+    """Lines reserved for notes: every `Not read` warning (plus an overflow line when more follow), at least two."""
+    unread = sum(1 for row in rows if row[0].startswith("Not read"))
+    need = unread + (1 if len(rows) > unread else 0)
+    return min(len(rows), max(2, need))
+
+
+def fitted(parts, room, columns=None):
     """The sections (as section() takes them) in at most `room` lines. The first item is always there. Each section that
-    is not empty has a line, the notes two, and what is left goes to the first sections."""
+    is not empty has a line, the notes reserve room for every `Not read` line (at least two), and what is left goes to
+    the first sections."""
     needs = parts[0][1]
     first = [needs[0][:max(1, room - 2)], *needs[1:]] if needs else []
     parts = [("Needs you", first, None), *(part for part in parts[1:] if part[1])]
     lines, least = [], len(first[0]) + 2 if first else 1
     for i, (heading, blocks, most) in enumerate(parts):
-        later = sum(1 if name else min(2, len(rows)) for name, rows, _ in parts[i + 1:])
+        later = sum(1 if name else note_reserve(rows) for name, rows, _ in parts[i + 1:])
         left = room - len(lines)
         if left > 0:
-            lines += section(heading, blocks, most, max(left - later, min(left, least)))
+            lines += section(heading, blocks, most, max(left - later, min(left, least)), columns=columns)
         least = 1
     return lines
 
@@ -708,10 +738,11 @@ def render(data, room=None, columns=None, notes=()):
                       "is closed")
     rest += [*unread, *filter(None, [left_out_line(data)]), *notes]
     foot, last = footer_lines(data, columns), ("", [[line] for line in rest], None)
-    lines = [line for part in [*parts, last][:None if rest else -1] for line in [*section(*part), ""]] + foot
+    lines = [line for part in [*parts, last][:None if rest else -1]
+             for line in [*section(*part, columns=columns), ""]] + foot
     if room is not None and len(lines) > room:
         last[1].sort(key=lambda note: not note[0].startswith("Not read"))       # those first where not all of them fit
-        lines = (fitted([*parts, last], room - len(foot)) + foot)[:room]
+        lines = (fitted([*parts, last], room - len(foot), columns=columns) + foot)[:room]
     return "\n".join(cut(line, columns) for line in lines)
 
 
