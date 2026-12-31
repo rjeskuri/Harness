@@ -2151,6 +2151,75 @@ class TestPromptLog(unittest.TestCase):
             self.assertTrue(prompt_log.is_ask_first("(cat <<< 'mail demo') | (bash /dev/stdin)"))
             self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | (bash /dev/stdin) </dev/null"))
 
+    def test_codex_round12_edge_cases(self):
+        import datetime as dt
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # 1) ANSI-C quoted secret (`GH_TOKEN=$'DEMO_VALUE=='`) must redact the full value.
+            self.assertEqual(
+                prompt_log.redact_text("GH_TOKEN=$'DEMO_VALUE==' git status", shell_command=True),
+                "GH_TOKEN=<redacted-secret> git status",
+            )
+            self.assertEqual(
+                prompt_log.redact_text("curl --password $'DEMO_VALUE==' https://example.org", shell_command=True),
+                "curl --password <redacted-secret> https://example.org",
+            )
+
+            # 2) Free-form approval `reason="password= DEMO_VALUE"` must redact (empty-env exemption is command-only).
+            reason_log = self.home / ".claude" / "harness" / "prompts" / "events-r12-reason.jsonl"
+            prompt_log.record_prompt(
+                "gemini",
+                repo="Harness",
+                source="sandbox_bypass",
+                tool="run_command",
+                command="curl https://example.org",
+                reason="password= DEMO_VALUE",
+                ts=now_iso,
+                path=reason_log,
+            )
+            reason_rep = prompt_log.build_report(days=7, path=reason_log)
+            self.assertNotIn("DEMO_VALUE", json.dumps(reason_rep))
+            self.assertIn("<redacted-secret>", reason_rep["clusters"][0]["sample_reason"])
+
+            # 3) Subshell-wrapped pipeline and multiline heredoc feeding `(bash /dev/stdin)` detect ask-first.
+            self.assertTrue(prompt_log.is_ask_first("(cat <<< 'mail demo' | cat) | (bash /dev/stdin)"))
+            self.assertTrue(prompt_log.is_ask_first("(cat <<'END'\nmail demo\nEND\n) | (bash /dev/stdin)"))
+
+            # 4) `2>&1 0</dev/null` after subshell does NOT stop at `&` in `2>&1`, so stdin is recognized as redirected.
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | (bash /dev/stdin) 2>&1 0</dev/null"))
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | (bash /dev/stdin) 0</dev/null 2>&1"))
+
+            # 5) Conflicting hook repos [RepoA, RepoB] in one session must NOT inherit first hook onto `unknown`.
+            conf_sess = "round12-conflicting-hooks"
+            for h_idx, hook_repos in enumerate((("RepoA", "RepoB"), ("RepoB", "RepoA"))):
+                conf_log = self.home / ".claude" / "harness" / "prompts" / f"events-r12-conf-{h_idx}.jsonl"
+                for hr in hook_repos:
+                    prompt_log.record_prompt(
+                        "gemini", repo=hr, session_id=conf_sess, source="sandbox_bypass",
+                        tool="run_command", command="curl https://example.com/long-endpoint",
+                        ts=now_iso, path=conf_log,
+                    )
+                conf_trs = [
+                    {
+                        "ts": now_iso, "cli": "gemini", "repo": tr_r, "session_id": conf_sess,
+                        "source": "transcript", "tool": "run_command", "prefix": "curl",
+                        "shape_flags": [], "ask_first": False,
+                        "redacted_command": "curl https://example.com/long",
+                        "reason": "BypassSandbox approval requested", "_truncated_command": True,
+                    }
+                    for tr_r in ("RepoA", "RepoB", "unknown")
+                ]
+                with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=conf_trs):
+                    rep_conf = prompt_log.build_report(days=7, include_transcripts=True, path=conf_log)
+                self.assertEqual(rep_conf["by_repo"], {"RepoA": 1, "RepoB": 1, "unknown": 1}, rep_conf)
+
+            # 6) `env -- GH_TOKEN= git status` skips env assignment after `--` and reports prefix `git status`.
+            self.assertEqual(prompt_log.analyze_command("env -- GH_TOKEN= git status")[0], "git status")
+
 
 if __name__ == "__main__":
     unittest.main()

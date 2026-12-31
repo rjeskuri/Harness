@@ -51,12 +51,12 @@ _BEARER_RE = re.compile(r"(\bBearer\s+)[^\s'\"\\]+", re.IGNORECASE)
 _URL_CRED_RE = re.compile(r"(https?://[^/\s:@'\"\\]+:)([^/\s@'\"\\]+)(@)", re.IGNORECASE)
 _KV_SECRET_RE = re.compile(
     r"(\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH_KEY|PRIVATE_KEY|ACCESS_KEY)\s*=\s*)"
-    r"('[^']*(?:'|$)|\"(?:\\[\s\S]|[^\"\\])*(?:\\)?(?:\"|$)|[^\s;'\"`]+)",
+    r"(\$'(?:\\[\s\S]|[^'\\])*(?:\\)?(?:'|$)|'[^']*(?:'|$)|\"(?:\\[\s\S]|[^\"\\])*(?:\\)?(?:\"|$)|[^\s;'\"`]+)",
     re.IGNORECASE,
 )
 _FLAG_SECRET_RE = re.compile(
     r"(--(?:token|password|passwd|secret|api-key|auth-token)(?:=|\s+))"
-    r"(?:'[^']*(?:'|$)|\"(?:\\[\s\S]|[^\"\\])*(?:\\)?(?:\"|$)|\S+)",
+    r"(?:\$'(?:\\[\s\S]|[^'\\])*(?:\\)?(?:'|$)|'[^']*(?:'|$)|\"(?:\\[\s\S]|[^\"\\])*(?:\\)?(?:\"|$)|\S+)",
     re.IGNORECASE,
 )
 _PRIVKEY_RE = re.compile(
@@ -186,7 +186,7 @@ def _is_unquoted_shell_env_pos(text: str, pos: int) -> bool:
     return True
 
 
-def _scrub_kv_secrets(text: str) -> str:
+def _scrub_kv_secrets(text: str, *, shell_command: bool = False) -> str:
     """Redact KEY=VALUE secret assignments while preserving empty shell env prefixes like `GH_TOKEN= git status`."""
     out: list[str] = []
     pos = 0
@@ -198,12 +198,15 @@ def _scrub_kv_secrets(text: str) -> str:
         prefix = match.group(1)
         val = match.group(2)
         eq_idx = prefix.find("=")
-        is_empty_shell_env = (
+        has_trailing_space_only = (
             eq_idx > 0
             and not prefix[eq_idx - 1].isspace()
             and len(prefix) > eq_idx + 1
-            and not val.startswith(("'", '"'))
-            and _is_unquoted_shell_env_pos(text, match.start())
+            and not val.startswith(("'", '"', "$'"))
+        )
+        next_is_assignment = bool(re.match(r"^[A-Za-z_][A-Za-z0-9_]*=(?!=)", val))
+        is_empty_shell_env = has_trailing_space_only and (
+            next_is_assignment or (shell_command and _is_unquoted_shell_env_pos(text, match.start()))
         )
         if is_empty_shell_env:
             end_eq = match.start() + eq_idx + 1
@@ -217,11 +220,11 @@ def _scrub_kv_secrets(text: str) -> str:
     return "".join(out)
 
 
-def _scrub_secrets(text: str) -> str:
+def _scrub_secrets(text: str, *, shell_command: bool = False) -> str:
     """Replace secrets, tokens, URL credentials, and private keys without collapsing whitespace."""
     cleaned = _strip_surrogates(text)
     cleaned = _PRIVKEY_RE.sub("<redacted-key>", cleaned)
-    cleaned = _scrub_kv_secrets(cleaned)
+    cleaned = _scrub_kv_secrets(cleaned, shell_command=shell_command)
     cleaned = _FLAG_SECRET_RE.sub(r"\1<redacted-secret>", cleaned)
     cleaned = _URL_CRED_RE.sub(r"\1<redacted-secret>\3", cleaned)
     cleaned = _BEARER_RE.sub(r"\1<redacted-secret>", cleaned)
@@ -229,9 +232,9 @@ def _scrub_secrets(text: str) -> str:
     return cleaned
 
 
-def redact_text(text: Any, *, max_chars: int | None = None) -> str:
+def redact_text(text: Any, *, max_chars: int | None = None, shell_command: bool = False) -> str:
     """Scrub secrets, tokens, URL passwords, UUIDs, and IPv4 addresses before persistence."""
-    cleaned = _scrub_secrets(str(text or ""))
+    cleaned = _scrub_secrets(str(text or ""), shell_command=shell_command)
     cleaned = redact_azure(cleaned)
     cleaned = " ".join(cleaned.split())
     if max_chars is not None and len(cleaned) > max_chars:
@@ -536,6 +539,12 @@ def _text_has_non_stdin_fd0_redir(text: str, *, stop_at_sep: bool = False) -> bo
             i += 1
             continue
         if stop_at_sep and ch in (";", "|", "&", "\n", "(", ")"):
+            if ch == "&":
+                prev = text[i - 1] if i > 0 else ""
+                nxt = text[i + 1 : i + 2]
+                if prev in (">", "<") or nxt == ">":
+                    i += 1
+                    continue
             break
         if ch == "<":
             nxt = text[i + 1 : i + 2]
@@ -684,13 +693,21 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                 scan_start = -1
                 if part.sep == "|":
                     scan_start = idx + 1
-                elif part.sep == ")":
-                    # Source command may be at the end of a subshell like `(cat <<< 'mail demo') | bash`.
+                else:
+                    # Source command may sit inside a subshell whose closing `)` feeds a pipe,
+                    # e.g. `(cat <<< 'mail demo') | bash` or `(cat <<'END'\n...\nEND\n) | bash`.
                     k = idx + 1
-                    while k < len(parts) and parts[k].marker == ")":
-                        if _continues_pipe_after_close(k):
-                            scan_start = k + 1
-                            break
+                    inner_depth = 0
+                    while k < len(parts):
+                        mk = parts[k].marker
+                        if mk == "(":
+                            inner_depth += 1
+                        elif mk == ")":
+                            if inner_depth > 0:
+                                inner_depth -= 1
+                            elif _continues_pipe_after_close(k):
+                                scan_start = k + 1
+                                break
                         k += 1
                 if scan_start != -1:
                     j = scan_start
@@ -714,7 +731,7 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                             if _reads_upstream_stdin(parts[j], down_words, down_nested):
                                 feeds_shell = True
                                 break
-                        if not sub_stack and parts[j].sep != "|":
+                        if not sub_stack and parts[j].sep not in ("|", ")"):
                             break
                         j += 1
             if feeds_shell:
@@ -860,15 +877,19 @@ def _unwrap_wrapper_tokens(tokens: list[str]) -> tuple[list[str], bool]:
         saw_wrapper = True
         idx += 1
         valued = _SUDO_VALUE_OPTS if wrapper == "sudo" else WRAPPER_OPTIONS.get(wrapper, set())
+        opts_done = False
         while idx < len(tokens):
             tok = tokens[idx]
-            if tok == "--":
+            if not opts_done and tok == "--":
                 idx += 1
-                break
-            if tok.startswith("-"):
+                opts_done = True
+                if wrapper != "env":
+                    break
+                continue
+            if not opts_done and tok.startswith("-"):
                 _, _, idx = option_at(tokens, idx, valued)
                 continue
-            if _ENV_ASSIGN_RE.match(tok) or (wrapper == "timeout" and NUMBER.match(tok)):
+            if _ENV_ASSIGN_RE.match(tok) or (not opts_done and wrapper == "timeout" and NUMBER.match(tok)):
                 idx += 1
                 continue
             break
@@ -920,7 +941,7 @@ def analyze_command(command: str) -> tuple[str, list[str]]:
         flags.add("leading_cd")
     flags.update(_unquoted_shell_flags(cmd) & _METACHAR_FLAGS)
 
-    primary = _strip_unquoted_pipe(_extract_primary_segment(_scrub_secrets(cmd)))
+    primary = _strip_unquoted_pipe(_extract_primary_segment(_scrub_secrets(cmd, shell_command=True)))
 
     try:
         tokens = shlex.split(primary)
@@ -1141,7 +1162,7 @@ def record_prompt(
         return {}
     prefix, shape_flags = analyze_command(command)
     ask_first = is_ask_first(command, prefix)
-    redacted_cmd = redact_text(command, max_chars=MAX_CMD_CHARS)
+    redacted_cmd = redact_text(command, max_chars=MAX_CMD_CHARS, shell_command=True)
     redacted_reason = redact_text(reason, max_chars=MAX_REASON_CHARS)
     entry: dict[str, Any] = {
         "ts": ts or now_iso(),
@@ -1201,7 +1222,7 @@ def remember_last_command(cwd: str, session_id: str, command: str, tool: str = "
         payload = {
             "ts": now_iso(),
             "tool": str(tool or "Bash"),
-            "command": redact_text(command, max_chars=MAX_CMD_CHARS),
+            "command": redact_text(command, max_chars=MAX_CMD_CHARS, shell_command=True),
             "prefix": analyze_command(command)[0],
             "shape_flags": analyze_command(command)[1],
             "ask_first": is_ask_first(command),
@@ -1405,7 +1426,7 @@ def _extract_transcript_events(obj: dict[str, Any], default_cli: str, file_path:
                 "prefix": prefix,
                 "shape_flags": flags,
                 "ask_first": is_ask_first(cmd_raw, prefix),
-                "redacted_command": redact_text(cmd_raw, max_chars=MAX_CMD_CHARS),
+                "redacted_command": redact_text(cmd_raw, max_chars=MAX_CMD_CHARS, shell_command=True),
                 "reason": "BypassSandbox approval requested",
             })
         elif args.get("sandbox_permissions") == "require_escalated" and isinstance(args.get("cmd") or args.get("command"), str):
@@ -1421,7 +1442,7 @@ def _extract_transcript_events(obj: dict[str, Any], default_cli: str, file_path:
                 "prefix": prefix,
                 "shape_flags": flags,
                 "ask_first": is_ask_first(cmd, prefix),
-                "redacted_command": redact_text(cmd, max_chars=MAX_CMD_CHARS),
+                "redacted_command": redact_text(cmd, max_chars=MAX_CMD_CHARS, shell_command=True),
                 "reason": "Escalated sandbox approval requested",
             })
 
@@ -1454,7 +1475,7 @@ def _extract_transcript_events(obj: dict[str, Any], default_cli: str, file_path:
                 "prefix": prefix,
                 "shape_flags": flags,
                 "ask_first": is_ask_first(cmd, prefix),
-                "redacted_command": redact_text(cmd, max_chars=MAX_CMD_CHARS),
+                "redacted_command": redact_text(cmd, max_chars=MAX_CMD_CHARS, shell_command=True),
                 "reason": "BypassSandbox approval requested",
             }
             if compact_truncated:
@@ -1634,7 +1655,7 @@ def scan_codex_approvals(
             "prefix": prefix,
             "shape_flags": flags,
             "ask_first": is_ask_first(cmd_str, prefix),
-            "redacted_command": redact_text(cmd_str, max_chars=MAX_CMD_CHARS),
+            "redacted_command": redact_text(cmd_str, max_chars=MAX_CMD_CHARS, shell_command=True),
             "reason": f"Codex exec_approval ({decision})",
         })
     return found
@@ -2114,33 +2135,40 @@ def build_report(
         path=path,
         _session_transcript_repos=transcript_session_repos,
     )
-    hook_session_repos: dict[tuple[str, str], str] = {}
+    hook_session_counts: dict[tuple[str, str], dict[str, int]] = {}
+    hook_session_spellings: dict[tuple[str, str], dict[str, str]] = {}
     for ev in events:
         ev_cli = str(ev.get("cli") or "").lower()
         sess = str(ev.get("session_id") or "")
         ev_repo = str(ev.get("repo") or "")
         if not sess or not ev_repo or ev_repo == "unknown":
             continue
+        low = ev_repo.lower()
         if ev.get("source") != "transcript":
-            existing = hook_session_repos.get((ev_cli, sess))
-            if not existing:
-                hook_session_repos[(ev_cli, sess)] = ev_repo
-            elif existing.lower() == ev_repo.lower():
-                hook_session_repos[(ev_cli, sess)] = min(
-                    existing, ev_repo, key=lambda s: (not any(c.isupper() for c in s), s)
-                )
+            counts = hook_session_counts.setdefault((ev_cli, sess), {})
+            counts[low] = counts.get(low, 0) + 1
+            spellings = hook_session_spellings.setdefault((ev_cli, sess), {})
+            existing = spellings.get(low)
+            spellings[low] = (
+                ev_repo
+                if not existing
+                else min(existing, ev_repo, key=lambda s: (not any(c.isupper() for c in s), s))
+            )
         else:
             bucket = transcript_session_repos.setdefault((ev_cli, sess), {})
-            low = ev_repo.lower()
             existing = bucket.get(low)
             bucket[low] = (
                 ev_repo
                 if not existing
                 else min(existing, ev_repo, key=lambda s: (not any(c.isupper() for c in s), s))
             )
-    session_repos = dict(hook_session_repos)
+    session_repos: dict[tuple[str, str], str] = {}
+    for key, counts in hook_session_counts.items():
+        ranked = sorted(counts.items(), key=lambda kv: -kv[1])
+        if len(ranked) == 1 or ranked[0][1] > ranked[1][1]:
+            session_repos[key] = hook_session_spellings[key][ranked[0][0]]
     for key, found in transcript_session_repos.items():
-        if key not in session_repos and len(found) == 1:
+        if key not in hook_session_counts and len(found) == 1:
             session_repos[key] = next(iter(found.values()))
     resolved_all: list[dict[str, Any]] = []
     for ev in events:
