@@ -11,10 +11,22 @@ Each test's first run of the tool is a real process, its further runs are in thi
 setUpModule and tearDownModule with it.
 
 The tool keeps its state (#924) in `ManagerTest.state`, in the test's own home, so the calls of one test share it.
+
+What runs on this machine (#914): `run_of` and `ended_run` write the run records and `ticket_record` a ticket's record,
+all at times relative to NOW (`ago`, `ahead`). `sessions` sets what `claude agents` lists from now on, from `chat`,
+`by_hand` and `session_of` (the session of a run); `limited` writes the transcript of a session on a usage limit, and
+`transcript` any other (#926), from `answered`, `tool_result` and work_support's `prompted`.
+
+What `show` reads (#926): `github` serves each open issue through REST too, as harness_lib.issues reads it, and the
+issues `closed` through REST alone. `tool_env` holds what the session that runs the tool adds to its environment.
+The committed settings that say whether a project is private cannot be read after `damage_settings`, where git itself
+fails, or inside `git_fails`, where git gives no answer.
 """
 
 from __future__ import annotations
 
+import contextlib
+import datetime as dt
 import fcntl
 import json
 import os
@@ -23,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import unicodedata
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -30,7 +43,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fakegh  # noqa: E402
 from gitrepo_support import run_in_process  # noqa: E402
-from work_support import MARK, ProjectsTest, read_text, setUpModule, tearDownModule, write  # noqa: E402
+from work_support import (  # noqa: E402
+    BINS, MARK, SH, ProjectsTest, after_turn, executable, limited_transcript, read_text, setUpModule, sha12,
+    tearDownModule, usage_limit_refusal, write)
 
 __all__ = ["setUpModule", "tearDownModule"]
 
@@ -45,7 +60,8 @@ AT = "2026-12-30T08:00:00Z"     # when a question was asked or a ticket was park
 EVIDENCE = "FAIL: test_import (#99)\nnotice: we recommend that you upgrade pip.\nTimeoutError: 30 s"
 PR_FIELDS = {"number", "title", "isDraft", "labels", "headRefName", "author"}
 ISSUE_FIELDS = ("viewer", "number", "title", "url", "createdAt", "labels", "blockedBy", "subIssuesSummary", "comments")
-KINDS = ("question", "parked", "pr", "close")
+KINDS = ("question", "parked", "pr", "close", "run", "chat")
+SECTIONS = ("Needs you", "Running", "Next", "Done")
 
 
 # --------------------------------------------------------------- what GitHub answers
@@ -75,11 +91,12 @@ def parking(number, reason, *follow_ups, at=AT, evidence=EVIDENCE, login=OWNER):
     return comment(login, at, "\n\n".join(parts) + MARK)
 
 
-def issue(number, *labels, title=None, created=CREATED, comments=(), blocked_by=(), sub_issues=(0, 0), labelled=()):
+def issue(number, *labels, title=None, created=CREATED, comments=(), blocked_by=(), sub_issues=(0, 0), labelled=(),
+          body="## Request\nDo it.\n"):
     """One open issue of the first call. `blocked_by`: numbers of open blockers, or (number, state); `sub_issues`:
     (all, closed); `labelled`: (time, label) of each time a label was added. `github` fills in the url."""
     blockers = [b if isinstance(b, tuple) else (b, "OPEN") for b in blocked_by]
-    return {"number": number, "title": title or f"Ticket {number}", "url": None, "body": "## Request\nDo it.\n",
+    return {"number": number, "title": title or f"Ticket {number}", "url": None, "body": body,
             "createdAt": created, "labels": {"nodes": [{"name": name} for name in labels]},
             "blockedBy": {"nodes": [{"number": n, "state": state} for n, state in blockers]},
             "subIssuesSummary": {"total": sub_issues[0], "completed": sub_issues[1]},
@@ -131,14 +148,92 @@ def page(issues, cursor=None):
         "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor}, "nodes": list(issues)}}}}
 
 
+# --------------------------------------------------------------- what runs on this machine
+def ahead(**delta):
+    """The UTC stamp this long after NOW."""
+    return (dt.datetime.strptime(NOW, "%Y-%m-%dT%H:%M:%SZ") + dt.timedelta(**delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def ago(**delta):
+    """The UTC stamp this long before NOW."""
+    return ahead(**{unit: -count for unit, count in delta.items()})
+
+
+def epoch(stamp):
+    """A UTC stamp in Unix seconds."""
+    return int(dt.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp())
+
+
+def session_id(short):
+    """The full id of the background session that `claude agents` lists as `short`."""
+    return f"{short}-0000-4000-8000-000000000001"
+
+
+def chat(short, state, cwd, name="Look at the logs", started=None, **fields):
+    """One background session as `claude agents --json --all` prints it."""
+    return {"id": short, "sessionId": session_id(short), "cwd": cwd, "name": name, "kind": "background",
+            "state": state, "startedAt": epoch(started or ago(hours=1)) * 1000, **fields}
+
+
+def by_hand(cwd, name, status):
+    """One session that the owner opened in a terminal: it has a status, no state and no id."""
+    return {"sessionId": "d0000001-0000-4000-8000-000000000001", "cwd": cwd, "name": name, "kind": "interactive",
+            "status": status, "pid": 4711, "startedAt": epoch(ago(hours=1)) * 1000}
+
+
+def moment(stamp):
+    """A UTC stamp as a transcript writes it."""
+    return stamp.replace("Z", ".000Z")
+
+
+def answered(message, when, *parts, sidechain=False):
+    """One assistant message as a transcript holds it: an entry for each content block, all with the message's id.
+    Each of `parts` is a text, or None for a tool call."""
+    return [{"type": "assistant", "isSidechain": sidechain, "timestamp": moment(when), "message": {
+        "id": f"msg_{message}", "role": "assistant", "model": "claude-opus-5-6",
+        "content": [{"type": "tool_use", "id": f"toolu_{message}", "name": "Bash", "input": {"command": "ls -l"}}
+                    if part is None else {"type": "text", "text": part}]}} for part in parts]
+
+
+def tool_result(when, size=20):
+    """What a tool printed: `size` characters."""
+    return {"type": "user", "isSidechain": False, "timestamp": moment(when), "message": {
+        "role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "x" * size}]}}
+
+
+def failing_claude():
+    """A `claude` whose every call fails, made once per module beside setUpModule's bins."""
+    path = os.path.join(BINS["root"], "failingbin", "claude")
+    if not os.path.exists(path):
+        executable(path, f"#!{SH}\necho 'Error: the supervisor is not reachable' >&2\nexit 1\n")
+    return path
+
+
 # --------------------------------------------------------------- what the tool printed
+class Listing(dict):
+    """A parsed `list --json`: a key that is not in it fails the test."""
+    def __missing__(self, key):
+        raise AssertionError(f"list --json has no {key!r}")
+
+
 def ids(rows):
     return [row["id"] for row in rows]
 
 
+def numbered(data):
+    """The numbered rows of a `list --json`, those of every section."""
+    return [row for key in ("needs_you", "running", "next", "done") for row in data.get(key, [])]
+
+
 def numbers(data):
-    """{item id: number} of a `list --json`, its Needs you and its Next."""
-    return {row["id"]: row["number"] for row in data["needs_you"] + data["next"]}
+    """{item id: number} of a `list --json`."""
+    return {row["id"]: row["number"] for row in numbered(data)}
+
+
+def places(data, project, ticket):
+    """Where a `list --json` shows the ticket: its key for each row about it."""
+    return [key for key in ("needs_you", "running", "next", "done", "forgotten") for row in data[key]
+            if (row["project"], row["ticket"]) == (project, ticket)]
 
 
 def strings(data):
@@ -150,6 +245,24 @@ def strings(data):
     return [text for part in data for text in strings(part)] if isinstance(data, list) else []
 
 
+@contextlib.contextmanager
+def git_fails(folder, error):
+    """In this process, a git call that asks for something committed in the repository `folder` ends in `error` (it
+    timed out, or could not start). Every other call runs, those that find the main checkout among them."""
+    class Popen(subprocess.Popen):
+        def __init__(self, args, *more, **options):
+            words = [args] if isinstance(args, str) else [os.fspath(word) for word in args]
+            words = " ".join(words).split()
+            if (os.path.basename(words[0]) == "git" and folder in [*words, str(options.get("cwd"))]
+                    and any(word in ("show", "cat-file", "ls-tree") or re.search(r"\bHEAD\b|settings\.json", word)
+                            for word in words)):
+                raise error
+            super().__init__(args, *more, **options)
+
+    with mock.patch.object(subprocess, "Popen", Popen):
+        yield
+
+
 def control_characters(text):
     return sorted({c for c in text if unicodedata.category(c) == "Cc"})
 
@@ -159,11 +272,22 @@ def squeezed(line):
     return re.sub(r"\b(alpha|beta) #(?=\d)", r"\1#", " ".join(line.split()))
 
 
+def sections(text):
+    """{section: its lines, from its heading on} of the text output; what is below the list counts with the last."""
+    out, into = {}, []
+    for line in text.splitlines():
+        heading = re.match(rf"({'|'.join(SECTIONS)})\b", line)
+        if heading:
+            into = out[heading.group(1)] = []
+        into.append(line)
+    return out
+
+
 def blocks(text):
     """{number: its lines, squeezed} of each Needs you item in the text output. An item starts with its number and
     kind, and ends before a line that is empty, is not indented or starts with a number."""
     out, into = {}, None
-    for line in text.splitlines():
+    for line in sections(text).get("Needs you", []):
         start = re.match(rf"\s*(\d+)\s+(?:{'|'.join(KINDS)})\s", line)
         if start:
             into = out[int(start.group(1))] = [squeezed(line)]
@@ -182,14 +306,18 @@ class ManagerTest(ProjectsTest):
     def setUp(self):
         super().setUp()
         self.manager_ran = False
+        self.claude_answer = "[]"       # what `claude agents` prints
+        self.claude = None              # the `claude` to run instead of the module's fake
+        self.tool_env = {}              # what the session that runs the tool has in its environment
         self.state = os.path.join(self.home, ".claude", "harness", "manager")
         for name in self.PROJECTS:
             self.github(name)
 
     # ----------------------------------------------------------- GitHub and the registry
-    def github(self, name, issues=(), prs=(), per_page=100, fails=None):
+    def github(self, name, issues=(), prs=(), per_page=100, fails=None, closed=()):
         """What GitHub holds for project `name` from now on: its open issues, `per_page` a page, and its open pull
-        requests. `fails` ("issues" or "prs") is the call that fails."""
+        requests. `fails` ("issues" or "prs") is the call that fails. `closed`: issues that only a read by their number
+        finds."""
         issues = [dict(i, url=f"https://github.com/o/{name}/issues/{i['number']}") for i in issues]
         prs = [dict(p, url=f"https://github.com/o/{name}/pull/{p['number']}") for p in prs]
         starts = range(0, max(len(issues), 1), per_page)
@@ -201,7 +329,12 @@ class ManagerTest(ProjectsTest):
             {"match": ["api", "graphql"], "exit": 1,
              "stderr": "fakegh: this answer needs --paginate --slurp -F owner={owner} -F name={repo}\n"},
             dict({"match": ["pr", "list"]}, **(broken if fails == "prs" else {"stdout_json": prs})),
+            {"match": ["api", "user"], "stdout": OWNER + "\n"},
         ]
+        for state, rows in (("OPEN", issues), ("CLOSED", closed)):
+            calls += [fakegh.issue_entry(i["number"], title=i["title"], body=i["body"], state=state,
+                                         createdAt=i["createdAt"], labels=i["labels"]["nodes"],
+                                         comments=i["comments"]["nodes"]) for i in rows]
         self.board(name)
         path = self.scenario_of(name)
         write(path, json.dumps({"calls": calls + json.loads(read_text(path))["calls"]}))
@@ -217,11 +350,74 @@ class ManagerTest(ProjectsTest):
         write(os.path.join(self.home, ".claude", "harness", "projects.json"), json.dumps({"version": 1, "projects": [
             {"path": path, "name": to if n == name else n} for n, path in self.projects.items()]}))
 
+    def commit_settings_text(self, name, text):
+        """Project `name`'s .claude/settings.json with this text, committed."""
+        write(os.path.join(self.projects[name], ".claude", "settings.json"), text)
+        self.git(self.projects[name], "add", "-A")
+        self.git(self.projects[name], "commit", "-q", "-m", "Settings")
+
+    def damage_settings(self, name):
+        """Empty the object of project `name`'s committed .claude/settings.json, as a full disk can leave it: git
+        still lists the file, and exits with 128 when it has to read it."""
+        main = self.projects[name]
+        blob = self.git(main, "rev-parse", "HEAD:.claude/settings.json")
+        path = os.path.join(main, ".git", "objects", blob[:2], blob[2:])
+        os.chmod(path, 0o644)
+        write(path, "")
+
+    # ----------------------------------------------------------- this machine
+    def run_of(self, name, ticket, started, **fields):
+        """The record of a run of project `name`'s ticket: in a background session that has not ended, unless `fields`
+        say otherwise. The session of alpha #21 is b0000021, that of beta #21 b1000021."""
+        main = os.path.realpath(self.projects[name])
+        record = {"id": f"{sha12(main)}-{ticket}-{re.sub('[^0-9]', '', started)}", "repo": main,
+                  "worktree": os.path.join(main, ".claude", "worktrees", f"t-{ticket}-x"), "venue": "bg",
+                  "bg_id": f"b{list(self.projects).index(name)}{ticket:06d}", "started_at": started, **fields}
+        return self.write_run(ticket, **record)
+
+    def ended_run(self, name, ticket, hours, outcome="ok", **fields):
+        """The record of a run of one hour that ended `hours` before NOW."""
+        return self.run_of(name, ticket, ago(hours=hours + 1), ended_at=ago(hours=hours), outcome=outcome, **fields)
+
+    def ticket_record(self, name, ticket, title, status, *attempts):
+        """The ticket's record on this machine; `attempts`: (stage, result, time), the newest last."""
+        key = sha12(os.path.realpath(self.projects[name]))
+        write(os.path.join(self.home, ".claude", "harness", "repos", key, "tickets", f"{ticket}.json"), json.dumps(
+            {"number": ticket, "title": title, "status": status,
+             "attempts": [{"stage": stage, "result": result, "at": at} for stage, result, at in attempts]}))
+
+    def sessions(self, *rows):
+        """What `claude agents` lists from now on."""
+        self.claude_answer = json.dumps(rows)
+
+    @staticmethod
+    def session_of(run, state="working", **fields):
+        """The background session of a run, as `claude agents` lists it."""
+        return chat(run["bg_id"], state, run["worktree"], f"the session of #{run['ticket']}", run["started_at"],
+                    **fields)
+
+    def limited(self, short, resets, *later):
+        """The transcript of the background session `short`: half an hour before NOW it hit a usage limit that resets
+        at the stamp `resets`, and after that came the entries `later`."""
+        refusal = usage_limit_refusal(ago(minutes=30).replace("Z", ".000Z"), resets_at=epoch(resets))
+        self.write_transcript(short, [*limited_transcript(session_id(short), refusal), *later])
+
+    def transcript(self, short, *entries):
+        """The transcript of the background session `short`: `entries`, then the lines that follow a turn, the last of
+        which have no time."""
+        self.write_transcript(short, [*entries, *after_turn(session_id(short), entries[-1]["timestamp"])])
+
+    def write_transcript(self, short, entries):
+        write(os.path.join(self.home, ".claude", "projects", "-tmp-alpha", session_id(short) + ".jsonl"),
+              "".join(json.dumps(entry) + "\n" for entry in entries))
+
     # ----------------------------------------------------------- the tool
     def at(self, now, github=None):
         """The environment of a run at `now` (a UTC stamp), where local time is not UTC; `github` ({project: a
         scenario file}) replaces what GitHub answers this one run."""
-        env = self.env(HARNESS_NOW=now, TZ="America/New_York")
+        env = self.env(HARNESS_NOW=now, TZ="America/New_York", FAKECLAUDE_AGENTS=self.claude_answer, **self.tool_env)
+        if self.claude:
+            env["HARNESS_CLAUDE"] = self.claude
         table = json.loads(env["FAKEGH_PROJECTS"])
         for name, path in (github or {}).items():
             table[os.path.realpath(self.projects[name])]["scenario"] = path
@@ -264,9 +460,9 @@ class ManagerTest(ProjectsTest):
         return self.checked(self.ok("list", "--json", now=now))
 
     def checked(self, out):
-        data = json.loads(out)
+        data = Listing(json.loads(out))
         found = numbers(data)
-        self.assertEqual(len(found), len(data["needs_you"] + data["next"]), "two items share an id")
+        self.assertEqual(len(found), len(numbered(data)), "two items share an id")
         self.assertEqual(len(set(found.values())), len(found), f"two items share a number: {found}")
         return data
 
@@ -292,6 +488,21 @@ class ManagerTest(ProjectsTest):
         """The item has these fields with these values; it may have more."""
         self.assertEqual({name: item.get(name, "missing") for name in fields}, fields)
 
+    def assertEmpty(self, data, *keys):
+        """These parts of a `list --json` are there and hold nothing."""
+        self.assertEqual({key: data.get(key, "missing") for key in keys}, {key: [] for key in keys})
+
+    def assertLine(self, text, section, row, *parts):
+        """The one line of the text that has the row's title, squeezed: it is in this section, starts with the row's
+        number and has all `parts`."""
+        found = [(name, line) for name, lines in sections(text).items() for line in map(squeezed, lines)
+                 if row["title"] in line]
+        self.assertEqual([name for name, _ in found], [section], f"{row['title']} in:\n{text}")
+        line = found[0][1]
+        self.assertEqual(line.split()[0], str(row["number"]), line)
+        self.assertEqual([part for part in parts if part not in line], [], line)
+        return line
+
     def assertPrinted(self, data, text):
         """The text shows each Needs you item of `data` under its number in at most three lines: what it is, the
         command to type, and how many tickets a yes frees. Returns {id: its lines}."""
@@ -303,6 +514,8 @@ class ManagerTest(ProjectsTest):
             for part in (item["kind"], " ".join(item["title"].split())):
                 self.assertIn(part, lines[0])
             names = [f"{item['project']}#{n}" for n in (item["ticket"], item["pr"]) if n]
+            if item["kind"] == "chat":
+                names = [item["project"] or "no project"]
             self.assertTrue(any(name in lines[0] for name in names), f"none of {names} in {lines[0]}")
             if item["command"]:
                 self.assertIn(item["command"], " ".join(lines[1:]))

@@ -96,20 +96,21 @@ def judge(facts):
 
 
 # --------------------------------------------------------------- the facts, from gh and git
-def main_env(main, deadline=None):
-    """The `env` of the .claude/settings.json committed at origin/main; {} only when that commit has no such file
+def main_env(main, deadline=None, ref="origin/main"):
+    """The `env` of the .claude/settings.json committed at `ref`; {} only when that commit has no such file
     (git ls-tree lists none). Problem for a git call that fails, a file that is not JSON or an `env` that is not an
     object: settings.committed_env answers {} to all of these, which would drop the owner's list."""
-    if not git_out(main, "ls-tree", "origin/main", "--", SETTINGS, deadline=deadline).strip():
+    if not git_out(main, "ls-tree", ref, "--", SETTINGS, deadline=deadline).strip():
         return {}
-    text = git_out(main, "show", f"origin/main:{SETTINGS}", deadline=deadline)
+    text = git_out(main, "show", f"{ref}:{SETTINGS}", deadline=deadline)
+    name = ref.rpartition("/")[2]
     try:
         data = json.loads(text)
     except ValueError:
-        raise Problem(f"{SETTINGS} on main is not JSON") from None
+        raise Problem(f"{SETTINGS} on {name} is not JSON") from None
     env = data.get("env", {}) if isinstance(data, dict) else None
     if not isinstance(env, dict):
-        raise Problem(f"{SETTINGS} on main has no env object")
+        raise Problem(f"{SETTINGS} on {name} has no env object")
     return env
 
 

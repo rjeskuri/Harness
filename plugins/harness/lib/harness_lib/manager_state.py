@@ -23,6 +23,7 @@ from harness_lib.text import harness_home, parse_iso, read_json
 from harness_lib.work_core import write_json
 
 KEEP = dt.timedelta(hours=24)
+CHATS = ("chat:", "done:chat:")     # how the item of a background chat starts
 
 
 def path_of(name):
@@ -86,17 +87,18 @@ def _load(at):
             for n in range(1, highest + 1)], highest
 
 
-def number(items, kept, at):
+def number(items, kept, at, keep_chats=False):
     """The numbers of `items` ((project folder, item) pairs), in their order, at the UTC stamp `at`: an item keeps the
     one it has, a new item gets the lowest free one. An item that is not among them is gone, unless its folder is in
-    `kept` (a project on hold, or one that could not be read)."""
+    `kept` (a project on hold, or one that was not read), or `keep_chats` and it is a chat (Claude did not answer)."""
     with _lock():
         entries, highest = _load(at)
         there = set(items)
         for entry in entries:
+            unseen = entry["project"] in kept or (keep_chats and entry["item"].startswith(CHATS))
             if (entry["project"], entry["item"]) in there:
                 entry["gone_at"] = None
-            elif entry["gone_at"] is None and entry["project"] not in kept:
+            elif entry["gone_at"] is None and not unseen:
                 entry["gone_at"] = at
         entries = [e for e in entries if e["gone_at"] is None or parse_iso(at) - parse_iso(e["gone_at"]) < KEEP]
         numbers = {(e["project"], e["item"]): e["number"] for e in entries}
@@ -112,6 +114,11 @@ def number(items, kept, at):
             write_json(path_of("highest.json"), {"highest": highest})
         write_json(path_of("numbers.json"), {"items": entries})
     return [numbers[item] for item in items]
+
+
+def folder_behind(n):
+    """The project folder of the item with the number `n`; None without one."""
+    return next((entry["project"] for entry in _field("numbers.json", "items") or [] if entry["number"] == n), None)
 
 
 def holds():
