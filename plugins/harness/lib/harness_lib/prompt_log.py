@@ -130,6 +130,60 @@ def _strip_surrogates(text: str) -> str:
     return "".join(ch for ch in text if not (0xD800 <= ord(ch) <= 0xDFFF))
 
 
+def _line_quote_state(text: str, start: int, pos: int) -> str | None:
+    """Return active quote (`'`, `"`, `$'`, or `None`) across `text[start:pos]`, ignoring contractions like `don't`."""
+    q: str | None = None
+    esc = False
+    k = start
+    while k < pos:
+        hc = text[k]
+        if q == "'":
+            if hc == "'":
+                q = None
+            k += 1
+            continue
+        if q == "$'":
+            if esc:
+                esc = False
+            elif hc == "\\":
+                esc = True
+            elif hc == "'":
+                q = None
+            k += 1
+            continue
+        if esc:
+            esc = False
+            k += 1
+            continue
+        if hc == "\\":
+            esc = True
+            k += 1
+            continue
+        if q == '"':
+            if hc == '"':
+                q = None
+            k += 1
+            continue
+        if text.startswith("$'", k):
+            q = "$'"
+            k += 2
+            continue
+        if hc == "'":
+            # Ignore English contractions (`don't`, `it's`) inside comments/heredocs.
+            if k > start and text[k - 1].isalnum() and text[k + 1 : k + 2].isalpha():
+                k += 1
+                continue
+            q = "'"
+            k += 1
+            continue
+        if hc == '"':
+            q = '"'
+            k += 1
+            continue
+        k += 1
+    return q
+
+
 def _quote_and_env_state_at(text: str, pos: int) -> tuple[str | None, bool, bool]:
     """Walk `text[:pos]` and return `(outer_quote, in_heredoc, is_shell_env_prefix)`.
     `outer_quote` is `'`, `"`, `$'`, or `None`. `is_shell_env_prefix` is True only when `pos` is outside
@@ -179,9 +233,9 @@ def _quote_and_env_state_at(text: str, pos: int) -> tuple[str | None, bool, bool
         if ch == "#" and (i == 0 or text[i - 1] in " \t\n;|&("):
             nl = text.find("\n", i)
             if nl < 0 or nl >= pos:
-                return None, False, False
-            i = nl + 1
-            seg_start = i
+                return _line_quote_state(text, i + 1, pos), True, False
+            # Stop at `\n` (not `nl + 1`) so pending heredocs attached to this line still consume their bodies.
+            i = nl
             continue
         if ch == "<" and (hd_match := HEREDOC_START.match(text, i)):
             delim = re.escape(re.sub(r"\\(.)|['\"]", r"\1", hd_match.group(2)))
@@ -195,50 +249,7 @@ def _quote_and_env_state_at(text: str, pos: int) -> tuple[str | None, bool, bool
                     # Inside a heredoc body: determine line-local outer quote state up to `pos`
                     # so quoted secrets like `env 'PASSWORD=abc DEMO_VALUE'` redact fully.
                     line_start = text.rfind("\n", i, pos) + 1
-                    hd_q: str | None = None
-                    hd_esc = False
-                    k = line_start
-                    while k < pos:
-                        hc = text[k]
-                        if hd_q == "'":
-                            if hc == "'":
-                                hd_q = None
-                            k += 1
-                            continue
-                        if hd_q == "$'":
-                            if hd_esc:
-                                hd_esc = False
-                            elif hc == "\\":
-                                hd_esc = True
-                            elif hc == "'":
-                                hd_q = None
-                            k += 1
-                            continue
-                        if hd_esc:
-                            hd_esc = False
-                            k += 1
-                            continue
-                        if hc == "\\":
-                            hd_esc = True
-                            k += 1
-                            continue
-                        if hd_q == '"':
-                            if hc == '"':
-                                hd_q = None
-                            k += 1
-                            continue
-                        if hc == "#" and (k == line_start or text[k - 1] in " \t;|&("):
-                            return None, True, False
-                        if text.startswith("$'", k):
-                            hd_q = "$'"
-                            k += 2
-                            continue
-                        if hc in ("'", '"'):
-                            hd_q = hc
-                            k += 1
-                            continue
-                        k += 1
-                    return hd_q, True, False
+                    return _line_quote_state(text, line_start, pos), True, False
                 pending_heredocs.clear()
                 i = end_j
                 seg_start = i
@@ -723,6 +734,16 @@ def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str 
                         buf.append(text[j : j + 2])
                     j += 2
                     continue
+                if text.startswith("$(", j):
+                    end_cs = closing(text, j + 1, shell=1) + 1
+                    buf.append(text[j:end_cs])
+                    j = end_cs
+                    continue
+                if tc == "`":
+                    end_bt = _skip_backtick(text, j)
+                    buf.append(text[j:end_bt])
+                    j = end_bt
+                    continue
                 if tc == '"':
                     wq = None
                 else:
@@ -745,10 +766,15 @@ def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str 
                     buf.append(_strip_surrogates(unescaped(quoted)))
                     j += len(quoted.group(0))
                     continue
-            if text.startswith(("<(", ">("), j):
+            if text.startswith(("$(", "<(", ">("), j):
                 end_ps = closing(text, j + 1, shell=1) + 1
                 buf.append(text[j:end_ps])
                 j = end_ps
+                continue
+            if tc == "`":
+                end_bt = _skip_backtick(text, j)
+                buf.append(text[j:end_bt])
+                j = end_bt
                 continue
             if tc in ("'", '"'):
                 wq = tc
@@ -1062,6 +1088,7 @@ def _top_level_subshell_redirs(command: str) -> list[tuple[bool, bool, str | Non
     flags: list[tuple[bool, bool, str | None]] = []
     quote: str | None = None
     escaped = False
+    pending_heredocs: list[re.Pattern[str]] = []
     i = 0
     n = len(command)
     while i < n:
@@ -1108,7 +1135,21 @@ def _top_level_subshell_redirs(command: str) -> list[tuple[bool, bool, str | Non
             continue
         if ch == "#" and (i == 0 or command[i - 1] in " \t\n;|&("):
             nl = command.find("\n", i)
-            i = n if nl < 0 else nl + 1
+            if nl < 0:
+                break
+            i = nl
+            continue
+        if ch == "<" and (hd_match := HEREDOC_START.match(command, i)):
+            delim = re.escape(re.sub(r"\\(.)|['\"]", r"\1", hd_match.group(2)))
+            pending_heredocs.append(re.compile(("^\t*" if hd_match.group(1) else "^") + delim + r"$", re.M))
+            i = hd_match.end()
+            continue
+        if ch == "\n" and pending_heredocs:
+            end_j, ok = after_bodies(command, i, pending_heredocs)
+            pending_heredocs.clear()
+            if not ok:
+                break
+            i = end_j
             continue
         if command.startswith(("$(", "<(", ">("), i):
             i = closing(command, i + 1, shell=1) + 1
@@ -1349,7 +1390,7 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
             active_payloads.append(part.heredocs[fd0_val])
         elif fd0_kind == "herestring" and isinstance(fd0_val, str):
             active_payloads.append(fd0_val)
-        if active_payloads:
+        if active_payloads and part.words:
             feeds_shell = reads_stdin_shell
             if not feeds_shell and head not in _NON_STDIN_PASSTHROUGH_BINS and not _text_has_stdout_redir(part.text):
                 scan_start = -1

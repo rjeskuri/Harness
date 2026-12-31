@@ -2642,6 +2642,55 @@ class TestPromptLog(unittest.TestCase):
             self.assertFalse(prompt_log.is_ask_first("(bash /dev/stdin </dev/null) <<< 'mail demo'"))
             self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | (bash /dev/stdin) <<< 'echo ok'"))
 
+    def test_codex_round24_edge_cases(self):
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            # 1) Comment on a heredoc opener line must NOT bypass pending heredoc body handling,
+            # and quoted secrets inside comments must not leak trailing words.
+            hd_comment = "cat <<'EOF' # note\npassword= \"DEMO_VALUE\"\nEOF"
+            hd_comment_red = prompt_log.redact_text(hd_comment, shell_command=True)
+            self.assertNotIn("DEMO_VALUE", hd_comment_red, hd_comment_red)
+            self.assertIn("<redacted-secret>", hd_comment_red, hd_comment_red)
+
+            in_comment = "tool # env 'PASSWORD=abc DEMO_TAIL'"
+            in_comment_red = prompt_log.redact_text(in_comment, shell_command=True)
+            self.assertNotIn("DEMO_TAIL", in_comment_red, in_comment_red)
+            self.assertIn("<redacted-secret>", in_comment_red, in_comment_red)
+
+            in_comment_apos = "tool # don't log PASSWORD='abc DEMO_TAIL'"
+            in_comment_apos_red = prompt_log.redact_text(in_comment_apos, shell_command=True)
+            self.assertNotIn("DEMO_TAIL", in_comment_apos_red, in_comment_apos_red)
+            self.assertIn("<redacted-secret>", in_comment_apos_red, in_comment_apos_red)
+
+            # 2) Command substitutions and backticks inside non-FD-0 redirect targets must NOT disconnect FD 0.
+            self.assertTrue(
+                prompt_log.is_ask_first("cat <<< 'mail demo' | bash /dev/stdin 3<$(echo /dev/null </dev/null)")
+            )
+            self.assertTrue(
+                prompt_log.is_ask_first('cat <<< \'mail demo\' | bash /dev/stdin 3<"$(echo /dev/null </dev/null)"')
+            )
+            self.assertTrue(
+                prompt_log.is_ask_first("cat <<< 'mail demo' | bash /dev/stdin 3<`echo /dev/null </dev/null`")
+            )
+
+            # 3) Redirect-only parts after a non-passthrough subshell must NOT forward stdin to downstream shell.
+            self.assertFalse(
+                prompt_log.is_ask_first("(true) <<< 'mail demo' 2>/dev/null | bash /dev/stdin")
+            )
+            self.assertTrue(
+                prompt_log.is_ask_first("(cat) <<< 'mail demo' 2>/dev/null | bash /dev/stdin")
+            )
+
+            # 4) Parentheses inside an earlier heredoc body must NOT shift subshell marker alignment.
+            self.assertTrue(
+                prompt_log.is_ask_first("cat <<EOF\nprint(1)\nEOF\n(bash) <<< 'mail demo'")
+            )
+            self.assertTrue(
+                prompt_log.is_ask_first("cat <<EOF # note\nprint(1)\nEOF\n(bash) <<< 'mail demo'")
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
