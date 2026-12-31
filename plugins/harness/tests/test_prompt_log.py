@@ -1190,44 +1190,76 @@ class TestPromptLog(unittest.TestCase):
                 merged_dot = prompt_log.load_events(days=7, include_transcripts=True, path=log_dot)
             self.assertEqual(len(merged_dot), 2, merged_dot)
 
+            # Longest-prefix-first reconciliation: overlapping truncated prefixes remain order-independent.
+            log_overlap = self.home / ".claude" / "harness" / "prompts" / "events-overlap.jsonl"
+            for cmd in ("curl https://api.test/v1/items/123", "curl https://api.test/v1/items/456"):
+                prompt_log.record_prompt(
+                    "gemini", repo="RealRepo", session_id="s-overlap", source="sandbox_bypass",
+                    tool="run_command", command=cmd, ts=now_iso, path=log_overlap,
+                )
+            overlap_tr = [
+                {
+                    "ts": now_iso, "cli": "gemini", "repo": "RealRepo", "session_id": "s-overlap",
+                    "source": "transcript", "tool": "run_command", "prefix": "curl", "shape_flags": [],
+                    "ask_first": False, "redacted_command": "curl https://api.test/v1/items/",
+                    "reason": "BypassSandbox approval requested", "_truncated_command": True,
+                },
+                {
+                    "ts": now_iso, "cli": "gemini", "repo": "RealRepo", "session_id": "s-overlap",
+                    "source": "transcript", "tool": "run_command", "prefix": "curl", "shape_flags": [],
+                    "ask_first": False, "redacted_command": "curl https://api.test/v1/items/12",
+                    "reason": "BypassSandbox approval requested", "_truncated_command": True,
+                },
+            ]
+            with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=overlap_tr):
+                merged_overlap = prompt_log.load_events(days=7, include_transcripts=True, path=log_overlap)
+            self.assertEqual(len(merged_overlap), 2, merged_overlap)
+
+            # Truncated JSON Unicode escapes (`\u00e9`) decode cleanly for reconciliation.
+            unicode_cmd, unicode_trunc = prompt_log._decode_agy_command('"curl https://example.com/caf\\u00e9/')
+            self.assertTrue(unicode_trunc)
+            self.assertEqual(unicode_cmd, "curl https://example.com/café/")
+
     def test_expired_hook_does_not_suppress_current_transcript(self):
         import datetime as dt
         from unittest import mock
         from harness_lib import prompt_log
 
-        now = dt.datetime.now(dt.timezone.utc)
-        today_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-        old_iso = (now - dt.timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        conv_id = "reverse-cutoff-session-1"
-        cmd = "gcloud compute instances start vm-9 --zone us-central1-a"
-        log_file = self.home / ".claude" / "harness" / "prompts" / "events-reverse-cutoff.jsonl"
-        prompt_log.record_prompt(
-            "gemini",
-            repo="RealRepo",
-            session_id=conv_id,
-            source="sandbox_bypass",
-            tool="run_command",
-            command=cmd,
-            ts=old_iso,
-            path=log_file,
-        )
-        tr_event = {
-            "ts": today_iso,
-            "cli": "gemini",
-            "repo": "RealRepo",
-            "session_id": conv_id,
-            "source": "transcript",
-            "tool": "run_command",
-            "prefix": "gcloud compute",
-            "shape_flags": [],
-            "ask_first": False,
-            "redacted_command": cmd,
-            "reason": "BypassSandbox approval requested",
-        }
-        with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=[tr_event]):
-            merged = prompt_log.load_events(days=7, include_transcripts=True, path=log_file)
-        self.assertEqual(len(merged), 1, merged)
-        self.assertEqual(merged[0]["source"], "transcript")
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            now = dt.datetime.now(dt.timezone.utc)
+            today_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+            old_iso = (now - dt.timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            conv_id = "reverse-cutoff-session-1"
+            cmd = "gcloud compute instances start vm-9 --zone us-central1-a"
+            log_file = self.home / ".claude" / "harness" / "prompts" / "events-reverse-cutoff.jsonl"
+            recorded = prompt_log.record_prompt(
+                "gemini",
+                repo="RealRepo",
+                session_id=conv_id,
+                source="sandbox_bypass",
+                tool="run_command",
+                command=cmd,
+                ts=old_iso,
+                path=log_file,
+            )
+            self.assertTrue(recorded)
+            tr_event = {
+                "ts": today_iso,
+                "cli": "gemini",
+                "repo": "RealRepo",
+                "session_id": conv_id,
+                "source": "transcript",
+                "tool": "run_command",
+                "prefix": "gcloud compute",
+                "shape_flags": [],
+                "ask_first": False,
+                "redacted_command": cmd,
+                "reason": "BypassSandbox approval requested",
+            }
+            with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=[tr_event]):
+                merged = prompt_log.load_events(days=7, include_transcripts=True, path=log_file)
+            self.assertEqual(len(merged), 1, merged)
+            self.assertEqual(merged[0]["source"], "transcript")
 
     def test_multiline_quoted_mail_filename_and_readonly_gcloud(self):
         from unittest import mock
@@ -1257,6 +1289,9 @@ class TestPromptLog(unittest.TestCase):
             self.assertTrue(prompt_log.is_ask_first("echo user@example.com | xargs -n 1 mail -s subject"))
             self.assertTrue(prompt_log.is_ask_first("sudo /usr/sbin/sendmail -t"))
             self.assertTrue(prompt_log.is_ask_first("sudo -u root mail -s hi user@example.com"))
+            self.assertTrue(prompt_log.is_ask_first("sudo -nu root mail -s hi user@example.com"))
+            self.assertTrue(prompt_log.is_ask_first("sudo sh -c 'sendmail -t < /tmp/body'"))
+            self.assertTrue(prompt_log.is_ask_first("bash -lc 'echo hi | mail -s hi user@example.com'"))
             self.assertTrue(prompt_log.is_ask_first("eval mail -s hi user@example.com"))
             self.assertTrue(prompt_log.is_ask_first('eval "mail -s hi user@example.com"'))
 
@@ -1285,21 +1320,23 @@ class TestPromptLog(unittest.TestCase):
                     self.assertTrue(prompt_log.is_auto_allowed(ro_cmd), ro_cmd)
 
     def test_build_report_merges_case_variant_repo_names(self):
+        from unittest import mock
         from harness_lib import prompt_log
 
-        log_file = self.home / ".claude" / "harness" / "prompts" / "events-case.jsonl"
-        for repo_name in ("harness", "Harness", "horsetrackbetting", "HorseTrackBetting"):
-            prompt_log.record_prompt(
-                "gemini",
-                repo=repo_name,
-                source="sandbox_bypass",
-                tool="run_command",
-                command="gcloud compute instances start vm-1 --zone us-central1-a",
-                path=log_file,
-            )
-        report = prompt_log.build_report(days=7, path=log_file)
-        self.assertEqual(report["by_repo"], {"Harness": 2, "HorseTrackBetting": 2}, report)
-        self.assertEqual(len(report["clusters"]), 2, report)
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            log_file = self.home / ".claude" / "harness" / "prompts" / "events-case.jsonl"
+            for repo_name in ("harness", "Harness", "horsetrackbetting", "HorseTrackBetting"):
+                prompt_log.record_prompt(
+                    "gemini",
+                    repo=repo_name,
+                    source="sandbox_bypass",
+                    tool="run_command",
+                    command="gcloud compute instances start vm-1 --zone us-central1-a",
+                    path=log_file,
+                )
+            report = prompt_log.build_report(days=7, path=log_file)
+            self.assertEqual(report["by_repo"], {"Harness": 2, "HorseTrackBetting": 2}, report)
+            self.assertEqual(len(report["clusters"]), 2, report)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ from typing import Any, Iterable
 from harness_lib.azure_compute import redact as redact_azure
 from harness_lib.paths import canonical_path
 from harness_lib.perms_sync import DEFAULT_ALLOW, DEFAULT_ASK, DEFAULT_DENY, covers
-from harness_lib.shellwalk import command_words, split_command
+from harness_lib.shellwalk import command_words, option_at, split_command
 from harness_lib.text import harness_home, now_iso, parse_iso
 
 MAX_LOG_BYTES = 2 * 1024 * 1024  # 2 MiB rotation threshold
@@ -234,10 +234,12 @@ _SUDO_VALUE_OPTS = frozenset({
     "-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-T",
     "--user", "--group", "--host", "--prompt", "--role", "--type", "--other-user", "--close-from", "--command-timeout",
 })
+_SHELL_WRAPPER_BINS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 
 
 def _unwrap_extra_wrappers(words: list[str]) -> tuple[list[str], str | None]:
-    """Unwrap `sudo` and `eval` on top of `shellwalk.command_words`, returning `(words, eval_body)`."""
+    """Unwrap `sudo`, `eval`, and child shells (`sh -c`, `bash -lc`, ...) on top of `shellwalk.command_words`,
+    returning `(words, nested_command)`."""
     cur = command_words(words)
     while cur:
         head = os.path.basename(cur[0]).lower()
@@ -248,10 +250,10 @@ def _unwrap_extra_wrappers(words: list[str]) -> tuple[list[str], str | None]:
                 if tok == "--":
                     i += 1
                     break
-                if tok in _SUDO_VALUE_OPTS:
-                    i += 2
+                if tok.startswith("-"):
+                    _, _, i = option_at(cur, i, _SUDO_VALUE_OPTS)
                     continue
-                if tok.startswith("-") or _ENV_ASSIGN_RE.match(tok):
+                if _ENV_ASSIGN_RE.match(tok):
                     i += 1
                     continue
                 break
@@ -262,6 +264,19 @@ def _unwrap_extra_wrappers(words: list[str]) -> tuple[list[str], str | None]:
             if rest and rest[0] == "--":
                 rest = rest[1:]
             return [], " ".join(rest) if rest else None
+        if head in _SHELL_WRAPPER_BINS:
+            i = 1
+            while i < len(cur):
+                tok = cur[i]
+                if tok == "--":
+                    break
+                if tok.startswith("-"):
+                    opt, val, next_i = option_at(cur, i, {"-c"})
+                    if opt == "-c":
+                        return [], val or None
+                    i = next_i
+                    continue
+                break
         break
     return cur, None
 
@@ -771,20 +786,40 @@ def _default_transcript_roots() -> list[tuple[str, Path]]:
 
 def _unescape_truncated_json_string(raw: str) -> str:
     """Decode a truncated JSON string literal (leading `"` already stripped) without losing content."""
-    escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "/": "/"}
+    escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f"}
+    hex_digits = frozenset("0123456789abcdefABCDEF")
     out: list[str] = []
     i = 0
     n = len(raw)
     while i < n:
         ch = raw[i]
         if ch == "\\":
-            if i + 1 < n and raw[i + 1] in escapes:
-                out.append(escapes[raw[i + 1]])
+            if i + 1 == n:
+                break
+            nxt = raw[i + 1]
+            if nxt in escapes:
+                out.append(escapes[nxt])
                 i += 2
                 continue
-            if i + 1 == n:
-                # Truncated right before the escaped character: drop the dangling incomplete escape.
-                break
+            if nxt == "u":
+                if i + 6 <= n and all(c in hex_digits for c in raw[i + 2 : i + 6]):
+                    span = 6
+                    if (
+                        i + 12 <= n
+                        and raw[i + 6 : i + 8] == "\\u"
+                        and all(c in hex_digits for c in raw[i + 8 : i + 12])
+                        and 0xD800 <= int(raw[i + 2 : i + 6], 16) <= 0xDBFF
+                    ):
+                        span = 12
+                    try:
+                        out.append(json.loads(f'"{raw[i : i + span]}"'))
+                        i += span
+                        continue
+                    except ValueError:
+                        pass
+                elif i + 6 > n and all(c in hex_digits for c in raw[i + 2 :]):
+                    # Truncated mid-\uXXXX escape at the end of compact output.
+                    break
         out.append(ch)
         i += 1
     return "".join(out)
@@ -1234,6 +1269,14 @@ def load_events(
                 continue
             kept_indices.add(idx)
 
+        def _trunc_prefix(cmd_text: str) -> str:
+            if cmd_text.endswith("…"):
+                return cmd_text[:-1]
+            if cmd_text.endswith("..."):
+                return cmd_text[:-3]
+            return cmd_text
+
+        deferred_truncated.sort(key=lambda pair: -len(_trunc_prefix(str(pair[1].get("redacted_command") or ""))))
         for idx, ev in deferred_truncated:
             ev_cli = str(ev.get("cli") or "").lower()
             sess = str(ev.get("session_id") or "")
@@ -1243,12 +1286,7 @@ def load_events(
                 hook_counts[k] -= 1
                 continue
             if sess and cmd:
-                if cmd.endswith("…"):
-                    prefix_cmd = cmd[:-1]
-                elif cmd.endswith("..."):
-                    prefix_cmd = cmd[:-3]
-                else:
-                    prefix_cmd = cmd
+                prefix_cmd = _trunc_prefix(cmd)
                 matched_key = next(
                     (
                         hk
