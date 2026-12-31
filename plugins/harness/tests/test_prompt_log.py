@@ -583,6 +583,265 @@ class TestPromptLog(unittest.TestCase):
         self.assertIn("chain_semi", ev["shape_flags"])
         self.assertIn("uv run python", ev["redacted_command"])
 
+    def test_multiword_allow_rules_and_quoted_operators_in_is_auto_allowed(self):
+        from harness_lib import prompt_log
+
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.home)
+        try:
+            perms_file = self.home / ".claude" / "harness" / "permissions.json"
+            perms_file.parent.mkdir(parents=True, exist_ok=True)
+            perms_file.write_text(
+                json.dumps({"version": 1, "allow": ["make lint check"], "ask": [], "deny": []}),
+                encoding="utf-8",
+            )
+
+            for allowed_cmd in (
+                'gcloud compute instances list --format="table(name,zone)"',
+                "gcloud compute instances describe vm-1 --zone us-central1-a",
+                "gcloud compute ssh vm-1 --zone us-central1-a",
+                "gcloud billing projects describe my-proj",
+                "gcloud storage ls -lh gs://my-bucket/",
+                "gcloud storage buckets list --format=json",
+                "harness-manager list --json",
+                "make lint check --strict",
+                "python3 -c 'import json; print(1)'",
+                'python3 -c "import json; print(1)"',
+                "gh pr list --jq '.[] | .number'",
+                'pgrep -af "foo|bar"',
+                r'gh pr create --body "Fix \`foo\` and bar"',
+            ):
+                with self.subTest(allowed=allowed_cmd):
+                    self.assertTrue(prompt_log.is_auto_allowed(allowed_cmd), allowed_cmd)
+
+            for prompted_cmd in (
+                "make lint",
+                "gcloud compute instances start vm-1 --zone us-central1-a",
+                "gcloud projects create new-proj",
+                "gh run view 123 --log-failed | tail -n 60",
+                "git add -A && git status",
+                "cd /tmp && git status",
+                'python3 -c "print($HOME)"',
+                'python3 -c "print($(uname))"',
+                'python3 -c "print(`uname`)"',
+                "FOO=1 git status",
+                "env git status",
+                "ssh user@host 'ls'",
+            ):
+                with self.subTest(prompted=prompted_cmd):
+                    self.assertFalse(prompt_log.is_auto_allowed(prompted_cmd), prompted_cmd)
+
+            # Chained multi-word default-allow commands classify as shell_metacharacter_chain.
+            chained_gcloud = "gcloud storage ls -lh gs://my-bucket/ | head -n 40"
+            prefix, flags = prompt_log.analyze_command(chained_gcloud)
+            cause, _ = prompt_log.classify_event({
+                "tool": "run_command",
+                "prefix": prefix,
+                "shape_flags": flags,
+                "ask_first": False,
+                "redacted_command": chained_gcloud,
+            })
+            self.assertEqual(cause, "shell_metacharacter_chain")
+
+            # record_prompt skips auto-allowed sandbox_bypass calls and records unallowed ones.
+            log_file = self.home / ".claude" / "harness" / "prompts" / "events.jsonl"
+            self.assertEqual(
+                prompt_log.record_prompt(
+                    "gemini", repo="Harness", source="sandbox_bypass", tool="run_command",
+                    command='gcloud compute instances list --format="table(name,zone)"', path=log_file,
+                ),
+                {},
+            )
+            self.assertEqual(
+                prompt_log.record_prompt(
+                    "gemini", repo="Harness", source="sandbox_bypass", tool="run_command",
+                    command="python3 -c 'import json; print(1)'", path=log_file,
+                ),
+                {},
+            )
+            kept = prompt_log.record_prompt(
+                "gemini", repo="Harness", source="sandbox_bypass", tool="run_command",
+                command="gcloud compute instances start vm-1 --zone us-central1-a", path=log_file,
+            )
+            self.assertTrue(kept)
+            self.assertEqual(kept["prefix"], "gcloud compute")
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+
+    def test_extract_primary_segment_respects_quotes_in_env_assignments(self):
+        from harness_lib import prompt_log
+
+        cases = (
+            'HARNESS_TEST_CMD="ln -sfn /a/b node_modules && npm test -- {files}" harness-red reprove --worktree /tmp/wt',
+            "HARNESS_TEST_CMD='[ -e node_modules ] || ln -s a b; vitest run {files}' harness-red reprove --worktree /tmp/wt",
+        )
+        for cmd in cases:
+            with self.subTest(cmd=cmd):
+                prefix, _ = prompt_log.analyze_command(cmd)
+                self.assertEqual(prefix, "harness-red reprove")
+                self.assertFalse(prompt_log.is_auto_allowed(cmd))
+
+    def test_repo_name_canonicalizes_cwd_case_variants(self):
+        from harness_lib import prompt_log
+
+        wt = self.tmp / "MixedCaseRepo" / ".claude" / "worktrees" / "t-1-demo"
+        wt.mkdir(parents=True)
+        self.assertEqual(prompt_log._repo_name("", str(wt)), "MixedCaseRepo")
+
+        link = self.tmp / "alias-link"
+        link.symlink_to(self.tmp / "MixedCaseRepo")
+        self.assertEqual(prompt_log._repo_name("", str(link)), "MixedCaseRepo")
+
+        lower_wt = Path(str(wt).replace("MixedCaseRepo", "mixedcaserepo"))
+        if lower_wt.exists():
+            self.assertEqual(prompt_log._repo_name("", str(lower_wt)), "MixedCaseRepo")
+
+    def test_scan_transcripts_parses_agy_planner_response_and_skips_full_and_allowed(self):
+        from harness_lib import prompt_log
+
+        conv_id = "0bce2bd4-d1a5-4e8c-8d90-9b5c08110fa1"
+        logs_dir = self.home / ".gemini" / "antigravity-cli" / "brain" / conv_id / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+
+        planner_row = {
+            "step_index": 10,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-31T10:00:00Z",
+            "tool_calls": [
+                {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": json.dumps("gcloud compute instances start vm-1 --zone us-central1-a"),
+                        "BypassSandbox": "true",
+                    },
+                },
+                {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": json.dumps("python3 -c 'import json; print(1)'"),
+                        "BypassSandbox": "true",
+                    },
+                },
+                {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": json.dumps("git status && ls"),
+                        "BypassSandbox": "true",
+                    },
+                },
+                {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": json.dumps("gcloud compute instances stop vm-1"),
+                    },
+                },
+            ],
+        }
+        (logs_dir / "transcript.jsonl").write_text(json.dumps(planner_row) + "\n", encoding="utf-8")
+        # Sibling transcript_full.jsonl with an extra entry must be skipped when transcript.jsonl exists.
+        full_row = {
+            "step_index": 11,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-31T10:01:00Z",
+            "tool_calls": [
+                {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": json.dumps("curl https://example.com/from-full-only"),
+                        "BypassSandbox": "true",
+                    },
+                },
+            ],
+        }
+        (logs_dir / "transcript_full.jsonl").write_text(json.dumps(full_row) + "\n", encoding="utf-8")
+
+        events = prompt_log.scan_transcripts(
+            since_days=7,
+            roots=[self.home / ".gemini" / "antigravity-cli" / "brain"],
+        )
+        cmds = [ev["redacted_command"] for ev in events]
+        self.assertEqual(len(events), 2, events)
+        self.assertTrue(any("gcloud compute instances start" in c for c in cmds), cmds)
+        self.assertTrue(any("git status && ls" in c for c in cmds), cmds)
+        self.assertFalse(any("python3 -c" in c for c in cmds), cmds)
+        self.assertFalse(any("from-full-only" in c for c in cmds), cmds)
+        for ev in events:
+            self.assertEqual(ev["session_id"], conv_id)
+            self.assertEqual(ev["cli"], "gemini")
+
+    def test_scan_codex_approvals_prefers_newest_logs_db_and_reads_patch_approval(self):
+        import sqlite3
+        import time
+        from harness_lib import prompt_log
+
+        codex_home = self.home / ".codex"
+        sessions_dir = codex_home / "sessions" / "2026" / "12" / "31"
+        sessions_dir.mkdir(parents=True)
+
+        tid = "01a2cb5e-7c92-7af2-a10c-ca80124b1288"
+        exec_id = "exec-11111111-2222-3333-4444-555555555555"
+        patch_id = "patch-66666666-7777-8888-9999-aaaaaaaaaaaa"
+        now_ts = int(time.time())
+
+        # Older logs_2.sqlite has no matching rows.
+        con2 = sqlite3.connect(str(codex_home / "logs_2.sqlite"))
+        con2.execute("CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER, thread_id TEXT, target TEXT, feedback_log_body TEXT)")
+        con2.commit()
+        con2.close()
+
+        # Newer logs_3.sqlite holds both an exec_approval and a patch_approval.
+        con3 = sqlite3.connect(str(codex_home / "logs_3.sqlite"))
+        con3.execute("CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER, thread_id TEXT, target TEXT, feedback_log_body TEXT)")
+        con3.execute(
+            "INSERT INTO logs (ts, thread_id, target, feedback_log_body) VALUES (?, ?, ?, ?)",
+            (
+                now_ts,
+                tid,
+                "codex_core::session::handlers",
+                f'Submission thread_id={tid} operation="exec_approval" op=ExecApproval {{ id: "{exec_id}", decision: approved }}',
+            ),
+        )
+        con3.execute(
+            "INSERT INTO logs (ts, thread_id, target, feedback_log_body) VALUES (?, ?, ?, ?)",
+            (
+                now_ts,
+                tid,
+                "codex_core::session::handlers",
+                f'Submission thread_id={tid} operation="patch_approval" op=PatchApproval {{ id: "{patch_id}", decision: approved }}',
+            ),
+        )
+        con3.commit()
+        con3.close()
+
+        rollout = sessions_dir / f"rollout-2026-12-31T16-00-00-{tid}.jsonl"
+        rollout.write_text(
+            json.dumps({
+                "timestamp": "2026-12-31T09:00:00Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "thread_id": tid,
+                    "item": {
+                        "type": "CommandExecution",
+                        "id": exec_id,
+                        "cwd": f"file://{self.repo}",
+                        "command": ["/bin/zsh", "-lc", "jq .status state.json"],
+                    },
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        events = prompt_log.scan_codex_approvals(since_days=7, codex_home=codex_home)
+        by_source = {ev["source"]: ev for ev in events}
+        self.assertEqual(set(by_source), {"codex_exec_approval", "codex_patch_approval"}, events)
+        self.assertEqual(by_source["codex_exec_approval"]["prefix"], "jq")
+        self.assertEqual(by_source["codex_patch_approval"]["tool"], "apply_patch")
+        self.assertEqual(by_source["codex_patch_approval"]["cli"], "codex")
+
 
 if __name__ == "__main__":
     unittest.main()

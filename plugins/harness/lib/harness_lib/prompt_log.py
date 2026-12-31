@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from harness_lib.azure_compute import redact as redact_azure
+from harness_lib.paths import canonical_path
 from harness_lib.perms_sync import DEFAULT_ALLOW, DEFAULT_ASK, DEFAULT_DENY, covers
 from harness_lib.text import harness_home, now_iso, parse_iso
 
@@ -113,14 +114,196 @@ def redact_text(text: Any, *, max_chars: int | None = None) -> str:
     return cleaned
 
 
+def _split_shell_segments(command: str) -> list[str]:
+    """Split `command` on unquoted `&&`, `||`, `;`, or newlines, respecting single/double quotes and escapes."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if quote == '"':
+            buf.append(ch)
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in (";", "\n"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+            i += 1
+            continue
+        if command[i : i + 2] in ("&&", "||"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    seg = "".join(buf).strip()
+    if seg:
+        segments.append(seg)
+    return segments
+
+
+def _strip_unquoted_pipe(segment: str) -> str:
+    """Return `segment` up to the first unquoted single `|` (preserving `|` inside quotes)."""
+    quote: str | None = None
+    escaped = False
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+        elif escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif quote == '"':
+            if ch == '"':
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "|" and segment[i : i + 2] != "||":
+            return segment[:i].strip()
+        i += 1
+    return segment.strip()
+
+
+def _unquoted_shell_flags(command: str) -> set[str]:
+    """Shell operator/expansion flags that actually take effect outside quotes (or inside double quotes for expansions)."""
+    flags: set[str] = set()
+    quote: str | None = None
+    escaped = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if quote == '"':
+            if ch == '"':
+                quote = None
+            elif ch == "`":
+                flags.add("cmd_subst")
+            elif ch == "$":
+                nxt = command[i + 1 : i + 2]
+                if nxt == "(":
+                    flags.add("cmd_subst")
+                elif nxt and (nxt.isalpha() or nxt in ("_", "{")):
+                    flags.add("var_expand")
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if command[i : i + 2] == "&&":
+            flags.add("chain_and")
+            i += 2
+            continue
+        if command[i : i + 2] == "||":
+            flags.add("chain_or")
+            i += 2
+            continue
+        if ch == ";":
+            flags.add("chain_semi")
+        elif ch == "\n":
+            if command[:i].strip() and command[i + 1 :].strip():
+                flags.add("chain_semi")
+        elif ch == "|":
+            flags.add("pipe")
+        elif ch == "`":
+            flags.add("cmd_subst")
+        elif ch == "$":
+            nxt = command[i + 1 : i + 2]
+            if nxt == "(":
+                flags.add("cmd_subst")
+            elif nxt and (nxt.isalpha() or nxt in ("_", "{")):
+                flags.add("var_expand")
+        elif ch == "{":
+            if re.match(r"\{[^{}\s,]+,[^{}\s]+\}", command[i:]):
+                flags.add("brace_expand")
+        i += 1
+    if quote is not None:
+        flags.add("unclosed_quote")
+    return flags
+
+
 def _extract_primary_segment(command: str) -> str:
     """Pick the primary non-cd segment of a chained shell command for prefix classification."""
-    segments = [s.strip() for s in re.split(r"(?:&&|\|\||;|\n)", command) if s.strip()]
+    segments = _split_shell_segments(command)
     for seg in segments:
         first = seg.split(None, 1)[0] if seg.split() else ""
         if first != "cd":
             return seg
     return segments[0] if segments else ""
+
+
+def _primary_tokens(command: str) -> list[str]:
+    primary = _strip_unquoted_pipe(_extract_primary_segment(command))
+    try:
+        tokens = shlex.split(primary)
+    except ValueError:
+        tokens = primary.split()
+    idx = 0
+    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
+        idx += 1
+    while idx < len(tokens) and os.path.basename(tokens[idx]) in _WRAPPER_BINS:
+        idx += 1
+        while idx < len(tokens) and (tokens[idx].startswith("-") or _ENV_ASSIGN_RE.match(tokens[idx])):
+            idx += 1
+    return tokens[idx:]
+
+
+def _tokens_match_rules(tokens: list[str], rules: Iterable[str]) -> bool:
+    if not tokens:
+        return False
+    for rule in rules:
+        rule_tokens = rule.split()
+        if rule_tokens and len(tokens) >= len(rule_tokens) and tokens[: len(rule_tokens)] == rule_tokens:
+            return True
+    return False
 
 
 def analyze_command(command: str) -> tuple[str, list[str]]:
@@ -147,9 +330,7 @@ def analyze_command(command: str) -> tuple[str, list[str]]:
     if re.match(r"^\s*cd\s+", cmd):
         flags.add("leading_cd")
 
-    primary = _extract_primary_segment(cmd)
-    if "|" in primary:
-        primary = primary.split("|", 1)[0].strip()
+    primary = _strip_unquoted_pipe(_extract_primary_segment(cmd))
 
     try:
         tokens = shlex.split(primary)
@@ -213,31 +394,61 @@ def is_ask_first(command: str, prefix: str = "") -> bool:
     return any(pat.search(text) for pat in _ASK_FIRST_PATTERNS)
 
 
-def _prefix_in_default_allow(prefix: str) -> bool:
-    return any(covers(rule, prefix) for rule in DEFAULT_ALLOW)
+def _prefix_in_default_allow(prefix: str, command: str = "") -> bool:
+    if any(covers(rule, prefix) for rule in DEFAULT_ALLOW):
+        return True
+    if command:
+        return _tokens_match_rules(_primary_tokens(command), DEFAULT_ALLOW)
+    return False
+
+
+def _user_manifest_prefixes(buckets: tuple[str, ...]) -> tuple[str, ...]:
+    """Optional synced prefixes from ~/.claude/harness/permissions.json for `buckets`."""
+    try:
+        data = json.loads(Path(harness_home("permissions.json")).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return ()
+        found: set[str] = set()
+        for bucket in buckets:
+            entries = data.get(bucket)
+            if isinstance(entries, list):
+                found.update(str(x).strip() for x in entries if isinstance(x, str) and x.strip())
+        return tuple(sorted(found, key=len, reverse=True))
+    except (OSError, ValueError):
+        return ()
 
 
 def _user_allow_prefixes() -> tuple[str, ...]:
     """Optional synced allow prefixes from ~/.claude/harness/permissions.json."""
-    try:
-        data = json.loads(Path(harness_home("permissions.json")).read_text(encoding="utf-8"))
-        allow = data.get("allow") if isinstance(data, dict) else None
-        if isinstance(allow, list):
-            return tuple(sorted({str(x).strip() for x in allow if isinstance(x, str) and x.strip()}, key=len, reverse=True))
-    except (OSError, ValueError):
-        pass
-    return ()
+    return _user_manifest_prefixes(("allow",))
 
 
 def is_auto_allowed(command: str) -> bool:
     """True when `command` is a clean, non-ask-first, non-SSH, non-chained command whose prefix is already
     auto-allowed (in DEFAULT_ALLOW or synced permissions.json)."""
-    prefix, flags = analyze_command(command)
-    if not prefix or is_ask_first(command, prefix):
+    cmd = str(command or "").strip()
+    if not cmd:
         return False
-    if set(flags) & (_METACHAR_FLAGS | {"ssh_vm", "abs_bin_path"}):
+    prefix, flags = analyze_command(cmd)
+    if not prefix or is_ask_first(cmd, prefix):
         return False
-    return _prefix_in_default_allow(prefix) or any(covers(rule, prefix) for rule in _user_allow_prefixes())
+    if set(flags) & {"ssh_vm", "abs_bin_path", "leading_cd", "wrapper_bin"}:
+        return False
+    if _unquoted_shell_flags(cmd):
+        return False
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        return False
+    if not tokens or _ENV_ASSIGN_RE.match(tokens[0]):
+        return False
+    if os.path.basename(tokens[0]) == "cd" or os.path.basename(tokens[0]) in _WRAPPER_BINS:
+        return False
+    restricted = (*DEFAULT_ASK, *DEFAULT_DENY, *_user_manifest_prefixes(("ask", "deny")))
+    if _tokens_match_rules(tokens, restricted):
+        return False
+    allow_rules = (*DEFAULT_ALLOW, *_user_allow_prefixes())
+    return _tokens_match_rules(tokens, allow_rules) or any(covers(rule, prefix) for rule in allow_rules)
 
 
 def _logging_disabled(cwd: str = "") -> bool:
@@ -273,7 +484,7 @@ def _repo_name(repo: str, cwd: str) -> str:
         return repo
     if cwd:
         try:
-            p = Path(cwd).resolve()
+            p = Path(canonical_path(cwd))
             # Walk up out of .claude/worktrees/<slug> to name the parent repository cleanly.
             parts = p.parts
             if ".claude" in parts:
@@ -408,32 +619,61 @@ def _default_transcript_roots() -> list[tuple[str, Path]]:
     ]
 
 
-def _extract_transcript_event(obj: dict[str, Any], default_cli: str, file_path: Path) -> dict[str, Any] | None:
-    """Extract a CLI-native approval/sandbox-bypass prompt from one JSONL transcript object."""
-    # Direct tool invocation dict (e.g. agy run_command with BypassSandbox=True).
+def _decode_agy_arg(value: Any) -> Any:
+    """Decode JSON-stringified tool_call args from agy transcripts (e.g. '"true"' or '"\\"git status\\""')."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.lower() == "true":
+            return True
+        if stripped.lower() == "false":
+            return False
+        if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+            try:
+                decoded = json.loads(stripped)
+                if isinstance(decoded, str):
+                    return decoded
+            except ValueError:
+                pass
+    return value
+
+
+def _transcript_session_id(file_path: Path, default_cli: str) -> str:
+    if default_cli == "gemini":
+        parts = file_path.parts
+        if len(parts) >= 4 and parts[-2] == "logs" and parts[-3] == ".system_generated":
+            return parts[-4]
+        return file_path.parent.name
+    return file_path.stem
+
+
+def _extract_transcript_events(obj: dict[str, Any], default_cli: str, file_path: Path) -> list[dict[str, Any]]:
+    """Extract CLI-native approval/sandbox-bypass prompts from one JSONL transcript object."""
+    events: list[dict[str, Any]] = []
+    # 1) Direct flat tool invocation dict (legacy/test shape).
     tool = obj.get("tool") or obj.get("tool_name") or obj.get("name") or ""
     args = obj.get("args") or obj.get("tool_input") or obj.get("input") or {}
     if isinstance(args, dict):
-        if args.get("BypassSandbox") is True and isinstance(args.get("CommandLine"), str):
-            cmd = args["CommandLine"]
-            prefix, flags = analyze_command(cmd)
-            return {
+        bypass = _decode_agy_arg(args.get("BypassSandbox")) is True
+        cmd_raw = _decode_agy_arg(args.get("CommandLine"))
+        if bypass and isinstance(cmd_raw, str) and cmd_raw.strip() and not is_auto_allowed(cmd_raw):
+            prefix, flags = analyze_command(cmd_raw)
+            events.append({
                 "ts": str(obj.get("timestamp") or obj.get("ts") or now_iso()),
                 "cli": default_cli,
                 "repo": _repo_name(str(obj.get("repo") or ""), str(obj.get("cwd") or "")),
-                "session_id": str(obj.get("session_id") or file_path.parent.name),
+                "session_id": str(obj.get("session_id") or _transcript_session_id(file_path, default_cli)),
                 "source": "transcript",
                 "tool": str(tool or "run_command"),
                 "prefix": prefix,
                 "shape_flags": flags,
-                "ask_first": is_ask_first(cmd, prefix),
-                "redacted_command": redact_text(cmd, max_chars=MAX_CMD_CHARS),
+                "ask_first": is_ask_first(cmd_raw, prefix),
+                "redacted_command": redact_text(cmd_raw, max_chars=MAX_CMD_CHARS),
                 "reason": "BypassSandbox approval requested",
-            }
-        if args.get("sandbox_permissions") == "require_escalated" and isinstance(args.get("cmd") or args.get("command"), str):
+            })
+        elif args.get("sandbox_permissions") == "require_escalated" and isinstance(args.get("cmd") or args.get("command"), str):
             cmd = str(args.get("cmd") or args.get("command"))
             prefix, flags = analyze_command(cmd)
-            return {
+            events.append({
                 "ts": str(obj.get("timestamp") or obj.get("ts") or now_iso()),
                 "cli": "codex",
                 "repo": _repo_name(str(obj.get("repo") or ""), str(obj.get("cwd") or "")),
@@ -445,12 +685,64 @@ def _extract_transcript_event(obj: dict[str, Any], default_cli: str, file_path: 
                 "ask_first": is_ask_first(cmd, prefix),
                 "redacted_command": redact_text(cmd, max_chars=MAX_CMD_CHARS),
                 "reason": "Escalated sandbox approval requested",
-            }
-    return None
+            })
+
+    # 2) Antigravity (agy) PLANNER_RESPONSE entries with nested `tool_calls`.
+    tool_calls = obj.get("tool_calls")
+    if obj.get("type") == "PLANNER_RESPONSE" and isinstance(tool_calls, list):
+        ts = str(obj.get("created_at") or obj.get("timestamp") or now_iso())
+        sess = str(obj.get("session_id") or _transcript_session_id(file_path, default_cli))
+        repo = _repo_name(str(obj.get("repo") or ""), str(obj.get("cwd") or ""))
+        for tc in tool_calls:
+            if not isinstance(tc, dict) or tc.get("name") != "run_command":
+                continue
+            tc_args = tc.get("args")
+            if not isinstance(tc_args, dict):
+                continue
+            if _decode_agy_arg(tc_args.get("BypassSandbox")) is not True:
+                continue
+            cmd = _decode_agy_arg(tc_args.get("CommandLine"))
+            if not isinstance(cmd, str) or not cmd.strip() or is_auto_allowed(cmd):
+                continue
+            prefix, flags = analyze_command(cmd)
+            events.append({
+                "ts": ts,
+                "cli": default_cli,
+                "repo": repo,
+                "session_id": sess,
+                "source": "transcript",
+                "tool": "run_command",
+                "prefix": prefix,
+                "shape_flags": flags,
+                "ask_first": is_ask_first(cmd, prefix),
+                "redacted_command": redact_text(cmd, max_chars=MAX_CMD_CHARS),
+                "reason": "BypassSandbox approval requested",
+            })
+    return events
 
 
-_CODEX_EXEC_ID_RE = re.compile(r'id:\s*"(exec-[^"]+)"')
+_CODEX_APPROVAL_ID_RE = re.compile(r'id:\s*"([^"]+)"')
 _CODEX_DECISION_RE = re.compile(r"decision:\s*([a-z_]+)")
+_CODEX_LOGS_DB_RE = re.compile(r"^logs_(\d+)\.sqlite$")
+
+
+def _codex_logs_db(root: Path) -> Path | None:
+    """Return the highest-numbered `logs_<N>.sqlite` under `root`, or None."""
+    candidates: list[tuple[int, Path]] = []
+    try:
+        for entry in root.iterdir():
+            if not entry.is_file():
+                continue
+            match = _CODEX_LOGS_DB_RE.match(entry.name)
+            if match:
+                candidates.append((int(match.group(1)), entry))
+    except OSError:
+        return None
+    if candidates:
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        return candidates[0][1]
+    fallback = root / "logs_2.sqlite"
+    return fallback if fallback.is_file() else None
 
 
 def _unwrap_shell_command(command: Any) -> str:
@@ -466,21 +758,22 @@ def scan_codex_approvals(
     since_days: int = 7,
     codex_home: str | os.PathLike[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Scan Codex's `logs_2.sqlite` for interactive `exec_approval` submissions and correlate each
-    `exec-*` ID with its `CommandExecution` command and cwd in `<codex_home>/sessions/**/*.jsonl`."""
+    """Scan Codex's newest `logs_<N>.sqlite` for interactive `exec_approval` and `patch_approval`
+    submissions and correlate `exec_approval` IDs with `CommandExecution` items in sessions JSONL."""
     root = Path(codex_home) if codex_home is not None else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    db = root / "logs_2.sqlite"
-    if not db.is_file():
+    db = _codex_logs_db(root)
+    if db is None:
         return []
     cutoff = dt.datetime.now(dt.timezone.utc).timestamp() - max(1, int(since_days)) * 86400
-    approvals: dict[str, tuple[int, str, str]] = {}
+    approvals: dict[tuple[str, str], tuple[int, str, str]] = {}
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
         try:
             rows = con.execute(
                 "SELECT ts, thread_id, feedback_log_body FROM logs "
                 "WHERE target = 'codex_core::session::handlers' "
-                "AND feedback_log_body LIKE '%operation=\"exec_approval\"%' "
+                "AND (feedback_log_body LIKE '%operation=\"exec_approval\"%' "
+                "OR feedback_log_body LIKE '%operation=\"patch_approval\"%') "
                 "AND ts >= ?",
                 (int(cutoff),),
             ).fetchall()
@@ -492,21 +785,24 @@ def scan_codex_approvals(
     thread_ids: set[str] = set()
     for ts_val, thread_id, body in rows:
         body_s = str(body or "")
-        m_id = _CODEX_EXEC_ID_RE.search(body_s)
+        op_kind = "patch_approval" if 'operation="patch_approval"' in body_s else "exec_approval"
+        m_id = _CODEX_APPROVAL_ID_RE.search(body_s)
         if not m_id:
             continue
-        exec_id = m_id.group(1)
+        item_id = m_id.group(1)
         m_dec = _CODEX_DECISION_RE.search(body_s)
         decision = m_dec.group(1) if m_dec else "unknown"
         tid = str(thread_id or "")
-        approvals[exec_id] = (int(ts_val or 0), tid, decision)
+        approvals[(op_kind, item_id)] = (int(ts_val or 0), tid, decision)
         if tid:
             thread_ids.add(tid)
 
     if not approvals:
         return []
 
+    exec_ids = {item_id for op_kind, item_id in approvals if op_kind == "exec_approval"}
     exec_details: dict[str, tuple[str, str, str]] = {}
+    thread_cwds: dict[str, str] = {}
     sessions_dir = root / "sessions"
     if sessions_dir.is_dir():
         for file_path in sessions_dir.rglob("*.jsonl"):
@@ -520,10 +816,29 @@ def scan_codex_approvals(
                 text = file_path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            if not any(eid in text for eid in approvals):
+            matched_tid = next((tid for tid in thread_ids if tid in file_path.name), "")
+            has_exec = any(eid in text for eid in exec_ids)
+            if not has_exec and not matched_tid:
                 continue
             for line in text.splitlines():
-                if not any(eid in line for eid in approvals):
+                if matched_tid and matched_tid not in thread_cwds and '"cwd"' in line:
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        obj = None
+                    if isinstance(obj, dict):
+                        payload = obj.get("payload")
+                        item = payload.get("item") if isinstance(payload, dict) else None
+                        raw_cwd = ""
+                        if isinstance(item, dict) and isinstance(item.get("cwd"), str):
+                            raw_cwd = item["cwd"]
+                        elif isinstance(payload, dict) and isinstance(payload.get("cwd"), str):
+                            raw_cwd = payload["cwd"]
+                        if raw_cwd.startswith("file://"):
+                            raw_cwd = raw_cwd[len("file://"):]
+                        if raw_cwd:
+                            thread_cwds[matched_tid] = raw_cwd
+                if not has_exec or not any(eid in line for eid in exec_ids):
                     continue
                 try:
                     obj = json.loads(line)
@@ -536,7 +851,7 @@ def scan_codex_approvals(
                 if not isinstance(item, dict) or item.get("type") != "CommandExecution":
                     continue
                 eid = str(item.get("id") or "")
-                if eid not in approvals:
+                if eid not in exec_ids:
                     continue
                 raw_cwd = str(item.get("cwd") or "")
                 if raw_cwd.startswith("file://"):
@@ -546,8 +861,24 @@ def scan_codex_approvals(
                 exec_details[eid] = (ts_iso, raw_cwd, cmd_str)
 
     found: list[dict[str, Any]] = []
-    for eid, (ts_val, tid, decision) in approvals.items():
-        ts_iso, raw_cwd, cmd_str = exec_details.get(eid, ("", "", ""))
+    for (op_kind, item_id), (ts_val, tid, decision) in approvals.items():
+        if op_kind == "patch_approval":
+            ts_iso = dt.datetime.fromtimestamp(ts_val, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if ts_val else now_iso()
+            found.append({
+                "ts": ts_iso,
+                "cli": "codex",
+                "repo": _repo_name("", thread_cwds.get(tid, "")),
+                "session_id": tid,
+                "source": "codex_patch_approval",
+                "tool": "apply_patch",
+                "prefix": "apply_patch",
+                "shape_flags": [],
+                "ask_first": False,
+                "redacted_command": f"apply_patch ({item_id})",
+                "reason": f"Codex patch_approval ({decision})",
+            })
+            continue
+        ts_iso, raw_cwd, cmd_str = exec_details.get(item_id, ("", "", ""))
         if not ts_iso:
             ts_iso = dt.datetime.fromtimestamp(ts_val, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if ts_val else now_iso()
         prefix, flags = analyze_command(cmd_str)
@@ -587,6 +918,8 @@ def scan_transcripts(
             continue
         candidates = [root] if root.is_file() else list(root.rglob("*.jsonl"))
         for file_path in candidates:
+            if file_path.name == "transcript_full.jsonl" and (file_path.parent / "transcript.jsonl").is_file():
+                continue
             try:
                 if file_path.stat().st_mtime < cutoff:
                     continue
@@ -602,13 +935,11 @@ def scan_transcripts(
                     continue
                 if not isinstance(obj, dict):
                     continue
-                ev = _extract_transcript_event(obj, default_cli, file_path)
-                if ev is None:
-                    continue
-                key = (ev["cli"], ev["session_id"], ev["redacted_command"])
-                if key not in seen:
-                    seen.add(key)
-                    found.append(ev)
+                for ev in _extract_transcript_events(obj, default_cli, file_path):
+                    key = (ev["cli"], ev["session_id"], ev["redacted_command"])
+                    if key not in seen:
+                        seen.add(key)
+                        found.append(ev)
     return found
 
 
@@ -678,7 +1009,7 @@ def classify_event(ev: dict[str, Any]) -> tuple[str, str]:
             "vm_ssh_remote",
             "Route remote VM checks/pulls through bare `harness-compute probe` or `harness-compute sync --pull --shared` (avoid chained SSH/rsync).",
         )
-    if flags & _METACHAR_FLAGS and _prefix_in_default_allow(prefix):
+    if flags & _METACHAR_FLAGS and _prefix_in_default_allow(prefix, cmd):
         return (
             "shell_metacharacter_chain",
             f"`{prefix}` is already allowed, but shell chaining/metacharacters broke prefix matching; split into single-step bare commands.",

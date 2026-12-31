@@ -21,6 +21,9 @@ def canonical_path(path):
     for i, part in enumerate(parts):
         try:
             names = os.listdir(done)
+        except PermissionError:
+            done = os.path.join(done, part)
+            continue
         except OSError:
             return os.path.join(done, *parts[i:])
         if part not in names:
