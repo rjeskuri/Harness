@@ -891,6 +891,27 @@ class OneToolEntriesTest(PermsHome):
                 for word in words(tool, entry):
                     self.assertTrue([x for x in texts if word in x], f"{word} of {tool} is not in the JSON")
 
+    def test_readonly_gcloud_and_harness_manager_defaults_sync_everywhere(self):
+        new_defaults = (
+            "gcloud compute instances describe",
+            "gcloud billing projects describe",
+            "gcloud storage ls",
+            "gcloud storage buckets list",
+            "harness-manager",
+        )
+        self.ok("sync")
+        for rule in new_defaults:
+            with self.subTest(rule=rule):
+                self.assertEqual(self.places(rule), EVERYWHERE, rule)
+        status = json.loads(self.ok("status", "--json"))
+        self.assertTrue(status["in_sync"], status)
+
+        # An explicit ask or deny in one tool still overrides the default allow everywhere.
+        self.hold("gemini", "ask", "command(gcloud storage ls)")
+        self.ok("sync")
+        self.assertEqual(self.places("gcloud storage ls", "ask"), EVERYWHERE)
+        self.assertEqual(self.places("gcloud storage ls", "allow"), set())
+
 
 if __name__ == "__main__":
     unittest.main()

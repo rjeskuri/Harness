@@ -15,12 +15,17 @@ import unicodedata
 def canonical_path(path):
     """The real path of `path` with each component spelled as its parent directory lists
     it, so every spelling of one directory on a case-insensitive file system gives one
-    string. From the first component that cannot be found on, the rest stays as spelled."""
+    string. An unlistable ancestor (`PermissionError`, e.g. under a sandbox) keeps its
+    given spelling while canonicalization continues on readable descendants; from the
+    first component that cannot be found on, the rest stays as spelled."""
     real = os.path.realpath(path)
     done, parts = os.sep, [part for part in real.split(os.sep) if part]
     for i, part in enumerate(parts):
         try:
             names = os.listdir(done)
+        except PermissionError:
+            done = os.path.join(done, part)
+            continue
         except OSError:
             return os.path.join(done, *parts[i:])
         if part not in names:
