@@ -4,7 +4,9 @@ over all registered projects; and the full text behind one of its numbers, `harn
 Two gh calls for each project (CALLS), all projects side by side, each within BUDGET seconds. Board sorts one
 project's answers; manager_runs.py knows the runs and the chats on this Mac. listing() puts the projects together and
 numbers the items (manager_state.py), which is what `--json` prints; render() makes the text of it. show() lists again
-and reads the text of the one item. GitHub is only read. Contract: docs/contracts/bin-tools.md, harness-manager.
+and reads the text of the one item. GitHub is only read. What read_github() read is saved for the pane (#915,
+manager_pane.py); the footer's subscriptions are manager_usage.py's. Contract: docs/contracts/bin-tools.md,
+harness-manager.
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -12,13 +14,15 @@ Standard library only; works with the python3 from Xcode's command line tools (3
 from __future__ import annotations
 
 import datetime as dt
+import itertools
 import os
 import re
 import shlex
 import threading
 import time
+import unicodedata
 
-from harness_lib import manager_state
+from harness_lib import manager_state, manager_usage
 from harness_lib.autoland import git_call
 from harness_lib.bugs import UNWRITABLE, counted
 from harness_lib.cli import Problem, warn
@@ -45,6 +49,9 @@ WIDTH = 160         # a longer reason, question or title is cut in the text
 TOOLS = ("claude", "codex", "gemini")                               # the order of Running
 ACTIVE = ("status:ready", "status:blocked", "status:needs-input")   # what is counted of a project on hold
 STARTED = {"status:in-progress", "status:in-review"}                # forgotten when no section shows the ticket
+EVENING = 18        # the hour on this Mac's clock from which the list has proposals
+OFFERED = {"status:proposed", "size:S", "risk:low"}
+UNSTICK = re.compile(r"Unstick #(\d+)\b")       # the title of the follow-up that `harness-board park` files
 UNDATED = dt.datetime.max.replace(tzinfo=dt.timezone.utc)   # an item of unknown age comes last
 # Without the label events, which say since when a label is there: with them a project of 300 open issues needs about
 # 10 seconds, without them 6.
@@ -103,15 +110,17 @@ class Board:
     """One project's open issues and pull requests, sorted: `needs` (its Needs you items, each as (what it is sorted
     by, item)), `next` (the numbers of the tickets that can start), `waiting` (for each ticket that waits, the tickets
     it waits for) and `active` (how many tickets are approved, parked or wait for an answer). `main` is its main
-    checkout. A ticket has at most one item: what it asks, else its pull request, else its close."""
+    checkout, `pages` and `prs` what GitHub answered. A ticket has at most one item: what it asks, else its pull
+    request, else its close."""
 
     def __init__(self, project, main, pages, prs):
         self.name, self.path, self.main, self.needs = project.name, project.path, main, []
+        self.pages, self.prs = pages, prs
         self.login = pages[0]["data"]["viewer"]["login"].casefold()
         self.issues = {i["number"]: i for page in pages for i in page["data"]["repository"]["issues"]["nodes"]}
         self.labels = {n: label_names(self.issues[n]) for n in sorted(self.issues)}
-        blockers = {n: [b["number"] for b in as_list(self.issues[n]["blockedBy"]) if b["state"] == "OPEN"]
-                    for n, names in self.labels.items() if "status:ready" in names and "epic" not in names}
+        blockers = {n: self.blockers(n) for n, names in self.labels.items()
+                    if "status:ready" in names and "epic" not in names}
         self.blocked = {n: numbers for n, numbers in blockers.items() if numbers}
         self.next, self.waiting = set(blockers) - set(self.blocked), list(self.blocked.values())
         self.active = sum("epic" not in names and not names.isdisjoint(ACTIVE) for names in self.labels.values())
@@ -126,6 +135,10 @@ class Board:
         for n, names in self.labels.items():
             self.finished(n, names, self.issues[n]["subIssuesSummary"])
 
+    def blockers(self, n):
+        """The open tickets that block ticket `n`."""
+        return [b["number"] for b in as_list(self.issues[n]["blockedBy"]) if b["state"] == "OPEN"]
+
     def asked(self):
         """The tickets that have an item."""
         return {item["ticket"] for _, item in self.needs}
@@ -139,13 +152,28 @@ class Board:
     def command(self, words):
         return f"harness-board {words} --repo {shlex.quote(self.path)}"
 
-    def frees(self, ticket):
-        """How many approved tickets have no open blocker left once `ticket` closes, and then each of them in turn."""
-        closed, before = {ticket}, 0
+    def with_freed(self, tickets):
+        """`tickets` and the approved tickets that have no open blocker left once those close, and then each of them in
+        turn."""
+        closed, before = set(tickets), 0
         while len(closed) > before:
             before = len(closed)
             closed |= {n for n, numbers in self.blocked.items() if closed.issuperset(numbers)}
-        return len(closed) - 1
+        return closed
+
+    def frees(self, ticket):
+        """How many approved tickets `ticket` frees when it closes."""
+        return len(self.with_freed({ticket})) - 1
+
+    def proposals(self):
+        """The small proposals that can start once they are approved. The follow-up of a parked ticket is none when that
+        ticket is closed by now."""
+        for n, names in self.labels.items():
+            stuck = UNSTICK.match(self.issues[n]["title"])
+            if (names.issuperset(OFFERED) and "epic" not in names and not self.blockers(n)
+                    and not (stuck and self.state(int(stuck.group(1))) == "closed")):
+                yield {"id": f"proposal:{self.name}#{n}", "kind": "proposal", "project": self.name, "ticket": n,
+                       "title": clean(self.issues[n]["title"]), "command": self.command(f"promote {n}")}
 
     def add(self, kind, ticket, thing, what, suggestion, command, yes, *, since=None, pr=None, follow_ups=()):
         """Add an item about `thing`, an issue or a pull request, unless its ticket has one. `since`: when it was asked
@@ -281,6 +309,65 @@ def read_all(projects, tool):
     return [(project, found[i]) for i, project in enumerate(projects)]
 
 
+def last_board(project, entry):
+    """The Board of what github.json has of a project; None when that is nothing."""
+    return Board(project, entry["main"], entry["pages"], entry["prs"]) if "pages" in entry else None
+
+
+def read_github(projects, tool, keep=False):
+    """What GitHub says now: {"at", "rows": [(project, board, why, when that was read)]}, `board` as in read_all and
+    `why` the reason of a project that could not be read, which has no board. With `keep` it has its last one.
+
+    It is saved for the pane in github.json, {"projects": {<folder>: {"at", "main", "pages", "prs", "tried_at",
+    "why"}}}. What a project had there stays when it could not be read, or may not be shown to `tool`."""
+    at, found = iso(now()), read_all(projects, tool)
+
+    def merge(held):
+        old, new = held.get("projects") or {}, {}
+        for project, board in found:
+            folder = manager_state.folder_of(project)
+            entry = {} if board is None else old.get(folder, {})
+            if isinstance(board, Board):
+                entry = {"at": at, "main": board.main, "pages": board.pages, "prs": board.prs}
+            if board is not PRIVATE:
+                entry = {**entry, "tried_at": at, "why": board if isinstance(board, str) else None}
+            new[folder] = entry
+        return {"projects": new}
+    saved, rows = manager_state.update("github.json", merge)["projects"], []
+    for project, board in found:
+        entry, why = saved[manager_state.folder_of(project)], board if isinstance(board, str) else None
+        if why:
+            board = last_board(project, entry) if keep else None
+        rows.append((project, board, why, entry.get("at")))
+    return {"at": at, "rows": rows}
+
+
+def saved_github(projects, tool, seconds):
+    """What read_github saved, unless a project is not in it or was last read `seconds` ago or earlier: then None."""
+    saved, rows, tried = manager_state.field("github.json", "projects"), [], [now()]
+    try:
+        for project in projects:
+            if tool and is_private(project.path, tool):
+                rows.append((project, PRIVATE, None, None))
+                continue
+            entry = saved[manager_state.folder_of(project)]
+            tried.append(parse_iso(entry["tried_at"]))
+            rows.append((project, last_board(project, entry), entry["why"], entry.get("at")))
+        return {"at": iso(min(tried)), "rows": rows} if seconds_since(min(tried)) < seconds else None
+    except (KeyError, TypeError, ValueError):       # not there, or damaged
+        return None
+
+
+def seconds_since(when):
+    return (now() - when).total_seconds()
+
+
+def asking_tool():
+    """The outside tool that reads what this prints, None for the owner and for Claude."""
+    tool = active_cli()
+    return tool if tool in DATA_OPT_INS else None
+
+
 def folders_on_hold():
     """The folders on hold. A damaged holds.json does not stop the list: every project is shown, with a warning."""
     try:
@@ -349,22 +436,26 @@ def ended_chat(row, session, end):
     return {**row, "id": f"done:{row['id']}", "ended_at": iso(end), "result": next(lines, clean(session["state"]))}
 
 
-def listing():
-    """What `harness-manager list --json` prints."""
-    at, registry, agents, tool = now(), load_registry(), Agents(), active_cli()
-    tool = tool if tool in DATA_OPT_INS else None       # the outside tool that reads what this prints
+def listing(evening=False, github=None):
+    """What `harness-manager list --json` prints. The proposals are in it from EVENING on, or with `evening`. The pane
+    gives the reading `github` that it has; else GitHub is read."""
+    at, registry, agents, tool = now(), None if github else load_registry(), Agents(), asking_tool()
+    evening = evening or at.astimezone().hour >= EVENING
+    manager_usage.start()
     asking = threading.Thread(target=agents.get, args=(True,))      # Claude is asked beside GitHub
     asking.start()
-    found, held = read_all(registry, tool), folders_on_hold()
+    github, held = github or read_github(registry, tool), folders_on_hold()
     asking.join()
     machine = Machine(agents)
-    boards = [(project, manager_state.folder_of(project), board) for project, board in found if board is not None]
-    mains = [board.main if isinstance(board, Board) else canonical_path(folder) for _, folder, board in boards]
+    boards = [(manager_state.folder_of(row[0]), *row) for row in github["rows"] if row[1] is not None or row[2]]
+    mains = [board.main if isinstance(board, Board) else canonical_path(folder) for folder, _, board, _, _ in boards]
     chats = machine.chats(mains)
 
     projects, waiting, forgotten, on_hold, unread, left_out = [], [], [], [], [], []
-    needs, running, tickets, done = [], [], [], []      # each row as (what it is sorted by, its folder, itself)
+    # Each row as (what it is sorted by, its folder, itself).
+    needs, running, tickets, offers, done = [], [], [], [], []
     kept = set()        # the folders whose items keep their numbers although they are not listed
+    proposed, startable = set(), 0      # the items of all proposed tickets; how many approved ones can start or follow
 
     def add_chats(name, folder, found):
         """List the chats of a project, or those in no project."""
@@ -376,13 +467,12 @@ def listing():
         for session, end in found["ended"]:
             done.append((-end.timestamp(), folder, ended_chat(chat_row(name, session, None), session, end)))
 
-    for (project, folder, board), main in zip(boards, mains):
+    for (folder, project, board, why, read_at), main in zip(boards, mains):
         if board is PRIVATE:
             kept.add(folder)
             left_out.append({"project": project.name, "tool": tool})
             continue
-        name, hold, why = project.name, folder in held, board if isinstance(board, str) else None
-        board = None if why else board
+        name, hold = project.name, folder in held
         projects.append({"name": name, "path": project.path, "on_hold": hold})
         if hold or why:
             kept.add(folder)
@@ -394,6 +484,10 @@ def listing():
                          {"id": f"ticket:{name}#{n}", "kind": "ticket", "project": name, "ticket": n,
                           "title": clean(issues[n]["title"])}) for n in sorted(board.next - set(live))]
             waiting += [[f"{name}#{n}" for n in numbers] for numbers in board.waiting]
+            startable += len(board.with_freed(board.next - set(live)) - set(live))
+            proposed |= {(folder, f"proposal#{n}") for n, names in board.labels.items() if "status:proposed" in names}
+            offers += [(-(parse_iso(issues[item["ticket"]]["createdAt"]) or UNDATED).timestamp(), folder, item)
+                       for item in board.proposals() if evening]
 
         # A hold takes away what asks for the owner, not what runs or ran; its chats are only counted.
         counts = {"chats": len(chats[main]["works"]), "waiting_chats": len(chats[main]["waits"]),
@@ -424,7 +518,8 @@ def listing():
                           for n, names in board.labels.items() if n not in shown and "epic" not in names
                           and names & STARTED]
         if why:
-            unread.append({"project": name, "why": why, **counts})
+            old = {"at": read_at} if board and not hold else {}     # its items are listed, as they were then
+            unread.append({"project": name, "why": why, **old, **counts})
         elif hold:
             on_hold.append({"project": name, "tickets": board.active, **counts})
     others = chats[None]
@@ -437,16 +532,22 @@ def listing():
     add_chats(None, "", others)
 
     # Each sort keeps the order of the projects, and in a project that of the numbers, for equal items.
-    parts = [sorted(part, key=lambda row: row[0]) for part in (needs, running, tickets, done)]
+    parts = [sorted(part, key=lambda row: row[0]) for part in (needs, running, tickets, offers, done)]
+    parts[3] = parts[3][:SHOWN]
     # The state knows an item by its folder and its id without the project's name.
     numbers = iter(manager_state.number([(folder, item["id"].replace(f":{item['project']}#", "#", 1))
                                          for part in parts for _, folder, item in part], kept, iso(at),
-                                        keep_chats=not machine.read))
-    needs, running, tickets, done = [[{"number": next(numbers), **item} for _, _, item in part] for part in parts]
-    return {"at": iso(at), "projects": projects, "needs_you": needs, "running": running, "next": tickets,
-            "done": done, "forgotten": forgotten,
+                                        keep_chats=not machine.read, unlisted=proposed))
+    needs, running, tickets, offers, done = [[{"number": next(numbers), **item} for _, _, item in part]
+                                             for part in parts]
+    hours = machine.ticket_hours()
+    footer = {"hours": None if hours is None else round(startable * hours, 1), "workers": machine.workers(),
+              "usage": manager_usage.left(at)}
+    return {"at": iso(at), "github_at": github["at"], "projects": projects, "needs_you": needs, "running": running,
+            "next": tickets, "proposals": offers, "done": done, "forgotten": forgotten,
             "waiting": {"count": len(waiting), "for": list(dict.fromkeys(name for names in waiting for name in names))},
-            "on_hold": on_hold, "unread": unread, "left_out": left_out, "sessions_read": machine.read}
+            "on_hold": on_hold, "unread": unread, "left_out": left_out, "sessions_read": machine.read,
+            "footer": footer}
 
 
 def age(stamp, at):
@@ -480,9 +581,62 @@ def running_line(row, at):
                    row["resets_at"] and f"usage limit until {clock(row['resets_at'], at)}")
 
 
-def first_rows(lines):
-    """The first SHOWN of `lines`, then how many more there are."""
-    return lines[:SHOWN] + ([f"    {len(lines) - SHOWN} more"] if len(lines) > SHOWN else [])
+def section(heading, blocks, most=None, room=None):
+    """The lines of a section: its heading and its first items, each a block of lines, at most `most` of them and in at
+    most `room` lines; then how many more there are. The notes below the list have no heading."""
+    shown = blocks[:most]
+    while True:
+        more = len(blocks) - len(shown)
+        lines = [heading] * bool(heading) + [line for block in shown for line in block]
+        lines += [f"    {more} more"] if more else []
+        if not shown or room is None or len(lines) <= room:
+            break
+        shown.pop()
+    return lines if shown else [f"{heading or 'Notes'}: {f'{more} more' if more else 'nothing'}"]
+
+
+def fitted(parts, room):
+    """The sections (as section() takes them) in at most `room` lines. The first item is always there. Each section that
+    is not empty has a line, the notes two, and what is left goes to the first sections."""
+    needs = parts[0][1]
+    first = [needs[0][:max(1, room - 2)], *needs[1:]] if needs else []
+    parts = [("Needs you", first, None), *(part for part in parts[1:] if part[1])]
+    lines, least = [], len(first[0]) + 2 if first else 1
+    for i, (heading, blocks, most) in enumerate(parts):
+        later = sum(1 if name else min(2, len(rows)) for name, rows, _ in parts[i + 1:])
+        left = room - len(lines)
+        if left > 0:
+            lines += section(heading, blocks, most, max(left - later, min(left, least)))
+        least = 1
+    return lines
+
+
+def cut(line, columns):
+    """The line, or its start and `…`, in at most `columns` columns of a terminal, where some characters take two."""
+    ends = list(itertools.accumulate(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in line))
+    if columns is None or not ends or ends[-1] <= columns:
+        return line
+    return line[:sum(end < columns for end in ends)] + "…"
+
+
+def footer_lines(data, columns):
+    """The work that is left, the workers and the age of the GitHub data; then what is left of the subscriptions. No
+    part is broken over two lines."""
+    at, hours, workers = parse_iso(data["at"]), data["footer"]["hours"], data["footer"]["workers"]
+    work = ["Hours of work: cannot tell yet, fewer than three runs ended ok" if hours is None
+            else f"{hours:g} hour{'' if hours == 1 else 's'} of work for one worker",
+            f"{workers['used']} of {workers['max']} workers", f"GitHub read {age(data['github_at'], at)} ago"]
+    usage = [f"{tool.capitalize()} {row['left']}% ({age(row['at'], at)} ago)"
+             for tool, row in data["footer"]["usage"].items()]
+    lines = []
+    for parts in (work, [f"Left: {usage[0]}", *usage[1:]] if usage else []):
+        lines += parts[:1]
+        for part in parts[1:]:
+            if columns is None or len(lines[-1]) + 3 + len(part) <= columns:
+                lines[-1] += f" · {part}"
+            else:
+                lines.append(part)
+    return lines
 
 
 def left_out_line(data):
@@ -495,10 +649,10 @@ def left_out_line(data):
             "the project's committed settings")
 
 
-def render(data):
-    """The text of a listing."""
+def render(data, room=None, columns=None, notes=()):
+    """The text of a listing, with `notes` of the caller below it; the pane's has at most `room` lines of `columns`."""
     at = parse_iso(data["at"])
-    lines = ["Needs you" + ("" if data["needs_you"] else ": nothing")]
+    needs = []
     for item in data["needs_you"]:
         if item["kind"] == "question":
             advice = f"Suggested: {item['suggestion']}" if item["suggestion"] else "No suggestion."
@@ -508,16 +662,28 @@ def render(data):
         outcome = f"A yes {item['yes']}." if item["yes"] else f"Your answer lets #{item['ticket']} go on."
         n = item["pr"] or item["ticket"]
         where = f"{item['project']} #{n}" if n else item["project"] or "no project"
-        lines += [f"{item['number']:>2}  {item['kind']}  {where}  {item['title']}: {shortened(item['what'], WIDTH)}",
-                  f"    {advice}", f"    {outcome} Frees {item['frees']}."]
-    lines += ["", "Running" + ("" if data["running"] else ": nothing")]
+        needs.append([f"{item['number']:>2}  {item['kind']}  {where}  {item['title']}: "
+                      f"{shortened(item['what'], WIDTH)}", f"    {advice}", f"    {outcome} Frees {item['frees']}."])
+    running = []
     for tool in TOOLS:
-        rows = [running_line(row, at) for row in data["running"] if row["tool"] == tool]
-        lines += [f"  {tool.capitalize()}", *rows] if rows else []
-    lines += ["", "Next" + ("" if data["next"] else ": nothing"), *first_rows([line_of(row) for row in data["next"]])]
-    lines += ["", "Done in the last 24 hours" + ("" if data["done"] else ": nothing")]
-    lines += first_rows([line_of(row, shortened(row["result"], WIDTH), f"{age(row['ended_at'], at)} ago")
-                         for row in data["done"]])
+        rows = [[running_line(row, at)] for row in data["running"] if row["tool"] == tool]
+        if rows:
+            rows[0].insert(0, f"  {tool.capitalize()}")
+        running += rows
+    parts = [("Needs you", needs, None), ("Running", running, None),
+             ("Next", [[line_of(row)] for row in data["next"]], SHOWN)]
+    offers = []
+    for row in data["proposals"]:
+        line = line_of(row, row["command"])
+        if columns and len(line) > columns:     # the title gives way to the command, which he has to type
+            title = shortened(row["title"], WIDTH)
+            line = line_of({**row, "title": shortened(title, max(20, len(title) + columns - len(line)))},
+                           row["command"])
+        offers.append([line])
+    parts += [("Proposals, each with the command that approves it", offers, None)] if offers else []
+    parts.append(("Done in the last 24 hours", [
+        [line_of(row, shortened(row["result"], WIDTH), f"{age(row['ended_at'], at)} ago")] for row in data["done"]],
+        SHOWN))
     waiting, rest = data["waiting"], []
     if waiting["count"]:
         rest.append(f"Waiting: {counted(waiting['count'], 'ticket')}, for {', '.join(waiting['for'])}")
@@ -534,13 +700,19 @@ def render(data):
                                          ("waiting_runs", "waiting run")) if key in row)
     rest += [f"On hold: {row['project']}, {counted(row['tickets'], 'ticket')}{also(row)}" for row in data["on_hold"]]
     held = {project["name"] for project in data["projects"] if project["on_hold"]}
-    rest += [f"Not read: {row['project']}{' (on hold)' if row['project'] in held else ''}{also(row)}: {row['why']}"
-             for row in data["unread"]]
+    unread = [f"Not read: {row['project']}{' (on hold)' if row['project'] in held else ''}{also(row)}"
+              + (f", so its items are {age(row['at'], at)} old" if "at" in row else "") + f": {row['why']}"
+              for row in data["unread"]]
     if not data["sessions_read"]:
-        rest.append("Not read: Claude's sessions, so no chat is listed, and a run counts as running until its record "
-                    "is closed")
-    rest += filter(None, [left_out_line(data)])
-    return "\n".join(lines + ([""] + rest if rest else []))
+        unread.append("Not read: Claude's sessions, so no chat is listed, and a run counts as running until its record "
+                      "is closed")
+    rest += [*unread, *filter(None, [left_out_line(data)]), *notes]
+    foot, last = footer_lines(data, columns), ("", [[line] for line in rest], None)
+    lines = [line for part in [*parts, last][:None if rest else -1] for line in [*section(*part), ""]] + foot
+    if room is not None and len(lines) > room:
+        last[1].sort(key=lambda note: not note[0].startswith("Not read"))       # those first where not all of them fit
+        lines = (fitted([*parts, last], room - len(foot)) + foot)[:room]
+    return "\n".join(cut(line, columns) for line in lines)
 
 
 def full_text(row, path):
@@ -567,7 +739,7 @@ def show(number):
     """What `harness-manager show` prints: (the text behind the number, the line about what was left out or "")."""
     data = listing()
     note = left_out_line(data)
-    row = next((row for key in ("needs_you", "running", "next", "done") for row in data[key]
+    row = next((row for key in ("needs_you", "running", "next", "proposals", "done") for row in data[key]
                 if row["number"] == number), None)
     if row is None:
         unread = ", ".join(row["project"] for row in data["unread"])
