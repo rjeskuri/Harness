@@ -973,124 +973,222 @@ class TestPromptLog(unittest.TestCase):
         self.assertEqual(by_source["codex_patch_approval"]["cli"], "codex")
 
     def test_scan_transcripts_skips_chunks_decodes_truncated_quotes_and_infers_repo(self):
-        from harness_lib import prompt_log
-
-        conv_id = "fcddad7c-6eab-4ebb-99f0-423be52a79e8"
-        brain = self.home / ".gemini" / "antigravity-cli" / "brain"
-        logs_dir = brain / conv_id / ".system_generated" / "logs"
-        logs_dir.mkdir(parents=True)
-        for sub in ("chunks/transcript", "chunks/transcript_full"):
-            (logs_dir / sub).mkdir(parents=True)
-
-        fake_proj = self.home / "Projects" / "OkinawaDream"
-        fake_proj.mkdir(parents=True)
-        # Compact agy transcripts can truncate long JSON-encoded CommandLine values mid-string.
-        truncated_cmd = f'"node -e \'\\nimport {{ x }} from \\"{fake_proj}/src/index.ts\\";\\nconsole.log(x)'
-        full_node_cmd = f'node -e \'\nimport {{ x }} from "{fake_proj}/src/index.ts";\nconsole.log(x)\'\n# extra trailing text beyond compact truncation'
-        planner_row = json.dumps({
-            "type": "PLANNER_RESPONSE",
-            "created_at": "2026-12-31T12:00:00Z",
-            "tool_calls": [
-                {
-                    "name": "run_command",
-                    "args": {
-                        "BypassSandbox": "true",
-                        "CommandLine": truncated_cmd,
-                    },
-                },
-                {
-                    "name": "run_command",
-                    "args": {
-                        "BypassSandbox": "true",
-                        "CommandLine": truncated_cmd,
-                    },
-                },
-                {
-                    "name": "run_command",
-                    "args": {
-                        "BypassSandbox": "true",
-                        "CommandLine": '"gcloud compute instances start vm-1 --zone us-central1-a"',
-                    },
-                },
-                {
-                    "name": "run_command",
-                    "args": {
-                        "BypassSandbox": "true",
-                        "CommandLine": '"curl \'https://example.com/projects/demo?access_token=REDACTION_TEST\'"',
-                    },
-                },
-            ],
-        }) + "\n"
-        (logs_dir / "transcript.jsonl").write_text(planner_row, encoding="utf-8")
-        (logs_dir / "transcript_full.jsonl").write_text(planner_row, encoding="utf-8")
-        (logs_dir / "chunks" / "transcript" / "00000000.jsonl").write_text(planner_row, encoding="utf-8")
-        (logs_dir / "chunks" / "transcript_full" / "00000000.jsonl").write_text(planner_row, encoding="utf-8")
-
-        events = prompt_log.scan_transcripts(since_days=3650, roots=[brain])
-        self.assertEqual(len(events), 4, events)
-        by_prefix = {e["prefix"]: e for e in events}
-        self.assertEqual(set(by_prefix), {"node", "gcloud compute", "curl"}, events)
-        self.assertEqual(by_prefix["node"]["repo"], "OkinawaDream")
-        self.assertFalse(by_prefix["node"]["redacted_command"].startswith('"'))
-        # URLs with /projects/... must NEVER leak query params into repo name.
-        self.assertEqual(by_prefix["curl"]["repo"], "unknown")
-        self.assertNotIn("REDACTION_TEST", by_prefix["curl"]["repo"])
-
-        # Legacy flat record with a quoted executable path keeps its real binary prefix.
-        flat_file = brain / "flat.jsonl"
-        flat_file.write_text(
-            json.dumps({
-                "timestamp": "2026-12-31T12:00:00Z",
-                "tool": "run_command",
-                "args": {
-                    "BypassSandbox": True,
-                    "CommandLine": '"/Users/demo/Projects/Some Project/bin/tool" --version',
-                },
-            }) + "\n",
-            encoding="utf-8",
-        )
-        flat_events = prompt_log.scan_transcripts(since_days=3650, roots=[flat_file])
-        self.assertEqual(len(flat_events), 1, flat_events)
-        self.assertEqual(flat_events[0]["prefix"], "tool")
-
-        # 1) A transcript event with no path hint inherits the real repo from same-session hook events,
-        #    and `--repo` filtering matches the unfiltered aggregate count.
-        # 2) One complete hook record reconciles 1-for-1 with one compact-truncated transcript copy
-        #    without collapsing a second genuine retry.
         import datetime as dt
         from unittest import mock
+        from harness_lib import prompt_log
 
-        now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        log_file = self.home / ".claude" / "harness" / "prompts" / "events-inherit.jsonl"
-        prompt_log.record_prompt(
-            "gemini",
-            repo="HorseTrackBetting",
-            session_id=conv_id,
-            source="sandbox_bypass",
-            tool="run_command",
-            command="gcloud compute instances stop vm-2 --zone asia-northeast1-b",
-            ts=now_iso,
-            path=log_file,
-        )
-        prompt_log.record_prompt(
-            "gemini",
-            repo="OkinawaDream",
-            session_id=conv_id,
-            source="sandbox_bypass",
-            tool="run_command",
-            command=full_node_cmd,
-            ts=now_iso,
-            path=log_file,
-        )
-        fresh_events = [dict(e, ts=now_iso) for e in events]
-        with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=fresh_events):
-            report = prompt_log.build_report(days=7, include_transcripts=True, path=log_file)
-            filtered = prompt_log.build_report(days=7, repo="HorseTrackBetting", include_transcripts=True, path=log_file)
-        self.assertNotIn("unknown", report["by_repo"], report)
-        # HorseTrackBetting: hook(stop) + inherited transcript(start) + inherited transcript(curl) = 3
-        # OkinawaDream: hook(full_node_cmd) + 1 remaining truncated retry (1 reconciled) = 2
-        self.assertEqual(report["by_repo"], {"HorseTrackBetting": 3, "OkinawaDream": 2}, report)
-        self.assertEqual(filtered["total_events"], report["by_repo"]["HorseTrackBetting"], filtered)
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            conv_id = "fcddad7c-6eab-4ebb-99f0-423be52a79e8"
+            brain = self.home / ".gemini" / "antigravity-cli" / "brain"
+            logs_dir = brain / conv_id / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+            for sub in ("chunks/transcript", "chunks/transcript_full"):
+                (logs_dir / sub).mkdir(parents=True)
+
+            fake_proj = self.home / "Projects" / "OkinawaDream"
+            fake_proj.mkdir(parents=True)
+            # Compact agy transcripts can truncate long JSON-encoded CommandLine values mid-string,
+            # including right after an escaped quote or before a chained `&&`.
+            truncated_cmd = f'"node -e \'\\nimport {{ x }} from \\"{fake_proj}/src/index.ts\\";\\nconsole.log(x)'
+            full_node_cmd = f'node -e \'\nimport {{ x }} from "{fake_proj}/src/index.ts";\nconsole.log(x)\'\n# extra trailing text beyond compact truncation'
+            escaped_end_trunc = '"curl -s \\"https://example.com/api\\"'
+            full_escaped_cmd = 'curl -s "https://example.com/api" --data-raw payload'
+            truncated_chain = '"git diff -- README.md'
+            full_chain_cmd = "git diff -- README.md && npm test"
+            planner_row = json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-31T12:00:00Z",
+                "tool_calls": [
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "BypassSandbox": "true",
+                            "CommandLine": truncated_cmd,
+                        },
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "BypassSandbox": "true",
+                            "CommandLine": truncated_cmd,
+                        },
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "BypassSandbox": "true",
+                            "CommandLine": '"gcloud compute instances start vm-1 --zone us-central1-a"',
+                        },
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "BypassSandbox": "true",
+                            "CommandLine": '"curl \'https://example.com/projects/demo?access_token=REDACTION_TEST\'"',
+                        },
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "BypassSandbox": "true",
+                            "CommandLine": escaped_end_trunc,
+                        },
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "BypassSandbox": "true",
+                            "CommandLine": escaped_end_trunc,
+                        },
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "BypassSandbox": "true",
+                            "CommandLine": truncated_chain,
+                        },
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "BypassSandbox": "true",
+                            "CommandLine": truncated_chain,
+                        },
+                    },
+                ],
+            }) + "\n"
+            (logs_dir / "transcript.jsonl").write_text(planner_row, encoding="utf-8")
+            (logs_dir / "transcript_full.jsonl").write_text(planner_row, encoding="utf-8")
+            (logs_dir / "chunks" / "transcript" / "00000000.jsonl").write_text(planner_row, encoding="utf-8")
+            (logs_dir / "chunks" / "transcript_full" / "00000000.jsonl").write_text(planner_row, encoding="utf-8")
+
+            events = prompt_log.scan_transcripts(since_days=3650, roots=[brain])
+            self.assertEqual(len(events), 8, events)
+            by_prefix = {e["prefix"]: e for e in events}
+            self.assertEqual(set(by_prefix), {"node", "gcloud compute", "curl", "git diff"}, events)
+            self.assertEqual(by_prefix["node"]["repo"], "OkinawaDream")
+            self.assertFalse(by_prefix["node"]["redacted_command"].startswith('"'))
+            # Escaped quote at truncation edge decodes cleanly to `"` without a dangling `\`.
+            escaped_ev = [e for e in events if "example.com/api" in e["redacted_command"]][0]
+            self.assertEqual(escaped_ev["redacted_command"], 'curl -s "https://example.com/api"')
+            # URLs with /projects/... must NEVER leak query params into repo name.
+            url_ev = [e for e in events if "REDACTION_TEST" in e["redacted_command"] or "projects/demo" in e["redacted_command"]][0]
+            self.assertEqual(url_ev["repo"], "unknown")
+            self.assertNotIn("REDACTION_TEST", url_ev["repo"])
+
+            # Legacy flat record with a quoted executable path keeps its real binary prefix.
+            flat_file = brain / "flat.jsonl"
+            flat_file.write_text(
+                json.dumps({
+                    "timestamp": "2026-12-31T12:00:00Z",
+                    "tool": "run_command",
+                    "args": {
+                        "BypassSandbox": True,
+                        "CommandLine": '"/Users/demo/Projects/Some Project/bin/tool" --version',
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            flat_events = prompt_log.scan_transcripts(since_days=3650, roots=[flat_file])
+            self.assertEqual(len(flat_events), 1, flat_events)
+            self.assertEqual(flat_events[0]["prefix"], "tool")
+
+            # 1) A transcript event with no path hint inherits the real repo from same-session hook events,
+            #    and `--repo` filtering matches the unfiltered aggregate count.
+            # 2) One complete hook record reconciles 1-for-1 with one compact-truncated transcript copy
+            #    (including escaped-quote edges and truncated auto-allow prefixes) without collapsing retries.
+            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            log_file = self.home / ".claude" / "harness" / "prompts" / "events-inherit.jsonl"
+            prompt_log.record_prompt(
+                "gemini",
+                repo="HorseTrackBetting",
+                session_id=conv_id,
+                source="sandbox_bypass",
+                tool="run_command",
+                command="gcloud compute instances stop vm-2 --zone asia-northeast1-b",
+                ts=now_iso,
+                path=log_file,
+            )
+            prompt_log.record_prompt(
+                "gemini",
+                repo="OkinawaDream",
+                session_id=conv_id,
+                source="sandbox_bypass",
+                tool="run_command",
+                command=full_node_cmd,
+                ts=now_iso,
+                path=log_file,
+            )
+            prompt_log.record_prompt(
+                "gemini",
+                repo="HorseTrackBetting",
+                session_id=conv_id,
+                source="sandbox_bypass",
+                tool="run_command",
+                command=full_escaped_cmd,
+                ts=now_iso,
+                path=log_file,
+            )
+            prompt_log.record_prompt(
+                "gemini",
+                repo="HorseTrackBetting",
+                session_id=conv_id,
+                source="sandbox_bypass",
+                tool="run_command",
+                command=full_chain_cmd,
+                ts=now_iso,
+                path=log_file,
+            )
+            fresh_events = [dict(e, ts=now_iso) for e in events]
+            with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=fresh_events):
+                report = prompt_log.build_report(days=7, include_transcripts=True, path=log_file)
+                filtered = prompt_log.build_report(days=7, repo="HorseTrackBetting", include_transcripts=True, path=log_file)
+            self.assertNotIn("unknown", report["by_repo"], report)
+            # HorseTrackBetting: hook(stop) + start + curl_url + hook(escaped)+1 retry + hook(chain)+1 retry = 7
+            # OkinawaDream: hook(full_node_cmd) + 1 retry = 2
+            self.assertEqual(report["by_repo"], {"HorseTrackBetting": 7, "OkinawaDream": 2}, report)
+            self.assertEqual(filtered["total_events"], report["by_repo"]["HorseTrackBetting"], filtered)
+
+            # Two-pass reconciliation: an earlier truncated transcript must NOT steal a hook needed by a later exact match,
+            # and a trailing `.` must not be stripped as a truncation marker.
+            log_order = self.home / ".claude" / "harness" / "prompts" / "events-order.jsonl"
+            for cmd in ("curl https://api.test/v1/items", "curl https://api.test/v1/items/extra"):
+                prompt_log.record_prompt(
+                    "gemini", repo="RealRepo", session_id="s-order", source="sandbox_bypass",
+                    tool="run_command", command=cmd, ts=now_iso, path=log_order,
+                )
+            order_tr = [
+                {
+                    "ts": now_iso, "cli": "gemini", "repo": "RealRepo", "session_id": "s-order",
+                    "source": "transcript", "tool": "run_command", "prefix": "curl", "shape_flags": [],
+                    "ask_first": False, "redacted_command": "curl https://api.test/v1/items",
+                    "reason": "BypassSandbox approval requested", "_truncated_command": True,
+                },
+                {
+                    "ts": now_iso, "cli": "gemini", "repo": "RealRepo", "session_id": "s-order",
+                    "source": "transcript", "tool": "run_command", "prefix": "curl", "shape_flags": [],
+                    "ask_first": False, "redacted_command": "curl https://api.test/v1/items",
+                    "reason": "BypassSandbox approval requested",
+                },
+            ]
+            with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=order_tr):
+                merged_order = prompt_log.load_events(days=7, include_transcripts=True, path=log_order)
+            self.assertEqual(len(merged_order), 2, merged_order)
+
+            log_dot = self.home / ".claude" / "harness" / "prompts" / "events-dot.jsonl"
+            prompt_log.record_prompt(
+                "gemini", repo="RealRepo", session_id="s-dot", source="sandbox_bypass",
+                tool="run_command", command="curl https://example.com/apple.png", ts=now_iso, path=log_dot,
+            )
+            dot_tr = [{
+                "ts": now_iso, "cli": "gemini", "repo": "RealRepo", "session_id": "s-dot",
+                "source": "transcript", "tool": "run_command", "prefix": "curl", "shape_flags": [],
+                "ask_first": False, "redacted_command": "curl https://example.com/app.",
+                "reason": "BypassSandbox approval requested", "_truncated_command": True,
+            }]
+            with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=dot_tr):
+                merged_dot = prompt_log.load_events(days=7, include_transcripts=True, path=log_dot)
+            self.assertEqual(len(merged_dot), 2, merged_dot)
 
     def test_expired_hook_does_not_suppress_current_transcript(self):
         import datetime as dt
@@ -1157,6 +1255,10 @@ class TestPromptLog(unittest.TestCase):
             self.assertTrue(prompt_log.is_ask_first("cat body.txt && /usr/sbin/sendmail -t"))
             self.assertTrue(prompt_log.is_ask_first("timeout 30 mail -s subject user@example.com"))
             self.assertTrue(prompt_log.is_ask_first("echo user@example.com | xargs -n 1 mail -s subject"))
+            self.assertTrue(prompt_log.is_ask_first("sudo /usr/sbin/sendmail -t"))
+            self.assertTrue(prompt_log.is_ask_first("sudo -u root mail -s hi user@example.com"))
+            self.assertTrue(prompt_log.is_ask_first("eval mail -s hi user@example.com"))
+            self.assertTrue(prompt_log.is_ask_first('eval "mail -s hi user@example.com"'))
 
             # Multiline command whose redaction collapsed newlines preserves its recorded ask_first boundary.
             ml_mail_log = self.home / ".claude" / "harness" / "prompts" / "events-ml-mail.jsonl"

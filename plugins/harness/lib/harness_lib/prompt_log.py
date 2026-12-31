@@ -230,10 +230,50 @@ def _strip_unquoted_pipe(segment: str) -> str:
     return stages[0] if stages else segment.strip()
 
 
-def _has_command_binary(command: str, binaries: frozenset[str]) -> bool:
-    """True when any command part (unwrapping wrappers like timeout/xargs/env/sudo) invokes a binary in `binaries`."""
+_SUDO_VALUE_OPTS = frozenset({
+    "-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-T",
+    "--user", "--group", "--host", "--prompt", "--role", "--type", "--other-user", "--close-from", "--command-timeout",
+})
+
+
+def _unwrap_extra_wrappers(words: list[str]) -> tuple[list[str], str | None]:
+    """Unwrap `sudo` and `eval` on top of `shellwalk.command_words`, returning `(words, eval_body)`."""
+    cur = command_words(words)
+    while cur:
+        head = os.path.basename(cur[0]).lower()
+        if head == "sudo":
+            i = 1
+            while i < len(cur):
+                tok = cur[i]
+                if tok == "--":
+                    i += 1
+                    break
+                if tok in _SUDO_VALUE_OPTS:
+                    i += 2
+                    continue
+                if tok.startswith("-") or _ENV_ASSIGN_RE.match(tok):
+                    i += 1
+                    continue
+                break
+            cur = command_words(cur[i:])
+            continue
+        if head == "eval":
+            rest = cur[1:]
+            if rest and rest[0] == "--":
+                rest = rest[1:]
+            return [], " ".join(rest) if rest else None
+        break
+    return cur, None
+
+
+def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int = 0) -> bool:
+    """True when any command part (unwrapping wrappers including timeout/xargs/env/sudo/eval) invokes a binary in `binaries`."""
+    if _depth > 3 or not command:
+        return False
     for part in split_command(command):
-        words = command_words(part.words)
+        words, eval_body = _unwrap_extra_wrappers(part.words)
+        if eval_body and _has_command_binary(eval_body, binaries, _depth=_depth + 1):
+            return True
         if words and os.path.basename(words[0]).lower() in binaries:
             return True
     return False
@@ -737,13 +777,28 @@ def _unescape_truncated_json_string(raw: str) -> str:
     n = len(raw)
     while i < n:
         ch = raw[i]
-        if ch == "\\" and i + 1 < n and raw[i + 1] in escapes:
-            out.append(escapes[raw[i + 1]])
-            i += 2
-            continue
+        if ch == "\\":
+            if i + 1 < n and raw[i + 1] in escapes:
+                out.append(escapes[raw[i + 1]])
+                i += 2
+                continue
+            if i + 1 == n:
+                # Truncated right before the escaped character: drop the dangling incomplete escape.
+                break
         out.append(ch)
         i += 1
     return "".join(out)
+
+
+def _has_unescaped_closing_quote(text: str) -> bool:
+    if len(text) < 2 or not text.endswith('"'):
+        return False
+    bs = 0
+    i = len(text) - 2
+    while i >= 0 and text[i] == "\\":
+        bs += 1
+        i -= 1
+    return bs % 2 == 0
 
 
 def _decode_agy_arg(value: Any, *, allow_truncated: bool = False) -> Any:
@@ -755,7 +810,7 @@ def _decode_agy_arg(value: Any, *, allow_truncated: bool = False) -> Any:
         if stripped.lower() == "false":
             return False
         if stripped.startswith('"'):
-            if len(stripped) >= 2 and stripped.endswith('"'):
+            if _has_unescaped_closing_quote(stripped):
                 try:
                     decoded = json.loads(stripped)
                     if isinstance(decoded, str):
@@ -763,7 +818,7 @@ def _decode_agy_arg(value: Any, *, allow_truncated: bool = False) -> Any:
                 except ValueError:
                     pass
             if allow_truncated:
-                body = stripped[1:-1] if len(stripped) >= 2 and stripped.endswith('"') else stripped[1:]
+                body = stripped[1:-1] if _has_unescaped_closing_quote(stripped) else stripped[1:]
                 return _unescape_truncated_json_string(body)
     return value
 
@@ -773,15 +828,15 @@ def _decode_agy_command(value: Any) -> tuple[Any, bool]:
     if isinstance(value, str):
         stripped = value.strip()
         if stripped.startswith('"'):
-            if len(stripped) >= 2 and stripped.endswith('"'):
+            if _has_unescaped_closing_quote(stripped):
                 try:
                     decoded = json.loads(stripped)
                     if isinstance(decoded, str):
                         return decoded, False
                 except ValueError:
                     pass
-            body = stripped[1:-1] if len(stripped) >= 2 and stripped.endswith('"') else stripped[1:]
-            return _unescape_truncated_json_string(body), True
+                return _unescape_truncated_json_string(stripped[1:-1]), True
+            return _unescape_truncated_json_string(stripped[1:]), True
     return _decode_agy_arg(value), False
 
 
@@ -865,7 +920,7 @@ def _extract_transcript_events(obj: dict[str, Any], default_cli: str, file_path:
             if _decode_agy_arg(tc_args.get("BypassSandbox")) is not True:
                 continue
             cmd, compact_truncated = _decode_agy_command(tc_args.get("CommandLine"))
-            if not isinstance(cmd, str) or not cmd.strip() or is_auto_allowed(cmd):
+            if not isinstance(cmd, str) or not cmd.strip() or (not compact_truncated and is_auto_allowed(cmd)):
                 continue
             prefix, flags = analyze_command(cmd)
             ev_repo = repo if repo != "unknown" else _infer_repo_from_command(cmd)
@@ -1161,8 +1216,14 @@ def load_events(
             if sess and cmd:
                 k = (str(ev.get("cli") or "").lower(), sess, cmd)
                 hook_counts[k] = hook_counts.get(k, 0) + 1
-        for ev in scan_transcripts(since_days=days):
-            if not _in_window(ev):
+        tr_window = [ev for ev in scan_transcripts(since_days=days) if _in_window(ev)]
+        # Two-pass reconciliation: reserve exact matches first so a compact-truncated prefix
+        # never steals a hook record needed by a subsequent exact transcript occurrence.
+        kept_indices: set[int] = set()
+        deferred_truncated: list[tuple[int, dict[str, Any]]] = []
+        for idx, ev in enumerate(tr_window):
+            if ev.get("_truncated_command"):
+                deferred_truncated.append((idx, ev))
                 continue
             ev_cli = str(ev.get("cli") or "").lower()
             sess = str(ev.get("session_id") or "")
@@ -1171,8 +1232,23 @@ def load_events(
             if sess and cmd and hook_counts.get(k, 0) > 0:
                 hook_counts[k] -= 1
                 continue
-            if sess and cmd and ev.get("_truncated_command"):
-                prefix_cmd = cmd.rstrip("….")
+            kept_indices.add(idx)
+
+        for idx, ev in deferred_truncated:
+            ev_cli = str(ev.get("cli") or "").lower()
+            sess = str(ev.get("session_id") or "")
+            cmd = str(ev.get("redacted_command") or "")
+            k = (ev_cli, sess, cmd)
+            if sess and cmd and hook_counts.get(k, 0) > 0:
+                hook_counts[k] -= 1
+                continue
+            if sess and cmd:
+                if cmd.endswith("…"):
+                    prefix_cmd = cmd[:-1]
+                elif cmd.endswith("..."):
+                    prefix_cmd = cmd[:-3]
+                else:
+                    prefix_cmd = cmd
                 matched_key = next(
                     (
                         hk
@@ -1184,6 +1260,11 @@ def load_events(
                 if matched_key is not None:
                     hook_counts[matched_key] -= 1
                     continue
+            kept_indices.add(idx)
+
+        for idx, ev in enumerate(tr_window):
+            if idx not in kept_indices:
+                continue
             if "_truncated_command" in ev:
                 ev = {ek: eval_v for ek, eval_v in ev.items() if ek != "_truncated_command"}
             events.append(ev)
