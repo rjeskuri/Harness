@@ -109,8 +109,11 @@ try:
         Part,
         closing,
         command_words,
+        redirected,
         split_command,
         stdin_program,
+        unwrap,
+        wrapped,
     )
     from harness_lib.settings import setting, settings_env
 except Exception as exc:  # fail open, like the __main__ wrapper below: one line, exit 0
@@ -445,8 +448,9 @@ def shell_script(name: str, args: list[str], part: Part) -> str | None:
 def walk(state: dict, command: str, depth: int = 0):
     """Yields (part, name, args) for each simple command in `command` in the order the
     shell runs it, with state["cwd"] set to the directory it runs in (None when unknown).
-    cd and pushd move it; a subshell, a substitution and a child shell (sh -c, eval, a
-    heredoc a shell reads, a git !alias) put it back when they end."""
+    cd and pushd move it, `env -C` for its own command only (its redirections are the
+    shell's, so they are resolved here); a subshell, a substitution and a child shell
+    (sh -c, eval, a heredoc a shell reads, a git !alias) put it back when they end."""
     if depth > MAX_DEPTH:
         return
     saved: list = []
@@ -461,8 +465,13 @@ def walk(state: dict, command: str, depth: int = 0):
         words = command_words(part.words)
         name = os.path.basename(words[0]) if words else ""
         args = words[1:]
+        before, folders = state["cwd"], wrapped(part.words)[1]
+        if folders:
+            part = redirected(part, lambda target: absolute(target, before) or target)
+        for folder in folders:
+            state["cwd"] = resolve_dir(state["cwd"], folder)
         yield part, name, args
-        if name in ("cd", "pushd"):
+        if name in ("cd", "pushd") and not folders:
             plain = plain_args(args)
             target = plain[0] if plain else "~"
             state["cwd"] = cd_target(state["cwd"], target, part.sep)
@@ -473,9 +482,9 @@ def walk(state: dict, command: str, depth: int = 0):
             if sub.startswith("!"):
                 script = " ".join([sub[1:]] + rest)
         if script is not None:
-            before = state["cwd"]
             yield from walk(state, script, depth + 1)
-            state["cwd"] = before  # a child shell's cd stays in the child
+        if script is not None or folders:
+            state["cwd"] = before  # a child's directory stays in the child
 
 
 # ---------- arguments ----------
@@ -1271,7 +1280,7 @@ def writes(part: Part, name: str, args: list[str], cwd: str | None) -> list:
     ]
     if name:
         found.extend(file_writes(name, args, cwd))
-        wrappers = part.words[: max(len(part.words) - len(args) - 1, 0)]
+        wrappers = unwrap(part.words)[2]
         if any(os.path.basename(w) == "xargs" for w in wrappers) and (
             name in XARGS_WRITERS or edits_in_place(name, args)
         ):
