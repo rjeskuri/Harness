@@ -112,6 +112,7 @@ try:
         redirected,
         split_command,
         stdin_program,
+        unwrap,
         wrapped,
     )
     from harness_lib.settings import setting, settings_env
@@ -1279,7 +1280,7 @@ def writes(part: Part, name: str, args: list[str], cwd: str | None) -> list:
     ]
     if name:
         found.extend(file_writes(name, args, cwd))
-        wrappers = part.words[: max(len(part.words) - len(args) - 1, 0)]
+        wrappers = unwrap(part.words)[2]
         if any(os.path.basename(w) == "xargs" for w in wrappers) and (
             name in XARGS_WRITERS or edits_in_place(name, args)
         ):

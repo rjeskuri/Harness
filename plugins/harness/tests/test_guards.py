@@ -432,6 +432,8 @@ class BranchGuardBashTests(GuardTestCase):
             f"/usr/bin/time -l {push}",
             f"/usr/bin/time -o /dev/null {push}",
             f"env -S 'X=1' {push}",
+            f"env -S '{push}'",
+            f"env -S 'X=1' sh <<'EOF'\n{push}\nEOF",
             f"caffeinate -i {push}",
             f'echo "$(echo $(( #a )))"; {push}',
             f'echo "$(echo $(( 1 << 2 )))"; {push}',
@@ -440,6 +442,9 @@ class BranchGuardBashTests(GuardTestCase):
         ):
             with self.subTest(command=command):
                 self.assertIn("a force push rewrites history", self.bash(command, cwd=wt) or "")
+        self.assertIsNone(self.bash(f"env -S echo {push}", cwd=wt))
+        self.assertIsNone(self.bash("env -S git status", cwd=wt))
+        self.assertIn("xargs touch changes files", self.bash("env -S 'xargs -0 touch'", cwd=self.repo) or "")
 
     def test_a_commit_behind_env_is_judged_in_the_folder_env_names(self):
         wt = self.worktree(self.repo)

@@ -833,7 +833,14 @@ class LibShellwalkTests(unittest.TestCase):
             (["env", "-uA", "--unset=B", "-i", "rm", "x"], ["rm", "x"]),
             (["time", "-p", "rm", "x"], ["rm", "x"]),
             (["/usr/bin/time", "-l", "-o", "f", "rm", "x"], ["rm", "x"]),
+            (["env", "-S", "git", "status"], ["git", "status"]),
+            (["env", "-S", "git status"], ["git", "status"]),
             (["env", "-S", "X=1", "rm", "x"], ["rm", "x"]),
+            (["env", "-S", "-u X rm x"], ["rm", "x"]),
+            (["env", "-S", "echo", "git", "push", "-f"], ["echo", "git", "push", "-f"]),
+            (["env", "-S"], []),
+            (["env", "--split-string"], []),
+            (["xargs", "-n", "1", "env", "-S"], []),
             (["time", "{", "time", "rm", "x"], ["rm", "x"]),
             (["nohup", "caffeinate", "-i", "-t", "60", "-w", "$PID", "rm", "x"], ["rm", "x"]),
             (["nice", "-n", "$N", "rm", "x"], ["rm", "x"]),
@@ -878,9 +885,6 @@ class LibShellwalkTests(unittest.TestCase):
             ("nice -n 5 timeout -k 5 60 rm x", 7, []),
             ("env -C sub", 3, ["sub"]),
             ("env -C", 2, [""]),
-            ("env -S x rm y", 3, []),
-            ("nohup env -iSx rm y", 3, []),
-            ("env -C a env --split-string=x rm y", 5, ["a"]),
             ("xargs -S 9 rm x", 3, []),
             ("time -o f rm x", 3, []),
         ):
@@ -888,6 +892,8 @@ class LibShellwalkTests(unittest.TestCase):
                 k, found = self.lib.wrapped(command.split())
                 self.assertEqual((min(k, len(command.split())), found), (min(name, len(command.split())), folders))
                 self.assertEqual(self.lib.command_words(command.split()), command.split()[name:])
+        self.assertEqual(self.lib.wrapped(["env", "-S", "-C sub rm x"])[1], ["sub"])
+        self.assertEqual(self.lib.wrapped(["env", "-C", "a", "env", "--split-string=-C b rm y"])[1], ["a", "b"])
 
     def test_stdin_program(self):
         for args, expected in (
