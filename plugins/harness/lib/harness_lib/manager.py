@@ -1,10 +1,10 @@
 """The list behind `harness-manager list` (#923, #914): what needs the owner, what runs, what is next and what is done,
-over all registered projects.
+over all registered projects; and the full text behind one of its numbers, `harness-manager show` (#926).
 
 Two gh calls for each project (CALLS), all projects side by side, each within BUDGET seconds. Board sorts one
 project's answers; manager_runs.py knows the runs and the chats on this Mac. listing() puts the projects together and
-numbers the items (manager_state.py), which is what `--json` prints; render() makes the text of it. GitHub is only
-read. Contract: docs/contracts/bin-tools.md, harness-manager.
+numbers the items (manager_state.py), which is what `--json` prints; render() makes the text of it. show() lists again
+and reads the text of the one item. GitHub is only read. Contract: docs/contracts/bin-tools.md, harness-manager.
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -12,20 +12,27 @@ Standard library only; works with the python3 from Xcode's command line tools (3
 from __future__ import annotations
 
 import datetime as dt
+import os
 import re
 import shlex
 import threading
 import time
 
 from harness_lib import manager_state
+from harness_lib.autoland import git_call
 from harness_lib.bugs import UNWRITABLE, counted
 from harness_lib.cli import Problem, warn
+from harness_lib.drivers import DATA_OPT_INS, PROVIDER_NAMES, active_cli, data_refusal
 from harness_lib.gh import GhBatch, gh_binary, gh_exe
-from harness_lib.manager_runs import Machine, ticket_record
-from harness_lib.owner_comments import author_login, is_question, question_text, replies_since
+from harness_lib.issues import Issues, Rest
+from harness_lib.manager_runs import Machine, last_answer, ticket_record
+from harness_lib.merge_rule import main_env
+from harness_lib.owner_comments import (MARKER, NEEDS_INPUT, author_login, fetch, is_question, question_text,
+                                        replies_since)
 from harness_lib.paths import canonical_path
 from harness_lib.pr_core import PARKED, TICKET_BRANCH
 from harness_lib.registry import load_registry
+from harness_lib.repo import main_checkout
 from harness_lib.reviews import shortened
 from harness_lib.text import as_list, first_line, one_line, parse_iso
 from harness_lib.work_core import ANSI_RE, MANUAL_LAND, REDISPATCH_MAX, iso, now
@@ -63,11 +70,19 @@ CALLS = [["api", "graphql", "--paginate", "--slurp", "-f", f"query={QUERY}", "-F
 LIST_MARK = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 # A sentence ends with its closing quotes and Markdown: not inside dates.py, after e.g. or before a small letter.
 SENTENCE = re.compile(r"""\S.*?(?:(?<!e\.g)(?<!i\.e)[.!?][)"'*_`]*(?=\s+[^a-z\s])|$)""")
+QUESTION = re.compile(r"""\?[)"'*_`]*$""")          # a line that ends as a question
+RESULTS = "**Results**"     # how the comment with the results of an ops ticket starts (the work skill)
+PRIVATE = object()          # instead of a Board: the project's data may not go to the tool that asks
 
 
 def clean(text):
     """`text` on one line, without escape sequences and control characters."""
     return one_line(UNWRITABLE.sub("", one_line(ANSI_RE.sub("", str(text or "")))))
+
+
+def clean_lines(text):
+    """The lines of `text`, blank ones too, without escape sequences and control characters."""
+    return [UNWRITABLE.sub("", ANSI_RE.sub("", line.expandtabs(4))).rstrip() for line in text.splitlines()]
 
 
 def sentences(text):
@@ -215,11 +230,42 @@ def read_project(project, gh):
         batch.close()
 
 
-def read_all(projects):
-    """[(project, its Board, None when it is left out, or the reason why it could not be read)], side by side."""
-    gh, found = gh_binary(), {}
+def committed_settings(main):
+    """The `env` that the project commits at HEAD; {} only when it commits no settings, or has no commit yet. Problem
+    when that cannot be read."""
+    deadline = time.monotonic() + BUDGET
+    if git_call(main, "rev-parse", "-q", "--verify", "HEAD", ok=(0, 1), deadline=deadline).returncode:
+        # 1 for a branch without a commit and for a damaged one, whose name git then cannot tell.
+        git_call(main, "symbolic-ref", "-q", "HEAD", deadline=deadline)
+        return {}
+    return main_env(main, deadline, ref="HEAD")
+
+
+def is_private(folder, tool):
+    """Whether what is in `folder` may not go to `tool`. The environment is that of the session's own project, so only
+    the settings that this folder's project has committed count. It is private too when they cannot be read."""
+    try:
+        while not os.path.isdir(folder) and folder != os.path.dirname(folder):
+            folder = os.path.dirname(folder)        # the worktree of an ended chat can be gone
+        main = main_checkout(folder, raise_timeout=True)
+        if main is None:        # no repository, or one that git cannot read
+            return os.path.lexists(os.path.join(folder, ".git"))
+        return data_refusal(main, tool, committed=committed_settings(main)) is not None
+    except Exception:
+        return True
+
+
+def read_all(projects, tool):
+    """[(project, its Board, None for a folder that is left out, PRIVATE, or the reason why it could not be read)], side
+    by side. With `tool`, the outside tool that asks, a project is PRIVATE until is_private has said that it is not."""
+    gh, late = gh_binary(), f"timed out after {BUDGET} s"
+    found = dict.fromkeys(range(len(projects)), PRIVATE if tool else late)
 
     def read(i, project):
+        if tool:
+            if is_private(project.path, tool):
+                return
+            found[i] = late
         try:
             found[i] = read_project(project, gh)
         except Exception as err:        # one project never stops the others
@@ -232,7 +278,7 @@ def read_all(projects):
         thread.start()
     for thread in threads:
         thread.join(max(0, limit - time.monotonic()))
-    return [(project, found.get(i, f"timed out after {BUDGET} s")) for i, project in enumerate(projects)]
+    return [(project, found[i]) for i, project in enumerate(projects)]
 
 
 def folders_on_hold():
@@ -277,22 +323,64 @@ def waiting_run(row, session, board):
             "yes": "opens the session, which says what it waits for", "frees": board.frees(n) if board else 0}
 
 
+def waiting_chat(row, session):
+    """(what it is sorted by, the Needs you item) of a chat that waits. The time of its last answer is a part of its id:
+    when it waits again after more work, that is a new item."""
+    at, limited, text = last_answer(str(session["id"]))
+    lines = list(filter(None, map(clean, clean_lines(text))))
+    # A chat often asks at the end of a report: its last line that ends as a question, else its first line.
+    asks = [line for line in lines if QUESTION.search(line) and not LIST_MARK.match(line)]
+    what = (asks[-1:] or lines[:1] or ["it waits for you, but this Mac has no answer of it"])[0]
+    if session.get("waitingFor") == "permission prompt":
+        what = "it waits for a permission"
+    elif limited:
+        what = "it stopped at a usage limit, which has reset"
+    item = {"id": row["id"] + (f":{at:%Y-%m-%dT%H:%M:%S.%fZ}" if at else ""), "kind": "chat",
+            "project": row["project"], "ticket": None, "pr": None, "title": row["title"], "url": None, "what": what,
+            "suggestion": "yes: open it", "command": f"claude attach {clean(session['id'])}", "follow_ups": [],
+            "yes": "opens the chat, where you answer it", "frees": 0}
+    return (0, at or parse_iso(row["started_at"]) or UNDATED), item
+
+
+def ended_chat(row, session, end):
+    """The row of Done of a chat that ended at `end`: its result is the first line of its last answer, else its
+    state."""
+    lines = filter(None, map(clean, clean_lines(last_answer(str(session["id"]))[2])))
+    return {**row, "id": f"done:{row['id']}", "ended_at": iso(end), "result": next(lines, clean(session["state"]))}
+
+
 def listing():
     """What `harness-manager list --json` prints."""
-    at, registry, agents = now(), load_registry(), Agents()
+    at, registry, agents, tool = now(), load_registry(), Agents(), active_cli()
+    tool = tool if tool in DATA_OPT_INS else None       # the outside tool that reads what this prints
     asking = threading.Thread(target=agents.get, args=(True,))      # Claude is asked beside GitHub
     asking.start()
-    found, held = read_all(registry), folders_on_hold()
+    found, held = read_all(registry, tool), folders_on_hold()
     asking.join()
     machine = Machine(agents)
     boards = [(project, manager_state.folder_of(project), board) for project, board in found if board is not None]
     mains = [board.main if isinstance(board, Board) else canonical_path(folder) for _, folder, board in boards]
     chats = machine.chats(mains)
 
-    projects, waiting, forgotten, on_hold, unread = [], [], [], [], []
+    projects, waiting, forgotten, on_hold, unread, left_out = [], [], [], [], [], []
     needs, running, tickets, done = [], [], [], []      # each row as (what it is sorted by, its folder, itself)
     kept = set()        # the folders whose items keep their numbers although they are not listed
+
+    def add_chats(name, folder, found):
+        """List the chats of a project, or those in no project."""
+        for session, _ in found["works"]:
+            running.append(((0, True), folder, chat_row(name, session, machine.resets.get(session["id"]))))
+        for session, _ in found["waits"]:
+            order, item = waiting_chat(chat_row(name, session, None), session)
+            needs.append((order, folder, item))
+        for session, end in found["ended"]:
+            done.append((-end.timestamp(), folder, ended_chat(chat_row(name, session, None), session, end)))
+
     for (project, folder, board), main in zip(boards, mains):
+        if board is PRIVATE:
+            kept.add(folder)
+            left_out.append({"project": project.name, "tool": tool})
+            continue
         name, hold, why = project.name, folder in held, board if isinstance(board, str) else None
         board = None if why else board
         projects.append({"name": name, "path": project.path, "on_hold": hold})
@@ -308,8 +396,8 @@ def listing():
             waiting += [[f"{name}#{n}" for n in numbers] for numbers in board.waiting]
 
         # A hold takes away what asks for the owner, not what runs or ran; its chats are only counted.
-        chat_rows = [chat_row(name, chat, machine.resets.get(chat["id"])) for chat in chats.get(main, [])]
-        counts = {"chats": len(chat_rows), "waiting_runs": sum(map(machine.waits, live.values()))} if hold else {}
+        counts = {"chats": len(chats[main]["works"]), "waiting_chats": len(chats[main]["waits"]),
+                  "waiting_runs": sum(map(machine.waits, live.values()))} if hold else {}
         counts = {key: count for key, count in counts.items() if count}
         for n, record in sorted(live.items()):
             if n in shown:
@@ -321,7 +409,8 @@ def listing():
             elif not hold:
                 item = waiting_run(row, session, board)
                 needs.append(((-item["frees"], parse_iso(row["started_at"]) or UNDATED), folder, item))
-        running += [((0, True), folder, row) for row in chat_rows if not hold]
+        if not hold:
+            add_chats(name, folder, chats[main])
         shown |= set(live)
         for n, (record, ended, how) in machine.ended(main, live).items():
             if n not in shown:
@@ -338,18 +427,26 @@ def listing():
             unread.append({"project": name, "why": why, **counts})
         elif hold:
             on_hold.append({"project": name, "tickets": board.active, **counts})
-    running += [((0, True), "", chat_row(None, chat, machine.resets.get(chat["id"]))) for chat in chats.get(None, [])]
+    others = chats[None]
+    if tool:        # their folders can be private too
+        others = {part: [chat for chat in found if not is_private(str(chat[0].get("cwd") or os.sep), tool)]
+                  for part, found in others.items()}
+    if others != chats[None]:
+        kept.add("")
+        left_out.append({"project": None, "tool": tool})
+    add_chats(None, "", others)
 
     # Each sort keeps the order of the projects, and in a project that of the numbers, for equal items.
     parts = [sorted(part, key=lambda row: row[0]) for part in (needs, running, tickets, done)]
     # The state knows an item by its folder and its id without the project's name.
     numbers = iter(manager_state.number([(folder, item["id"].replace(f":{item['project']}#", "#", 1))
-                                         for part in parts for _, folder, item in part], kept, iso(at)))
+                                         for part in parts for _, folder, item in part], kept, iso(at),
+                                        keep_chats=not machine.read))
     needs, running, tickets, done = [[{"number": next(numbers), **item} for _, _, item in part] for part in parts]
     return {"at": iso(at), "projects": projects, "needs_you": needs, "running": running, "next": tickets,
             "done": done, "forgotten": forgotten,
             "waiting": {"count": len(waiting), "for": list(dict.fromkeys(name for names in waiting for name in names))},
-            "on_hold": on_hold, "unread": unread, "sessions_read": machine.read}
+            "on_hold": on_hold, "unread": unread, "left_out": left_out, "sessions_read": machine.read}
 
 
 def age(stamp, at):
@@ -368,7 +465,8 @@ def clock(stamp, at):
 
 def line_of(row, *facts):
     """The one line of a row: its number, where it is, its title and the facts about it."""
-    where = f"{row['project']} #{row['ticket']}" if row["ticket"] else f"{row['project'] or 'no project'}, chat"
+    n = row["ticket"] or row.get("pr")
+    where = f"{row['project']} #{n}" if n else f"{row['project'] or 'no project'}, chat"
     parts = (f"{row['number']:>2}", where, shortened(row["title"], WIDTH), ", ".join(filter(None, facts)))
     return "  ".join(filter(None, parts))
 
@@ -387,6 +485,16 @@ def first_rows(lines):
     return lines[:SHOWN] + ([f"    {len(lines) - SHOWN} more"] if len(lines) > SHOWN else [])
 
 
+def left_out_line(data):
+    """The one line that names what a listing left out for the tool that asked; "" when that is nothing."""
+    if not data["left_out"]:
+        return ""
+    tool = data["left_out"][0]["tool"]
+    names = ", ".join(row["project"] or "chats in no project" for row in data["left_out"])
+    return (f"Left out: {names}. {PROVIDER_NAMES[tool]} may not have the data without {DATA_OPT_INS[tool]}=allow in "
+            "the project's committed settings")
+
+
 def render(data):
     """The text of a listing."""
     at = parse_iso(data["at"])
@@ -398,8 +506,9 @@ def render(data):
         else:
             advice = f"Suggested: {item['suggestion'].replace('yes: ', 'yes, ', 1)} ({item['command']})"
         outcome = f"A yes {item['yes']}." if item["yes"] else f"Your answer lets #{item['ticket']} go on."
-        lines += [f"{item['number']:>2}  {item['kind']}  {item['project']} #{item['pr'] or item['ticket']}  "
-                  f"{item['title']}: {shortened(item['what'], WIDTH)}",
+        n = item["pr"] or item["ticket"]
+        where = f"{item['project']} #{n}" if n else item["project"] or "no project"
+        lines += [f"{item['number']:>2}  {item['kind']}  {where}  {item['title']}: {shortened(item['what'], WIDTH)}",
                   f"    {advice}", f"    {outcome} Frees {item['frees']}."]
     lines += ["", "Running" + ("" if data["running"] else ": nothing")]
     for tool in TOOLS:
@@ -407,7 +516,8 @@ def render(data):
         lines += [f"  {tool.capitalize()}", *rows] if rows else []
     lines += ["", "Next" + ("" if data["next"] else ": nothing"), *first_rows([line_of(row) for row in data["next"]])]
     lines += ["", "Done in the last 24 hours" + ("" if data["done"] else ": nothing")]
-    lines += first_rows([line_of(row, row["result"], f"{age(row['ended_at'], at)} ago") for row in data["done"]])
+    lines += first_rows([line_of(row, shortened(row["result"], WIDTH), f"{age(row['ended_at'], at)} ago")
+                         for row in data["done"]])
     waiting, rest = data["waiting"], []
     if waiting["count"]:
         rest.append(f"Waiting: {counted(waiting['count'], 'ticket')}, for {', '.join(waiting['for'])}")
@@ -420,7 +530,8 @@ def render(data):
     def also(row):
         """What else the line of a project on hold counts."""
         return "".join(f", {counted(row[key], word)}"
-                       for key, word in (("chats", "chat"), ("waiting_runs", "waiting run")) if key in row)
+                       for key, word in (("chats", "chat"), ("waiting_chats", "waiting chat"),
+                                         ("waiting_runs", "waiting run")) if key in row)
     rest += [f"On hold: {row['project']}, {counted(row['tickets'], 'ticket')}{also(row)}" for row in data["on_hold"]]
     held = {project["name"] for project in data["projects"] if project["on_hold"]}
     rest += [f"Not read: {row['project']}{' (on hold)' if row['project'] in held else ''}{also(row)}: {row['why']}"
@@ -428,4 +539,40 @@ def render(data):
     if not data["sessions_read"]:
         rest.append("Not read: Claude's sessions, so no chat is listed, and a run counts as running until its record "
                     "is closed")
+    rest += filter(None, [left_out_line(data)])
     return "\n".join(lines + ([""] + rest if rest else []))
+
+
+def full_text(row, path):
+    """The whole text behind a row of the list, whose project is in the folder `path`. For a question, a parking and an
+    `ops` ticket that is the owner's newest such comment, for any other ticket, or without that comment, its body. A
+    pull request without a ticket has its own body."""
+    if row["kind"] == "chat":
+        return last_answer(row["id"].split("chat:")[1].split(":")[0])[2]
+    n = row["ticket"] or row["pr"]
+    issue = Issues(Rest(path)).view(n, "body,labels")
+    if issue is None:
+        raise Problem(f"GitHub gave no text for {row['project']} #{n}")
+    start = {"question": NEEDS_INPUT, "parked": PARKED}.get(row["kind"], RESULTS)
+    if start != RESULTS or "ops" in label_names(issue):
+        login, comments = fetch(path, [n])
+        for c in reversed(comments[n]):
+            if is_question(c, login) if start == NEEDS_INPUT else (
+                    author_login(c) == login.casefold() and c["body"].lstrip().startswith(start)):
+                return c["body"].replace(MARKER, "")
+    return issue["body"]
+
+
+def show(number):
+    """What `harness-manager show` prints: (the text behind the number, the line about what was left out or "")."""
+    data = listing()
+    note = left_out_line(data)
+    row = next((row for key in ("needs_you", "running", "next", "done") for row in data[key]
+                if row["number"] == number), None)
+    if row is None:
+        unread = ", ".join(row["project"] for row in data["unread"])
+        raise Problem(". ".join(filter(None, (f"no item of the list has the number {number}",
+                                              unread and f"Not read: {unread}", note))))
+    # Two projects can have one name, so the folder is the one that the number belongs to.
+    text = "\n".join(clean_lines(full_text(row, manager_state.folder_behind(number)))).strip("\n")
+    return f"{line_of(row).strip()}\n\n{text or 'It has no text.'}", note

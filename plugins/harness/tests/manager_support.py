@@ -14,11 +14,18 @@ The tool keeps its state (#924) in `ManagerTest.state`, in the test's own home, 
 
 What runs on this machine (#914): `run_of` and `ended_run` write the run records and `ticket_record` a ticket's record,
 all at times relative to NOW (`ago`, `ahead`). `sessions` sets what `claude agents` lists from now on, from `chat`,
-`by_hand` and `session_of` (the session of a run); `limited` writes the transcript of a session on a usage limit.
+`by_hand` and `session_of` (the session of a run); `limited` writes the transcript of a session on a usage limit, and
+`transcript` any other (#926), from `answered`, `tool_result` and work_support's `prompted`.
+
+What `show` reads (#926): `github` serves each open issue through REST too, as harness_lib.issues reads it, and the
+issues `closed` through REST alone. `tool_env` holds what the session that runs the tool adds to its environment.
+The committed settings that say whether a project is private cannot be read after `damage_settings`, where git itself
+fails, or inside `git_fails`, where git gives no answer.
 """
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import fcntl
 import json
@@ -28,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import unicodedata
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -36,8 +44,8 @@ sys.path.insert(0, HERE)
 import fakegh  # noqa: E402
 from gitrepo_support import run_in_process  # noqa: E402
 from work_support import (  # noqa: E402
-    BINS, MARK, SH, ProjectsTest, executable, limited_transcript, read_text, setUpModule, sha12, tearDownModule,
-    usage_limit_refusal, write)
+    BINS, MARK, SH, ProjectsTest, after_turn, executable, limited_transcript, read_text, setUpModule, sha12,
+    tearDownModule, usage_limit_refusal, write)
 
 __all__ = ["setUpModule", "tearDownModule"]
 
@@ -52,7 +60,7 @@ AT = "2026-12-30T08:00:00Z"     # when a question was asked or a ticket was park
 EVIDENCE = "FAIL: test_import (#99)\nnotice: we recommend that you upgrade pip.\nTimeoutError: 30 s"
 PR_FIELDS = {"number", "title", "isDraft", "labels", "headRefName", "author"}
 ISSUE_FIELDS = ("viewer", "number", "title", "url", "createdAt", "labels", "blockedBy", "subIssuesSummary", "comments")
-KINDS = ("question", "parked", "pr", "close", "run")
+KINDS = ("question", "parked", "pr", "close", "run", "chat")
 SECTIONS = ("Needs you", "Running", "Next", "Done")
 
 
@@ -83,11 +91,12 @@ def parking(number, reason, *follow_ups, at=AT, evidence=EVIDENCE, login=OWNER):
     return comment(login, at, "\n\n".join(parts) + MARK)
 
 
-def issue(number, *labels, title=None, created=CREATED, comments=(), blocked_by=(), sub_issues=(0, 0), labelled=()):
+def issue(number, *labels, title=None, created=CREATED, comments=(), blocked_by=(), sub_issues=(0, 0), labelled=(),
+          body="## Request\nDo it.\n"):
     """One open issue of the first call. `blocked_by`: numbers of open blockers, or (number, state); `sub_issues`:
     (all, closed); `labelled`: (time, label) of each time a label was added. `github` fills in the url."""
     blockers = [b if isinstance(b, tuple) else (b, "OPEN") for b in blocked_by]
-    return {"number": number, "title": title or f"Ticket {number}", "url": None, "body": "## Request\nDo it.\n",
+    return {"number": number, "title": title or f"Ticket {number}", "url": None, "body": body,
             "createdAt": created, "labels": {"nodes": [{"name": name} for name in labels]},
             "blockedBy": {"nodes": [{"number": n, "state": state} for n, state in blockers]},
             "subIssuesSummary": {"total": sub_issues[0], "completed": sub_issues[1]},
@@ -172,6 +181,26 @@ def by_hand(cwd, name, status):
             "status": status, "pid": 4711, "startedAt": epoch(ago(hours=1)) * 1000}
 
 
+def moment(stamp):
+    """A UTC stamp as a transcript writes it."""
+    return stamp.replace("Z", ".000Z")
+
+
+def answered(message, when, *parts, sidechain=False):
+    """One assistant message as a transcript holds it: an entry for each content block, all with the message's id.
+    Each of `parts` is a text, or None for a tool call."""
+    return [{"type": "assistant", "isSidechain": sidechain, "timestamp": moment(when), "message": {
+        "id": f"msg_{message}", "role": "assistant", "model": "claude-opus-5-6",
+        "content": [{"type": "tool_use", "id": f"toolu_{message}", "name": "Bash", "input": {"command": "ls -l"}}
+                    if part is None else {"type": "text", "text": part}]}} for part in parts]
+
+
+def tool_result(when, size=20):
+    """What a tool printed: `size` characters."""
+    return {"type": "user", "isSidechain": False, "timestamp": moment(when), "message": {
+        "role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "x" * size}]}}
+
+
 def failing_claude():
     """A `claude` whose every call fails, made once per module beside setUpModule's bins."""
     path = os.path.join(BINS["root"], "failingbin", "claude")
@@ -214,6 +243,24 @@ def strings(data):
     if isinstance(data, dict):
         data = list(data.values())
     return [text for part in data for text in strings(part)] if isinstance(data, list) else []
+
+
+@contextlib.contextmanager
+def git_fails(folder, error):
+    """In this process, a git call that asks for something committed in the repository `folder` ends in `error` (it
+    timed out, or could not start). Every other call runs, those that find the main checkout among them."""
+    class Popen(subprocess.Popen):
+        def __init__(self, args, *more, **options):
+            words = [args] if isinstance(args, str) else [os.fspath(word) for word in args]
+            words = " ".join(words).split()
+            if (os.path.basename(words[0]) == "git" and folder in [*words, str(options.get("cwd"))]
+                    and any(word in ("show", "cat-file", "ls-tree") or re.search(r"\bHEAD\b|settings\.json", word)
+                            for word in words)):
+                raise error
+            super().__init__(args, *more, **options)
+
+    with mock.patch.object(subprocess, "Popen", Popen):
+        yield
 
 
 def control_characters(text):
@@ -261,14 +308,16 @@ class ManagerTest(ProjectsTest):
         self.manager_ran = False
         self.claude_answer = "[]"       # what `claude agents` prints
         self.claude = None              # the `claude` to run instead of the module's fake
+        self.tool_env = {}              # what the session that runs the tool has in its environment
         self.state = os.path.join(self.home, ".claude", "harness", "manager")
         for name in self.PROJECTS:
             self.github(name)
 
     # ----------------------------------------------------------- GitHub and the registry
-    def github(self, name, issues=(), prs=(), per_page=100, fails=None):
+    def github(self, name, issues=(), prs=(), per_page=100, fails=None, closed=()):
         """What GitHub holds for project `name` from now on: its open issues, `per_page` a page, and its open pull
-        requests. `fails` ("issues" or "prs") is the call that fails."""
+        requests. `fails` ("issues" or "prs") is the call that fails. `closed`: issues that only a read by their number
+        finds."""
         issues = [dict(i, url=f"https://github.com/o/{name}/issues/{i['number']}") for i in issues]
         prs = [dict(p, url=f"https://github.com/o/{name}/pull/{p['number']}") for p in prs]
         starts = range(0, max(len(issues), 1), per_page)
@@ -280,7 +329,12 @@ class ManagerTest(ProjectsTest):
             {"match": ["api", "graphql"], "exit": 1,
              "stderr": "fakegh: this answer needs --paginate --slurp -F owner={owner} -F name={repo}\n"},
             dict({"match": ["pr", "list"]}, **(broken if fails == "prs" else {"stdout_json": prs})),
+            {"match": ["api", "user"], "stdout": OWNER + "\n"},
         ]
+        for state, rows in (("OPEN", issues), ("CLOSED", closed)):
+            calls += [fakegh.issue_entry(i["number"], title=i["title"], body=i["body"], state=state,
+                                         createdAt=i["createdAt"], labels=i["labels"]["nodes"],
+                                         comments=i["comments"]["nodes"]) for i in rows]
         self.board(name)
         path = self.scenario_of(name)
         write(path, json.dumps({"calls": calls + json.loads(read_text(path))["calls"]}))
@@ -295,6 +349,21 @@ class ManagerTest(ProjectsTest):
         """Register the folder of project `name` under the name `to`; the others stay as they are."""
         write(os.path.join(self.home, ".claude", "harness", "projects.json"), json.dumps({"version": 1, "projects": [
             {"path": path, "name": to if n == name else n} for n, path in self.projects.items()]}))
+
+    def commit_settings_text(self, name, text):
+        """Project `name`'s .claude/settings.json with this text, committed."""
+        write(os.path.join(self.projects[name], ".claude", "settings.json"), text)
+        self.git(self.projects[name], "add", "-A")
+        self.git(self.projects[name], "commit", "-q", "-m", "Settings")
+
+    def damage_settings(self, name):
+        """Empty the object of project `name`'s committed .claude/settings.json, as a full disk can leave it: git
+        still lists the file, and exits with 128 when it has to read it."""
+        main = self.projects[name]
+        blob = self.git(main, "rev-parse", "HEAD:.claude/settings.json")
+        path = os.path.join(main, ".git", "objects", blob[:2], blob[2:])
+        os.chmod(path, 0o644)
+        write(path, "")
 
     # ----------------------------------------------------------- this machine
     def run_of(self, name, ticket, started, **fields):
@@ -331,7 +400,14 @@ class ManagerTest(ProjectsTest):
         """The transcript of the background session `short`: half an hour before NOW it hit a usage limit that resets
         at the stamp `resets`, and after that came the entries `later`."""
         refusal = usage_limit_refusal(ago(minutes=30).replace("Z", ".000Z"), resets_at=epoch(resets))
-        entries = [*limited_transcript(session_id(short), refusal), *later]
+        self.write_transcript(short, [*limited_transcript(session_id(short), refusal), *later])
+
+    def transcript(self, short, *entries):
+        """The transcript of the background session `short`: `entries`, then the lines that follow a turn, the last of
+        which have no time."""
+        self.write_transcript(short, [*entries, *after_turn(session_id(short), entries[-1]["timestamp"])])
+
+    def write_transcript(self, short, entries):
         write(os.path.join(self.home, ".claude", "projects", "-tmp-alpha", session_id(short) + ".jsonl"),
               "".join(json.dumps(entry) + "\n" for entry in entries))
 
@@ -339,7 +415,7 @@ class ManagerTest(ProjectsTest):
     def at(self, now, github=None):
         """The environment of a run at `now` (a UTC stamp), where local time is not UTC; `github` ({project: a
         scenario file}) replaces what GitHub answers this one run."""
-        env = self.env(HARNESS_NOW=now, TZ="America/New_York", FAKECLAUDE_AGENTS=self.claude_answer)
+        env = self.env(HARNESS_NOW=now, TZ="America/New_York", FAKECLAUDE_AGENTS=self.claude_answer, **self.tool_env)
         if self.claude:
             env["HARNESS_CLAUDE"] = self.claude
         table = json.loads(env["FAKEGH_PROJECTS"])
@@ -438,6 +514,8 @@ class ManagerTest(ProjectsTest):
             for part in (item["kind"], " ".join(item["title"].split())):
                 self.assertIn(part, lines[0])
             names = [f"{item['project']}#{n}" for n in (item["ticket"], item["pr"]) if n]
+            if item["kind"] == "chat":
+                names = [item["project"] or "no project"]
             self.assertTrue(any(name in lines[0] for name in names), f"none of {names} in {lines[0]}")
             if item["command"]:
                 self.assertIn(item["command"], " ".join(lines[1:]))

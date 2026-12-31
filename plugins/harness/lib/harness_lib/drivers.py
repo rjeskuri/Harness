@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 
-from harness_lib.settings import committed_env, setting, settings_env
+from harness_lib.settings import committed_env, setting, setting_from, settings_env
 from harness_lib.text import home
 
 DRIVERS = ("claude", "codex", "gemini")
@@ -136,19 +136,21 @@ def resolve_driver_order(main):
     return {"order": order, "from": source, "value": raw, "problem": None, "legacy": False}
 
 
-def data_refusal(main, provider, *, private=False):
+def data_refusal(main, provider, *, private=False, committed=None):
     """None when `provider` (codex or gemini) may receive this project's data, else the reason naming its opt-in. A
     project that declares sensitive data requires that provider's own `allow`: consent to one provider never authorizes
     another. Explicit private attachments require the same opt-in even without a project marker. Each name is read
-    from the environment, then the settings committed at the main checkout's HEAD."""
-    project = committed_env(main, "HEAD")
+    from the environment, then the settings committed at the main checkout's HEAD; or from `committed` alone, their
+    `env` as the caller has read it, for a session that reads other projects than its own (#926)."""
+    project = committed_env(main, "HEAD") if committed is None else committed
+    read = setting if committed is None else setting_from
     opt_in = DATA_OPT_INS[provider]
-    if setting(opt_in, project) == "allow":
+    if read(opt_in, project) == "allow":
         return None
     if private:
         return f"private attachments for {PROVIDER_NAMES[provider]} require {opt_in}=allow"
     for name in SENSITIVE_MARKERS:
-        if setting(name, project):
+        if read(name, project):
             return f"{name} is set; using {PROVIDER_NAMES[provider]} in this project requires {opt_in}=allow"
     return None
 

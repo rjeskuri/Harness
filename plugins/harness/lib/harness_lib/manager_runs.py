@@ -1,5 +1,6 @@
-"""What this Mac knows of the work, for harness-manager (#914): the run records, the tickets' records and Claude's
-background sessions. It only reads them; closing a run's record and marking a budget are a sweep's (work_runs.py).
+"""What this Mac knows of the work, for harness-manager (#914, #926): the run records, the tickets' records, Claude's
+background sessions and what their transcripts end on. It only reads them; closing a run's record and marking a budget
+are a sweep's (work_runs.py).
 
 A session is known by its short id, the `bg_id` of a run's record. One that the owner opened by hand has none, so it
 is never among them. Contract: docs/contracts/bin-tools.md, harness-manager.
@@ -9,14 +10,17 @@ Standard library only; works with the python3 from Xcode's command line tools (3
 
 from __future__ import annotations
 
+import json
 import os
 
 from harness_lib.fleet import ACTIVE_STATES, WAITING_STATES
 from harness_lib.paths import canonical_path, path_key
-from harness_lib.text import harness_home, parse_iso, read_json
-from harness_lib.work_core import ENDED_STATES, RECENT, iso, now
+from harness_lib.text import as_list, harness_home, parse_iso, read_json
+from harness_lib.work_core import ENDED_STATES, RECENT, USAGE_LIMIT_ERROR, iso, now
 from harness_lib.work_runs import (is_bg, latest_runs, load_runs, mtime_iso, refusal_reset, run_live,
                                    session_transcript, tail_lines, usage_limit_refusal)
+
+BLOCK = 64 * 1024       # bytes of a transcript read at once
 
 
 def ticket_record(main, n):
@@ -31,6 +35,69 @@ def limit_reset(short):
     refusal = usage_limit_refusal(tail_lines(path)) if path else None
     until = refusal_reset(refusal) if refusal else None
     return iso(until) if until and until > now() else None
+
+
+def lines_back(fh):
+    """The lines of a binary file, the last one first, read a block at a time from its end."""
+    at, cut = fh.seek(0, os.SEEK_END), []       # cut: the parts of a line whose start is not read yet, the last first
+    while at > 0:
+        size = min(BLOCK, at)
+        at -= size
+        fh.seek(at)
+        *lines, end = fh.read(size).split(b"\n")
+        cut.append(end)
+        if lines:
+            yield b"".join(reversed(cut))
+            yield from reversed(lines[1:])
+            cut = lines[:1]
+    yield b"".join(reversed(cut))
+
+
+def entries_back(short):
+    """The entries of a session's transcript, the last one first, read as far as the caller asks: a transcript can be
+    large. None come from one that is not there or cannot be read."""
+    path = session_transcript(short)
+    if path is None:
+        return
+    try:
+        with open(path, "rb") as fh:
+            for line in lines_back(fh):
+                try:
+                    entry = json.loads(line)
+                except ValueError:      # an empty line, or one that is being written
+                    continue
+                if isinstance(entry, dict):
+                    yield entry
+    except OSError:
+        return
+
+
+def last_time(short):
+    """When a session ended: the time of the last entry of its transcript that has one, else None."""
+    return next(filter(None, (parse_iso(entry.get("timestamp")) for entry in entries_back(short))), None)
+
+
+def last_answer(short):
+    """(when a session last answered, whether that was a usage-limit refusal, the text of its last whole answer).
+
+    The time is that of its last main-thread assistant entry, a tool call too, so it is another one at a second
+    permission prompt; None without such an entry. The text is every text of the last message that has one, whose
+    entries share its id; a refusal is no answer. "" without one."""
+    last, message, texts = {}, None, []
+    for entry in entries_back(short):
+        if entry.get("type") != "assistant" or entry.get("isSidechain"):
+            continue
+        last = last or entry
+        if entry.get("apiError") == USAGE_LIMIT_ERROR:
+            continue
+        said = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+        if texts and (said.get("id") is None or said["id"] != message):
+            break
+        found = [part["text"] for part in as_list(said.get("content"))
+                 if part.get("type") == "text" and isinstance(part.get("text"), str) and part["text"].strip()]
+        if found:
+            message, texts = said.get("id"), found + texts
+    return parse_iso(last.get("timestamp")), last.get("apiError") == USAGE_LIMIT_ERROR, "\n\n".join(texts)
 
 
 class Machine:
@@ -86,14 +153,24 @@ class Machine:
         return found
 
     def chats(self, mains):
-        """{main checkout: the background sessions that work in it, or will after a usage limit}; under None those in
-        any other folder. The session of a run is no chat."""
+        """{main checkout: {"works", "waits", "ended"}}, the background sessions in it, each part a list of (session,
+        when it ended or None); under None those in any other folder. The session of a run is no chat. One that will
+        work after a usage limit works; `ended` has those that ended in the last 24 hours."""
         runs = {str(record.get("bg_id")) for main in mains for record in self.records.get(main, [])}
-        found = {}
+        found, since = {main: {"works": [], "waits": [], "ended": []} for main in [*mains, None]}, now() - RECENT
         for short, session in self.sessions.items():
-            works = session.get("state") in ACTIVE_STATES or self.resets.get(short)
-            if works and session.get("kind") == "background" and short not in runs:
-                folder = canonical_path(str(session.get("cwd") or os.sep)) + os.sep
-                inside = [main for main in mains if folder.startswith(main + os.sep)]
-                found.setdefault(max(inside, key=len, default=None), []).append(session)
+            state, end = session.get("state"), None
+            if session.get("kind") != "background" or short in runs:
+                continue
+            if state in ACTIVE_STATES or self.resets.get(short):
+                part = "works"
+            elif short in self.resets:
+                part = "waits"
+            else:
+                part, end = "ended", last_time(short) if state in ENDED_STATES else None
+                if not end or end <= since:
+                    continue
+            folder = canonical_path(str(session.get("cwd") or os.sep)) + os.sep
+            inside = [main for main in mains if folder.startswith(main + os.sep)]
+            found[max(inside, key=len, default=None)][part].append((session, end))
         return found
