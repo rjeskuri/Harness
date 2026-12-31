@@ -23,7 +23,7 @@ from typing import Any, Iterable
 from harness_lib.azure_compute import redact as redact_azure
 from harness_lib.paths import canonical_path
 from harness_lib.perms_sync import DEFAULT_ALLOW, DEFAULT_ASK, DEFAULT_DENY, covers
-from harness_lib.shellwalk import command_words, option_at, split_command
+from harness_lib.shellwalk import NUMBER, WRAPPER_OPTIONS, command_words, option_at, split_command
 from harness_lib.text import harness_home, now_iso, parse_iso
 
 MAX_LOG_BYTES = 2 * 1024 * 1024  # 2 MiB rotation threshold
@@ -88,6 +88,7 @@ _ASK_FIRST_PATTERNS = (
     re.compile(r"\bgcloud\s+(?:projects\s+(?:create|delete)|billing\s+projects\s+(?:link|unlink)|iam\b|auth\s+login\b|secrets\b)", re.IGNORECASE),
 )
 _MAIL_BINS = frozenset({"sendmail", "mail", "mailx"})
+_REDACTED_PLACEHOLDER_RE = re.compile(r"<redacted-[a-z0-9_-]+>")
 _LOCAL_PROJECT_RE = re.compile(
     r"(?:^|[\s\"'=:,(\[{])(/(?:[^\"'\s?&=#@:]+)/(?:[Pp]rojects)/([A-Za-z0-9._-]+))(?=$|[/\s\"':,)\]}])"
 )
@@ -108,9 +109,16 @@ def log_path(path: str | os.PathLike[str] | None = None) -> Path:
     return Path(harness_home("prompts", "events.jsonl"))
 
 
+def _strip_surrogates(text: str) -> str:
+    """Remove lone UTF-16 surrogates (0xD800..0xDFFF) so downstream UTF-8 encoding never fails."""
+    if not any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        return text
+    return "".join(ch for ch in text if not (0xD800 <= ord(ch) <= 0xDFFF))
+
+
 def redact_text(text: Any, *, max_chars: int | None = None) -> str:
     """Scrub secrets, tokens, URL passwords, UUIDs, and IPv4 addresses before persistence."""
-    cleaned = str(text or "")
+    cleaned = _strip_surrogates(str(text or ""))
     cleaned = _PRIVKEY_RE.sub("<redacted-key>", cleaned)
     cleaned = _KV_SECRET_RE.sub(r"\1<redacted-secret>", cleaned)
     cleaned = _FLAG_SECRET_RE.sub(r"\1<redacted-secret>", cleaned)
@@ -236,11 +244,29 @@ _SUDO_VALUE_OPTS = frozenset({
     "--close-from", "--command-timeout",
 })
 _SHELL_WRAPPER_BINS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_SHELL_LONG_VALUE_OPTS = frozenset({"--rcfile", "--init-file"})
+_UV_GLOBAL_VALUE_OPTS = frozenset({
+    "-C", "--directory", "--project", "--config-file", "--cache-dir", "--color",
+    "--python-preference", "--python-downloads", "--index", "--default-index",
+    "--index-url", "--extra-index-url",
+})
+_UV_RUN_VALUE_OPTS = frozenset({
+    "-C", "--directory", "--project", "-p", "--python", "--with", "--with-editable",
+    "--with-requirements", "--with-requirements-file", "--extra", "--group",
+    "--only-group", "--no-group", "--package", "--script", "--env-file", "-m", "--module",
+})
+_GCLOUD_VALUE_OPTS = frozenset({
+    "--project", "--account", "--configuration", "--impersonate-service-account",
+    "--verbosity", "--format", "--filter", "--sort-by", "--limit", "--page-size",
+    "--billing-project", "--zone", "--region", "--location", "--ssh-flag",
+    "--ssh-key-file", "--ssh-key-expire-after", "--ssh-key-expiration", "--command",
+})
 
 
 def _unwrap_extra_wrappers(words: list[str]) -> tuple[list[str], str | None]:
-    """Unwrap `sudo`, `eval`, and child shells (`sh -c`, `bash -euo pipefail -c`, ...) on top of
-    `shellwalk.command_words`, returning `(words, nested_command)`."""
+    """Unwrap `sudo`, `eval`, `uv run`, `gcloud compute ssh --command`, and child shells
+    (`sh -c`, `bash -euo pipefail -c`, ...) on top of `shellwalk.command_words`,
+    returning `(words, nested_command)`."""
     cur = command_words(words)
     while cur:
         head = os.path.basename(cur[0]).lower()
@@ -265,6 +291,48 @@ def _unwrap_extra_wrappers(words: list[str]) -> tuple[list[str], str | None]:
             if rest and rest[0] == "--":
                 rest = rest[1:]
             return [], " ".join(rest) if rest else None
+        if head == "uv":
+            i = 1
+            while i < len(cur):
+                tok = cur[i]
+                if tok == "--":
+                    break
+                if tok.startswith("-"):
+                    _, _, i = option_at(cur, i, _UV_GLOBAL_VALUE_OPTS)
+                    continue
+                break
+            if i < len(cur) and cur[i] == "run":
+                i += 1
+                while i < len(cur):
+                    tok = cur[i]
+                    if tok == "--":
+                        i += 1
+                        break
+                    if tok.startswith("-"):
+                        _, _, i = option_at(cur, i, _UV_RUN_VALUE_OPTS)
+                        continue
+                    break
+                cur = command_words(cur[i:])
+                continue
+        if head == "gcloud":
+            subcmds: list[str] = []
+            remote_cmd: str | None = None
+            i = 1
+            while i < len(cur):
+                tok = cur[i]
+                if tok == "--":
+                    break
+                if tok.startswith("-"):
+                    opt, val, i = option_at(cur, i, _GCLOUD_VALUE_OPTS)
+                    if opt == "--command" and val:
+                        remote_cmd = val
+                    continue
+                subcmds.append(tok)
+                i += 1
+            if subcmds and subcmds[0] in ("alpha", "beta"):
+                subcmds = subcmds[1:]
+            if len(subcmds) >= 2 and subcmds[0] == "compute" and subcmds[1] == "ssh" and remote_cmd:
+                return [], remote_cmd
         if head in _SHELL_WRAPPER_BINS:
             i = 1
             saw_c = False
@@ -276,15 +344,13 @@ def _unwrap_extra_wrappers(words: list[str]) -> tuple[list[str], str | None]:
                 if tok in ("-", "+") or not tok.startswith(("-", "+")):
                     break
                 if tok.startswith("--"):
-                    i += 1
+                    i += 2 if tok in _SHELL_LONG_VALUE_OPTS else 1
                     continue
                 body = tok[1:]
                 if tok.startswith("-") and "c" in body:
                     saw_c = True
-                if body.endswith(("o", "O")):
-                    i += 2
-                else:
-                    i += 1
+                val_count = sum(1 for ch in body if ch in ("o", "O"))
+                i += 1 + val_count
             if saw_c and i < len(cur):
                 return [], cur[i]
         break
@@ -292,15 +358,40 @@ def _unwrap_extra_wrappers(words: list[str]) -> tuple[list[str], str | None]:
 
 
 def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int = 0) -> bool:
-    """True when any command part (unwrapping wrappers including timeout/xargs/env/sudo/eval) invokes a binary in `binaries`."""
+    """True when any command part (unwrapping wrappers including timeout/xargs/env/sudo/eval/uv run/
+    gcloud compute ssh/child shells and shell heredocs) invokes a binary in `binaries`."""
     if _depth > 3 or not command:
         return False
-    for part in split_command(command):
-        words, eval_body = _unwrap_extra_wrappers(part.words)
-        if eval_body and _has_command_binary(eval_body, binaries, _depth=_depth + 1):
+    sanitized = _REDACTED_PLACEHOLDER_RE.sub("REDACTED", command)
+    parts = split_command(sanitized)
+    unwrapped = [_unwrap_extra_wrappers(part.words) for part in parts]
+    for idx, (part, (words, nested_body)) in enumerate(zip(parts, unwrapped)):
+        if nested_body and _has_command_binary(nested_body, binaries, _depth=_depth + 1):
             return True
-        if words and os.path.basename(words[0]).lower() in binaries:
+        head = os.path.basename(words[0]).lower() if words else ""
+        if head in binaries:
             return True
+        is_shell = head in _SHELL_WRAPPER_BINS
+        if part.heredocs:
+            feeds_shell = is_shell
+            if not feeds_shell and part.sep == "|":
+                j = idx + 1
+                while j < len(parts):
+                    down_words, _ = unwrapped[j]
+                    if down_words and os.path.basename(down_words[0]).lower() in _SHELL_WRAPPER_BINS:
+                        feeds_shell = True
+                        break
+                    if parts[j].sep != "|":
+                        break
+                    j += 1
+            if feeds_shell:
+                for body in part.heredocs:
+                    if _has_command_binary(body, binaries, _depth=_depth + 1):
+                        return True
+        if is_shell and "<<<" in part.text:
+            for inp in part.inputs:
+                if _has_command_binary(inp, binaries, _depth=_depth + 1):
+                    return True
     return False
 
 
@@ -425,20 +516,40 @@ def _extract_primary_segment(command: str) -> str:
     return segments[0] if segments else ""
 
 
+def _unwrap_wrapper_tokens(tokens: list[str]) -> tuple[list[str], bool]:
+    """Skip leading env assignments and `_WRAPPER_BINS` (respecting value-taking options), returning `(rest, saw_wrapper)`."""
+    idx = 0
+    saw_wrapper = False
+    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
+        idx += 1
+    while idx < len(tokens) and os.path.basename(tokens[idx]) in _WRAPPER_BINS:
+        wrapper = os.path.basename(tokens[idx])
+        saw_wrapper = True
+        idx += 1
+        valued = _SUDO_VALUE_OPTS if wrapper == "sudo" else WRAPPER_OPTIONS.get(wrapper, set())
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok.startswith("-"):
+                _, _, idx = option_at(tokens, idx, valued)
+                continue
+            if _ENV_ASSIGN_RE.match(tok) or (wrapper == "timeout" and NUMBER.match(tok)):
+                idx += 1
+                continue
+            break
+    return tokens[idx:], saw_wrapper
+
+
 def _primary_tokens(command: str) -> list[str]:
     primary = _strip_unquoted_pipe(_extract_primary_segment(command))
     try:
         tokens = shlex.split(primary)
     except ValueError:
         tokens = primary.split()
-    idx = 0
-    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
-        idx += 1
-    while idx < len(tokens) and os.path.basename(tokens[idx]) in _WRAPPER_BINS:
-        idx += 1
-        while idx < len(tokens) and (tokens[idx].startswith("-") or _ENV_ASSIGN_RE.match(tokens[idx])):
-            idx += 1
-    return tokens[idx:]
+    unwrapped, _ = _unwrap_wrapper_tokens(tokens)
+    return unwrapped
 
 
 def _tokens_match_rules(tokens: list[str], rules: Iterable[str]) -> bool:
@@ -453,7 +564,7 @@ def _tokens_match_rules(tokens: list[str], rules: Iterable[str]) -> bool:
 
 def analyze_command(command: str) -> tuple[str, list[str]]:
     """Return `(normalized_prefix, sorted_shape_flags)` for a shell command string."""
-    cmd = str(command or "").strip()
+    cmd = _strip_surrogates(str(command or "")).strip()
     if not cmd:
         return "", []
 
@@ -483,14 +594,10 @@ def analyze_command(command: str) -> tuple[str, list[str]]:
     except ValueError:
         tokens = primary.split()
 
-    idx = 0
-    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
-        idx += 1
-    while idx < len(tokens) and os.path.basename(tokens[idx]) in _WRAPPER_BINS:
+    tokens, saw_wrapper = _unwrap_wrapper_tokens(tokens)
+    if saw_wrapper:
         flags.add("wrapper_bin")
-        idx += 1
-        while idx < len(tokens) and (tokens[idx].startswith("-") or _ENV_ASSIGN_RE.match(tokens[idx])):
-            idx += 1
+    idx = 0
 
     if idx >= len(tokens):
         return "", sorted(flags)
@@ -647,7 +754,7 @@ def _is_noisy_event(ev: dict[str, Any]) -> bool:
     if source == "sandbox_bypass":
         ev_flags = set(ev.get("shape_flags") or ())
         cmd = str(ev.get("redacted_command") or "")
-        lossy = not cmd or cmd.endswith("…") or "chain_newline" in ev_flags
+        lossy = not cmd or cmd.endswith("…") or "chain_newline" in ev_flags or "<redacted-" in cmd
         stale_ask = bool(ev.get("ask_first")) and lossy
         if not stale_ask and "chain_newline" not in ev_flags and is_auto_allowed(cmd):
             return True
@@ -842,7 +949,7 @@ def _unescape_truncated_json_string(raw: str) -> str:
                     break
         out.append(ch)
         i += 1
-    return "".join(out)
+    return _strip_surrogates("".join(out))
 
 
 def _has_unescaped_closing_quote(text: str) -> bool:
@@ -854,6 +961,21 @@ def _has_unescaped_closing_quote(text: str) -> bool:
         bs += 1
         i -= 1
     return bs % 2 == 0
+
+
+def _has_unescaped_interior_quote(body: str) -> bool:
+    """True if `body` (the text after an opening `"`) contains any unescaped `"`."""
+    escaped = False
+    for ch in body:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            return True
+    return False
 
 
 def _decode_agy_arg(value: Any, *, allow_truncated: bool = False) -> Any:
@@ -869,12 +991,14 @@ def _decode_agy_arg(value: Any, *, allow_truncated: bool = False) -> Any:
                 try:
                     decoded = json.loads(stripped)
                     if isinstance(decoded, str):
-                        return decoded
+                        return _strip_surrogates(decoded)
                 except ValueError:
                     pass
             if allow_truncated:
                 body = stripped[1:-1] if _has_unescaped_closing_quote(stripped) else stripped[1:]
-                return _unescape_truncated_json_string(body)
+                if not _has_unescaped_interior_quote(body):
+                    return _unescape_truncated_json_string(body)
+        return _strip_surrogates(value)
     return value
 
 
@@ -887,11 +1011,17 @@ def _decode_agy_command(value: Any) -> tuple[Any, bool]:
                 try:
                     decoded = json.loads(stripped)
                     if isinstance(decoded, str):
-                        return decoded, False
+                        return _strip_surrogates(decoded), False
                 except ValueError:
                     pass
-                return _unescape_truncated_json_string(stripped[1:-1]), True
-            return _unescape_truncated_json_string(stripped[1:]), True
+                body = stripped[1:-1]
+                if not _has_unescaped_interior_quote(body):
+                    return _unescape_truncated_json_string(body), True
+                return _strip_surrogates(value), False
+            body = stripped[1:]
+            if not _has_unescaped_interior_quote(body):
+                return _unescape_truncated_json_string(body), True
+            return _strip_surrogates(value), False
     return _decode_agy_arg(value), False
 
 
@@ -1296,7 +1426,29 @@ def load_events(
                 return cmd_text[:-3]
             return cmd_text
 
+        def _matches_truncated_redacted_prefix(prefix_cmd: str, hook_cmd: str) -> bool:
+            """True when `prefix_cmd` matches `hook_cmd` up to a trailing partial UUID/IPv4/secret
+            that was redacted into `<redacted-*>` in the complete hook command."""
+            limit = min(len(prefix_cmd), len(hook_cmd))
+            k = 0
+            while k < limit and prefix_cmd[k] == hook_cmd[k]:
+                k += 1
+            if k == 0:
+                return False
+            prefix_tail = prefix_cmd[k:]
+            hook_tail = hook_cmd[k:]
+            if not prefix_tail or any(ch.isspace() for ch in prefix_tail):
+                return False
+            if hook_tail.startswith("<redacted-ip>"):
+                return bool(re.fullmatch(r"[0-9.]+", prefix_tail))
+            if hook_tail.startswith("<redacted-id>"):
+                return bool(re.fullmatch(r"[0-9A-Fa-f-]+", prefix_tail))
+            if hook_tail.startswith(("<redacted-secret>", "<redacted-key>")):
+                return True
+            return False
+
         deferred_truncated.sort(key=lambda pair: -len(_trunc_prefix(str(pair[1].get("redacted_command") or ""))))
+        unmatched_truncated: list[tuple[int, dict[str, Any]]] = []
         for idx, ev in deferred_truncated:
             ev_cli = str(ev.get("cli") or "").lower()
             sess = str(ev.get("session_id") or "")
@@ -1312,6 +1464,29 @@ def load_events(
                         hk
                         for hk, cnt in hook_counts.items()
                         if cnt > 0 and hk[0] == ev_cli and hk[1] == sess and prefix_cmd and hk[2].startswith(prefix_cmd)
+                    ),
+                    None,
+                )
+                if matched_key is not None:
+                    hook_counts[matched_key] -= 1
+                    continue
+            unmatched_truncated.append((idx, ev))
+
+        for idx, ev in unmatched_truncated:
+            ev_cli = str(ev.get("cli") or "").lower()
+            sess = str(ev.get("session_id") or "")
+            cmd = str(ev.get("redacted_command") or "")
+            if sess and cmd:
+                prefix_cmd = _trunc_prefix(cmd)
+                matched_key = next(
+                    (
+                        hk
+                        for hk, cnt in hook_counts.items()
+                        if cnt > 0
+                        and hk[0] == ev_cli
+                        and hk[1] == sess
+                        and prefix_cmd
+                        and _matches_truncated_redacted_prefix(prefix_cmd, hk[2])
                     ),
                     None,
                 )
@@ -1347,7 +1522,7 @@ def classify_event(ev: dict[str, Any]) -> tuple[str, str]:
     prefix = str(ev.get("prefix") or "")
     cmd = str(ev.get("redacted_command") or "")
     flags = set(ev.get("shape_flags") or ())
-    lossy = not cmd or cmd.endswith("…") or "chain_newline" in flags
+    lossy = not cmd or cmd.endswith("…") or "chain_newline" in flags or "<redacted-" in cmd
     ask_hit = is_ask_first(cmd, prefix) if not lossy else bool(ev.get("ask_first") or is_ask_first(cmd, prefix))
     if ask_hit:
         return (

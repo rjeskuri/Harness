@@ -1346,6 +1346,137 @@ class TestPromptLog(unittest.TestCase):
             self.assertEqual(report["by_repo"], {"Harness": 2, "HorseTrackBetting": 2}, report)
             self.assertEqual(len(report["clusters"]), 2, report)
 
+    def test_codex_round5_edge_cases(self):
+        import datetime as dt
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # 1) Literal lone surrogates already decoded by the outer JSON parser must be sanitized
+            # so text and JSON report formatting never raise UnicodeEncodeError.
+            conv_id = "round5-surrogate-session"
+            logs_dir = self.home / ".gemini" / "antigravity-cli" / "brain" / conv_id / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+            rows = [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": now_iso,
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"BypassSandbox": "true", "CommandLine": '"curl x' + chr(0xD83D)}},
+                        {"name": "run_command", "args": {"BypassSandbox": "true", "CommandLine": '"curl y\\ud83d"'}},
+                        # 5) Raw planner command starting with a quoted executable must NOT be mistaken for truncated JSON.
+                        {"name": "run_command", "args": {"BypassSandbox": "true", "CommandLine": '"git" status'}},
+                    ],
+                },
+            ]
+            (logs_dir / "transcript.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+            )
+            tr_events = prompt_log.scan_transcripts(
+                since_days=7, roots=[self.home / ".gemini" / "antigravity-cli" / "brain"]
+            )
+            self.assertEqual(len(tr_events), 2, tr_events)
+            self.assertFalse(any("git" in ev["prefix"] for ev in tr_events), tr_events)
+            log_file = self.home / ".claude" / "harness" / "prompts" / "events-r5.jsonl"
+            with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=tr_events):
+                report = prompt_log.build_report(days=7, include_transcripts=True, path=log_file)
+            prompt_log.format_report_text(report).encode("utf-8")
+            json.dumps(report, ensure_ascii=False).encode("utf-8")
+
+            # 2) Child-shell options: combined -eoc with option arg, and --rcfile with value arg.
+            self.assertTrue(prompt_log.is_ask_first("bash -eoc pipefail 'mail -s hi user@example.com'"))
+            self.assertTrue(prompt_log.is_ask_first("bash --rcfile /dev/null -c 'mail -s hi user@example.com'"))
+
+            # 3) uv run, gcloud compute ssh --command, and shell heredocs invoking mail/sendmail.
+            for cmd in (
+                "uv run sendmail -t < message.txt",
+                "uv --directory /tmp run sendmail -t < message.txt",
+                "gcloud compute ssh vm --command='sendmail -t < message.txt'",
+                "bash <<'EOF'\nmail -s hi user@example.com\nEOF",
+                "cat <<'EOF' | sh\nsendmail -t\nEOF",
+            ):
+                with self.subTest(cmd=cmd):
+                    self.assertTrue(prompt_log.is_ask_first(cmd), cmd)
+                    self.assertFalse(prompt_log.is_auto_allowed(cmd), cmd)
+            # Non-shell heredoc mentioning mail stays non-ask-first.
+            self.assertFalse(prompt_log.is_ask_first("cat <<'EOF' > notes.txt\nmail reminder\nEOF"))
+
+            # 4) Redacted IP placeholder in `sudo -h <redacted-ip> mail ...` preserves ask_first_boundary.
+            sudo_log = self.home / ".claude" / "harness" / "prompts" / "events-r5-sudo.jsonl"
+            prompt_log.record_prompt(
+                "gemini",
+                repo="Harness",
+                source="sandbox_bypass",
+                tool="run_command",
+                command="sudo -h 192.0.2.1 mail -s hi user@example.com",
+                path=sudo_log,
+            )
+            sudo_report = prompt_log.build_report(days=7, path=sudo_log)
+            self.assertEqual(sudo_report["clusters"][0]["cause"], "ask_first_boundary", sudo_report)
+
+            # 6) Compact truncation midway through a UUID or IPv4 still reconciles with the redacted hook record.
+            rec_sess = "round5-redact-trunc-session"
+            rec_log = self.home / ".claude" / "harness" / "prompts" / "events-r5-rec.jsonl"
+            prompt_log.record_prompt(
+                "gemini",
+                repo="Harness",
+                session_id=rec_sess,
+                source="sandbox_bypass",
+                tool="run_command",
+                command="curl https://192.168.10.25/api/jobs/12345678-1234-1234-1234-123456789abc",
+                ts=now_iso,
+                path=rec_log,
+            )
+            prompt_log.record_prompt(
+                "gemini",
+                repo="Harness",
+                session_id=rec_sess,
+                source="sandbox_bypass",
+                tool="run_command",
+                command="curl https://10.20.30.40/health",
+                ts=now_iso,
+                path=rec_log,
+            )
+            rec_logs_dir = self.home / ".gemini" / "antigravity-cli" / "brain" / rec_sess / ".system_generated" / "logs"
+            rec_logs_dir.mkdir(parents=True)
+            rec_rows = [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": now_iso,
+                    "tool_calls": [
+                        {
+                            "name": "run_command",
+                            "args": {
+                                "BypassSandbox": "true",
+                                "CommandLine": '"curl https://192.168.10.25/api/jobs/12345678-1234...',
+                            },
+                        },
+                        {
+                            "name": "run_command",
+                            "args": {
+                                "BypassSandbox": "true",
+                                "CommandLine": '"curl https://10.20.30',
+                            },
+                        },
+                    ],
+                }
+            ]
+            (rec_logs_dir / "transcript.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rec_rows) + "\n", encoding="utf-8"
+            )
+            rec_tr = prompt_log.scan_transcripts(
+                since_days=7, roots=[self.home / ".gemini" / "antigravity-cli" / "brain" / rec_sess]
+            )
+            with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=rec_tr):
+                merged_rec = prompt_log.load_events(days=7, include_transcripts=True, path=rec_log)
+            self.assertEqual(len(merged_rec), 2, merged_rec)
+
+            # 7) `sudo -D /tmp mail ...` reports prefix `mail`, not `tmp`.
+            sudo_prefix, _ = prompt_log.analyze_command("sudo -D /tmp mail -s hi user@example.com")
+            self.assertEqual(sudo_prefix, "mail")
+
 
 if __name__ == "__main__":
     unittest.main()
