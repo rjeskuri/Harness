@@ -16,12 +16,16 @@ import re
 MAX_DEPTH = 8  # how deep substitutions and child shells are followed
 
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
-WRAPPERS = {"env", "command", "builtin", "exec", "nohup", "nice", "timeout", "xargs"}
+WRAPPERS = set(
+    "env command builtin exec nohup nice timeout time caffeinate noglob nocorrect xargs".split()
+)
 WRAPPER_OPTIONS = {  # their options that take the next word
     "env": {"-u", "--unset", "-C", "--chdir", "-P"},
     "exec": {"-a"},
     "nice": {"-n", "--adjustment"},
     "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "time": {"-o", "--output", "-f", "--format"},
+    "caffeinate": {"-t", "-w"},
     "xargs": set(
         "-a --arg-file -d --delimiter -E -I -J -L -n --max-args -P --max-procs -R -S -s --max-chars".split()
     ),
@@ -314,11 +318,11 @@ def wrapped(words: list[str]) -> tuple[int, list[str]]:
     `env -C` before it moves the command to, one after the other."""
     k, folders = 0, []
     while k < len(words):
-        w = words[k]
-        if ASSIGNMENT.match(w) or w in KEYWORDS:
+        w, name = words[k], os.path.basename(words[k])
+        if ASSIGNMENT.match(w) or (w in KEYWORDS and w not in WRAPPERS):  # time is both, and may take options
             k += 1
-        elif os.path.basename(w) in WRAPPERS:
-            valued, moves = WRAPPER_OPTIONS.get(os.path.basename(w), set()), []
+        elif name in WRAPPERS:
+            valued, moves = WRAPPER_OPTIONS.get(name, set()), []
             k += 1
             while k < len(words):
                 if words[k].startswith("-"):
