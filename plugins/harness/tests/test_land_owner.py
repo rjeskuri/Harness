@@ -1199,6 +1199,7 @@ class LandOwnerTests(GuardTestCase):
         for command in (
                 "harness-board comment 12 --body yes",
                 "gh issue comment 12 --body 'Results: 12 records\n\n<!-- harness -->'",
+                "gh pr comment 57 --body 'Fixed <!-- harness -->' --attach after.png",
                 "gh issue comment 12 --body-file marked.md",
                 "gh issue comment 12 --body-file - <<'EOF'\nResults\n\n<!-- harness -->\nEOF",
                 "gh api repos/o/proj/issues/12/comments -F body=@marked.md",
