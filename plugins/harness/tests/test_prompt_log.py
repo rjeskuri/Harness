@@ -1477,6 +1477,190 @@ class TestPromptLog(unittest.TestCase):
             sudo_prefix, _ = prompt_log.analyze_command("sudo -D /tmp mail -s hi user@example.com")
             self.assertEqual(sudo_prefix, "mail")
 
+    def test_codex_round6_edge_cases(self):
+        import datetime as dt
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # 1) Compact truncation inside a quoted multiline password/secret must not leak subsequent lines.
+            for raw_compact in (
+                '"curl --password \\"first\\nsecond',
+                '"TOOL_SECRET=\\"first\\nsecond',
+            ):
+                decoded, is_trunc = prompt_log._decode_agy_command(raw_compact)
+                self.assertTrue(is_trunc)
+                redacted = prompt_log.redact_text(decoded)
+                self.assertNotIn("first", redacted, redacted)
+                self.assertNotIn("second", redacted, redacted)
+                self.assertIn("<redacted-secret>", redacted, redacted)
+            # Complete quoted multiline password still preserves following arguments.
+            full_pw = prompt_log.redact_text('curl --password "first\nsecond" https://example.org')
+            self.assertEqual(full_pw, "curl --password <redacted-secret> https://example.org")
+
+            # 2) Escaped lone surrogate mid-command must drop only the surrogate, preserving trailing ask-first command.
+            mid_surr, mid_trunc = prompt_log._decode_agy_command('"curl x\\ud83d && mail -s hi user@example.com')
+            self.assertTrue(mid_trunc)
+            self.assertEqual(mid_surr, "curl x && mail -s hi user@example.com")
+            self.assertTrue(prompt_log.is_ask_first(mid_surr))
+
+            # 3) uv run global options (--color, --cache-dir) must still unwrap to sendmail.
+            for uv_cmd in (
+                "uv run --color never sendmail -t",
+                "uv run --cache-dir /tmp/uv sendmail -t",
+            ):
+                with self.subTest(cmd=uv_cmd):
+                    self.assertTrue(prompt_log.is_ask_first(uv_cmd), uv_cmd)
+                    self.assertFalse(prompt_log.is_auto_allowed(uv_cmd), uv_cmd)
+
+            # 4) gcloud compute ssh --command='bash -s' with mail heredoc is ask-first;
+            # `bash parse.sh <<EOF\nmail reminder\nEOF` (file script, not stdin) is NOT ask-first.
+            ssh_hd = "gcloud compute ssh vm --command='bash -s' <<EOF\nsendmail -t\nEOF"
+            self.assertTrue(prompt_log.is_ask_first(ssh_hd))
+            self.assertFalse(prompt_log.is_auto_allowed(ssh_hd))
+            self.assertFalse(prompt_log.is_ask_first("bash parse.sh <<EOF\nmail reminder\nEOF"))
+
+            # 5) Impossible UUID prefix (2026-12-31) or IPv4 prefix (999.1.2) must NOT reconcile against redacted hooks.
+            bad_sess = "round6-bad-prefix-session"
+            bad_log = self.home / ".claude" / "harness" / "prompts" / "events-r6-bad.jsonl"
+            prompt_log.record_prompt(
+                "gemini",
+                repo="Harness",
+                session_id=bad_sess,
+                source="sandbox_bypass",
+                tool="run_command",
+                command="curl https://example.com/jobs/12345678-1234-1234-1234-123456789abc",
+                ts=now_iso,
+                path=bad_log,
+            )
+            prompt_log.record_prompt(
+                "gemini",
+                repo="Harness",
+                session_id=bad_sess,
+                source="sandbox_bypass",
+                tool="run_command",
+                command="curl https://10.20.30.40/health",
+                ts=now_iso,
+                path=bad_log,
+            )
+            bad_tr = [
+                {
+                    "ts": now_iso,
+                    "cli": "gemini",
+                    "repo": "Harness",
+                    "session_id": bad_sess,
+                    "source": "transcript",
+                    "tool": "run_command",
+                    "prefix": "curl",
+                    "shape_flags": [],
+                    "ask_first": False,
+                    "redacted_command": "curl https://example.com/jobs/2026-12-31",
+                    "reason": "BypassSandbox approval requested",
+                    "_truncated_command": True,
+                },
+                {
+                    "ts": now_iso,
+                    "cli": "gemini",
+                    "repo": "Harness",
+                    "session_id": bad_sess,
+                    "source": "transcript",
+                    "tool": "run_command",
+                    "prefix": "curl",
+                    "shape_flags": [],
+                    "ask_first": False,
+                    "redacted_command": "curl https://999.1.2",
+                    "reason": "BypassSandbox approval requested",
+                    "_truncated_command": True,
+                },
+            ]
+            with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=bad_tr):
+                merged_bad = prompt_log.load_events(days=7, include_transcripts=True, path=bad_log)
+            self.assertEqual(len(merged_bad), 4, merged_bad)
+
+            # 6) Redacted-prefix reconciliation must be order-independent regardless of hook order.
+            for order_idx, cmds in enumerate((
+                ("curl https://10.20.30.40/api", "curl https://example.com/api"),
+                ("curl https://example.com/api", "curl https://10.20.30.40/api"),
+            )):
+                ord_sess = f"round6-order-{order_idx}"
+                ord_log = self.home / ".claude" / "harness" / "prompts" / f"events-r6-ord-{order_idx}.jsonl"
+                for c in cmds:
+                    prompt_log.record_prompt(
+                        "gemini",
+                        repo="Harness",
+                        session_id=ord_sess,
+                        source="sandbox_bypass",
+                        tool="run_command",
+                        command=c,
+                        ts=now_iso,
+                        path=ord_log,
+                    )
+                ord_tr = [
+                    {
+                        "ts": now_iso,
+                        "cli": "gemini",
+                        "repo": "Harness",
+                        "session_id": ord_sess,
+                        "source": "transcript",
+                        "tool": "run_command",
+                        "prefix": "curl",
+                        "shape_flags": [],
+                        "ask_first": False,
+                        "redacted_command": "curl https://10.20.30",
+                        "reason": "BypassSandbox approval requested",
+                        "_truncated_command": True,
+                    },
+                    {
+                        "ts": now_iso,
+                        "cli": "gemini",
+                        "repo": "Harness",
+                        "session_id": ord_sess,
+                        "source": "transcript",
+                        "tool": "run_command",
+                        "prefix": "curl",
+                        "shape_flags": [],
+                        "ask_first": False,
+                        "redacted_command": "curl https://",
+                        "reason": "BypassSandbox approval requested",
+                        "_truncated_command": True,
+                    },
+                ]
+                with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=ord_tr):
+                    merged_ord = prompt_log.load_events(days=7, include_transcripts=True, path=ord_log)
+                self.assertEqual(len(merged_ord), 2, (order_idx, merged_ord))
+
+            # 7) Session repo inheritance prefers hook events, allows unambiguous transcript-only sessions,
+            # and does NOT guess when transcript events in the same session name conflicting repos.
+            ambig_events = [
+                {"ts": now_iso, "cli": "gemini", "repo": "RepoA", "session_id": "s-ambig", "source": "transcript",
+                 "tool": "run_command", "prefix": "curl", "shape_flags": [], "ask_first": False,
+                 "redacted_command": "curl https://a.example"},
+                {"ts": now_iso, "cli": "gemini", "repo": "RepoB", "session_id": "s-ambig", "source": "transcript",
+                 "tool": "run_command", "prefix": "curl", "shape_flags": [], "ask_first": False,
+                 "redacted_command": "curl https://b.example"},
+                {"ts": now_iso, "cli": "gemini", "repo": "unknown", "session_id": "s-ambig", "source": "transcript",
+                 "tool": "run_command", "prefix": "curl", "shape_flags": [], "ask_first": False,
+                 "redacted_command": "curl https://c.example"},
+                {"ts": now_iso, "cli": "gemini", "repo": "RepoA", "session_id": "s-hook", "source": "transcript",
+                 "tool": "run_command", "prefix": "curl", "shape_flags": [], "ask_first": False,
+                 "redacted_command": "curl https://a.example"},
+                {"ts": now_iso, "cli": "gemini", "repo": "RealHookRepo", "session_id": "s-hook", "source": "sandbox_bypass",
+                 "tool": "run_command", "prefix": "curl", "shape_flags": [], "ask_first": False,
+                 "redacted_command": "curl https://hook.example"},
+                {"ts": now_iso, "cli": "gemini", "repo": "unknown", "session_id": "s-hook", "source": "transcript",
+                 "tool": "run_command", "prefix": "curl", "shape_flags": [], "ask_first": False,
+                 "redacted_command": "curl https://u.example"},
+            ]
+            with mock.patch("harness_lib.prompt_log.load_events", return_value=ambig_events):
+                rep_ambig = prompt_log.build_report(days=7, path=self.tmp / "none.jsonl")
+            self.assertEqual(
+                rep_ambig["by_repo"],
+                {"RepoA": 2, "RepoB": 1, "unknown": 1, "RealHookRepo": 2},
+                rep_ambig,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

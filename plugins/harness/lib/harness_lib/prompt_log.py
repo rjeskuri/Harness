@@ -43,14 +43,17 @@ _BEARER_RE = re.compile(r"(\bBearer\s+)[^\s'\"\\]+", re.IGNORECASE)
 _URL_CRED_RE = re.compile(r"(https?://[^/\s:@'\"\\]+:)([^/\s@'\"\\]+)(@)", re.IGNORECASE)
 _KV_SECRET_RE = re.compile(
     r"(\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH_KEY|PRIVATE_KEY|ACCESS_KEY)\s*=\s*)"
-    r"(?:'[^']*'|\"[^\"]*\"|[^\s;]+)",
+    r"(?:'[^']*(?:'|$)|\"(?:\\.|[^\"\\])*(?:\"|$)|[^\s;]+)",
     re.IGNORECASE,
 )
 _FLAG_SECRET_RE = re.compile(
-    r"(--(?:token|password|passwd|secret|api-key|auth-token)(?:=|\s+))(?:'[^']*'|\"[^\"]*\"|\S+)",
+    r"(--(?:token|password|passwd|secret|api-key|auth-token)(?:=|\s+))"
+    r"(?:'[^']*(?:'|$)|\"(?:\\.|[^\"\\])*(?:\"|$)|\S+)",
     re.IGNORECASE,
 )
-_PRIVKEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
+_PRIVKEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
+)
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", re.DOTALL)
 
 _SUBCOMMAND_BINS = frozenset({
@@ -248,12 +251,14 @@ _SHELL_LONG_VALUE_OPTS = frozenset({"--rcfile", "--init-file"})
 _UV_GLOBAL_VALUE_OPTS = frozenset({
     "-C", "--directory", "--project", "--config-file", "--cache-dir", "--color",
     "--python-preference", "--python-downloads", "--index", "--default-index",
-    "--index-url", "--extra-index-url",
+    "--index-url", "--extra-index-url", "--index-strategy", "--keyring-provider",
+    "--allow-insecure-host", "--max-concurrency", "--link-mode", "--exclude-newer",
 })
-_UV_RUN_VALUE_OPTS = frozenset({
-    "-C", "--directory", "--project", "-p", "--python", "--with", "--with-editable",
-    "--with-requirements", "--with-requirements-file", "--extra", "--group",
-    "--only-group", "--no-group", "--package", "--script", "--env-file", "-m", "--module",
+_UV_RUN_VALUE_OPTS = _UV_GLOBAL_VALUE_OPTS | frozenset({
+    "-p", "--python", "--with", "--with-editable", "--with-requirements",
+    "--with-requirements-file", "--extra", "--group", "--only-group", "--no-group",
+    "--package", "--script", "--env-file", "-m", "--module", "--resolution",
+    "--prerelease", "--fork-strategy",
 })
 _GCLOUD_VALUE_OPTS = frozenset({
     "--project", "--account", "--configuration", "--impersonate-service-account",
@@ -261,6 +266,54 @@ _GCLOUD_VALUE_OPTS = frozenset({
     "--billing-project", "--zone", "--region", "--location", "--ssh-flag",
     "--ssh-key-file", "--ssh-key-expire-after", "--ssh-key-expiration", "--command",
 })
+
+
+def _parse_shell_invocation(words: list[str]) -> tuple[str | None, bool]:
+    """Parse a child-shell invocation (`sh`/`bash`/`zsh`/`dash`/`ksh`), returning `(c_command, reads_stdin)`."""
+    i = 1
+    saw_c = False
+    saw_s = False
+    while i < len(words):
+        tok = words[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok == "-":
+            return None, True
+        if tok == "+" or not tok.startswith(("-", "+")):
+            break
+        if tok.startswith("--"):
+            i += 2 if tok in _SHELL_LONG_VALUE_OPTS else 1
+            continue
+        body = tok[1:]
+        if tok.startswith("-"):
+            if "c" in body:
+                saw_c = True
+            if "s" in body:
+                saw_s = True
+        val_count = sum(1 for ch in body if ch in ("o", "O"))
+        i += 1 + val_count
+    if saw_c:
+        return (words[i] if i < len(words) else None), False
+    if saw_s:
+        return None, True
+    if i >= len(words) or words[i] == "-":
+        return None, True
+    return None, False
+
+
+def _command_reads_stdin_shell(command: str, *, _depth: int = 0) -> bool:
+    """True when `command` invokes a shell (`sh`, `bash -s`, ...) that executes commands from stdin."""
+    if _depth > 3 or not command:
+        return False
+    for part in split_command(command):
+        words, nested_body = _unwrap_extra_wrappers(part.words)
+        if words and os.path.basename(words[0]).lower() in _SHELL_WRAPPER_BINS:
+            if _parse_shell_invocation(words)[1]:
+                return True
+        if nested_body and _command_reads_stdin_shell(nested_body, _depth=_depth + 1):
+            return True
+    return False
 
 
 def _unwrap_extra_wrappers(words: list[str]) -> tuple[list[str], str | None]:
@@ -334,25 +387,9 @@ def _unwrap_extra_wrappers(words: list[str]) -> tuple[list[str], str | None]:
             if len(subcmds) >= 2 and subcmds[0] == "compute" and subcmds[1] == "ssh" and remote_cmd:
                 return [], remote_cmd
         if head in _SHELL_WRAPPER_BINS:
-            i = 1
-            saw_c = False
-            while i < len(cur):
-                tok = cur[i]
-                if tok == "--":
-                    i += 1
-                    break
-                if tok in ("-", "+") or not tok.startswith(("-", "+")):
-                    break
-                if tok.startswith("--"):
-                    i += 2 if tok in _SHELL_LONG_VALUE_OPTS else 1
-                    continue
-                body = tok[1:]
-                if tok.startswith("-") and "c" in body:
-                    saw_c = True
-                val_count = sum(1 for ch in body if ch in ("o", "O"))
-                i += 1 + val_count
-            if saw_c and i < len(cur):
-                return [], cur[i]
+            c_cmd, _ = _parse_shell_invocation(cur)
+            if c_cmd is not None:
+                return [], c_cmd
         break
     return cur, None
 
@@ -371,14 +408,21 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
         head = os.path.basename(words[0]).lower() if words else ""
         if head in binaries:
             return True
-        is_shell = head in _SHELL_WRAPPER_BINS
+        reads_stdin_shell = (
+            (head in _SHELL_WRAPPER_BINS and _parse_shell_invocation(words)[1])
+            or (bool(nested_body) and _command_reads_stdin_shell(nested_body, _depth=_depth + 1))
+        )
         if part.heredocs:
-            feeds_shell = is_shell
+            feeds_shell = reads_stdin_shell
             if not feeds_shell and part.sep == "|":
                 j = idx + 1
                 while j < len(parts):
-                    down_words, _ = unwrapped[j]
-                    if down_words and os.path.basename(down_words[0]).lower() in _SHELL_WRAPPER_BINS:
+                    down_words, down_nested = unwrapped[j]
+                    down_head = os.path.basename(down_words[0]).lower() if down_words else ""
+                    if (
+                        (down_head in _SHELL_WRAPPER_BINS and _parse_shell_invocation(down_words)[1])
+                        or (bool(down_nested) and _command_reads_stdin_shell(down_nested, _depth=_depth + 1))
+                    ):
                         feeds_shell = True
                         break
                     if parts[j].sep != "|":
@@ -388,7 +432,7 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                 for body in part.heredocs:
                     if _has_command_binary(body, binaries, _depth=_depth + 1):
                         return True
-        if is_shell and "<<<" in part.text:
+        if reads_stdin_shell and "<<<" in part.text:
             for inp in part.inputs:
                 if _has_command_binary(inp, binaries, _depth=_depth + 1):
                     return True
@@ -934,10 +978,12 @@ def _unescape_truncated_json_string(raw: str) -> str:
                                 continue
                             except ValueError:
                                 pass
-                        # Truncated right after high surrogate or mid-low-surrogate: drop incomplete pair.
-                        break
+                        # Unpaired high surrogate (or truncated mid-low-surrogate): skip only this escape.
+                        i += 6
+                        continue
                     if 0xDC00 <= code <= 0xDFFF:
-                        break
+                        i += 6
+                        continue
                     try:
                         out.append(json.loads(f'"{raw[i : i + 6]}"'))
                         i += 6
@@ -1426,6 +1472,31 @@ def load_events(
                 return cmd_text[:-3]
             return cmd_text
 
+        def _is_uuid_prefix(token: str) -> bool:
+            if not (1 <= len(token) <= 36):
+                return False
+            hex_chars = "0123456789abcdefABCDEF"
+            for pos, ch in enumerate(token):
+                if pos in (8, 13, 18, 23):
+                    if ch != "-":
+                        return False
+                elif ch not in hex_chars:
+                    return False
+            return True
+
+        def _is_ipv4_prefix(token: str) -> bool:
+            if not token or token.startswith(".") or ".." in token:
+                return False
+            octets = token.split(".")
+            if len(octets) > 4:
+                return False
+            for part in octets:
+                if part == "":
+                    continue
+                if not part.isdigit() or len(part) > 3 or int(part) > 255:
+                    return False
+            return True
+
         def _matches_truncated_redacted_prefix(prefix_cmd: str, hook_cmd: str) -> bool:
             """True when `prefix_cmd` matches `hook_cmd` up to a trailing partial UUID/IPv4/secret
             that was redacted into `<redacted-*>` in the complete hook command."""
@@ -1440,15 +1511,16 @@ def load_events(
             if not prefix_tail or any(ch.isspace() for ch in prefix_tail):
                 return False
             if hook_tail.startswith("<redacted-ip>"):
-                return bool(re.fullmatch(r"[0-9.]+", prefix_tail))
+                return _is_ipv4_prefix(prefix_tail)
             if hook_tail.startswith("<redacted-id>"):
-                return bool(re.fullmatch(r"[0-9A-Fa-f-]+", prefix_tail))
+                return _is_uuid_prefix(prefix_tail)
             if hook_tail.startswith(("<redacted-secret>", "<redacted-key>")):
                 return True
             return False
 
-        deferred_truncated.sort(key=lambda pair: -len(_trunc_prefix(str(pair[1].get("redacted_command") or ""))))
-        unmatched_truncated: list[tuple[int, dict[str, Any]]] = []
+        # Exact matches first, then order-independent maximum bipartite matching per (cli, session_id)
+        # prioritizing longest prefixes and exact startswith over partial-redaction matches.
+        by_session: dict[tuple[str, str], list[tuple[int, dict[str, Any]]]] = {}
         for idx, ev in deferred_truncated:
             ev_cli = str(ev.get("cli") or "").lower()
             sess = str(ev.get("session_id") or "")
@@ -1457,43 +1529,57 @@ def load_events(
             if sess and cmd and hook_counts.get(k, 0) > 0:
                 hook_counts[k] -= 1
                 continue
-            if sess and cmd:
-                prefix_cmd = _trunc_prefix(cmd)
-                matched_key = next(
-                    (
-                        hk
-                        for hk, cnt in hook_counts.items()
-                        if cnt > 0 and hk[0] == ev_cli and hk[1] == sess and prefix_cmd and hk[2].startswith(prefix_cmd)
-                    ),
-                    None,
-                )
-                if matched_key is not None:
-                    hook_counts[matched_key] -= 1
-                    continue
-            unmatched_truncated.append((idx, ev))
+            if not sess or not cmd:
+                kept_indices.add(idx)
+                continue
+            by_session.setdefault((ev_cli, sess), []).append((idx, ev))
 
-        for idx, ev in unmatched_truncated:
-            ev_cli = str(ev.get("cli") or "").lower()
-            sess = str(ev.get("session_id") or "")
-            cmd = str(ev.get("redacted_command") or "")
-            if sess and cmd:
-                prefix_cmd = _trunc_prefix(cmd)
-                matched_key = next(
-                    (
-                        hk
-                        for hk, cnt in hook_counts.items()
-                        if cnt > 0
-                        and hk[0] == ev_cli
-                        and hk[1] == sess
-                        and prefix_cmd
-                        and _matches_truncated_redacted_prefix(prefix_cmd, hk[2])
-                    ),
-                    None,
-                )
-                if matched_key is not None:
-                    hook_counts[matched_key] -= 1
-                    continue
-            kept_indices.add(idx)
+        for (ev_cli, sess), group_items in by_session.items():
+            group_items.sort(key=lambda pair: (-len(_trunc_prefix(str(pair[1].get("redacted_command") or ""))), pair[0]))
+            slots = [
+                hk
+                for hk in sorted(hook_counts)
+                if hk[0] == ev_cli and hk[1] == sess
+                for _ in range(hook_counts[hk])
+            ]
+            if not slots:
+                for idx, _ in group_items:
+                    kept_indices.add(idx)
+                continue
+            adj: list[list[int]] = []
+            for _, ev in group_items:
+                prefix_cmd = _trunc_prefix(str(ev.get("redacted_command") or ""))
+                exact_edges: list[int] = []
+                redacted_edges: list[int] = []
+                if prefix_cmd:
+                    for slot_idx, hk in enumerate(slots):
+                        if hk[2].startswith(prefix_cmd):
+                            exact_edges.append(slot_idx)
+                        elif _matches_truncated_redacted_prefix(prefix_cmd, hk[2]):
+                            redacted_edges.append(slot_idx)
+                adj.append(exact_edges + redacted_edges)
+            match_slot = [-1] * len(slots)
+            matched_left: set[int] = set()
+
+            def _augment(u: int, visited: set[int]) -> bool:
+                for v in adj[u]:
+                    if v in visited:
+                        continue
+                    visited.add(v)
+                    if match_slot[v] == -1 or _augment(match_slot[v], visited):
+                        match_slot[v] = u
+                        return True
+                return False
+
+            for u in range(len(group_items)):
+                if _augment(u, set()):
+                    matched_left.add(u)
+            for slot_idx, owner in enumerate(match_slot):
+                if owner != -1:
+                    hook_counts[slots[slot_idx]] -= 1
+            for u, (idx, _) in enumerate(group_items):
+                if u not in matched_left:
+                    kept_indices.add(idx)
 
         for idx, ev in enumerate(tr_window):
             if idx not in kept_indices:
@@ -1592,13 +1678,22 @@ def build_report(
 ) -> dict[str, Any]:
     """Rank the recent events where a person was asked, and total the guard refusals."""
     events = load_events(days=days, repo=None, cli=cli, include_transcripts=include_transcripts, path=path)
-    session_repos: dict[tuple[str, str], str] = {}
+    hook_session_repos: dict[tuple[str, str], str] = {}
+    transcript_session_repos: dict[tuple[str, str], dict[str, str]] = {}
     for ev in events:
         ev_cli = str(ev.get("cli") or "").lower()
         sess = str(ev.get("session_id") or "")
         ev_repo = str(ev.get("repo") or "")
-        if sess and ev_repo and ev_repo != "unknown" and (ev_cli, sess) not in session_repos:
-            session_repos[(ev_cli, sess)] = ev_repo
+        if not sess or not ev_repo or ev_repo == "unknown":
+            continue
+        if ev.get("source") != "transcript":
+            hook_session_repos.setdefault((ev_cli, sess), ev_repo)
+        else:
+            transcript_session_repos.setdefault((ev_cli, sess), {}).setdefault(ev_repo.lower(), ev_repo)
+    session_repos = dict(hook_session_repos)
+    for key, found in transcript_session_repos.items():
+        if key not in session_repos and len(found) == 1:
+            session_repos[key] = next(iter(found.values()))
     resolved_all: list[dict[str, Any]] = []
     for ev in events:
         ev_cli = str(ev.get("cli") or "").lower()
