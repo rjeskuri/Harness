@@ -176,6 +176,13 @@ def _quote_and_env_state_at(text: str, pos: int) -> tuple[str | None, bool, bool
             quote = ch
             i += 1
             continue
+        if ch == "#" and (i == 0 or text[i - 1] in " \t\n;|&("):
+            nl = text.find("\n", i)
+            if nl < 0 or nl >= pos:
+                return None, False, False
+            i = nl + 1
+            seg_start = i
+            continue
         if ch == "<" and (hd_match := HEREDOC_START.match(text, i)):
             delim = re.escape(re.sub(r"\\(.)|['\"]", r"\1", hd_match.group(2)))
             pending_heredocs.append(re.compile(("^\t*" if hd_match.group(1) else "^") + delim + r"$", re.M))
@@ -185,7 +192,53 @@ def _quote_and_env_state_at(text: str, pos: int) -> tuple[str | None, bool, bool
             if pending_heredocs:
                 end_j, ok = after_bodies(text, i, pending_heredocs)
                 if not ok or pos <= end_j:
-                    return None, True, False
+                    # Inside a heredoc body: determine line-local outer quote state up to `pos`
+                    # so quoted secrets like `env 'PASSWORD=abc DEMO_VALUE'` redact fully.
+                    line_start = text.rfind("\n", i, pos) + 1
+                    hd_q: str | None = None
+                    hd_esc = False
+                    k = line_start
+                    while k < pos:
+                        hc = text[k]
+                        if hd_q == "'":
+                            if hc == "'":
+                                hd_q = None
+                            k += 1
+                            continue
+                        if hd_q == "$'":
+                            if hd_esc:
+                                hd_esc = False
+                            elif hc == "\\":
+                                hd_esc = True
+                            elif hc == "'":
+                                hd_q = None
+                            k += 1
+                            continue
+                        if hd_esc:
+                            hd_esc = False
+                            k += 1
+                            continue
+                        if hc == "\\":
+                            hd_esc = True
+                            k += 1
+                            continue
+                        if hd_q == '"':
+                            if hc == '"':
+                                hd_q = None
+                            k += 1
+                            continue
+                        if hc == "#" and (k == line_start or text[k - 1] in " \t;|&("):
+                            return None, True, False
+                        if text.startswith("$'", k):
+                            hd_q = "$'"
+                            k += 2
+                            continue
+                        if hc in ("'", '"'):
+                            hd_q = hc
+                            k += 1
+                            continue
+                        k += 1
+                    return hd_q, True, False
                 pending_heredocs.clear()
                 i = end_j
                 seg_start = i
@@ -618,6 +671,20 @@ def _unwrap_extra_wrappers(words: list[str]) -> tuple[list[str], str | None]:
     return cur, None
 
 
+def _skip_backtick(text: str, start: int) -> int:
+    """Return index immediately after the closing unescaped backtick starting at `start`."""
+    n = len(text)
+    j = start + 1
+    while j < n:
+        if text[j] == "\\" and j + 1 < n:
+            j += 2
+            continue
+        if text[j] == "`":
+            return j + 1
+        j += 1
+    return n
+
+
 def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str | int | None]:
     """Evaluate unquoted input redirections in `text` left to right and return `(fd0_kind, payload)`,
     where `fd0_kind` is `"stdin"`, `"heredoc"` (with heredoc index), `"herestring"` (with decoded text),
@@ -678,6 +745,11 @@ def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str 
                     buf.append(_strip_surrogates(unescaped(quoted)))
                     j += len(quoted.group(0))
                     continue
+            if text.startswith(("<(", ">("), j):
+                end_ps = closing(text, j + 1, shell=1) + 1
+                buf.append(text[j:end_ps])
+                j = end_ps
+                continue
             if tc in ("'", '"'):
                 wq = tc
                 j += 1
@@ -712,6 +784,12 @@ def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str 
             i += 1
             continue
         if quote == '"':
+            if text.startswith("$(", i):
+                i = closing(text, i + 1, shell=1) + 1
+                continue
+            if ch == "`":
+                i = _skip_backtick(text, i)
+                continue
             if ch == '"':
                 quote = None
             i += 1
@@ -719,6 +797,12 @@ def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str 
         if text.startswith("$'", i):
             quote = "$'"
             i += 2
+            continue
+        if text.startswith(("$(", "<(", ">("), i):
+            i = closing(text, i + 1, shell=1) + 1
+            continue
+        if ch == "`":
+            i = _skip_backtick(text, i)
             continue
         if ch in ("'", '"'):
             quote = ch
@@ -735,7 +819,7 @@ def _eval_fd0_redirs(text: str, *, stop_at_sep: bool = False) -> tuple[str, str 
         if ch == "<":
             nxt = text[i + 1 : i + 2]
             if nxt == "(":
-                i += 2
+                i = closing(text, i + 1, shell=1) + 1
                 continue
             fd_start = i
             while fd_start > 0 and text[fd_start - 1].isascii() and text[fd_start - 1].isdigit():
@@ -786,6 +870,8 @@ def _text_has_non_stdin_fd0_redir(text: str, *, stop_at_sep: bool = False) -> bo
 def _text_has_stdout_redir(text: str, *, stop_at_sep: bool = False) -> bool:
     """True if `text` diverts FD 1 away from the pipe after evaluating unquoted output redirections
     left to right (so `2>&1 1>&2` and `1>&1` keep FD 1 connected, while `1>&2` and `1>/dev/null` divert it)."""
+    if ">" not in text:
+        return False
     fd_map: dict[str, str] = {"1": "pipe", "2": "stderr"}
     quote: str | None = None
     escaped = False
@@ -815,6 +901,12 @@ def _text_has_stdout_redir(text: str, *, stop_at_sep: bool = False) -> bool:
             i += 1
             continue
         if quote == '"':
+            if text.startswith("$(", i):
+                i = closing(text, i + 1, shell=1) + 1
+                continue
+            if ch == "`":
+                i = _skip_backtick(text, i)
+                continue
             if ch == '"':
                 quote = None
             i += 1
@@ -822,6 +914,12 @@ def _text_has_stdout_redir(text: str, *, stop_at_sep: bool = False) -> bool:
         if text.startswith("$'", i):
             quote = "$'"
             i += 2
+            continue
+        if text.startswith(("$(", "<(", ">("), i):
+            i = closing(text, i + 1, shell=1) + 1
+            continue
+        if ch == "`":
+            i = _skip_backtick(text, i)
             continue
         if ch in ("'", '"'):
             quote = ch
@@ -873,17 +971,35 @@ def _text_has_stdout_redir(text: str, *, stop_at_sep: bool = False) -> bool:
     return fd_map.get("1") != "pipe"
 
 
-def _top_level_subshell_redirs(command: str) -> list[tuple[bool, bool]]:
-    """For each top-level subshell `(...)` in `command` (matching `split_command`'s top-level `(` markers
-    in order), report `(stdin_redirected, stdout_redirected)` from redirections immediately following `)`."""
-    flags: list[tuple[bool, bool]] = []
+_NON_STDIN_PASSTHROUGH_BINS = frozenset({
+    "true", "false", ":", "echo", "printf", "sleep", "test", "[",
+    "pwd", "cd", "export", "unset", "local", "return", "exit", "shift",
+    "date", "uname", "hostname", "id", "whoami", "mkdir", "rmdir", "touch",
+    "rm", "cp", "mv", "ln", "chmod", "chown",
+})
+
+
+def _extract_subshell_heredoc(command: str, line_start: int, suffix_start: int, target_idx: int) -> str | None:
+    """Extract the `target_idx`-th heredoc body attached to the redirection suffix starting at `suffix_start`."""
+    nl = command.find("\n", suffix_start)
+    if nl < 0:
+        return None
+    specs: list[tuple[str, bool]] = []
+    pre_count = 0
     quote: str | None = None
     escaped = False
-    i = 0
-    n = len(command)
-    while i < n:
+    i = line_start
+    while i < nl:
         ch = command[i]
         if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == "$'":
+            if ch == "\\":
+                i += 2 if i + 1 < nl else 1
+                continue
             if ch == "'":
                 quote = None
             i += 1
@@ -901,6 +1017,91 @@ def _top_level_subshell_redirs(command: str) -> list[tuple[bool, bool]]:
                 quote = None
             i += 1
             continue
+        if command.startswith("$'", i):
+            quote = "$'"
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "#" and (i == line_start or command[i - 1] in " \t;|&("):
+            break
+        if ch == "<" and (hd := HEREDOC_START.match(command, i)):
+            delim = re.sub(r"\\(.)|['\"]", r"\1", hd.group(2))
+            specs.append((delim, bool(hd.group(1))))
+            if i < suffix_start:
+                pre_count += 1
+            i = hd.end()
+            continue
+        i += 1
+    want = pre_count + target_idx
+    if want >= len(specs):
+        return None
+    pos = nl + 1
+    n = len(command)
+    for idx_s, (delim, strip_tabs) in enumerate(specs):
+        body: list[str] = []
+        while pos < n:
+            end_l = command.find("\n", pos)
+            end_l = n if end_l < 0 else end_l
+            line = command[pos:end_l]
+            pos = end_l + 1
+            if (line.lstrip("\t") if strip_tabs else line) == delim:
+                break
+            body.append(line)
+        if idx_s == want:
+            return "\n".join(body)
+    return None
+
+
+def _top_level_subshell_redirs(command: str) -> list[tuple[bool, bool, str | None]]:
+    """For each top-level subshell `(...)` in `command` (matching `split_command`'s top-level `(` markers
+    in order), report `(stdin_redirected, stdout_redirected, stdin_payload)` from redirections immediately
+    following `)`."""
+    flags: list[tuple[bool, bool, str | None]] = []
+    quote: str | None = None
+    escaped = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == "$'":
+            if ch == "\\":
+                i += 2 if i + 1 < n else 1
+                continue
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if quote == '"':
+            if command.startswith("$(", i):
+                i = closing(command, i + 1, shell=1) + 1
+                continue
+            if ch == "`":
+                i = _skip_backtick(command, i)
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if command.startswith("$'", i):
+            quote = "$'"
+            i += 2
+            continue
         if ch in ("'", '"'):
             quote = ch
             i += 1
@@ -912,15 +1113,26 @@ def _top_level_subshell_redirs(command: str) -> list[tuple[bool, bool]]:
         if command.startswith(("$(", "<(", ">("), i):
             i = closing(command, i + 1, shell=1) + 1
             continue
+        if ch == "`":
+            i = _skip_backtick(command, i)
+            continue
         if command.startswith("((", i) and arithmetic(command, i):
             i = closing(command, i, shell=0) + 1
             continue
         if ch == "(":
             close_pos = closing(command, i, shell=1)
             suffix = command[close_pos + 1 :] if close_pos < n else ""
+            fd0_kind, fd0_val = _eval_fd0_redirs(suffix, stop_at_sep=True)
+            sub_payload: str | None = None
+            if fd0_kind == "herestring" and isinstance(fd0_val, str):
+                sub_payload = fd0_val
+            elif fd0_kind == "heredoc" and isinstance(fd0_val, int) and close_pos < n:
+                line_start = command.rfind("\n", 0, close_pos + 1) + 1
+                sub_payload = _extract_subshell_heredoc(command, line_start, close_pos + 1, fd0_val)
             flags.append((
-                _text_has_non_stdin_fd0_redir(suffix, stop_at_sep=True),
+                fd0_kind != "stdin",
                 _text_has_stdout_redir(suffix, stop_at_sep=True),
+                sub_payload,
             ))
         i += 1
     return flags
@@ -936,19 +1148,192 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
     unwrapped = [_unwrap_extra_wrappers(part.words) for part in parts]
     subshell_redirs = _top_level_subshell_redirs(sanitized)
     open_marker_stdin_redir: dict[int, bool] = {}
+    open_marker_stdin_payload: dict[int, str] = {}
     close_marker_stdout_redir: dict[int, bool] = {}
     open_seen = 0
     marker_stack: list[bool] = []
     for p_idx, p_obj in enumerate(parts):
         if p_obj.marker == "(":
-            in_r, out_r = subshell_redirs[open_seen] if open_seen < len(subshell_redirs) else (False, False)
+            if open_seen < len(subshell_redirs):
+                in_r, out_r, sub_pay = subshell_redirs[open_seen]
+            else:
+                in_r, out_r, sub_pay = False, False, None
             open_marker_stdin_redir[p_idx] = in_r
+            if sub_pay is not None:
+                open_marker_stdin_payload[p_idx] = sub_pay
             marker_stack.append(out_r)
             open_seen += 1
         elif p_obj.marker == ")":
             close_marker_stdout_redir[p_idx] = marker_stack.pop() if marker_stack else False
 
+    def _reads_upstream_stdin(p_obj: Any, p_words: list[str], p_nested: str | None) -> bool:
+        # If the downstream command explicitly redirects FD 0 (`<`, `0<`, `<<`, `<<<`, `<&-`) away from stdin,
+        # it does not read the upstream pipe as its script.
+        if _text_has_non_stdin_fd0_redir(p_obj.text):
+            return False
+        p_head = os.path.basename(p_words[0]).lower() if p_words else ""
+        return (
+            (p_head in _SHELL_WRAPPER_BINS and _parse_shell_invocation(p_words)[1])
+            or (bool(p_nested) and _command_reads_stdin_shell(p_nested, _depth=_depth + 1))
+        )
+
+    def _enclosing_close(start_idx: int) -> int:
+        """Return the index of the closing `)` for the subshell enclosing `start_idx`, or -1 if top-level."""
+        depth = 0
+        k = start_idx
+        while k < len(parts):
+            mk = parts[k].marker
+            if mk == "(":
+                depth += 1
+            elif mk == ")":
+                if depth > 0:
+                    depth -= 1
+                else:
+                    return k
+            k += 1
+        return -1
+
+    def _pipe_syntax_after_close(close_idx: int) -> int:
+        """Return the part index where a pipe (`|`, not `||`) syntactically follows closing `)` at
+        `close_idx`, or -1 when no pipe immediately follows (stopping at an outer `)`)."""
+        k = close_idx + 1
+        if k < len(parts) and not parts[k].marker and not parts[k].words:
+            return (k + 1) if parts[k].sep == "|" else -1
+        while k < len(parts) and parts[k].marker == "(":
+            k += 1
+        if k >= len(parts) or parts[k].marker == ")":
+            return -1
+        after_close = parts[k].lead.rsplit(")", 1)[-1]
+        if after_close.startswith("|") and not after_close.startswith("||"):
+            return close_idx + 1
+        return -1
+
+    def _pipe_after_close(close_idx: int) -> int:
+        """Return the part index where stdout flows into a pipe (`|`, not `||`) after closing `)` at
+        `close_idx`, or -1 when no pipe continues or post-subshell redirections divert FD-1 stdout."""
+        if close_marker_stdout_redir.get(close_idx, False):
+            return -1
+        k = close_idx + 1
+        if k < len(parts) and not parts[k].marker and not parts[k].words:
+            if _text_has_stdout_redir(parts[k].text):
+                return -1
+        return _pipe_syntax_after_close(close_idx)
+
+    def _trace_downstream_pipe(scan_start: int, initial_stack: list[list[bool]] | None = None) -> bool:
+        """True if stdout/stdin entering at `scan_start` reaches a downstream shell reading stdin."""
+        j = scan_start
+        # Each subshell frame stores `[wrapper_stdin_redir, forwarded_to_stdout, inner_pipe_alive]`.
+        sub_stack: list[list[bool]] = [list(f) for f in initial_stack] if initial_stack else []
+        while j < len(parts):
+            marker = parts[j].marker
+            if marker == "(":
+                is_redir = open_marker_stdin_redir.get(j, False)
+                if not sub_stack:
+                    if is_redir:
+                        break
+                    sub_stack.append([False, False, False])
+                else:
+                    # Determine if this nested subshell receives stdin from the parent's internal pipe.
+                    prev_p = parts[j - 1] if j > 0 else None
+                    from_parent_pipe = bool(
+                        prev_p is not None
+                        and (
+                            prev_p.sep == "|"
+                            or (prev_p.marker == ")" and _pipe_syntax_after_close(j - 1) != -1)
+                        )
+                    )
+                    parent_frame = sub_stack[-1]
+                    parent_blocks = (not parent_frame[2]) if from_parent_pipe else parent_frame[0]
+                    sub_stack.append([parent_blocks or is_redir, False, False])
+                j += 1
+                continue
+            if marker == ")":
+                closed_frame = sub_stack.pop() if sub_stack else None
+                if not sub_stack:
+                    if closed_frame is not None and not closed_frame[1]:
+                        break
+                    if close_marker_stdout_redir.get(j, False):
+                        break
+                    nxt_after = _pipe_after_close(j)
+                    if nxt_after != -1:
+                        j = nxt_after
+                        continue
+                    k_next = j + 1
+                    if k_next < len(parts) and not parts[k_next].marker and not parts[k_next].words:
+                        if _text_has_stdout_redir(parts[k_next].text):
+                            break
+                        k_next += 1
+                    # Earlier stdout inside an enclosing subshell still flows out of its closing `)`,
+                    # even if later commands (e.g. `; echo done >&2`) run before the outer `)`.
+                    outer_close = _enclosing_close(k_next)
+                    if outer_close != -1:
+                        j = outer_close
+                        continue
+                    break
+                child_out = bool(
+                    closed_frame is not None
+                    and closed_frame[1]
+                    and not close_marker_stdout_redir.get(j, False)
+                )
+                nxt_syn = _pipe_syntax_after_close(j)
+                if nxt_syn != -1:
+                    sub_stack[-1][2] = child_out and (_pipe_after_close(j) != -1)
+                    j = nxt_syn
+                    continue
+                sub_stack[-1][2] = False
+                if child_out:
+                    sub_stack[-1][1] = True
+                j += 1
+                continue
+            cmd_disconnects_stdin = bool(
+                parts[j].words and _text_has_non_stdin_fd0_redir(parts[j].text)
+            )
+            down_words, down_nested = unwrapped[j]
+            down_head = os.path.basename(down_words[0]).lower() if down_words else ""
+            if not sub_stack:
+                if cmd_disconnects_stdin:
+                    break
+                if _reads_upstream_stdin(parts[j], down_words, down_nested):
+                    return True
+                if down_head in _NON_STDIN_PASSTHROUGH_BINS:
+                    break
+                if parts[j].words and _text_has_stdout_redir(parts[j].text):
+                    break
+                if parts[j].sep == "|":
+                    j += 1
+                    continue
+                outer_close = _enclosing_close(j + 1)
+                if outer_close != -1:
+                    j = outer_close
+                    continue
+                break
+            # Inside a subshell: track exact stdin -> inner pipe -> subshell stdout flow.
+            frame = sub_stack[-1]
+            from_inner_pipe = parts[j].lead.endswith("|") and not parts[j].lead.endswith("||")
+            reads_here = (frame[2] if from_inner_pipe else not frame[0]) and not cmd_disconnects_stdin
+            if reads_here and _reads_upstream_stdin(parts[j], down_words, down_nested):
+                return True
+            writes_stdout = (
+                reads_here
+                and bool(parts[j].words)
+                and down_head not in _NON_STDIN_PASSTHROUGH_BINS
+                and not _text_has_stdout_redir(parts[j].text)
+            )
+            if parts[j].sep == "|":
+                frame[2] = writes_stdout
+            else:
+                frame[2] = False
+                if writes_stdout:
+                    frame[1] = True
+            j += 1
+        return False
+
     for idx, (part, (words, nested_body)) in enumerate(zip(parts, unwrapped)):
+        if part.marker == "(" and idx in open_marker_stdin_payload:
+            if _trace_downstream_pipe(idx + 1, [[False, False, False]]):
+                if _has_command_binary(open_marker_stdin_payload[idx], binaries, _depth=_depth + 1):
+                    return True
+            continue
         if nested_body and _has_command_binary(nested_body, binaries, _depth=_depth + 1):
             return True
         head = os.path.basename(words[0]).lower() if words else ""
@@ -958,60 +1343,6 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
             (head in _SHELL_WRAPPER_BINS and _parse_shell_invocation(words)[1])
             or (bool(nested_body) and _command_reads_stdin_shell(nested_body, _depth=_depth + 1))
         )
-
-        def _reads_upstream_stdin(p_obj: Any, p_words: list[str], p_nested: str | None) -> bool:
-            # If the downstream command explicitly redirects FD 0 (`<`, `0<`, `<<`, `<<<`, `<&-`) away from stdin,
-            # it does not read the upstream pipe as its script.
-            if _text_has_non_stdin_fd0_redir(p_obj.text):
-                return False
-            p_head = os.path.basename(p_words[0]).lower() if p_words else ""
-            return (
-                (p_head in _SHELL_WRAPPER_BINS and _parse_shell_invocation(p_words)[1])
-                or (bool(p_nested) and _command_reads_stdin_shell(p_nested, _depth=_depth + 1))
-            )
-
-        def _enclosing_close(start_idx: int) -> int:
-            """Return the index of the closing `)` for the subshell enclosing `start_idx`, or -1 if top-level."""
-            depth = 0
-            k = start_idx
-            while k < len(parts):
-                mk = parts[k].marker
-                if mk == "(":
-                    depth += 1
-                elif mk == ")":
-                    if depth > 0:
-                        depth -= 1
-                    else:
-                        return k
-                k += 1
-            return -1
-
-        def _pipe_syntax_after_close(close_idx: int) -> int:
-            """Return the part index where a pipe (`|`, not `||`) syntactically follows closing `)` at
-            `close_idx`, or -1 when no pipe immediately follows (stopping at an outer `)`)."""
-            k = close_idx + 1
-            if k < len(parts) and not parts[k].marker and not parts[k].words:
-                return (k + 1) if parts[k].sep == "|" else -1
-            while k < len(parts) and parts[k].marker == "(":
-                k += 1
-            if k >= len(parts) or parts[k].marker == ")":
-                return -1
-            after_close = parts[k].lead.rsplit(")", 1)[-1]
-            if after_close.startswith("|") and not after_close.startswith("||"):
-                return close_idx + 1
-            return -1
-
-        def _pipe_after_close(close_idx: int) -> int:
-            """Return the part index where stdout flows into a pipe (`|`, not `||`) after closing `)` at
-            `close_idx`, or -1 when no pipe continues or post-subshell redirections divert FD-1 stdout."""
-            if close_marker_stdout_redir.get(close_idx, False):
-                return -1
-            k = close_idx + 1
-            if k < len(parts) and not parts[k].marker and not parts[k].words:
-                if _text_has_stdout_redir(parts[k].text):
-                    return -1
-            return _pipe_syntax_after_close(close_idx)
-
         fd0_kind, fd0_val = _eval_fd0_redirs(part.text)
         active_payloads: list[str] = []
         if fd0_kind == "heredoc" and isinstance(fd0_val, int) and fd0_val < len(part.heredocs):
@@ -1020,7 +1351,7 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
             active_payloads.append(fd0_val)
         if active_payloads:
             feeds_shell = reads_stdin_shell
-            if not feeds_shell and not _text_has_stdout_redir(part.text):
+            if not feeds_shell and head not in _NON_STDIN_PASSTHROUGH_BINS and not _text_has_stdout_redir(part.text):
                 scan_start = -1
                 if part.sep == "|":
                     scan_start = idx + 1
@@ -1045,107 +1376,7 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                                     break
                         k += 1
                 if scan_start != -1:
-                    j = scan_start
-                    # Each subshell frame stores `[wrapper_stdin_redir, forwarded_to_stdout, inner_pipe_alive]`.
-                    sub_stack: list[list[bool]] = []
-                    while j < len(parts):
-                        marker = parts[j].marker
-                        if marker == "(":
-                            is_redir = open_marker_stdin_redir.get(j, False)
-                            if not sub_stack:
-                                if is_redir:
-                                    break
-                                sub_stack.append([False, False, False])
-                            else:
-                                # Determine if this nested subshell receives stdin from the parent's internal pipe.
-                                prev_p = parts[j - 1] if j > 0 else None
-                                from_parent_pipe = bool(
-                                    prev_p is not None
-                                    and (
-                                        prev_p.sep == "|"
-                                        or (prev_p.marker == ")" and _pipe_syntax_after_close(j - 1) != -1)
-                                    )
-                                )
-                                parent_frame = sub_stack[-1]
-                                parent_blocks = (not parent_frame[2]) if from_parent_pipe else parent_frame[0]
-                                sub_stack.append([parent_blocks or is_redir, False, False])
-                            j += 1
-                            continue
-                        if marker == ")":
-                            closed_frame = sub_stack.pop() if sub_stack else None
-                            if not sub_stack:
-                                if closed_frame is not None and not closed_frame[1]:
-                                    break
-                                if close_marker_stdout_redir.get(j, False):
-                                    break
-                                nxt_after = _pipe_after_close(j)
-                                if nxt_after != -1:
-                                    j = nxt_after
-                                    continue
-                                k_next = j + 1
-                                if k_next < len(parts) and not parts[k_next].marker and not parts[k_next].words:
-                                    if _text_has_stdout_redir(parts[k_next].text):
-                                        break
-                                    k_next += 1
-                                # Earlier stdout inside an enclosing subshell still flows out of its closing `)`,
-                                # even if later commands (e.g. `; echo done >&2`) run before the outer `)`.
-                                outer_close = _enclosing_close(k_next)
-                                if outer_close != -1:
-                                    j = outer_close
-                                    continue
-                                break
-                            child_out = bool(
-                                closed_frame is not None
-                                and closed_frame[1]
-                                and not close_marker_stdout_redir.get(j, False)
-                            )
-                            nxt_syn = _pipe_syntax_after_close(j)
-                            if nxt_syn != -1:
-                                sub_stack[-1][2] = child_out and (_pipe_after_close(j) != -1)
-                                j = nxt_syn
-                                continue
-                            sub_stack[-1][2] = False
-                            if child_out:
-                                sub_stack[-1][1] = True
-                            j += 1
-                            continue
-                        cmd_disconnects_stdin = bool(
-                            parts[j].words and _text_has_non_stdin_fd0_redir(parts[j].text)
-                        )
-                        if not sub_stack:
-                            if cmd_disconnects_stdin:
-                                break
-                            down_words, down_nested = unwrapped[j]
-                            if _reads_upstream_stdin(parts[j], down_words, down_nested):
-                                feeds_shell = True
-                                break
-                            if parts[j].words and _text_has_stdout_redir(parts[j].text):
-                                break
-                            if parts[j].sep == "|":
-                                j += 1
-                                continue
-                            outer_close = _enclosing_close(j + 1)
-                            if outer_close != -1:
-                                j = outer_close
-                                continue
-                            break
-                        # Inside a subshell: track exact stdin -> inner pipe -> subshell stdout flow.
-                        frame = sub_stack[-1]
-                        from_inner_pipe = parts[j].lead.endswith("|") and not parts[j].lead.endswith("||")
-                        reads_here = (frame[2] if from_inner_pipe else not frame[0]) and not cmd_disconnects_stdin
-                        if reads_here:
-                            down_words, down_nested = unwrapped[j]
-                            if _reads_upstream_stdin(parts[j], down_words, down_nested):
-                                feeds_shell = True
-                                break
-                        writes_stdout = reads_here and bool(parts[j].words) and not _text_has_stdout_redir(parts[j].text)
-                        if parts[j].sep == "|":
-                            frame[2] = writes_stdout
-                        else:
-                            frame[2] = False
-                            if writes_stdout:
-                                frame[1] = True
-                        j += 1
+                    feeds_shell = _trace_downstream_pipe(scan_start)
             if feeds_shell:
                 for body in active_payloads:
                     if _has_command_binary(body, binaries, _depth=_depth + 1):
@@ -1518,7 +1749,7 @@ def _is_noisy_event(ev: dict[str, Any]) -> bool:
         cmd = str(ev.get("redacted_command") or "")
         lossy = not cmd or cmd.endswith("…") or "chain_newline" in ev_flags or "<redacted-" in cmd
         stale_ask = bool(ev.get("ask_first")) and lossy
-        if not stale_ask and "chain_newline" not in ev_flags and is_auto_allowed(cmd):
+        if not stale_ask and not (lossy and ev_flags) and is_auto_allowed(cmd):
             return True
     return False
 
@@ -1920,7 +2151,7 @@ def _unwrap_shell_command(command: Any) -> str:
     if isinstance(command, list):
         if len(command) == 3 and Path(str(command[0])).name in ("sh", "bash", "zsh") and command[1] in ("-c", "-lc"):
             return str(command[2])
-        return " ".join(str(tok) for tok in command)
+        return shlex.join(str(tok) for tok in command)
     return str(command or "")
 
 

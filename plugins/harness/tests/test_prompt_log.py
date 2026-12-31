@@ -2533,6 +2533,115 @@ class TestPromptLog(unittest.TestCase):
                 prompt_log.is_ask_first("cat <<< 'mail demo' | cat; (bash /dev/stdin)")
             )
 
+    def test_codex_round23_edge_cases(self):
+        import datetime as dt
+        import sqlite3
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            now = dt.datetime.now(dt.timezone.utc)
+            now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # 1) Quoted secrets inside heredocs and after `# don't` comments must redact completely.
+            hd_env = "cat <<'EOF'\nenv 'PASSWORD=abc DEMO_VALUE'\nEOF"
+            hd_env_red = prompt_log.redact_text(hd_env, shell_command=True)
+            self.assertNotIn("DEMO_VALUE", hd_env_red, hd_env_red)
+            self.assertIn("<redacted-secret>", hd_env_red, hd_env_red)
+
+            comment_pw = "# don't log\nPASSWORD='abc DEMO_VALUE'"
+            comment_pw_red = prompt_log.redact_text(comment_pw, shell_command=True)
+            self.assertNotIn("DEMO_VALUE", comment_pw_red, comment_pw_red)
+            self.assertIn("<redacted-secret>", comment_pw_red, comment_pw_red)
+
+            # 2) Codex argv list flattening must preserve argument boundaries so spaces in secrets don't leak.
+            codex_home = self.home / ".codex-r23"
+            sess_dir = codex_home / "sessions" / "2026" / "12" / "31"
+            sess_dir.mkdir(parents=True, exist_ok=True)
+            con = sqlite3.connect(codex_home / "logs_2.sqlite")
+            con.execute(
+                "CREATE TABLE logs (ts INTEGER, thread_id TEXT, target TEXT, feedback_log_body TEXT)"
+            )
+            con.execute(
+                "INSERT INTO logs VALUES (?, ?, ?, ?)",
+                (
+                    int(now.timestamp()),
+                    "tid-r23",
+                    "codex_core::session::handlers",
+                    'Submission thread_id=tid-r23 operation="exec_approval" op=ExecApproval { id: "exec-r23", decision: approved }',
+                ),
+            )
+            con.commit()
+            con.close()
+            (sess_dir / "rollout-tid-r23.jsonl").write_text(
+                json.dumps({
+                    "timestamp": now_iso,
+                    "payload": {
+                        "item": {
+                            "type": "CommandExecution",
+                            "id": "exec-r23",
+                            "cwd": str(self.home / "repo"),
+                            "command": ["env", "PASSWORD=alpha DEMO_TAIL", "tool"],
+                        }
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            codex_events = prompt_log.scan_codex_approvals(since_days=7, codex_home=codex_home)
+            self.assertEqual(len(codex_events), 1, codex_events)
+            self.assertEqual(codex_events[0]["prefix"], "tool", codex_events[0])
+            self.assertNotIn("DEMO_TAIL", codex_events[0]["redacted_command"], codex_events[0])
+            self.assertIn("<redacted-secret>", codex_events[0]["redacted_command"], codex_events[0])
+
+            # 3) Redacting `$VALUE` inside a recorded `sandbox_bypass` prompt must NOT cause build_report() to drop it.
+            exp_log = self.home / ".claude" / "harness" / "prompts" / "events-r23-exp.jsonl"
+            recorded = prompt_log.record_prompt(
+                "gemini",
+                repo="Harness",
+                source="sandbox_bypass",
+                tool="run_command",
+                command='python3 app.py "PASSWORD=abc $VALUE"',
+                ts=now_iso,
+                path=exp_log,
+            )
+            self.assertTrue(recorded)
+            exp_rep = prompt_log.build_report(days=7, path=exp_log)
+            self.assertEqual(exp_rep["total_events"], 1, exp_rep)
+            self.assertNotIn("$VALUE", json.dumps(exp_rep))
+
+            # 4) Redirections inside `$(...)` / backticks must NOT disconnect downstream shell stdin,
+            # while `< <(echo 'echo ok')` process-substitution redirection DOES override FD 0.
+            self.assertTrue(
+                prompt_log.is_ask_first("cat <<< 'mail demo' | bash /dev/stdin $(wc -l < /dev/null)")
+            )
+            self.assertTrue(
+                prompt_log.is_ask_first('cat <<< \'mail demo\' | bash /dev/stdin "$(wc -l < /dev/null)"')
+            )
+            self.assertTrue(
+                prompt_log.is_ask_first("cat <<< 'mail demo' | bash /dev/stdin `wc -l < /dev/null`")
+            )
+            self.assertFalse(
+                prompt_log.is_ask_first("cat <<< 'mail demo' | bash /dev/stdin < <(echo 'echo ok')")
+            )
+
+            # 5) Non-stdin-forwarding commands (`true`, `echo`) do not pass piped payload to downstream shell.
+            self.assertFalse(
+                prompt_log.is_ask_first("(cat <<< 'mail demo' | true; echo done >&2) | bash /dev/stdin")
+            )
+            self.assertFalse(
+                prompt_log.is_ask_first("(cat <<< 'mail demo' | echo 'echo ok'; echo done >&2) | bash /dev/stdin")
+            )
+            self.assertFalse(
+                prompt_log.is_ask_first("cat <<< 'mail demo' | (echo 'echo ok') | bash /dev/stdin")
+            )
+
+            # 6) Subshell-level `<<<` and `<<` redirections feed inner stdin shells and downstream pipes.
+            self.assertTrue(prompt_log.is_ask_first("(bash /dev/stdin) <<< 'mail demo'"))
+            self.assertTrue(prompt_log.is_ask_first("(cat) <<< 'mail demo' | bash /dev/stdin"))
+            self.assertTrue(prompt_log.is_ask_first("(bash /dev/stdin) <<'EOF'\nmail demo\nEOF"))
+            self.assertFalse(prompt_log.is_ask_first("(bash /dev/stdin </dev/null) <<< 'mail demo'"))
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | (bash /dev/stdin) <<< 'echo ok'"))
+
 
 if __name__ == "__main__":
     unittest.main()
