@@ -1967,6 +1967,91 @@ class TestPromptLog(unittest.TestCase):
             self.assertTrue(prompt_log.is_ask_first("cat <<< 'mail -s hi user@example.com' | (bash /dev/stdin)"))
             self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail reminder' | (echo a); bash /dev/stdin"))
 
+    def test_codex_round10_edge_cases(self):
+        import datetime as dt
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # 1) One-sided whitespace inside quoted args (`curl --data 'password= DEMO_VALUE'`) must still redact,
+            # while empty shell env assignments (`GH_TOKEN= git status`, `GH_TOKEN= TOOL_SECRET="a\nb`) stay intact.
+            self.assertEqual(
+                prompt_log.redact_text("curl --data 'password= DEMO_VALUE' https://example.org"),
+                "curl --data 'password= <redacted-secret>' https://example.org",
+            )
+            self.assertEqual(prompt_log.analyze_command("GH_TOKEN= git status")[0], "git status")
+            self.assertEqual(
+                prompt_log.redact_text('GH_TOKEN= TOOL_SECRET="first\nsecond'),
+                "GH_TOKEN= TOOL_SECRET=<redacted-secret>",
+            )
+
+            # 2) Truncated reconciliation prefers same-repo and same-ask_first affinity even when a weaker candidate sorts earlier.
+            tr_sess = "round10-trunc-affinity"
+            tr_log = self.home / ".claude" / "harness" / "prompts" / "events-r10-aff.jsonl"
+            prompt_log.record_prompt(
+                "gemini",
+                repo="RepoB",
+                session_id=tr_sess,
+                source="sandbox_bypass",
+                tool="run_command",
+                command="curl https://example.com/long-endpoint",
+                ts=now_iso,
+                path=tr_log,
+            )
+            t_a = {
+                "ts": now_iso, "cli": "gemini", "repo": "RepoA", "session_id": tr_sess,
+                "source": "transcript", "tool": "run_command", "prefix": "curl", "shape_flags": [],
+                "ask_first": False, "redacted_command": "curl https://example.com/long",
+                "reason": "BypassSandbox approval requested", "_truncated_command": True,
+            }
+            t_b = dict(t_a, repo="RepoB")
+            for seq in ([t_a, t_b], [t_b, t_a]):
+                with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=seq):
+                    rep_aff = prompt_log.build_report(days=7, include_transcripts=True, path=tr_log)
+                self.assertEqual(rep_aff["by_repo"], {"RepoA": 1, "RepoB": 1}, rep_aff)
+
+            # 2b) Truncated RepoA/repoa with differing ask_first preserves ask_first_boundary in both orders.
+            ask_sess = "round10-trunc-ask"
+            ask_log = self.home / ".claude" / "harness" / "prompts" / "events-r10-ask.jsonl"
+            prompt_log.record_prompt(
+                "gemini",
+                repo="RepoA",
+                session_id=ask_sess,
+                source="sandbox_bypass",
+                tool="run_command",
+                command="/bin/echo mail -s hi user@example.com --extra",
+                ts=now_iso,
+                path=ask_log,
+            )
+            ta_ml = {
+                "ts": now_iso, "cli": "gemini", "repo": "RepoA", "session_id": ask_sess,
+                "source": "transcript", "tool": "run_command", "prefix": "echo",
+                "shape_flags": ["abs_bin_path", "chain_newline"], "ask_first": True,
+                "redacted_command": "/bin/echo mail -s hi user@example.com",
+                "reason": "BypassSandbox approval requested", "_truncated_command": True,
+            }
+            ta_plain = {
+                "ts": now_iso, "cli": "gemini", "repo": "repoa", "session_id": ask_sess,
+                "source": "transcript", "tool": "run_command", "prefix": "echo",
+                "shape_flags": ["abs_bin_path"], "ask_first": False,
+                "redacted_command": "/bin/echo mail -s hi user@example.com",
+                "reason": "BypassSandbox approval requested", "_truncated_command": True,
+            }
+            for seq in ([ta_ml, ta_plain], [ta_plain, ta_ml]):
+                with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=seq):
+                    rep_ask = prompt_log.build_report(days=7, include_transcripts=True, path=ask_log)
+                causes = sorted((c["cause"], c["count"]) for c in rep_ask["clusters"])
+                self.assertEqual(causes, [("abs_bin_path", 1), ("ask_first_boundary", 1)], rep_ask)
+
+            # 3) Pipelines continuing past a subshell detect ask-first; `; (bash /dev/stdin)` does not.
+            self.assertTrue(prompt_log.is_ask_first("cat <<< 'mail demo' | (cat) | (bash /dev/stdin)"))
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | (cat); (bash /dev/stdin)"))
+
+            # 4) Redirected subshell stdin (`</dev/null`) does NOT read piped here-string as script.
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail reminder' | (bash /dev/stdin </dev/null)"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -43,10 +43,12 @@ _TOKEN_RE = re.compile(
 _BEARER_RE = re.compile(r"(\bBearer\s+)[^\s'\"\\]+", re.IGNORECASE)
 _URL_CRED_RE = re.compile(r"(https?://[^/\s:@'\"\\]+:)([^/\s@'\"\\]+)(@)", re.IGNORECASE)
 _KV_SECRET_RE = re.compile(
-    r"(\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH_KEY|PRIVATE_KEY|ACCESS_KEY)"
-    r"(?:\s*=\s*(?=['\"])|\s+=\s+|\s*=))"
-    r"(?:'[^']*(?:'|$)|\"(?:\\[\s\S]|[^\"\\])*(?:\\)?(?:\"|$)|[^\s;]+)",
+    r"(\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH_KEY|PRIVATE_KEY|ACCESS_KEY)\s*=\s*)"
+    r"('[^']*(?:'|$)|\"(?:\\[\s\S]|[^\"\\])*(?:\\)?(?:\"|$)|(?![A-Za-z_][A-Za-z0-9_]*=)[^\s;'\"`]+)",
     re.IGNORECASE,
+)
+_SHELL_ENV_PREFIX_RE = re.compile(
+    r"(?:^|[;&|(\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"(?:\\[\s\S]|[^\"\\])*\"|[^\s;'\"`]*)\s+)*$"
 )
 _FLAG_SECRET_RE = re.compile(
     r"(--(?:token|password|passwd|secret|api-key|auth-token)(?:=|\s+))"
@@ -121,11 +123,42 @@ def _strip_surrogates(text: str) -> str:
     return "".join(ch for ch in text if not (0xD800 <= ord(ch) <= 0xDFFF))
 
 
+def _scrub_kv_secrets(text: str) -> str:
+    """Redact KEY=VALUE secret assignments while preserving empty shell env prefixes like `GH_TOKEN= git status`."""
+    out: list[str] = []
+    pos = 0
+    while True:
+        match = _KV_SECRET_RE.search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        prefix = match.group(1)
+        val = match.group(2)
+        eq_idx = prefix.find("=")
+        is_empty_shell_env = (
+            eq_idx > 0
+            and not prefix[eq_idx - 1].isspace()
+            and len(prefix) > eq_idx + 1
+            and not val.startswith(("'", '"'))
+            and _SHELL_ENV_PREFIX_RE.search(text[: match.start()]) is not None
+        )
+        if is_empty_shell_env:
+            end_eq = match.start() + eq_idx + 1
+            out.append(text[pos:end_eq])
+            pos = end_eq
+        else:
+            out.append(text[pos : match.start()])
+            out.append(prefix)
+            out.append("<redacted-secret>")
+            pos = match.end()
+    return "".join(out)
+
+
 def _scrub_secrets(text: str) -> str:
     """Replace secrets, tokens, URL credentials, and private keys without collapsing whitespace."""
     cleaned = _strip_surrogates(text)
     cleaned = _PRIVKEY_RE.sub("<redacted-key>", cleaned)
-    cleaned = _KV_SECRET_RE.sub(r"\1<redacted-secret>", cleaned)
+    cleaned = _scrub_kv_secrets(cleaned)
     cleaned = _FLAG_SECRET_RE.sub(r"\1<redacted-secret>", cleaned)
     cleaned = _URL_CRED_RE.sub(r"\1<redacted-secret>\3", cleaned)
     cleaned = _BEARER_RE.sub(r"\1<redacted-secret>", cleaned)
@@ -426,6 +459,17 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
             (head in _SHELL_WRAPPER_BINS and _parse_shell_invocation(words)[1])
             or (bool(nested_body) and _command_reads_stdin_shell(nested_body, _depth=_depth + 1))
         )
+        def _reads_upstream_stdin(p_obj: Any, p_words: list[str], p_nested: str | None) -> bool:
+            # If the downstream command explicitly redirects stdin from a non-stdin path (e.g. `</dev/null`),
+            # it does not read the upstream pipe as its script.
+            if p_obj.inputs and not all(inp in _STDIN_SCRIPT_PATHS for inp in p_obj.inputs):
+                return False
+            p_head = os.path.basename(p_words[0]).lower() if p_words else ""
+            return (
+                (p_head in _SHELL_WRAPPER_BINS and _parse_shell_invocation(p_words)[1])
+                or (bool(p_nested) and _command_reads_stdin_shell(p_nested, _depth=_depth + 1))
+            )
+
         has_herestring = "<<<" in part.text and bool(part.inputs)
         if part.heredocs or has_herestring:
             feeds_shell = reads_stdin_shell
@@ -440,16 +484,21 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                         continue
                     if marker == ")":
                         sub_depth = max(0, sub_depth - 1)
-                        if sub_depth == 0 and parts[j].sep != "|":
-                            break
+                        if sub_depth == 0:
+                            # Closing marker parts have empty `sep`; inspect the next real command's `lead`
+                            # to tell whether a pipe (`|`, not `||`) continues past the subshell.
+                            k = j + 1
+                            while k < len(parts) and parts[k].marker:
+                                k += 1
+                            if k >= len(parts):
+                                break
+                            after_close = parts[k].lead.lstrip(")")
+                            if not (after_close.startswith("|") and not after_close.startswith("||")):
+                                break
                         j += 1
                         continue
                     down_words, down_nested = unwrapped[j]
-                    down_head = os.path.basename(down_words[0]).lower() if down_words else ""
-                    if (
-                        (down_head in _SHELL_WRAPPER_BINS and _parse_shell_invocation(down_words)[1])
-                        or (bool(down_nested) and _command_reads_stdin_shell(down_nested, _depth=_depth + 1))
-                    ):
+                    if _reads_upstream_stdin(parts[j], down_words, down_nested):
                         feeds_shell = True
                         break
                     if sub_depth == 0 and parts[j].sep != "|":
@@ -1632,13 +1681,6 @@ def load_events(
             by_session.setdefault((ev_cli, sess), []).append((idx, ev))
 
         for (ev_cli, sess), group_items in by_session.items():
-            group_items.sort(
-                key=lambda pair: (
-                    -len(_trunc_prefix(str(pair[1].get("redacted_command") or ""))),
-                    _event_sort_key(pair[1]),
-                    pair[0],
-                )
-            )
             slots: list[tuple[tuple[str, str, str], str, bool]] = [
                 (hk, h_repo, h_ask)
                 for hk in sorted(hook_pool)
@@ -1649,12 +1691,12 @@ def load_events(
                 for idx, _ in group_items:
                     kept_indices.add(idx)
                 continue
-            adj: list[list[int]] = []
-            for _, ev in group_items:
+            item_edges: list[tuple[int, dict[str, Any], list[tuple[int, int]], int]] = []
+            for idx, ev in group_items:
                 prefix_cmd = _trunc_prefix(str(ev.get("redacted_command") or ""))
                 ev_repo = str(ev.get("repo") or "unknown").lower()
                 ev_ask = bool(ev.get("ask_first"))
-                ranked_edges: list[tuple[int, int, int, int]] = []
+                scored: list[tuple[int, int]] = []
                 if prefix_cmd:
                     for slot_idx, (hk, h_repo, h_ask) in enumerate(slots):
                         if hk[2].startswith(prefix_cmd):
@@ -1665,41 +1707,75 @@ def load_events(
                             continue
                         same_repo = 0 if (h_repo != "unknown" and ev_repo != "unknown" and h_repo == ev_repo) else 1
                         same_ask = 0 if h_ask == ev_ask else 1
-                        ranked_edges.append((kind, same_repo, same_ask, slot_idx))
-                ranked_edges.sort()
-                adj.append([slot_idx for _, _, _, slot_idx in ranked_edges])
+                        cost = kind * 4 + same_repo * 2 + same_ask
+                        scored.append((cost, slot_idx))
+                scored.sort()
+                best_cost = scored[0][0] if scored else 99
+                item_edges.append((idx, ev, scored, best_cost))
+            # Order by longest prefix, then best achievable affinity cost, then full content key.
+            item_edges.sort(
+                key=lambda rec: (
+                    -len(_trunc_prefix(str(rec[1].get("redacted_command") or ""))),
+                    rec[3],
+                    _event_sort_key(rec[1]),
+                    rec[0],
+                )
+            )
+            adj_cost: list[dict[int, int]] = [{slot_idx: cost for cost, slot_idx in rec[2]} for rec in item_edges]
+            adj: list[list[int]] = [[slot_idx for _, slot_idx in rec[2]] for rec in item_edges]
             match_slot = [-1] * len(slots)
-            match_left = [-1] * len(group_items)
-            for u_start in range(len(group_items)):
-                direct = next((v for v in adj[u_start] if match_slot[v] == -1), -1)
-                if direct != -1:
-                    match_slot[direct] = u_start
-                    match_left[u_start] = direct
+            match_left = [-1] * len(item_edges)
+            for u_start in range(len(item_edges)):
+                if not adj[u_start]:
                     continue
-                parent_slot: dict[int, int] = {}
+                best_free = next((v for v in adj[u_start] if match_slot[v] == -1), -1)
+                if best_free != -1 and adj_cost[u_start][best_free] == item_edges[u_start][3]:
+                    match_slot[best_free] = u_start
+                    match_left[u_start] = best_free
+                    continue
+                # Iterative SPFA min-cost augmenting path (no recursion, maximum cardinality + minimum cost).
+                inf = 10**9
+                dist_left = [inf] * len(item_edges)
+                dist_slot = [inf] * len(slots)
+                parent_slot = [-1] * len(slots)
+                in_q = [False] * len(item_edges)
+                dist_left[u_start] = 0
                 queue: deque[int] = deque([u_start])
-                found_slot = -1
-                while queue and found_slot == -1:
+                in_q[u_start] = True
+                while queue:
                     u = queue.popleft()
+                    in_q[u] = False
+                    du = dist_left[u]
                     for v in adj[u]:
-                        if v in parent_slot:
-                            continue
-                        parent_slot[v] = u
-                        if match_slot[v] == -1:
-                            found_slot = v
-                            break
-                        queue.append(match_slot[v])
-                if found_slot != -1:
-                    v = found_slot
+                        nd = du + adj_cost[u][v]
+                        if nd < dist_slot[v]:
+                            dist_slot[v] = nd
+                            parent_slot[v] = u
+                            owner = match_slot[v]
+                            if owner != -1:
+                                back = nd - adj_cost[owner][v]
+                                if back < dist_left[owner]:
+                                    dist_left[owner] = back
+                                    if not in_q[owner]:
+                                        queue.append(owner)
+                                        in_q[owner] = True
+                best_sink = -1
+                best_sink_dist = inf
+                for v in range(len(slots)):
+                    if match_slot[v] == -1 and dist_slot[v] < best_sink_dist:
+                        best_sink_dist = dist_slot[v]
+                        best_sink = v
+                if best_sink != -1:
+                    v = best_sink
                     while v != -1:
                         u = parent_slot[v]
                         prev_v = match_left[u]
                         match_slot[v] = u
                         match_left[u] = v
                         v = prev_v
-            for u, (idx, _) in enumerate(group_items):
+            for u, rec in enumerate(item_edges):
                 if match_left[u] == -1:
-                    kept_indices.add(idx)
+                    kept_indices.add(rec[0])
 
         for idx, ev in enumerate(tr_window):
             if idx not in kept_indices:
