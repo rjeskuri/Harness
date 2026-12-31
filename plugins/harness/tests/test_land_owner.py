@@ -938,6 +938,7 @@ class LandOwnerTests(GuardTestCase):
                 "cmux new-split right --command 'claude --bg hello\necho done'",
                 "cmux new-split right --command 'bash -c \"claude -p hello\"\necho done'",
                 "cmux new-split right --command 'v=$(claude --version)\necho done'",
+                "cmux new-split right --command 'sh <<EOF\nclaude --version\nEOF'",
                 """cmux rpc workspace.create '{"title": "build", "command": {"nested": ["yes"]}}'""",
                 "cmux new-split right --command \"$(cat <<'EOF'\nharness-agents --watch\nEOF\n)\"",
                 "cmux new-split right --command 'echo a first line that is longer\necho \"$(claude --version)\"'",
