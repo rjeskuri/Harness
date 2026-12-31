@@ -2308,6 +2308,40 @@ class TestPromptLog(unittest.TestCase):
             self.assertTrue(prompt_log.is_ask_first("(cat <<< 'mail demo' | cat;) | bash /dev/stdin"))
             self.assertTrue(prompt_log.is_ask_first("(cat <<'END' | cat;\nmail demo\nEND\n) | (bash /dev/stdin)"))
 
+    def test_codex_round15_edge_cases(self):
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            # 1) Unquoted-first concatenations with whitespace inside quotes or truncated quotes redact fully.
+            self.assertEqual(prompt_log.redact_text('password= foo="bar baz"'), "password= <redacted-secret>")
+            self.assertEqual(
+                prompt_log.redact_text('curl --password DEMO_"VALUE', shell_command=True),
+                "curl --password <redacted-secret>",
+            )
+
+            # 2) Quoted secret inside outer single quotes must NOT swallow the next argument's secret key.
+            multi = "curl --data 'password=\"ONE\"' --data 'api_key= \"DEMO_VALUE\"'"
+            multi_red = prompt_log.redact_text(multi, shell_command=True)
+            self.assertNotIn("ONE", multi_red, multi_red)
+            self.assertNotIn("DEMO_VALUE", multi_red, multi_red)
+            self.assertEqual(
+                multi_red,
+                "curl --data 'password=<redacted-secret>' --data 'api_key= <redacted-secret>'",
+            )
+
+            # 3) Heredoc body line `END)` does NOT terminate heredoc `<<'END'`; subsequent secret redacts.
+            hd_paren = "cat <<'END'\nEND)\npassword= \"DEMO_VALUE\"\nEND\n"
+            hd_red = prompt_log.redact_text(hd_paren, shell_command=True)
+            self.assertNotIn("DEMO_VALUE", hd_red, hd_red)
+            self.assertIn("<redacted-secret>", hd_red, hd_red)
+
+            # 4) `2>&1` and `2>>/dev/null` preserve stdout into the pipe; inner pipe FD-0/FD-1 disconnects sever it.
+            self.assertTrue(prompt_log.is_ask_first("(cat <<< 'mail demo') 2>&1 | bash /dev/stdin"))
+            self.assertTrue(prompt_log.is_ask_first("(cat <<< 'mail demo') 2>>/dev/null | bash /dev/stdin"))
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | (cat 0</dev/null | cat) | bash /dev/stdin"))
+            self.assertFalse(prompt_log.is_ask_first("(cat <<< 'mail demo' | cat 1>/dev/null;) | bash /dev/stdin"))
+
 
 if __name__ == "__main__":
     unittest.main()

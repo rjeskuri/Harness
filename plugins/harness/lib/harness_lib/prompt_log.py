@@ -51,24 +51,12 @@ _TOKEN_RE = re.compile(
 )
 _BEARER_RE = re.compile(r"(\bBearer\s+)[^\s'\"\\]+", re.IGNORECASE)
 _URL_CRED_RE = re.compile(r"(https?://[^/\s:@'\"\\]+:)([^/\s@'\"\\]+)(@)", re.IGNORECASE)
-_Q_ANSI = r"\$'(?:\\[\s\S]|[^'\\])*(?:\\)?(?:'|$)"
-_Q_SINGLE = r"'[^']*(?:'|$)"
-_Q_DOUBLE = r"\"(?:\\[\s\S]|[^\"\\])*(?:\\)?(?:\"|$)"
-_Q_ANY = f"(?:{_Q_ANSI}|{_Q_SINGLE}|{_Q_DOUBLE})"
-_Q_BAL_SINGLE = r"'[^'\s]*'"
-_Q_BAL_DOUBLE = r"\"(?:\\[^\s]|[^\"\\\s])*\""
-_SECRET_VAL = (
-    f"(?:{_Q_ANY}(?:{_Q_ANY}|[^\\s;])*"
-    f"|(?:{_Q_ANSI}|{_Q_BAL_SINGLE}|{_Q_BAL_DOUBLE}|[^\\s;'\"$]|\\$(?!'))+)"
-)
-_KV_SECRET_RE = re.compile(
-    r"(\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH_KEY|PRIVATE_KEY|ACCESS_KEY)\s*=\s*)"
-    f"({_SECRET_VAL})",
+_KV_SECRET_PREFIX_RE = re.compile(
+    r"\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH_KEY|PRIVATE_KEY|ACCESS_KEY)\s*=\s*",
     re.IGNORECASE,
 )
-_FLAG_SECRET_RE = re.compile(
-    r"(--(?:token|password|passwd|secret|api-key|auth-token)(?:=|\s+))"
-    f"(?:{_SECRET_VAL})",
+_FLAG_SECRET_PREFIX_RE = re.compile(
+    r"--(?:token|password|passwd|secret|api-key|auth-token)(?:=|\s+)",
     re.IGNORECASE,
 )
 _PRIVKEY_RE = re.compile(
@@ -139,9 +127,10 @@ def _strip_surrogates(text: str) -> str:
     return "".join(ch for ch in text if not (0xD800 <= ord(ch) <= 0xDFFF))
 
 
-def _is_unquoted_shell_env_pos(text: str, pos: int) -> bool:
-    """True when byte offset `pos` is outside quotes and heredoc bodies, and preceded in the current
-    shell command segment only by wrappers (`sudo`, `env`, `timeout`, `xargs`, ...) and/or `VAR=...` assignments."""
+def _quote_and_env_state_at(text: str, pos: int) -> tuple[str | None, bool, bool]:
+    """Walk `text[:pos]` and return `(outer_quote, in_heredoc, is_shell_env_prefix)`.
+    `outer_quote` is `'`, `"`, `$'`, or `None`. `is_shell_env_prefix` is True only when `pos` is outside
+    quotes and heredoc bodies, and preceded in the current command segment solely by wrappers/assignments."""
     quote: str | None = None
     escaped = False
     seg_start = 0
@@ -151,6 +140,15 @@ def _is_unquoted_shell_env_pos(text: str, pos: int) -> bool:
         ch = text[i]
         if quote == "'":
             if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == "$'":
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == "'":
                 quote = None
             i += 1
             continue
@@ -167,20 +165,24 @@ def _is_unquoted_shell_env_pos(text: str, pos: int) -> bool:
                 quote = None
             i += 1
             continue
+        if text.startswith("$'", i):
+            quote = "$'"
+            i += 2
+            continue
         if ch in ("'", '"'):
             quote = ch
             i += 1
             continue
         if ch == "<" and (hd_match := HEREDOC_START.match(text, i)):
             delim = re.escape(re.sub(r"\\(.)|['\"]", r"\1", hd_match.group(2)))
-            pending_heredocs.append(re.compile(("^\t*" if hd_match.group(1) else "^") + delim + r"(?=\)|$)", re.M))
+            pending_heredocs.append(re.compile(("^\t*" if hd_match.group(1) else "^") + delim + r"$", re.M))
             i = hd_match.end()
             continue
         if ch == "\n":
             if pending_heredocs:
                 end_j, ok = after_bodies(text, i, pending_heredocs)
                 if not ok or pos <= end_j:
-                    return False
+                    return None, True, False
                 pending_heredocs.clear()
                 i = end_j
                 seg_start = i
@@ -192,45 +194,133 @@ def _is_unquoted_shell_env_pos(text: str, pos: int) -> bool:
             seg_start = i + 1
         i += 1
     if quote is not None:
-        return False
+        return quote, False, False
     seg = text[seg_start:pos].strip()
     if not seg:
-        return True
+        return None, False, True
     try:
         tokens = shlex.split(seg)
     except ValueError:
         tokens = seg.split()
     rest, _ = _unwrap_wrapper_tokens(tokens)
-    return len(rest) == 0
+    return None, False, len(rest) == 0
 
 
-def _scrub_kv_secrets(text: str, *, shell_command: bool = False) -> str:
-    """Redact KEY=VALUE secret assignments while preserving empty shell env prefixes like `GH_TOKEN= git status`."""
+def _scan_secret_value_end(text: str, start: int, outer_quote: str | None) -> int:
+    """Return the exclusive end index of a secret value beginning at `start`, respecting `outer_quote`
+    so nested/concatenated/truncated values are fully redacted without crossing outer quote boundaries."""
+    n = len(text)
+    i = start
+    while i < n:
+        ch = text[i]
+        if outer_quote == "'":
+            if ch == "'" or ch in (";", "&") or ch.isspace():
+                break
+            if ch == '"':
+                i += 1
+                while i < n and text[i] != "'":
+                    if text[i] == "\\" and i + 1 < n and text[i + 1] != "'":
+                        i += 2
+                        continue
+                    if text[i] == '"':
+                        i += 1
+                        break
+                    i += 1
+                continue
+            i += 1
+            continue
+        if outer_quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"' or ch in (";", "&") or ch.isspace():
+                break
+            if ch == "'":
+                i += 1
+                while i < n and text[i] != '"':
+                    if text[i] == "'":
+                        i += 1
+                        break
+                    i += 1
+                continue
+            i += 1
+            continue
+        # Top-level shell word or free-form text (`outer_quote` is None or `$'`).
+        if ch == ";" or ch.isspace():
+            break
+        if text.startswith("$'", i):
+            i += 2
+            while i < n:
+                if text[i] == "\\":
+                    i += 2 if i + 1 < n else 1
+                    continue
+                if text[i] == "'":
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if text[i] == "'":
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2 if i + 1 < n else 1
+                    continue
+                if text[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        i += 1
+    return i
+
+
+def _scrub_prefixed_secrets(
+    text: str,
+    prefix_re: re.Pattern[str],
+    *,
+    allow_empty_shell_env: bool = False,
+) -> str:
+    """Redact values following `prefix_re` using quote-aware value scanning."""
     out: list[str] = []
     pos = 0
     while True:
-        match = _KV_SECRET_RE.search(text, pos)
+        match = prefix_re.search(text, pos)
         if match is None:
             out.append(text[pos:])
             break
-        prefix = match.group(1)
-        eq_idx = prefix.find("=")
-        is_empty_shell_env = (
-            shell_command
-            and eq_idx > 0
-            and not prefix[eq_idx - 1].isspace()
-            and len(prefix) > eq_idx + 1
-            and _is_unquoted_shell_env_pos(text, match.start())
-        )
-        if is_empty_shell_env:
-            end_eq = match.start() + eq_idx + 1
-            out.append(text[pos:end_eq])
-            pos = end_eq
-        else:
-            out.append(text[pos : match.start()])
-            out.append(prefix)
-            out.append("<redacted-secret>")
+        prefix = match.group(0)
+        outer_quote, in_heredoc, is_env_pos = _quote_and_env_state_at(text, match.start())
+        if allow_empty_shell_env:
+            eq_idx = prefix.find("=")
+            if (
+                eq_idx > 0
+                and not prefix[eq_idx - 1].isspace()
+                and len(prefix) > eq_idx + 1
+                and is_env_pos
+                and not in_heredoc
+                and outer_quote is None
+            ):
+                end_eq = match.start() + eq_idx + 1
+                out.append(text[pos:end_eq])
+                pos = end_eq
+                continue
+        val_end = _scan_secret_value_end(text, match.end(), outer_quote)
+        if val_end == match.end():
+            out.append(text[pos : match.end()])
             pos = match.end()
+            continue
+        out.append(text[pos : match.start()])
+        out.append(prefix)
+        out.append("<redacted-secret>")
+        pos = val_end
     return "".join(out)
 
 
@@ -238,8 +328,8 @@ def _scrub_secrets(text: str, *, shell_command: bool = False) -> str:
     """Replace secrets, tokens, URL credentials, and private keys without collapsing whitespace."""
     cleaned = _strip_surrogates(text)
     cleaned = _PRIVKEY_RE.sub("<redacted-key>", cleaned)
-    cleaned = _scrub_kv_secrets(cleaned, shell_command=shell_command)
-    cleaned = _FLAG_SECRET_RE.sub(r"\1<redacted-secret>", cleaned)
+    cleaned = _scrub_prefixed_secrets(cleaned, _KV_SECRET_PREFIX_RE, allow_empty_shell_env=shell_command)
+    cleaned = _scrub_prefixed_secrets(cleaned, _FLAG_SECRET_PREFIX_RE, allow_empty_shell_env=False)
     cleaned = _URL_CRED_RE.sub(r"\1<redacted-secret>\3", cleaned)
     cleaned = _BEARER_RE.sub(r"\1<redacted-secret>", cleaned)
     cleaned = _TOKEN_RE.sub("<redacted-secret>", cleaned)
@@ -647,6 +737,9 @@ def _text_has_stdout_redir(text: str) -> bool:
             preceded_by_word = fd_start > 0 and text[fd_start - 1] not in " \t\r\n;|&()"
             if (not fd_str) or (not preceded_by_word and fd_str == "1"):
                 return True
+            if text[i + 1 : i + 2] == ">":
+                i += 2
+                continue
         i += 1
     return False
 
@@ -751,8 +844,6 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                 k += 1
             if k >= len(parts):
                 return -1
-            if ")" not in parts[k].lead:
-                return -1
             after_close = parts[k].lead.rsplit(")", 1)[-1]
             if after_close.startswith("|") and not after_close.startswith("||"):
                 return close_idx + 1
@@ -818,13 +909,20 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                         if not sub_stack and cmd_disconnects_stdin:
                             break
                         if not (sub_stack and sub_stack[-1][0]):
-                            if sub_stack and parts[j].words and not cmd_disconnects_stdin:
+                            if (
+                                sub_stack
+                                and parts[j].words
+                                and not cmd_disconnects_stdin
+                                and not parts[j].lead.endswith("|")
+                            ):
                                 sub_stack[-1][1] = True
                             down_words, down_nested = unwrapped[j]
                             if _reads_upstream_stdin(parts[j], down_words, down_nested):
                                 feeds_shell = True
                                 break
                         if not sub_stack:
+                            if parts[j].words and _text_has_stdout_redir(parts[j].text):
+                                break
                             sep = parts[j].sep
                             if sep == "|" or sep == ")":
                                 j += 1
