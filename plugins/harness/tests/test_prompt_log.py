@@ -2268,6 +2268,46 @@ class TestPromptLog(unittest.TestCase):
             self.assertEqual(prompt_log.analyze_command(hp_cmd)[0], "harness-perms allow")
             self.assertTrue(prompt_log.is_ask_first(hp_cmd))
 
+    def test_codex_round14_edge_cases(self):
+        import datetime as dt
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # 1) Unquoted-first ANSI-C concatenation must redact the full value.
+            self.assertEqual(
+                prompt_log.redact_text("GH_TOKEN=DEMO_$'VALUE==' git status", shell_command=True),
+                "GH_TOKEN=<redacted-secret> git status",
+            )
+            self.assertEqual(
+                prompt_log.redact_text("curl --password DEMO_$'VALUE==' https://example.org", shell_command=True),
+                "curl --password <redacted-secret> https://example.org",
+            )
+
+            # 2) Free-form reasons with quoted suffixes (`foo="bar"`) or backtick values (`` `YWJjZGU=` ``) must redact fully.
+            self.assertEqual(prompt_log.redact_text('password= foo="bar"'), "password= <redacted-secret>")
+            self.assertEqual(prompt_log.redact_text("password= `YWJjZGU=`"), "password= <redacted-secret>")
+
+            # 3) Heredoc payload lines containing `password= "DEMO_VALUE"` must NOT be treated as empty shell env assignments.
+            hd_cmd = "curl --data-binary @- <<'END'\npassword= \"DEMO_VALUE\"\nEND"
+            hd_red = prompt_log.redact_text(hd_cmd, shell_command=True)
+            self.assertNotIn("DEMO_VALUE", hd_red, hd_red)
+            self.assertIn("<redacted-secret>", hd_red, hd_red)
+
+            # 4) `sudo env -- GH_TOKEN= "harness-perms" allow git` preserves prefix and ask_first.
+            sudo_hp = 'sudo env -- GH_TOKEN= "harness-perms" allow git'
+            self.assertEqual(prompt_log.analyze_command(sudo_hp)[0], "harness-perms allow")
+            self.assertTrue(prompt_log.is_ask_first(sudo_hp))
+
+            # 5) Subshell pipeline edges: inner `0</dev/null` severs pipe, `1>/dev/null` severs stdout,
+            # while trailing `;` inside subshell still feeds the pipe.
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | (cat 0</dev/null) | bash /dev/stdin"))
+            self.assertFalse(prompt_log.is_ask_first("(cat <<< 'mail demo') 1>/dev/null | bash /dev/stdin"))
+            self.assertTrue(prompt_log.is_ask_first("(cat <<< 'mail demo' | cat;) | bash /dev/stdin"))
+            self.assertTrue(prompt_log.is_ask_first("(cat <<'END' | cat;\nmail demo\nEND\n) | (bash /dev/stdin)"))
+
 
 if __name__ == "__main__":
     unittest.main()
