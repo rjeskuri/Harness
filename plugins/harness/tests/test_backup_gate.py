@@ -641,6 +641,7 @@ class BackedUp(GateTest):
         c2 = self.fill(os.path.join(wt, "tmpdata-" + self.word()))
         stem = "c" + self.word()
         g1, g2 = (self.fill(os.path.join(wt, f"{stem}-{k}"), files=2) for k in "ab")
+        accented = self.fill(os.path.join(wt, "caf\u00e9-" + stem))
         empty = os.path.join(wt, "empty-" + self.word())
         os.mkdir(empty)
         os.chmod(empty, 0o750)
@@ -649,6 +650,7 @@ class BackedUp(GateTest):
             (f"rm -r -f ./{os.path.basename(b)}/", sub, wt, [b]),                     # project: a worktree
             (f"/bin/rm -Rf -- {c1} {os.path.basename(c2)}", wt, main, [c1, c2]),
             (f"rm -rf {stem}-*", wt, main, [g1, g2]),                                  # a glob, expanded
+            (f"rm -rf $'caf\\303\\251-{stem}'", wt, main, [accented]),                 # as printf %q writes it
             (f"rmdir {os.path.basename(empty)}", wt, main, [empty]),
         )
         for command, cwd, project, targets in cases:
@@ -1244,10 +1246,10 @@ class Directory(GateTest):
         return {g for g in gone if os.path.dirname(g) not in gone}
 
     def test_where_a_removal_runs_after_a_cd(self):
-        """Behind `env -C` it runs in that folder. A cd that can fail, to a word the shell expands, or that may not run (also across a line continuation,
-        #357) leaves the directory unknown: no decision, no snapshot. An unconditional cd into an existing folder
-        moves it, whatever separator follows and whatever part stands before it: allow, with one snapshot holding
-        exactly what the shell removes, and a restore that brings it back."""
+        """A cd that can fail, to a word the shell expands, or that may not run (also across a line continuation,
+        #357) leaves the directory unknown, and it is unknown behind `env -C`: no decision, no snapshot. An
+        unconditional cd into an existing folder moves it, whatever separator follows and whatever part stands before
+        it: allow, with one snapshot holding exactly what the shell removes, and a restore that brings it back."""
         cases = (
             # (command, cwd, what the shell removes, backed up)
             ("cd {nope} && true; rm -f docs/a.md", "", ["docs/a.md"], False),            # a cd that can fail
@@ -1259,10 +1261,14 @@ class Directory(GateTest):
             ("cd {wt}/{sub}; rm -rf {d}", "", ["{sub}/{d}"], True),                       # an absolute path
             ("cd .. && rm -rf {d}", "{sub}", ["{d}"], True),                               # up from a subfolder
             ("pwd\ncd {sub} && rm -rf {d}", "", ["{sub}/{d}"], True),                    # a part before the cd
-            ("env -C {sub} rm -rf {d}", "", ["{sub}/{d}"], True),                         # env moves this part only
-            ("env -u X -C{sub} rm -rf {d}; rm -f {x}", "", ["{sub}/{d}", "{x}"], True),
-            ("cd {sub} && env -C .. rm -rf {d}", "", ["{d}"], True),
-            ("env -C {nope} rm -f {x}", "", [], False),
+            ("env -C {sub} rm -rf {d}", "", ["{sub}/{d}"], False),
+            ("env -u X -C{sub} sh -c 'rm -rf {d}'", "", ["{sub}/{d}"], False),             # its child runs there too
+            ("env -C {sub} true; rm -rf {d}", "", ["{d}"], True),                         # env moves this part only
+            ("env -S 'X=1' rm -rf {d}", "", ["{d}"], False),                              # env -S may move or run more
+            ("rm -f {nope}; env -S 'X=1' true", "", [], False),                           # env -S is never harmless
+            ("/usr/bin/time -o /dev/null rm -rf {d}", "", ["{d}"], False),                # time -o writes a file
+            ("rm -f {nope}; /usr/bin/time -o test rm -rf {d}", "", ["{d}"], False),       # time -o never hides rm
+            ("rm -f {nope}; /usr/bin/time -o /dev/null true", "", [], False),             # time -o is never harmless
             ("time for i in 1 2; do rm -rf {d}; cd {sub}; done", "", ["{d}", "{sub}/{d}"], False),
         )
         main, wt, n = self.scene()

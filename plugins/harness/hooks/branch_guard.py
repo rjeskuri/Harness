@@ -109,6 +109,7 @@ try:
         Part,
         closing,
         command_words,
+        redirected,
         split_command,
         stdin_program,
         wrapped,
@@ -446,8 +447,9 @@ def shell_script(name: str, args: list[str], part: Part) -> str | None:
 def walk(state: dict, command: str, depth: int = 0):
     """Yields (part, name, args) for each simple command in `command` in the order the
     shell runs it, with state["cwd"] set to the directory it runs in (None when unknown).
-    cd and pushd move it, `env -C` for its own command only; a subshell, a substitution and a child shell (sh -c, eval, a
-    heredoc a shell reads, a git !alias) put it back when they end."""
+    cd and pushd move it, `env -C` for its own command only (its redirections are the
+    shell's, so they are resolved here); a subshell, a substitution and a child shell
+    (sh -c, eval, a heredoc a shell reads, a git !alias) put it back when they end."""
     if depth > MAX_DEPTH:
         return
     saved: list = []
@@ -463,6 +465,8 @@ def walk(state: dict, command: str, depth: int = 0):
         name = os.path.basename(words[0]) if words else ""
         args = words[1:]
         before, folders = state["cwd"], wrapped(part.words)[1]
+        if folders:
+            part = redirected(part, lambda target: absolute(target, before) or target)
         for folder in folders:
             state["cwd"] = resolve_dir(state["cwd"], folder)
         yield part, name, args

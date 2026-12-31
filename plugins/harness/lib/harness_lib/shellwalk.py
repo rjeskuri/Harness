@@ -10,6 +10,7 @@ Standard library only; works with the python3 from Xcode's command line tools (3
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 
@@ -17,10 +18,10 @@ MAX_DEPTH = 8  # how deep substitutions and child shells are followed
 
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 WRAPPERS = set(
-    "env command builtin exec nohup nice timeout time caffeinate noglob nocorrect xargs".split()
+    "env command builtin exec nohup nice timeout time caffeinate noglob nocorrect coproc xargs".split()
 )
 WRAPPER_OPTIONS = {  # their options that take the next word
-    "env": {"-u", "--unset", "-C", "--chdir", "-P"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-P", "-S", "--split-string"},
     "exec": {"-a"},
     "nice": {"-n", "--adjustment"},
     "timeout": {"-s", "--signal", "-k", "--kill-after"},
@@ -37,7 +38,8 @@ ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 NUMBER = re.compile(r"\d+(\.\d+)?[smhd]?$")
 PYTHON = re.compile(r"python[0-9.]*$")
 SED_IN_PLACE = re.compile(r"-[nrsuzE]*i|--in-place(=|$)")
-HEREDOC_START = re.compile(r"""<<(-?)[ \t]*((?:\\.|'[^']*'|"[^"]*"|[^\s;|&()<>'"\\])+)""", re.S)
+HEREDOC_START = re.compile(r"""(?<!<)<<(-?)[ \t]*((?:\\.|'[^']*'|"[^"]*"|[^\s;|&()<>'"\\])+)""", re.S)
+HASH_IN_PATTERN = re.compile(r"(?<=\()#\S")  # (#i) or (#|x), no comment
 ANSI_QUOTED = re.compile(r"\$'((?:[^'\\]|\\.)*)'?", re.S)  # $'...'
 ANSI_ESCAPE = re.compile(
     r"\\(?:x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})|([0-7]{1,3})|(.))", re.S
@@ -84,11 +86,23 @@ class Part:
         self.end = -1  # where it ends in the command, -1 inside a substitution
 
 
+def after_bodies(text: str, j: int, ends: list[re.Pattern]) -> tuple[int, bool]:
+    """Index after the heredoc bodies that begin behind the newline at text[j], and whether each has its end; the shell
+    runs no text where one has none, so from that one on they are read like the rest, without further heredocs."""
+    for end in ends:
+        found = end.search(text, j + 1)
+        if not found:
+            return j, False
+        j = found.end()
+    return j, True
+
+
 def closing(text: str, i: int, shell: int = 0) -> int:
-    """Index of the ")" that closes the "(" at text[i], or len(text); quotes skipped. With `shell` the text is a
-    command's: comments and heredocs are skipped too, and what stands in a substitution within double quotes, that
-    many deep."""
-    depth, quote, j = 0, "", i
+    """Index of the ")" that closes the "(" at text[i], or of the "}" for the "{" of a ${...}, or len(text); quotes
+    skipped. With `shell` the text is a command's: comments and heredocs are skipped too, and what stands in a ${...},
+    or in a substitution within that or within double quotes, that many deep."""
+    braces, depth, quote, j = text[i] == "{", 0, "", i
+    comments = heredocs = shell and not braces
     bodies: list[re.Pattern] = []  # the end of each heredoc whose body follows this line
     while j < len(text):
         ch = text[j]
@@ -97,37 +111,42 @@ def closing(text: str, i: int, shell: int = 0) -> int:
                 j += 1
             elif ch == quote[-1]:
                 quote = ""
+            elif shell and quote == '"' and text.startswith("$$", j):
+                j += 1
             elif shell and quote == '"' and text.startswith("$(", j):
-                j = closing(text, j + 1, 0 if text.startswith("$((", j) else shell - 1)
+                j = closing(text, j + 1, 0 if text.startswith("$((", j) and arithmetic(text, j + 1) else shell - 1)
         elif ch == "\\":
+            j += 1
+        elif text.startswith("$$", j):
             j += 1
         elif text.startswith("$'", j):
             quote = "$'"
             j += 1
         elif ch in "'\"":
             quote = ch
-        elif shell and text.startswith(("$((", "(("), j) and j > i:  # arithmetic, where << is a shift
+        elif shell and text.startswith("${", j) or braces and text.startswith("$(", j):
+            j = closing(text, j + 1, 0 if text.startswith("$((", j) and arithmetic(text, j + 1) else max(shell - 1, 0))
+        elif comments and text.startswith(("$((", "(("), j) and j > i and arithmetic(text, j + (ch == "$")):
             j = closing(text, j + (ch == "$"))
-        elif shell and ch == "#" and text[j - 1] in " \t\n;|&(":
+        elif (
+            comments and ch == "#" and text[j - 1] in " \t\n;|&(" and text[j - 2 : j - 1] != "\\"
+            and not HASH_IN_PATTERN.match(text, j)
+        ):
             j = text.find("\n", j)
             if j < 0:
                 break
             continue
-        elif shell and text.startswith("<<<", j):
-            j += 2
-        elif shell and (heredoc := HEREDOC_START.match(text, j)):
+        elif heredocs and (heredoc := HEREDOC_START.match(text, j)):
             end = re.escape(re.sub(r"\\(.)|['\"]", r"\1", heredoc.group(2)))
             bodies.append(re.compile(("^\t*" if heredoc.group(1) else "^") + end + r"(?=\)|$)", re.M))
             j = heredoc.end() - 1
         elif ch == "\n" and bodies:
-            for body in bodies:
-                found = body.search(text, j + 1)
-                j = found.end() if found else j
+            j, heredocs = after_bodies(text, j, bodies)
             bodies = []
             continue
-        elif ch == "(":
+        elif j == i or ch == "(" and not braces:
             depth += 1
-        elif ch == ")":
+        elif ch == ("}" if braces else ")"):
             depth -= 1
             if depth == 0:
                 return j
@@ -135,10 +154,16 @@ def closing(text: str, i: int, shell: int = 0) -> int:
     return len(text)
 
 
+def arithmetic(text: str, i: int) -> bool:
+    """Whether the brackets of the ((...)) at text[i] close together; else it holds commands, as ((a); b) does."""
+    k = closing(text, i + 1)
+    return k == len(text) or text[k + 1 : k + 2] == ")"
+
+
 def substitution(text: str, i: int, nested: list[str]) -> int:
     """Keeps the command inside the $(...) or `...` at text[i]; returns the index after it.
     Arithmetic, $((...)), holds no command."""
-    if text.startswith("$((", i):
+    if text.startswith("$((", i) and arithmetic(text, i + 1):
         return closing(text, i + 1) + 1
     if text[i] == "`":
         j = text.find("`", i + 1)
@@ -151,17 +176,23 @@ def substitution(text: str, i: int, nested: list[str]) -> int:
 
 
 def unescaped(quoted: re.Match) -> str:
-    """What stands in the $'...' that ANSI_QUOTED found, its escapes read as zsh reads them."""
+    """The text of the $'...' that ANSI_QUOTED found, its escapes read as zsh reads them, their bytes as UTF-8. With an
+    escape or a character that is not read here it stays as written behind its "$", which a guard cannot know."""
 
     def character(escape: re.Match) -> str:
-        *hexadecimal, octal, other = escape.groups()
-        digits = next(filter(None, hexadecimal), None)
-        if not digits and not octal:
-            return ANSI_LETTERS.get(other, other)
-        code = int(digits, 16) if digits else int(octal, 8)
-        return chr(code) if code <= 0x10FFFF else ""
+        byte, short, long, octal, letter = escape.groups()
+        code = ord(letter) if letter else int(octal, 8) if octal else int(byte or short or long, 16)
+        if not code or letter in ("x", "u", "U", "c", "C", "M"):  # NUL (\x alone too) ends an argument
+            raise ValueError
+        if letter:
+            return ANSI_LETTERS.get(letter, letter)
+        return chr(code if short or long or code < 0x80 else 0xDC00 + code)  # a byte as surrogateescape has it
 
-    return ANSI_ESCAPE.sub(character, quoted.group(1)).partition("\0")[0]
+    try:
+        text = ANSI_ESCAPE.sub(character, quoted.group(1))
+        return text.encode("utf-8", "surrogateescape").decode("utf-8", "surrogateescape")
+    except (ValueError, OverflowError):
+        return "$" + quoted.group(1)
 
 
 def split_command(command: str, depth: int = 0) -> list[Part]:
@@ -174,6 +205,7 @@ def split_command(command: str, depth: int = 0) -> list[Part]:
     word: str | None = None
     redirect = ""  # what the next word is: "out", "dup", "in", "heredoc" or "heredoc-"
     lead = ""  # the operators since the last part that holds anything (Part.lead)
+    braces = 0  # the ${ that are open: a blank or an operator in them is the word's own
     i, n = 0, len(command)
 
     def end_word() -> None:
@@ -213,7 +245,18 @@ def split_command(command: str, depth: int = 0) -> list[Part]:
 
     while i < n:
         c = command[i]
-        if c in " \t\r":
+        if braces and c in " \t\r\n;|&()<>}":
+            braces -= c == "}"
+            word = (word or "") + c
+            i += 1
+        elif command.startswith("$$", i):
+            word = (word or "") + "$$"
+            i += 2
+        elif command.startswith("${", i):
+            braces += 1
+            word = (word or "") + "${"
+            i += 2
+        elif c in " \t\r":
             end_word()
             i += 1
         elif c == "\n":
@@ -231,7 +274,7 @@ def split_command(command: str, depth: int = 0) -> list[Part]:
                 owner.heredocs.append("\n".join(body))
             heredocs.clear()
             start = i
-        elif c == "#" and word is None:
+        elif c == "#" and word is None and not HASH_IN_PATTERN.match(command, i):
             j = command.find("\n", i)
             i = n if j < 0 else j
         elif c == "\\":
@@ -256,6 +299,9 @@ def split_command(command: str, depth: int = 0) -> list[Part]:
                     elif command[j + 1] != "\n":
                         buf.append(command[j : j + 2])
                     j += 2
+                elif command.startswith("$$", j):
+                    buf.append("$$")
+                    j += 2
                 elif command[j] == "`" or command.startswith("$(", j):
                     k = substitution(command, j, nested)
                     buf.append(command[j:k])
@@ -269,7 +315,7 @@ def split_command(command: str, depth: int = 0) -> list[Part]:
             k = substitution(command, i, nested)
             word = (word or "") + command[i:k]
             i = k
-        elif command.startswith("((", i) and word is None:  # arithmetic, no command
+        elif command.startswith("((", i) and word is None and arithmetic(command, i):  # no command
             i = closing(command, i) + 1
         elif c in "<>" and command.startswith("(", i + 1):  # process substitution
             end_word()
@@ -345,6 +391,13 @@ def wrapped(words: list[str]) -> tuple[int, list[str]]:
 def command_words(words: list[str]) -> list[str]:
     """`words` from the command's name on: assignments, keywords and wrappers skipped."""
     return words[wrapped(words)[0] :]
+
+
+def redirected(part: Part, path) -> Part:
+    """A copy of `part` whose output goes to path(target) for each of its targets."""
+    copied = copy.copy(part)
+    copied.targets = [path(target) for target in part.targets]
+    return copied
 
 
 def stdin_program(args: list[str]) -> bool:
