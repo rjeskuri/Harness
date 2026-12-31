@@ -1173,6 +1173,9 @@ class LandOwnerTests(GuardTestCase):
             "gh pr comment 57 --attach after.png",
             "gh api -X POST repos/o/proj/pulls/57/reviews -f event=COMMENT -f body=yes",
             "gh api -X PUT repos/o/proj/pulls/57/reviews/9 -f body=yes",
+            "gh api repos/o/proj/pulls/57/reviews -f event=COMMENT -f body='Summary <!-- harness -->' -f 'comments[0][body]=unmarked inline'",
+            "cat > mixed.json <<'EOF'\n{\"body\": \"Summary <!-- harness -->\", \"comments\": [{\"path\": \"a.py\", \"line\": 1, \"body\": \"unmarked\"}]}\nEOF\ngh api repos/o/proj/pulls/57/reviews --input mixed.json",
+            "gh issue comment 12 --body '<!-- harness -->' --body unmarked",
             "gh api graphql -f query='mutation($b: String!) { addPullRequestReviewThreadReply(input: {body: $b}) { x } }' -f b=yes",
             "gh api graphql -f query='mutation { updateIssueComment(input: {id: \"C_1\", body: \"yes\"}) { x } }'",
             # a text or a query that cannot be known
@@ -1200,6 +1203,8 @@ class LandOwnerTests(GuardTestCase):
                 "gh issue comment 12 --body-file - <<'EOF'\nResults\n\n<!-- harness -->\nEOF",
                 "gh api repos/o/proj/issues/12/comments -F body=@marked.md",
                 "gh api -X POST repos/o/proj/pulls/57/comments/9/replies -f body='Fixed. <!-- harness-review -->'",
+                "gh api repos/o/proj/pulls/57/reviews -f event=COMMENT -f body='Summary <!-- harness -->' -f 'comments[0][body]=Fixed <!-- harness-review -->'",
+                "cat > allmarked.json <<'EOF'\n{\"body\": \"Summary <!-- harness -->\", \"comments\": [{\"path\": \"a.py\", \"line\": 1, \"body\": \"Note <!-- harness-review -->\"}]}\nEOF\ngh api repos/o/proj/pulls/57/reviews --input allmarked.json",
                 "gh api repos/o/proj/issues/12/comments",
                 "gh api repos/o/proj/issues/12/comments --paginate --jq '.[].body'",
                 "gh api -X GET repos/o/proj/issues/12/comments -f per_page=100",
