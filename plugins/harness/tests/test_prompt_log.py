@@ -1809,6 +1809,63 @@ class TestPromptLog(unittest.TestCase):
                 merged_big = prompt_log.load_events(days=7, include_transcripts=True, path=big_log)
             self.assertEqual(len(merged_big), 1050)
 
+    def test_codex_round8_edge_cases(self):
+        import datetime as dt
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # 1) Empty secret env assignment (`GH_TOKEN= `) must NOT consume the following token or assignment.
+            self.assertEqual(prompt_log.analyze_command("GH_TOKEN= git status")[0], "git status")
+            red_empty = prompt_log.redact_text('GH_TOKEN= TOOL_SECRET="first\nsecond')
+            self.assertNotIn("first", red_empty, red_empty)
+            self.assertNotIn("second", red_empty, red_empty)
+            self.assertEqual(red_empty, "GH_TOKEN= TOOL_SECRET=<redacted-secret>")
+            red_full = prompt_log.redact_text('GH_TOKEN= TOOL_SECRET="first\\\nsecond" git status')
+            self.assertEqual(red_full, "GH_TOKEN= TOOL_SECRET=<redacted-secret> git status")
+            self.assertEqual(prompt_log.analyze_command('GH_TOKEN= TOOL_SECRET="first\\\nsecond" git status')[0], "git status")
+
+            # 2) uv run --config-settings (plural alias) still unwraps to sendmail.
+            uv_plural = "uv run --config-settings build-dir=build sendmail -t"
+            self.assertTrue(prompt_log.is_ask_first(uv_plural))
+            self.assertFalse(prompt_log.is_auto_allowed(uv_plural))
+
+            # 3) Identically-redacted compact truncated commands from different repos reconcile deterministically.
+            det_sess = "round8-exact-trunc-order"
+            det_log = self.home / ".claude" / "harness" / "prompts" / "events-r8-det.jsonl"
+            prompt_log.record_prompt(
+                "gemini",
+                repo="Harness",
+                session_id=det_sess,
+                source="sandbox_bypass",
+                tool="run_command",
+                command='curl --password "test dummy"',
+                ts=now_iso,
+                path=det_log,
+            )
+            det_a = {
+                "ts": now_iso, "cli": "gemini", "repo": "RepoA", "session_id": det_sess,
+                "source": "transcript", "tool": "run_command", "prefix": "curl", "shape_flags": [],
+                "ask_first": False, "redacted_command": "curl --password <redacted-secret>",
+                "reason": "BypassSandbox approval requested", "_truncated_command": True,
+            }
+            det_b = {
+                "ts": now_iso, "cli": "gemini", "repo": "RepoB", "session_id": det_sess,
+                "source": "transcript", "tool": "run_command", "prefix": "curl", "shape_flags": [],
+                "ask_first": False, "redacted_command": "curl --password <redacted-secret>",
+                "reason": "BypassSandbox approval requested", "_truncated_command": True,
+            }
+            with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=[det_a, det_b]):
+                rep_fwd = prompt_log.build_report(days=7, include_transcripts=True, path=det_log)
+            with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=[det_b, det_a]):
+                rep_rev = prompt_log.build_report(days=7, include_transcripts=True, path=det_log)
+            self.assertEqual(rep_fwd["by_repo"], rep_rev["by_repo"], (rep_fwd, rep_rev))
+
+            # 4) Piped here-string into stdin-reading shell detects ask-first mail command.
+            self.assertTrue(prompt_log.is_ask_first("cat <<< 'mail -s hi user@example.com' | bash /dev/stdin"))
+
 
 if __name__ == "__main__":
     unittest.main()

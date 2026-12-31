@@ -43,7 +43,7 @@ _TOKEN_RE = re.compile(
 _BEARER_RE = re.compile(r"(\bBearer\s+)[^\s'\"\\]+", re.IGNORECASE)
 _URL_CRED_RE = re.compile(r"(https?://[^/\s:@'\"\\]+:)([^/\s@'\"\\]+)(@)", re.IGNORECASE)
 _KV_SECRET_RE = re.compile(
-    r"(\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH_KEY|PRIVATE_KEY|ACCESS_KEY)\s*=\s*)"
+    r"(\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH_KEY|PRIVATE_KEY|ACCESS_KEY)(?:=|\s+=\s+))"
     r"(?:'[^']*(?:'|$)|\"(?:\\[\s\S]|[^\"\\])*(?:\\)?(?:\"|$)|[^\s;]+)",
     re.IGNORECASE,
 )
@@ -256,11 +256,11 @@ _SUDO_VALUE_OPTS = frozenset({
 _SHELL_WRAPPER_BINS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 _SHELL_LONG_VALUE_OPTS = frozenset({"--rcfile", "--init-file"})
 _UV_GLOBAL_VALUE_OPTS = frozenset({
-    "-C", "--config-setting", "--directory", "--project", "--config-file", "--cache-dir",
-    "--color", "--python-preference", "--python-downloads", "--index", "--default-index",
-    "-i", "--index-url", "--extra-index-url", "-f", "--find-links", "--index-strategy",
-    "--keyring-provider", "--allow-insecure-host", "--max-concurrency", "--link-mode",
-    "--exclude-newer",
+    "-C", "--config-setting", "--config-settings", "--directory", "--project", "--config-file",
+    "--cache-dir", "--color", "--python-preference", "--python-downloads", "--index",
+    "--default-index", "-i", "--index-url", "--extra-index-url", "-f", "--find-links",
+    "--index-strategy", "--keyring-provider", "--allow-insecure-host", "--max-concurrency",
+    "--link-mode", "--exclude-newer",
 })
 _UV_RUN_VALUE_OPTS = _UV_GLOBAL_VALUE_OPTS | frozenset({
     "-p", "--python", "-w", "--with", "--with-editable", "--with-requirements",
@@ -425,7 +425,8 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
             (head in _SHELL_WRAPPER_BINS and _parse_shell_invocation(words)[1])
             or (bool(nested_body) and _command_reads_stdin_shell(nested_body, _depth=_depth + 1))
         )
-        if part.heredocs:
+        has_herestring = "<<<" in part.text and bool(part.inputs)
+        if part.heredocs or has_herestring:
             feeds_shell = reads_stdin_shell
             if not feeds_shell and part.sep == "|":
                 j = idx + 1
@@ -445,10 +446,10 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                 for body in part.heredocs:
                     if _has_command_binary(body, binaries, _depth=_depth + 1):
                         return True
-        if reads_stdin_shell and "<<<" in part.text:
-            for inp in part.inputs:
-                if _has_command_binary(inp, binaries, _depth=_depth + 1):
-                    return True
+                if has_herestring:
+                    for inp in part.inputs:
+                        if _has_command_binary(inp, binaries, _depth=_depth + 1):
+                            return True
     return False
 
 
@@ -1469,14 +1470,25 @@ def load_events(
                 ev_repo = str(ev.get("repo") or "")
                 if sess and ev_repo and ev_repo != "unknown":
                     _session_transcript_repos.setdefault((ev_cli, sess), {}).setdefault(ev_repo.lower(), ev_repo)
-        # Two-pass reconciliation: reserve exact matches first so a compact-truncated prefix
-        # never steals a hook record needed by a subsequent exact transcript occurrence.
+        # Two-pass reconciliation: reserve exact matches first (in deterministic content order)
+        # so a compact-truncated prefix never steals a hook record needed by a subsequent exact occurrence.
         kept_indices: set[int] = set()
+        exact_candidates: list[tuple[int, dict[str, Any]]] = []
         deferred_truncated: list[tuple[int, dict[str, Any]]] = []
         for idx, ev in enumerate(tr_window):
             if ev.get("_truncated_command"):
                 deferred_truncated.append((idx, ev))
-                continue
+            else:
+                exact_candidates.append((idx, ev))
+        exact_candidates.sort(
+            key=lambda pair: (
+                str(pair[1].get("redacted_command") or ""),
+                str(pair[1].get("repo") or ""),
+                str(pair[1].get("ts") or ""),
+                pair[0],
+            )
+        )
+        for idx, ev in exact_candidates:
             ev_cli = str(ev.get("cli") or "").lower()
             sess = str(ev.get("session_id") or "")
             cmd = str(ev.get("redacted_command") or "")
@@ -1539,8 +1551,17 @@ def load_events(
                 return True
             return False
 
-        # Exact matches first, then order-independent maximum bipartite matching per (cli, session_id)
-        # prioritizing longest prefixes and exact startswith over partial-redaction matches.
+        # Exact matches first (in deterministic content order), then order-independent maximum bipartite
+        # matching per (cli, session_id) prioritizing longest prefixes and exact startswith over partial-redaction.
+        deferred_truncated.sort(
+            key=lambda pair: (
+                -len(_trunc_prefix(str(pair[1].get("redacted_command") or ""))),
+                str(pair[1].get("redacted_command") or ""),
+                str(pair[1].get("repo") or ""),
+                str(pair[1].get("ts") or ""),
+                pair[0],
+            )
+        )
         by_session: dict[tuple[str, str], list[tuple[int, dict[str, Any]]]] = {}
         for idx, ev in deferred_truncated:
             ev_cli = str(ev.get("cli") or "").lower()
