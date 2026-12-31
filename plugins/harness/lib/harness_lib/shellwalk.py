@@ -16,12 +16,16 @@ import re
 MAX_DEPTH = 8  # how deep substitutions and child shells are followed
 
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
-WRAPPERS = {"env", "command", "builtin", "exec", "nohup", "nice", "timeout", "xargs"}
+WRAPPERS = set(
+    "env command builtin exec nohup nice timeout time caffeinate noglob nocorrect xargs".split()
+)
 WRAPPER_OPTIONS = {  # their options that take the next word
     "env": {"-u", "--unset", "-C", "--chdir", "-P"},
     "exec": {"-a"},
     "nice": {"-n", "--adjustment"},
     "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "time": {"-o", "--output", "-f", "--format"},
+    "caffeinate": {"-t", "-w"},
     "xargs": set(
         "-a --arg-file -d --delimiter -E -I -J -L -n --max-args -P --max-procs -R -S -s --max-chars".split()
     ),
@@ -299,34 +303,48 @@ def split_command(command: str, depth: int = 0) -> list[Part]:
     return parts
 
 
-def takes_next(option: str, valued: set) -> bool:
-    """Whether `option` takes the next word: a long one in `valued`, or short ones in one word (-0I) whose first in
-    `valued` is the last."""
-    if option.startswith("--") or not option.startswith("-"):
-        return option in valued
-    first = next((k for k in range(1, len(option)) if "-" + option[k] in valued), 0)
-    return 0 < first == len(option) - 1
+def option_at(words: list[str], k: int, valued: set) -> tuple[str, str, int]:
+    """The name and the value of the wrapper's option at words[k], and where the next word stands. Of short ones in one
+    word (-0I) it is the first in `valued`, whose value is the rest of the word or else the next one."""
+    word = words[k]
+    if word.startswith("--"):
+        name, glued, value = word.partition("=")
+    else:
+        at = next((j for j in range(1, len(word)) if "-" + word[j] in valued), len(word))
+        name, glued, value = "-" + word[at : at + 1], word[at + 1 :], word[at + 1 :]
+    if name in valued and not glued:
+        return name, "".join(words[k + 1 : k + 2]), k + 2
+    return name, value, k + 1
+
+
+def wrapped(words: list[str]) -> tuple[int, list[str]]:
+    """Where the command's name stands in `words`, behind assignments, keywords and wrappers, and the folders that each
+    `env -C` before it moves the command to, one after the other."""
+    k, folders = 0, []
+    while k < len(words):
+        w, name = words[k], os.path.basename(words[k])
+        if ASSIGNMENT.match(w) or (w in KEYWORDS and w not in WRAPPERS):  # time is both, and may take options
+            k += 1
+        elif name in WRAPPERS:
+            valued, moves = WRAPPER_OPTIONS.get(name, set()), []
+            k += 1
+            while k < len(words):
+                if words[k].startswith("-"):
+                    option, value, k = option_at(words, k, valued)
+                    moves += [value] if option in ("-C", "--chdir") else []
+                elif ASSIGNMENT.match(words[k]) or NUMBER.match(words[k]):
+                    k += 1
+                else:
+                    break
+            folders += moves[-1:]
+        else:
+            break
+    return k, folders
 
 
 def command_words(words: list[str]) -> list[str]:
     """`words` from the command's name on: assignments, keywords and wrappers skipped."""
-    k = 0
-    while k < len(words):
-        w = words[k]
-        if ASSIGNMENT.match(w) or w in KEYWORDS:
-            k += 1
-        elif os.path.basename(w) in WRAPPERS:
-            valued = WRAPPER_OPTIONS.get(os.path.basename(w), set())
-            k += 1
-            while k < len(words) and (
-                words[k].startswith("-")
-                or ASSIGNMENT.match(words[k])
-                or NUMBER.match(words[k])
-            ):
-                k += 2 if takes_next(words[k], valued) else 1
-        else:
-            break
-    return words[k:]
+    return words[wrapped(words)[0] :]
 
 
 def stdin_program(args: list[str]) -> bool:
