@@ -14,8 +14,6 @@ import os
 import re
 from pathlib import Path
 
-from harness_lib.text import write_text
-
 DEFAULT_MAX_CHARS = 48000       # ~12k tokens (<15k token budget)
 DEFAULT_DESIGN_CHARS = 8000
 DEFAULT_FILE_CHARS = 5000
@@ -378,22 +376,3 @@ def build_context_pack(
         "est_tokens": char_count // 4,
         "truncated": truncated,
     }
-
-
-def write_context_pack(
-    repo_root: str,
-    ticket_text: str,
-    out_path: str,
-    *,
-    max_chars: int = DEFAULT_MAX_CHARS,
-    design_max_chars: int = DEFAULT_DESIGN_CHARS,
-) -> dict:
-    """Build and atomically persist the markdown context pack to `out_path`."""
-    pack = build_context_pack(
-        repo_root,
-        ticket_text,
-        max_chars=max_chars,
-        design_max_chars=design_max_chars,
-    )
-    write_text(out_path, pack["markdown"], prefix=".ctxpack-")
-    return pack

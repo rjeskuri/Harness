@@ -106,18 +106,6 @@ def publish_snapshot(
     }
 
 
-def resolve_active_plugin(fallback_root: str | Path, *, harness_root: str | Path | None = None) -> Path:
-    """Return resolved `~/.claude/harness/active-plugin` when present, else `fallback_root`."""
-    root = Path(harness_root) if harness_root is not None else Path(harness_home())
-    active = root / "active-plugin"
-    try:
-        if active.is_dir():
-            return active.resolve()
-    except OSError:
-        pass
-    return Path(fallback_root).resolve()
-
-
 def stable_plugin(fallback_root: str | Path, relative: str | Path, *, harness_root: str | Path | None = None) -> Path:
     """The plugin root to write into a lasting registration of the file `relative` (#833).
 
