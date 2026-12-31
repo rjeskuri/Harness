@@ -23,6 +23,7 @@ from typing import Any, Iterable
 from harness_lib.azure_compute import redact as redact_azure
 from harness_lib.paths import canonical_path
 from harness_lib.perms_sync import DEFAULT_ALLOW, DEFAULT_ASK, DEFAULT_DENY, covers
+from harness_lib.shellwalk import command_words, split_command
 from harness_lib.text import harness_home, now_iso, parse_iso
 
 MAX_LOG_BYTES = 2 * 1024 * 1024  # 2 MiB rotation threshold
@@ -87,7 +88,9 @@ _ASK_FIRST_PATTERNS = (
     re.compile(r"\bgcloud\s+(?:projects\s+(?:create|delete)|billing\s+projects\s+(?:link|unlink)|iam\b|auth\s+login\b|secrets\b)", re.IGNORECASE),
 )
 _MAIL_BINS = frozenset({"sendmail", "mail", "mailx"})
-_PROJECTS_PATH_RE = re.compile(r"(/[^\"'\s]+/(?:[Pp]rojects)/([^/\"'\s]+))")
+_LOCAL_PROJECT_RE = re.compile(
+    r"(?:^|[\s\"'=:,(\[{])(/(?:[^\"'\s?&=#@:]+)/(?:[Pp]rojects)/([A-Za-z0-9._-]+))(?=$|[/\s\"':,)\]}])"
+)
 
 _SHELL_TOOLS = frozenset({"bash", "run_command", "exec_command", "shell", "command"})
 _CANARY_PATH_MARKERS = ("/harness-gemini-canary-", "/harness-codex-canary-")
@@ -228,22 +231,11 @@ def _strip_unquoted_pipe(segment: str) -> str:
 
 
 def _has_command_binary(command: str, binaries: frozenset[str]) -> bool:
-    """True when any shell segment or pipeline stage invokes a binary in `binaries`."""
-    for seg in _split_shell_segments(command):
-        for stage in _split_unquoted_pipes(seg):
-            try:
-                tokens = shlex.split(stage)
-            except ValueError:
-                tokens = stage.split()
-            idx = 0
-            while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
-                idx += 1
-            while idx < len(tokens) and os.path.basename(tokens[idx]) in _WRAPPER_BINS:
-                idx += 1
-                while idx < len(tokens) and (tokens[idx].startswith("-") or _ENV_ASSIGN_RE.match(tokens[idx])):
-                    idx += 1
-            if idx < len(tokens) and os.path.basename(tokens[idx]).lower() in binaries:
-                return True
+    """True when any command part (unwrapping wrappers like timeout/xargs/env/sudo) invokes a binary in `binaries`."""
+    for part in split_command(command):
+        words = command_words(part.words)
+        if words and os.path.basename(words[0]).lower() in binaries:
+            return True
     return False
 
 
@@ -590,7 +582,8 @@ def _is_noisy_event(ev: dict[str, Any]) -> bool:
     if source == "sandbox_bypass":
         ev_flags = set(ev.get("shape_flags") or ())
         cmd = str(ev.get("redacted_command") or "")
-        stale_ask = bool(ev.get("ask_first")) and (not cmd or cmd.endswith("…"))
+        lossy = not cmd or cmd.endswith("…") or "chain_newline" in ev_flags
+        stale_ask = bool(ev.get("ask_first")) and lossy
         if not stale_ask and "chain_newline" not in ev_flags and is_auto_allowed(cmd):
             return True
     return False
@@ -753,9 +746,8 @@ def _unescape_truncated_json_string(raw: str) -> str:
     return "".join(out)
 
 
-def _decode_agy_arg(value: Any) -> Any:
-    """Decode JSON-stringified tool_call args from agy transcripts (e.g. '"true"', '"\\"git status\\""',
-    or compact-log truncated strings beginning with `"`)."""
+def _decode_agy_arg(value: Any, *, allow_truncated: bool = False) -> Any:
+    """Decode JSON-stringified tool_call args from agy transcripts (e.g. '"true"' or '"\\"git status\\""')."""
     if isinstance(value, str):
         stripped = value.strip()
         if stripped.lower() == "true":
@@ -770,21 +762,42 @@ def _decode_agy_arg(value: Any) -> Any:
                         return decoded
                 except ValueError:
                     pass
-            body = stripped[1:-1] if len(stripped) >= 2 and stripped.endswith('"') else stripped[1:]
-            return _unescape_truncated_json_string(body)
+            if allow_truncated:
+                body = stripped[1:-1] if len(stripped) >= 2 and stripped.endswith('"') else stripped[1:]
+                return _unescape_truncated_json_string(body)
     return value
 
 
+def _decode_agy_command(value: Any) -> tuple[Any, bool]:
+    """Decode an agy PLANNER_RESPONSE `CommandLine` arg, returning `(decoded, compact_truncated)`."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith('"'):
+            if len(stripped) >= 2 and stripped.endswith('"'):
+                try:
+                    decoded = json.loads(stripped)
+                    if isinstance(decoded, str):
+                        return decoded, False
+                except ValueError:
+                    pass
+            body = stripped[1:-1] if len(stripped) >= 2 and stripped.endswith('"') else stripped[1:]
+            return _unescape_truncated_json_string(body), True
+    return _decode_agy_arg(value), False
+
+
 def _infer_repo_from_command(command: str) -> str:
-    """Infer canonical repository name from a workspace path inside `command`, or `"unknown"`."""
-    match = _PROJECTS_PATH_RE.search(command or "")
-    if not match:
-        return "unknown"
-    proj_path = match.group(1)
-    try:
-        return Path(canonical_path(proj_path)).name
-    except OSError:
-        return match.group(2)
+    """Infer canonical repository name from an existing local workspace path inside `command`, or `"unknown"`."""
+    for match in _LOCAL_PROJECT_RE.finditer(command or ""):
+        proj_path = match.group(1)
+        if proj_path.startswith("//"):
+            continue
+        try:
+            if not os.path.isdir(proj_path):
+                continue
+            return Path(canonical_path(proj_path)).name
+        except OSError:
+            continue
+    return "unknown"
 
 
 def _transcript_session_id(file_path: Path, default_cli: str) -> str:
@@ -851,12 +864,12 @@ def _extract_transcript_events(obj: dict[str, Any], default_cli: str, file_path:
                 continue
             if _decode_agy_arg(tc_args.get("BypassSandbox")) is not True:
                 continue
-            cmd = _decode_agy_arg(tc_args.get("CommandLine"))
+            cmd, compact_truncated = _decode_agy_command(tc_args.get("CommandLine"))
             if not isinstance(cmd, str) or not cmd.strip() or is_auto_allowed(cmd):
                 continue
             prefix, flags = analyze_command(cmd)
             ev_repo = repo if repo != "unknown" else _infer_repo_from_command(cmd)
-            events.append({
+            ev: dict[str, Any] = {
                 "ts": ts,
                 "cli": default_cli,
                 "repo": ev_repo,
@@ -868,7 +881,10 @@ def _extract_transcript_events(obj: dict[str, Any], default_cli: str, file_path:
                 "ask_first": is_ask_first(cmd, prefix),
                 "redacted_command": redact_text(cmd, max_chars=MAX_CMD_CHARS),
                 "reason": "BypassSandbox approval requested",
-            })
+            }
+            if compact_truncated:
+                ev["_truncated_command"] = True
+            events.append(ev)
     return events
 
 
@@ -1148,12 +1164,28 @@ def load_events(
         for ev in scan_transcripts(since_days=days):
             if not _in_window(ev):
                 continue
+            ev_cli = str(ev.get("cli") or "").lower()
             sess = str(ev.get("session_id") or "")
             cmd = str(ev.get("redacted_command") or "")
-            k = (str(ev.get("cli") or "").lower(), sess, cmd)
+            k = (ev_cli, sess, cmd)
             if sess and cmd and hook_counts.get(k, 0) > 0:
                 hook_counts[k] -= 1
                 continue
+            if sess and cmd and ev.get("_truncated_command"):
+                prefix_cmd = cmd.rstrip("….")
+                matched_key = next(
+                    (
+                        hk
+                        for hk, cnt in hook_counts.items()
+                        if cnt > 0 and hk[0] == ev_cli and hk[1] == sess and prefix_cmd and hk[2].startswith(prefix_cmd)
+                    ),
+                    None,
+                )
+                if matched_key is not None:
+                    hook_counts[matched_key] -= 1
+                    continue
+            if "_truncated_command" in ev:
+                ev = {ek: eval_v for ek, eval_v in ev.items() if ek != "_truncated_command"}
             events.append(ev)
 
     filtered: list[dict[str, Any]] = []
@@ -1176,7 +1208,8 @@ def classify_event(ev: dict[str, Any]) -> tuple[str, str]:
     prefix = str(ev.get("prefix") or "")
     cmd = str(ev.get("redacted_command") or "")
     flags = set(ev.get("shape_flags") or ())
-    ask_hit = is_ask_first(cmd, prefix) if cmd and not cmd.endswith("…") else bool(ev.get("ask_first") or is_ask_first(cmd, prefix))
+    lossy = not cmd or cmd.endswith("…") or "chain_newline" in flags
+    ask_hit = is_ask_first(cmd, prefix) if not lossy else bool(ev.get("ask_first") or is_ask_first(cmd, prefix))
     if ask_hit:
         return (
             "ask_first_boundary",
@@ -1244,8 +1277,7 @@ def build_report(
     path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Rank the recent events where a person was asked, and total the guard refusals."""
-    events = load_events(days=days, repo=repo, cli=cli, include_transcripts=include_transcripts, path=path)
-    asked = [ev for ev in events if not _is_guard_refusal(ev)]
+    events = load_events(days=days, repo=None, cli=cli, include_transcripts=include_transcripts, path=path)
     session_repos: dict[tuple[str, str], str] = {}
     for ev in events:
         ev_cli = str(ev.get("cli") or "").lower()
@@ -1253,15 +1285,23 @@ def build_report(
         ev_repo = str(ev.get("repo") or "")
         if sess and ev_repo and ev_repo != "unknown" and (ev_cli, sess) not in session_repos:
             session_repos[(ev_cli, sess)] = ev_repo
-    resolved_asked: list[dict[str, Any]] = []
-    for ev in asked:
+    resolved_all: list[dict[str, Any]] = []
+    for ev in events:
         ev_cli = str(ev.get("cli") or "").lower()
         sess = str(ev.get("session_id") or "")
         raw_repo = str(ev.get("repo") or "unknown")
         if raw_repo in ("", "unknown") and (ev_cli, sess) in session_repos:
             ev = {**ev, "repo": session_repos[(ev_cli, sess)]}
-        resolved_asked.append(ev)
-    repo_canon = _canonical_repo_map(resolved_asked, use_registry=(path is None))
+        resolved_all.append(ev)
+    repo_canon = _canonical_repo_map(resolved_all, use_registry=(path is None))
+    if repo:
+        target_repo = repo.lower()
+        resolved_all = [
+            ev for ev in resolved_all
+            if repo_canon.get(str(ev.get("repo") or "unknown").lower(), str(ev.get("repo") or "unknown")).lower()
+            == target_repo
+        ]
+    resolved_asked = [ev for ev in resolved_all if not _is_guard_refusal(ev)]
     by_cli: dict[str, int] = {}
     by_repo: dict[str, int] = {}
     buckets: dict[tuple[str, str, str, str], dict[str, Any]] = {}
@@ -1301,8 +1341,8 @@ def build_report(
     )
     return {
         "days": int(days),
-        "total_events": len(asked),
-        "guard_refusals": len(events) - len(asked),
+        "total_events": len(resolved_asked),
+        "guard_refusals": len(resolved_all) - len(resolved_asked),
         "by_cli": dict(sorted(by_cli.items())),
         "by_repo": dict(sorted(by_repo.items())),
         "clusters": clusters,

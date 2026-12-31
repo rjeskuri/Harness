@@ -986,6 +986,7 @@ class TestPromptLog(unittest.TestCase):
         fake_proj.mkdir(parents=True)
         # Compact agy transcripts can truncate long JSON-encoded CommandLine values mid-string.
         truncated_cmd = f'"node -e \'\\nimport {{ x }} from \\"{fake_proj}/src/index.ts\\";\\nconsole.log(x)'
+        full_node_cmd = f'node -e \'\nimport {{ x }} from "{fake_proj}/src/index.ts";\nconsole.log(x)\'\n# extra trailing text beyond compact truncation'
         planner_row = json.dumps({
             "type": "PLANNER_RESPONSE",
             "created_at": "2026-12-31T12:00:00Z",
@@ -1001,7 +1002,21 @@ class TestPromptLog(unittest.TestCase):
                     "name": "run_command",
                     "args": {
                         "BypassSandbox": "true",
+                        "CommandLine": truncated_cmd,
+                    },
+                },
+                {
+                    "name": "run_command",
+                    "args": {
+                        "BypassSandbox": "true",
                         "CommandLine": '"gcloud compute instances start vm-1 --zone us-central1-a"',
+                    },
+                },
+                {
+                    "name": "run_command",
+                    "args": {
+                        "BypassSandbox": "true",
+                        "CommandLine": '"curl \'https://example.com/projects/demo?access_token=REDACTION_TEST\'"',
                     },
                 },
             ],
@@ -1012,13 +1027,36 @@ class TestPromptLog(unittest.TestCase):
         (logs_dir / "chunks" / "transcript_full" / "00000000.jsonl").write_text(planner_row, encoding="utf-8")
 
         events = prompt_log.scan_transcripts(since_days=3650, roots=[brain])
-        self.assertEqual(len(events), 2, events)
+        self.assertEqual(len(events), 4, events)
         by_prefix = {e["prefix"]: e for e in events}
-        self.assertEqual(set(by_prefix), {"node", "gcloud compute"}, events)
+        self.assertEqual(set(by_prefix), {"node", "gcloud compute", "curl"}, events)
         self.assertEqual(by_prefix["node"]["repo"], "OkinawaDream")
         self.assertFalse(by_prefix["node"]["redacted_command"].startswith('"'))
+        # URLs with /projects/... must NEVER leak query params into repo name.
+        self.assertEqual(by_prefix["curl"]["repo"], "unknown")
+        self.assertNotIn("REDACTION_TEST", by_prefix["curl"]["repo"])
 
-        # A transcript event with no path hint inherits the real repo from same-session hook events in build_report().
+        # Legacy flat record with a quoted executable path keeps its real binary prefix.
+        flat_file = brain / "flat.jsonl"
+        flat_file.write_text(
+            json.dumps({
+                "timestamp": "2026-12-31T12:00:00Z",
+                "tool": "run_command",
+                "args": {
+                    "BypassSandbox": True,
+                    "CommandLine": '"/Users/demo/Projects/Some Project/bin/tool" --version',
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+        flat_events = prompt_log.scan_transcripts(since_days=3650, roots=[flat_file])
+        self.assertEqual(len(flat_events), 1, flat_events)
+        self.assertEqual(flat_events[0]["prefix"], "tool")
+
+        # 1) A transcript event with no path hint inherits the real repo from same-session hook events,
+        #    and `--repo` filtering matches the unfiltered aggregate count.
+        # 2) One complete hook record reconciles 1-for-1 with one compact-truncated transcript copy
+        #    without collapsing a second genuine retry.
         import datetime as dt
         from unittest import mock
 
@@ -1034,11 +1072,25 @@ class TestPromptLog(unittest.TestCase):
             ts=now_iso,
             path=log_file,
         )
+        prompt_log.record_prompt(
+            "gemini",
+            repo="OkinawaDream",
+            session_id=conv_id,
+            source="sandbox_bypass",
+            tool="run_command",
+            command=full_node_cmd,
+            ts=now_iso,
+            path=log_file,
+        )
         fresh_events = [dict(e, ts=now_iso) for e in events]
         with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=fresh_events):
             report = prompt_log.build_report(days=7, include_transcripts=True, path=log_file)
+            filtered = prompt_log.build_report(days=7, repo="HorseTrackBetting", include_transcripts=True, path=log_file)
         self.assertNotIn("unknown", report["by_repo"], report)
-        self.assertEqual(report["by_repo"], {"HorseTrackBetting": 2, "OkinawaDream": 1}, report)
+        # HorseTrackBetting: hook(stop) + inherited transcript(start) + inherited transcript(curl) = 3
+        # OkinawaDream: hook(full_node_cmd) + 1 remaining truncated retry (1 reconciled) = 2
+        self.assertEqual(report["by_repo"], {"HorseTrackBetting": 3, "OkinawaDream": 2}, report)
+        self.assertEqual(filtered["total_events"], report["by_repo"]["HorseTrackBetting"], filtered)
 
     def test_expired_hook_does_not_suppress_current_transcript(self):
         import datetime as dt
@@ -1080,38 +1132,55 @@ class TestPromptLog(unittest.TestCase):
         self.assertEqual(merged[0]["source"], "transcript")
 
     def test_multiline_quoted_mail_filename_and_readonly_gcloud(self):
+        from unittest import mock
         from harness_lib import prompt_log
 
-        # Single-line quoted python3 -c is auto-allowed, while multiline quoted python3 -c flags chain_newline.
-        self.assertTrue(prompt_log.is_auto_allowed("python3 -c 'import json; print(1 | 2)'"))
-        ml_py = "python3 -c '\nimport json\nprint(1)\n'"
-        _, ml_flags = prompt_log.analyze_command(ml_py)
-        self.assertIn("chain_newline", ml_flags)
-        self.assertFalse(prompt_log.is_auto_allowed(ml_py))
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            # Single-line quoted python3 -c is auto-allowed, while multiline quoted python3 -c flags chain_newline.
+            self.assertTrue(prompt_log.is_auto_allowed("python3 -c 'import json; print(1 | 2)'"))
+            ml_py = "python3 -c '\nimport json\nprint(1)\n'"
+            _, ml_flags = prompt_log.analyze_command(ml_py)
+            self.assertIn("chain_newline", ml_flags)
+            self.assertFalse(prompt_log.is_auto_allowed(ml_py))
 
-        # Filenames containing `-mail.` must NOT trigger ask-first mail command detection,
-        # even when classifying an older log entry that stored a stale ask_first=True flag.
-        mail_test_cmd = "npm test -- tests/after-booking-mail.test.ts"
-        self.assertFalse(prompt_log.is_ask_first(mail_test_cmd))
-        cause, _ = prompt_log.classify_event({
-            "tool": "run_command", "prefix": "npm test", "shape_flags": [], "ask_first": True,
-            "redacted_command": mail_test_cmd,
-        })
-        self.assertNotEqual(cause, "ask_first_boundary")
-        self.assertTrue(prompt_log.is_ask_first("echo hi | mail -s subject user@example.com"))
-        self.assertTrue(prompt_log.is_ask_first("sendmail user@example.com < body.txt"))
-        self.assertTrue(prompt_log.is_ask_first("cat body.txt && /usr/sbin/sendmail -t"))
+            # Filenames containing `-mail.` must NOT trigger ask-first mail command detection,
+            # even when classifying an older log entry that stored a stale ask_first=True flag.
+            mail_test_cmd = "npm test -- tests/after-booking-mail.test.ts"
+            self.assertFalse(prompt_log.is_ask_first(mail_test_cmd))
+            cause, _ = prompt_log.classify_event({
+                "tool": "run_command", "prefix": "npm test", "shape_flags": [], "ask_first": True,
+                "redacted_command": mail_test_cmd,
+            })
+            self.assertNotEqual(cause, "ask_first_boundary")
+            self.assertTrue(prompt_log.is_ask_first("echo hi | mail -s subject user@example.com"))
+            self.assertTrue(prompt_log.is_ask_first("sendmail user@example.com < body.txt"))
+            self.assertTrue(prompt_log.is_ask_first("cat body.txt && /usr/sbin/sendmail -t"))
+            self.assertTrue(prompt_log.is_ask_first("timeout 30 mail -s subject user@example.com"))
+            self.assertTrue(prompt_log.is_ask_first("echo user@example.com | xargs -n 1 mail -s subject"))
 
-        # Newly added read-only gcloud inspection commands are auto-allowed.
-        for ro_cmd in (
-            "gcloud compute instances get-serial-port-output vm-1 --zone us-central1-a",
-            "gcloud compute firewall-rules list --project my-proj",
-            "gcloud compute firewall-rules describe allow-rdp",
-            "gcloud billing projects list --billing-account 000000",
-            "gcloud compute images list --project windows-cloud",
-        ):
-            with self.subTest(cmd=ro_cmd):
-                self.assertTrue(prompt_log.is_auto_allowed(ro_cmd), ro_cmd)
+            # Multiline command whose redaction collapsed newlines preserves its recorded ask_first boundary.
+            ml_mail_log = self.home / ".claude" / "harness" / "prompts" / "events-ml-mail.jsonl"
+            prompt_log.record_prompt(
+                "gemini",
+                repo="Harness",
+                source="sandbox_bypass",
+                tool="run_command",
+                command="git status\nmail -s hi user@example.com",
+                path=ml_mail_log,
+            )
+            ml_report = prompt_log.build_report(days=7, path=ml_mail_log)
+            self.assertEqual(ml_report["clusters"][0]["cause"], "ask_first_boundary", ml_report)
+
+            # Newly added read-only gcloud inspection commands are auto-allowed.
+            for ro_cmd in (
+                "gcloud compute instances get-serial-port-output vm-1 --zone us-central1-a",
+                "gcloud compute firewall-rules list --project my-proj",
+                "gcloud compute firewall-rules describe allow-rdp",
+                "gcloud billing projects list --billing-account 000000",
+                "gcloud compute images list --project windows-cloud",
+            ):
+                with self.subTest(cmd=ro_cmd):
+                    self.assertTrue(prompt_log.is_auto_allowed(ro_cmd), ro_cmd)
 
     def test_build_report_merges_case_variant_repo_names(self):
         from harness_lib import prompt_log
