@@ -50,7 +50,7 @@ _FLAG_SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 _PRIVKEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", re.DOTALL)
 
 _SUBCOMMAND_BINS = frozenset({
     "git", "gh", "docker", "az", "gcloud", "uv", "npm", "npx", "pip", "pip3",
@@ -61,9 +61,14 @@ _SUBCOMMAND_BINS = frozenset({
 })
 _WRAPPER_BINS = frozenset({"env", "sudo", "xargs", "timeout", "eval"})
 _METACHAR_FLAGS = frozenset({
-    "chain_and", "chain_semi", "chain_or", "pipe", "cmd_subst", "var_expand",
+    "chain_and", "chain_semi", "chain_or", "chain_newline", "pipe", "cmd_subst", "var_expand",
     "brace_expand", "leading_cd", "wrapper_bin",
 })
+_GIT_VALUE_OPTS = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
+})
+_GH_VALUE_OPTS = frozenset({"-R", "--repo"})
+_SPECIAL_VAR_CHARS = frozenset("_?${}!@*#-")
 
 # Patterns corresponding to the 3 ask-first boundaries (never recommended for auto-allow):
 # 1) deleting backups or history, 2) money or outside messages, 3) credentials/secrets/auth.
@@ -230,7 +235,7 @@ def _unquoted_shell_flags(command: str) -> set[str]:
                 nxt = command[i + 1 : i + 2]
                 if nxt == "(":
                     flags.add("cmd_subst")
-                elif nxt and (nxt.isalpha() or nxt in ("_", "{")):
+                elif nxt and (nxt.isalnum() or nxt in _SPECIAL_VAR_CHARS):
                     flags.add("var_expand")
             i += 1
             continue
@@ -246,11 +251,15 @@ def _unquoted_shell_flags(command: str) -> set[str]:
             flags.add("chain_or")
             i += 2
             continue
-        if ch == ";":
+        if ch == "&":
+            prev = command[i - 1] if i > 0 else ""
+            if prev not in (">", "<"):
+                flags.add("chain_and")
+        elif ch == ";":
             flags.add("chain_semi")
         elif ch == "\n":
             if command[:i].strip() and command[i + 1 :].strip():
-                flags.add("chain_semi")
+                flags.add("chain_newline")
         elif ch == "|":
             flags.add("pipe")
         elif ch == "`":
@@ -259,7 +268,7 @@ def _unquoted_shell_flags(command: str) -> set[str]:
             nxt = command[i + 1 : i + 2]
             if nxt == "(":
                 flags.add("cmd_subst")
-            elif nxt and (nxt.isalpha() or nxt in ("_", "{")):
+            elif nxt and (nxt.isalnum() or nxt in _SPECIAL_VAR_CHARS):
                 flags.add("var_expand")
         elif ch == "{":
             if re.match(r"\{[^{}\s,]+,[^{}\s]+\}", command[i:]):
@@ -268,6 +277,38 @@ def _unquoted_shell_flags(command: str) -> set[str]:
     if quote is not None:
         flags.add("unclosed_quote")
     return flags
+
+
+def _strip_global_options(tokens: list[str]) -> list[str]:
+    """Strip common global options between `git`/`gh` and their subcommand so restricted checks match."""
+    if len(tokens) < 2:
+        return tokens
+    binary = os.path.basename(tokens[0])
+    if binary == "git":
+        val_opts = _GIT_VALUE_OPTS
+    elif binary == "gh":
+        val_opts = _GH_VALUE_OPTS
+    else:
+        return tokens
+    rest = [binary]
+    i = 1
+    while i < len(tokens) and tokens[i].startswith("-") and tokens[i] != "--":
+        tok = tokens[i]
+        if tok in val_opts:
+            i += 2
+            continue
+        if any(tok.startswith(opt + "=") for opt in val_opts if opt.startswith("--")):
+            i += 1
+            continue
+        if binary == "git" and len(tok) > 2 and tok[:2] in ("-C", "-c"):
+            i += 1
+            continue
+        if binary == "gh" and len(tok) > 2 and tok[:2] == "-R":
+            i += 1
+            continue
+        i += 1
+    rest.extend(tokens[i:])
+    return rest
 
 
 def _extract_primary_segment(command: str) -> str:
@@ -329,6 +370,8 @@ def analyze_command(command: str) -> tuple[str, list[str]]:
         flags.add("brace_expand")
     if re.match(r"^\s*cd\s+", cmd):
         flags.add("leading_cd")
+    if "chain_newline" in _unquoted_shell_flags(cmd):
+        flags.add("chain_newline")
 
     primary = _strip_unquoted_pipe(_extract_primary_segment(cmd))
 
@@ -391,7 +434,17 @@ def is_ask_first(command: str, prefix: str = "") -> bool:
     prefix = prefix or analyze_command(command)[0]
     if any(covers(rule, prefix) for rule in (*DEFAULT_ASK, *DEFAULT_DENY)):
         return True
-    return any(pat.search(text) for pat in _ASK_FIRST_PATTERNS)
+    if any(pat.search(text) for pat in _ASK_FIRST_PATTERNS):
+        return True
+    tokens = _primary_tokens(command)
+    stripped = _strip_global_options(tokens)
+    if stripped != tokens:
+        if _tokens_match_rules(stripped, (*DEFAULT_ASK, *DEFAULT_DENY)):
+            return True
+        stripped_text = " ".join(stripped)
+        if any(pat.search(stripped_text) for pat in _ASK_FIRST_PATTERNS):
+            return True
+    return False
 
 
 def _prefix_in_default_allow(prefix: str, command: str = "") -> bool:
@@ -399,6 +452,17 @@ def _prefix_in_default_allow(prefix: str, command: str = "") -> bool:
         return True
     if command:
         return _tokens_match_rules(_primary_tokens(command), DEFAULT_ALLOW)
+    return False
+
+
+def _prefix_in_allowed(prefix: str, command: str = "") -> bool:
+    if _prefix_in_default_allow(prefix, command):
+        return True
+    user_allow = _user_allow_prefixes()
+    if any(covers(rule, prefix) for rule in user_allow):
+        return True
+    if command:
+        return _tokens_match_rules(_primary_tokens(command), user_allow)
     return False
 
 
@@ -445,7 +509,8 @@ def is_auto_allowed(command: str) -> bool:
     if os.path.basename(tokens[0]) == "cd" or os.path.basename(tokens[0]) in _WRAPPER_BINS:
         return False
     restricted = (*DEFAULT_ASK, *DEFAULT_DENY, *_user_manifest_prefixes(("ask", "deny")))
-    if _tokens_match_rules(tokens, restricted):
+    stripped_tokens = _strip_global_options(tokens)
+    if _tokens_match_rules(tokens, restricted) or _tokens_match_rules(stripped_tokens, restricted):
         return False
     allow_rules = (*DEFAULT_ALLOW, *_user_allow_prefixes())
     return _tokens_match_rules(tokens, allow_rules) or any(covers(rule, prefix) for rule in allow_rules)
@@ -474,8 +539,10 @@ def _is_noisy_event(ev: dict[str, Any]) -> bool:
         return True
     if repo in _CANARY_FIXTURE_REPOS and source in ("pretool_deny", "pretool_ask"):
         return True
-    if source == "sandbox_bypass" and is_auto_allowed(str(ev.get("redacted_command") or "")):
-        return True
+    if source == "sandbox_bypass":
+        ev_flags = set(ev.get("shape_flags") or ())
+        if not ev.get("ask_first") and "chain_newline" not in ev_flags and is_auto_allowed(str(ev.get("redacted_command") or "")):
+            return True
     return False
 
 
@@ -926,7 +993,7 @@ def scan_transcripts(
                 text = file_path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            for line in text.splitlines():
+            for line_no, line in enumerate(text.splitlines(), 1):
                 if "BypassSandbox" not in line and "require_escalated" not in line:
                     continue
                 try:
@@ -935,8 +1002,8 @@ def scan_transcripts(
                     continue
                 if not isinstance(obj, dict):
                     continue
-                for ev in _extract_transcript_events(obj, default_cli, file_path):
-                    key = (ev["cli"], ev["session_id"], ev["redacted_command"])
+                for call_idx, ev in enumerate(_extract_transcript_events(obj, default_cli, file_path)):
+                    key = (ev["cli"], ev["session_id"], str(file_path), line_no, call_idx, ev["redacted_command"])
                     if key not in seen:
                         seen.add(key)
                         found.append(ev)
@@ -977,7 +1044,23 @@ def load_events(
     if path is None:
         events.extend(scan_codex_approvals(since_days=days))
     if include_transcripts:
-        events.extend(scan_transcripts(since_days=days))
+        hook_counts: dict[tuple[str, str, str], int] = {}
+        for ev in events:
+            if _is_guard_refusal(ev):
+                continue
+            sess = str(ev.get("session_id") or "")
+            cmd = str(ev.get("redacted_command") or "")
+            if sess and cmd:
+                k = (str(ev.get("cli") or "").lower(), sess, cmd)
+                hook_counts[k] = hook_counts.get(k, 0) + 1
+        for ev in scan_transcripts(since_days=days):
+            sess = str(ev.get("session_id") or "")
+            cmd = str(ev.get("redacted_command") or "")
+            k = (str(ev.get("cli") or "").lower(), sess, cmd)
+            if sess and cmd and hook_counts.get(k, 0) > 0:
+                hook_counts[k] -= 1
+                continue
+            events.append(ev)
 
     filtered: list[dict[str, Any]] = []
     for ev in events:
@@ -1009,7 +1092,7 @@ def classify_event(ev: dict[str, Any]) -> tuple[str, str]:
             "vm_ssh_remote",
             "Route remote VM checks/pulls through bare `harness-compute probe` or `harness-compute sync --pull --shared` (avoid chained SSH/rsync).",
         )
-    if flags & _METACHAR_FLAGS and _prefix_in_default_allow(prefix, cmd):
+    if flags & _METACHAR_FLAGS and _prefix_in_allowed(prefix, cmd):
         return (
             "shell_metacharacter_chain",
             f"`{prefix}` is already allowed, but shell chaining/metacharacters broke prefix matching; split into single-step bare commands.",

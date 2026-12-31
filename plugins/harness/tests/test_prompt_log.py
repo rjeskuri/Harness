@@ -618,9 +618,15 @@ class TestPromptLog(unittest.TestCase):
                 "make lint",
                 "gcloud compute instances start vm-1 --zone us-central1-a",
                 "gcloud projects create new-proj",
+                "git -C /tmp/project push --force origin feature",
+                "gh -R owner/project secret set PROD_KEY",
+                "gh --repo=owner/project repo delete owner/project",
                 "gh run view 123 --log-failed | tail -n 60",
                 "git add -A && git status",
+                "git status & wait",
                 "cd /tmp && git status",
+                'echo "$?"',
+                'echo "$$"',
                 'python3 -c "print($HOME)"',
                 'python3 -c "print($(uname))"',
                 'python3 -c "print(`uname`)"',
@@ -631,17 +637,35 @@ class TestPromptLog(unittest.TestCase):
                 with self.subTest(prompted=prompted_cmd):
                     self.assertFalse(prompt_log.is_auto_allowed(prompted_cmd), prompted_cmd)
 
-            # Chained multi-word default-allow commands classify as shell_metacharacter_chain.
-            chained_gcloud = "gcloud storage ls -lh gs://my-bucket/ | head -n 40"
-            prefix, flags = prompt_log.analyze_command(chained_gcloud)
-            cause, _ = prompt_log.classify_event({
-                "tool": "run_command",
-                "prefix": prefix,
-                "shape_flags": flags,
-                "ask_first": False,
-                "redacted_command": chained_gcloud,
-            })
-            self.assertEqual(cause, "shell_metacharacter_chain")
+            # Chained multi-word default-allow and manifest-allow commands classify as shell_metacharacter_chain.
+            for chained_cmd in (
+                "gcloud storage ls -lh gs://my-bucket/ | head -n 40",
+                "make lint check | tail -n 3",
+            ):
+                with self.subTest(chained=chained_cmd):
+                    prefix, flags = prompt_log.analyze_command(chained_cmd)
+                    cause, _ = prompt_log.classify_event({
+                        "tool": "run_command",
+                        "prefix": prefix,
+                        "shape_flags": flags,
+                        "ask_first": False,
+                        "redacted_command": chained_cmd,
+                    })
+                    self.assertEqual(cause, "shell_metacharacter_chain")
+
+            # Multiline command: rejected by is_auto_allowed and preserved through logging -> build_report.
+            log_file = self.home / ".claude" / "harness" / "prompts" / "events.jsonl"
+            multiline_cmd = "gcloud storage ls\ngcloud compute instances start vm-1"
+            self.assertFalse(prompt_log.is_auto_allowed(multiline_cmd))
+            ml_entry = prompt_log.record_prompt(
+                "gemini", repo="Harness", source="sandbox_bypass", tool="run_command",
+                command=multiline_cmd, path=log_file,
+            )
+            self.assertTrue(ml_entry)
+            ml_report = prompt_log.build_report(days=7, path=log_file)
+            self.assertEqual(ml_report["total_events"], 1, ml_report)
+            self.assertEqual(ml_report["clusters"][0]["cause"], "shell_metacharacter_chain")
+            log_file.unlink()
 
             # record_prompt skips auto-allowed sandbox_bypass calls and records unallowed ones.
             log_file = self.home / ".claude" / "harness" / "prompts" / "events.jsonl"
@@ -677,6 +701,7 @@ class TestPromptLog(unittest.TestCase):
         cases = (
             'HARNESS_TEST_CMD="ln -sfn /a/b node_modules && npm test -- {files}" harness-red reprove --worktree /tmp/wt',
             "HARNESS_TEST_CMD='[ -e node_modules ] || ln -s a b; vitest run {files}' harness-red reprove --worktree /tmp/wt",
+            'HARNESS_TEST_CMD="ln -sfn a b\nnpm test" harness-red reprove --worktree /tmp/wt',
         )
         for cmd in cases:
             with self.subTest(cmd=cmd):
@@ -685,7 +710,8 @@ class TestPromptLog(unittest.TestCase):
                 self.assertFalse(prompt_log.is_auto_allowed(cmd))
 
     def test_repo_name_canonicalizes_cwd_case_variants(self):
-        from harness_lib import prompt_log
+        from unittest import mock
+        from harness_lib import paths, prompt_log
 
         wt = self.tmp / "MixedCaseRepo" / ".claude" / "worktrees" / "t-1-demo"
         wt.mkdir(parents=True)
@@ -699,14 +725,36 @@ class TestPromptLog(unittest.TestCase):
         if lower_wt.exists():
             self.assertEqual(prompt_log._repo_name("", str(lower_wt)), "MixedCaseRepo")
 
+        # Deterministic PermissionError ancestor test: unlistable ancestor retains its spelling
+        # while readable descendants still canonicalize on case-insensitive filesystems.
+        real_listdir = os.listdir
+        blocked_parent = str(self.tmp.parent)
+        listed_dirs: list[str] = []
+
+        def flaky_listdir(target):
+            norm = os.path.normpath(str(target))
+            listed_dirs.append(norm)
+            if norm == os.path.normpath(blocked_parent):
+                raise PermissionError(1, "Operation not permitted", str(target))
+            return real_listdir(target)
+
+        probe_target = str(lower_wt) if lower_wt.exists() else str(wt)
+        with mock.patch("harness_lib.paths.os.listdir", side_effect=flaky_listdir):
+            resolved = paths.canonical_path(probe_target)
+        self.assertIn(os.path.normpath(str(self.tmp)), listed_dirs)
+        self.assertIn("MixedCaseRepo", resolved)
+        if lower_wt.exists():
+            self.assertNotIn("mixedcaserepo", resolved)
+
     def test_scan_transcripts_parses_agy_planner_response_and_skips_full_and_allowed(self):
+        from unittest import mock
         from harness_lib import prompt_log
 
         conv_id = "0bce2bd4-d1a5-4e8c-8d90-9b5c08110fa1"
         logs_dir = self.home / ".gemini" / "antigravity-cli" / "brain" / conv_id / ".system_generated" / "logs"
         logs_dir.mkdir(parents=True)
 
-        planner_row = {
+        planner_row_1 = {
             "step_index": 10,
             "type": "PLANNER_RESPONSE",
             "created_at": "2026-12-31T10:00:00Z",
@@ -740,7 +788,25 @@ class TestPromptLog(unittest.TestCase):
                 },
             ],
         }
-        (logs_dir / "transcript.jsonl").write_text(json.dumps(planner_row) + "\n", encoding="utf-8")
+        # Separate planner step retrying the same command must remain a distinct occurrence.
+        planner_row_2 = {
+            "step_index": 20,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-31T10:05:00Z",
+            "tool_calls": [
+                {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": json.dumps("gcloud compute instances start vm-1 --zone us-central1-a"),
+                        "BypassSandbox": "true",
+                    },
+                },
+            ],
+        }
+        (logs_dir / "transcript.jsonl").write_text(
+            json.dumps(planner_row_1) + "\n" + json.dumps(planner_row_2) + "\n",
+            encoding="utf-8",
+        )
         # Sibling transcript_full.jsonl with an extra entry must be skipped when transcript.jsonl exists.
         full_row = {
             "step_index": 11,
@@ -763,14 +829,34 @@ class TestPromptLog(unittest.TestCase):
             roots=[self.home / ".gemini" / "antigravity-cli" / "brain"],
         )
         cmds = [ev["redacted_command"] for ev in events]
-        self.assertEqual(len(events), 2, events)
-        self.assertTrue(any("gcloud compute instances start" in c for c in cmds), cmds)
-        self.assertTrue(any("git status && ls" in c for c in cmds), cmds)
+        self.assertEqual(len(events), 3, events)
+        self.assertEqual(sum("gcloud compute instances start" in c for c in cmds), 2, cmds)
+        self.assertEqual(sum("git status && ls" in c for c in cmds), 1, cmds)
         self.assertFalse(any("python3 -c" in c for c in cmds), cmds)
         self.assertFalse(any("from-full-only" in c for c in cmds), cmds)
         for ev in events:
             self.assertEqual(ev["session_id"], conv_id)
             self.assertEqual(ev["cli"], "gemini")
+
+        # Reconcile overlapping hook log + transcript scan: one hook event + two transcript calls
+        # for the same command yields 2 total (not 3), keeping the hook event's real repo name.
+        log_file = self.home / ".claude" / "harness" / "prompts" / "events.jsonl"
+        prompt_log.record_prompt(
+            "gemini",
+            repo="RealRepo",
+            session_id=conv_id,
+            source="sandbox_bypass",
+            tool="run_command",
+            command="gcloud compute instances start vm-1 --zone us-central1-a",
+            reason="BypassSandbox approval requested",
+            path=log_file,
+        )
+        with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=events):
+            merged = prompt_log.load_events(days=3650, include_transcripts=True, path=log_file)
+        starts = [e for e in merged if "gcloud compute instances start" in e["redacted_command"]]
+        self.assertEqual(len(starts), 2, starts)
+        self.assertEqual(sum(e["repo"] == "RealRepo" for e in starts), 1, starts)
+        self.assertEqual(sum(e["source"] == "transcript" for e in starts), 1, starts)
 
     def test_scan_codex_approvals_prefers_newest_logs_db_and_reads_patch_approval(self):
         import sqlite3
@@ -782,20 +868,30 @@ class TestPromptLog(unittest.TestCase):
         sessions_dir.mkdir(parents=True)
 
         tid = "01a2cb5e-7c92-7af2-a10c-ca80124b1288"
+        old_exec_id = "exec-00000000-0000-0000-0000-000000000009"
         exec_id = "exec-11111111-2222-3333-4444-555555555555"
         patch_id = "patch-66666666-7777-8888-9999-aaaaaaaaaaaa"
         now_ts = int(time.time())
 
-        # Older logs_2.sqlite has no matching rows.
-        con2 = sqlite3.connect(str(codex_home / "logs_2.sqlite"))
-        con2.execute("CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER, thread_id TEXT, target TEXT, feedback_log_body TEXT)")
-        con2.commit()
-        con2.close()
+        # Older logs_9.sqlite (lexically > logs_10.sqlite) holds a distinguishable row that must NOT win.
+        con9 = sqlite3.connect(str(codex_home / "logs_9.sqlite"))
+        con9.execute("CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER, thread_id TEXT, target TEXT, feedback_log_body TEXT)")
+        con9.execute(
+            "INSERT INTO logs (ts, thread_id, target, feedback_log_body) VALUES (?, ?, ?, ?)",
+            (
+                now_ts,
+                tid,
+                "codex_core::session::handlers",
+                f'Submission thread_id={tid} operation="exec_approval" op=ExecApproval {{ id: "{old_exec_id}", decision: approved }}',
+            ),
+        )
+        con9.commit()
+        con9.close()
 
-        # Newer logs_3.sqlite holds both an exec_approval and a patch_approval.
-        con3 = sqlite3.connect(str(codex_home / "logs_3.sqlite"))
-        con3.execute("CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER, thread_id TEXT, target TEXT, feedback_log_body TEXT)")
-        con3.execute(
+        # Newer logs_10.sqlite holds both an exec_approval and a patch_approval.
+        con10 = sqlite3.connect(str(codex_home / "logs_10.sqlite"))
+        con10.execute("CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER, thread_id TEXT, target TEXT, feedback_log_body TEXT)")
+        con10.execute(
             "INSERT INTO logs (ts, thread_id, target, feedback_log_body) VALUES (?, ?, ?, ?)",
             (
                 now_ts,
@@ -804,7 +900,7 @@ class TestPromptLog(unittest.TestCase):
                 f'Submission thread_id={tid} operation="exec_approval" op=ExecApproval {{ id: "{exec_id}", decision: approved }}',
             ),
         )
-        con3.execute(
+        con10.execute(
             "INSERT INTO logs (ts, thread_id, target, feedback_log_body) VALUES (?, ?, ?, ?)",
             (
                 now_ts,
@@ -813,8 +909,8 @@ class TestPromptLog(unittest.TestCase):
                 f'Submission thread_id={tid} operation="patch_approval" op=PatchApproval {{ id: "{patch_id}", decision: approved }}',
             ),
         )
-        con3.commit()
-        con3.close()
+        con10.commit()
+        con10.close()
 
         rollout = sessions_dir / f"rollout-2026-12-31T16-00-00-{tid}.jsonl"
         rollout.write_text(
