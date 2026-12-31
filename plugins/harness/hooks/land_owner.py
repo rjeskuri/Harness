@@ -474,11 +474,22 @@ def pane_commands(guard, args: list[str], told: list[tuple[str, object]]) -> lis
 # ---------- comments ----------
 
 
-def comment(args: list[str], read) -> tuple[str | None, list[str | None]] | None:
-    """(the repository a `gh` part is told, the texts it posts) when it writes a comment or a review, else None. The
-    repository is None for the checkout's own. read(path) gives a file's text, "-" being the part's stdin; None is a
-    text that cannot be known. A GraphQL query like that counts as writing one when the call passes a `body` too, or its
-    whole request as such a text."""
+def json_bodies(text: str | None) -> list[str | None]:
+    """Every non-empty string under a `body` key in a JSON object payload; `[text]` when unreadable or none."""
+    if not text:
+        return [text]
+    found: list = []
+    if not read_object(text, found):
+        return [text]
+    bodies = [value for key, value in found if key == "body" and isinstance(value, str) and value.strip()]
+    return bodies or [text]
+
+
+def comment(args: list[str], read) -> tuple[str | None, list[str | None], bool] | None:
+    """(the repository a `gh` part is told, the texts it posts, whether every text needs a mark) when it writes a
+    comment or a review, else None. The repository is None for the checkout's own. read(path) gives a file's text,
+    "-" being the part's stdin; None is a text that cannot be known. A GraphQL query like that counts as writing one
+    when the call passes a `body` too, or its whole request as such a text."""
     for name, values in COMMENTS.items():
         words, options = parsed(args, values)
         if tuple(words[:2]) != name:
@@ -491,7 +502,7 @@ def comment(args: list[str], read) -> tuple[str | None, list[str | None]] | None
             texts += [read(value) for option, value in options if option in ("-F", "--body-file")]
             texts += [None for option, _ in options if option in ("--attach", "-e", "--editor")]
         url = next(filter(None, map(ITEM_URL.match, words[2:])), None)
-        return (url.group(1) if url else last(options, "-R", "--repo"), texts) if texts else None
+        return (url.group(1) if url else last(options, "-R", "--repo"), texts, True) if texts else None
     words, options = parsed(args, API_VALUES)
     if words[:1] != ["api"] or asks_for_help(options):
         return None
@@ -511,12 +522,18 @@ def comment(args: list[str], read) -> tuple[str | None, list[str | None]] | None
         writes = any(COMMENT_MUTATION.search(query) for query in queries if query)
         if not writes and not (hidden and any(key in ("", "body") for key, _ in fields)):
             return None
-        return "{the ids in the query}", texts
+        return "{the ids in the query}", texts, False
     path = next(filter(None, map(COMMENT_PATH.match, words[1:])), None)
     method = (last(options, "-X", "--method") or ("POST" if fields else "GET")).upper()
     if path is None or method not in ("POST", "PATCH", "PUT"):
         return None
-    return API_ROOT.sub("", path.group(1) or "", count=1), texts
+    bodies: list[str | None] = []
+    for key, text in fields:
+        if key == "":
+            bodies.extend(json_bodies(text))
+        elif key == "body" or key.endswith("[body]"):
+            bodies.append(text)
+    return API_ROOT.sub("", path.group(1) or "", count=1), bodies or texts, bool(bodies)
 
 
 def repo_owner(name: str) -> str | None:
@@ -752,10 +769,12 @@ def refusal(data: dict, command: str, notes: list, handed: Handed | None = None)
                     return None
 
             posted = comment(args, read)
-            if posted and not any(mark in text for text in posted[1] if text for mark in owner_words.MARKS):
-                named = gh_repo if not posted[0] or posted[0] in OWN_REPO else posted[0]
-                if not someone_elses(guard, named, state["cwd"], cwd, deadline):
-                    return COMMENT_REASON
+            if posted:
+                marks = [bool(text) and any(mark in text for mark in owner_words.MARKS) for text in posted[1]]
+                if not (all(marks) if posted[2] else any(marks)):
+                    named = gh_repo if not posted[0] or posted[0] in OWN_REPO else posted[0]
+                    if not someone_elses(guard, named, state["cwd"], cwd, deadline):
+                        return COMMENT_REASON
         if may_post:
             text = "\n".join(part.heredocs) if name in ("cat", "tee") else ""
             written.update((path, text or None) for _, path, _, _ in guard.writes(part, name, args, state["cwd"]) if path)
