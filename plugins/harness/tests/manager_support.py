@@ -21,6 +21,9 @@ What `show` reads (#926): `github` serves each open issue through REST too, as h
 issues `closed` through REST alone. `tool_env` holds what the session that runs the tool adds to its environment.
 The committed settings that say whether a project is private cannot be read after `damage_settings`, where git itself
 fails, or inside `git_fails`, where git gives no answer.
+
+The subscriptions (#915): HARNESS_MANAGER_USAGE=off starts no reading of them, so that no process outlives a test. Only
+test_manager_watch.py reads them, from fakes of its own.
 """
 
 from __future__ import annotations
@@ -51,6 +54,7 @@ __all__ = ["setUpModule", "tearDownModule"]
 
 MANAGER = os.path.join(os.path.dirname(HERE), "bin", "harness-manager")
 NOW = "2026-12-31T09:00:00Z"
+ZONE = "America/New_York"       # where this Mac is in the tests: in winter five hours behind UTC
 OWNER = "owner"                 # viewer.login: the account gh is logged in with
 STRANGER = "stranger"
 BOT = "github-actions"          # the deploy guard's login, as GraphQL names it
@@ -222,7 +226,7 @@ def ids(rows):
 
 def numbered(data):
     """The numbered rows of a `list --json`, those of every section."""
-    return [row for key in ("needs_you", "running", "next", "done") for row in data.get(key, [])]
+    return [row for key in ("needs_you", "running", "next", "done", "proposals") for row in data.get(key, [])]
 
 
 def numbers(data):
@@ -415,7 +419,10 @@ class ManagerTest(ProjectsTest):
     def at(self, now, github=None):
         """The environment of a run at `now` (a UTC stamp), where local time is not UTC; `github` ({project: a
         scenario file}) replaces what GitHub answers this one run."""
-        env = self.env(HARNESS_NOW=now, TZ="America/New_York", FAKECLAUDE_AGENTS=self.claude_answer, **self.tool_env)
+        env = self.env(HARNESS_NOW=now, TZ=ZONE, FAKECLAUDE_AGENTS=self.claude_answer, HARNESS_MANAGER_USAGE="off")
+        for name in ("LINES", "COLUMNS"):       # the size of the terminal in which the tests run
+            env.pop(name, None)
+        env.update(self.tool_env)
         if self.claude:
             env["HARNESS_CLAUDE"] = self.claude
         table = json.loads(env["FAKEGH_PROJECTS"])
@@ -455,9 +462,9 @@ class ManagerTest(ProjectsTest):
         self.assertEqual(p.returncode, 0, f"harness-manager {' '.join(args)}: {p.stdout}{p.stderr}")
         return p.stdout
 
-    def listing(self, now=NOW):
+    def listing(self, *args, now=NOW):
         """`list --json` at `now`, once no two items share a number."""
-        return self.checked(self.ok("list", "--json", now=now))
+        return self.checked(self.ok("list", "--json", *args, now=now))
 
     def checked(self, out):
         data = Listing(json.loads(out))
