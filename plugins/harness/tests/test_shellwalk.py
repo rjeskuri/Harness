@@ -56,6 +56,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 import uuid
@@ -102,6 +103,7 @@ TABLES = (
     "PYTHON",
     "SED_IN_PLACE",
     "HEREDOC_START",
+    "HASH_IN_PATTERN",
     "ANSI_QUOTED",
     "ANSI_ESCAPE",
     "ANSI_LETTERS",
@@ -458,10 +460,20 @@ INSIDE = (
     "cat <<\\EOF\nit's\nEOF",
     "cat <<-'EOF'\n\tit's\n\tEOF\n",
     "cat <<A <<'B' | sort\nit's\nA\n2)\nB\n",
+    "cat <<EOF\n\tEOF\nEOFs\nit's\nEOF\n",
     "cat <<< EOF; echo 'EOF'",
+    "cat <<<a\necho 'b\na\n)'",
+    "echo a#b",
     "ls # don't) stop\n",
     "echo \"$(cat <<'EOF'\nit's \"\nEOF\n)\"",
     "echo $'it\\'s)'",
+    "echo ${x%% #*}",
+    "echo ${x:-)} ${x:-(} ${x:-'}' )}",
+    "echo ${x:-$(echo })} ${x:-${y:-)}} ${x:-{)}}",
+    "echo a\\ #b",
+    "[[ $x =~ ^(#|a) ]]",
+    "[[ $x == (#i)a ]]",
+    "true; (# it's )\nls)",
 )
 
 HEREDOCS = [
@@ -600,7 +612,7 @@ class LibShellwalkTests(unittest.TestCase):
         self.assertEqual(
             lib.WRAPPERS,
             {"env", "command", "builtin", "exec", "nohup", "nice", "timeout", "time", "caffeinate", "noglob",
-             "nocorrect", "xargs"},
+             "nocorrect", "coproc", "xargs"},
         )
         self.assertEqual(
             lib.KEYWORDS,
@@ -707,6 +719,51 @@ class LibShellwalkTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIn(["rm", "x"], [part.words for part in self.lib.split_command(command)])
 
+    def test_split_command_ansi_quotes(self):
+        """$'...' is read as zsh reads it, bytes as the text they spell. With an escape that is not read here the word
+        stays as written, "$" included, which a guard cannot know."""
+        for written, read in (
+            (r"$'caf\xc3\xa9'", "caf\u00e9"),
+            (r"$'caf\303\251'x", "caf\u00e9x"),
+            (r"$'\u00e9 \U0001F600'", "\u00e9 \U0001f600"),
+            (r"$'\351'", "\udce9"),  # no UTF-8: as os.fsdecode gives such a file's name
+            (r"$'\e[0m\E\a\b\f\v\r'", "\x1b[0m\x1b\a\b\f\v\r"),
+            *((f"$'x{odd}'", f"$x{odd}") for odd in
+              (r"\C-a", r"\M-a", r"\ca", r"\0", r"\x00", r"\xg", r"\u", r"\U", r"\777", r"\ud800", r"\U00110000",
+               r"\UFFFFFFFF", "\ud800")),
+        ):
+            with self.subTest(written=written):
+                parts = self.lib.split_command(f"rm {written}; ls")
+                self.assertEqual([part.words for part in parts], [["rm", read], ["ls"]])
+
+    def test_split_command_parameters_and_patterns(self):
+        """In ${...} a blank or an operator is the word's own, and a "#" in it or in a pattern starts no comment."""
+        for command, words in (
+            ("echo ${x%% #*} && rm y", [["echo", "${x%% #*}"], ["rm", "y"]]),
+            ("echo ${x:-a b;c|(d)>e} >z; rm y", [["echo", "${x:-a b;c|(d)>e}"], ["rm", "y"]]),
+            ("echo ${x:-'}' ${y:-\\}}}; rm y", [["echo", "${x:-} ${y:-}}}"], ["rm", "y"]]),
+            ("echo ${x:-{a b}}; rm y", [["echo", "${x:-{a b}}"], ["rm", "y"]]),
+            ("echo ${x:-$(rm z)}; rm y", [["echo", "${x:-$(rm z)}"], ["rm", "y"], ["rm", "z"]]),
+            ("echo \\${x; {rm y", [["echo", "${x"], ["{rm", "y"]]),
+            ("[[ $x =~ ^(#|a) ]] && rm y", [["[[", "$x", "=~", "^"], ["#"], ["a"], ["]]"], ["rm", "y"]]),
+            ("[[ $x == (#i)a ]] && rm y", [["[[", "$x", "=="], ["#i"], ["a", "]]"], ["rm", "y"]]),
+            ("(# it's\nrm y)", [["rm", "y"]]),
+            ("((rm y); ls) && ls", [["rm", "y"], ["ls"], ["ls"]]),
+        ):
+            with self.subTest(command=command):
+                parts = self.lib.split_command(command)
+                self.assertEqual([part.words for part in parts if not part.marker], words)
+
+    def test_a_text_without_an_end_takes_no_time(self):
+        """No shell runs one, but a hook that ran out of time would judge nothing. What follows such a heredoc is seen."""
+        heredocs = "x=$(" + "".join(f"cat <<A{k}\n" for k in range(12000)) + ") && rm y"
+        for command, last in ((heredocs, [["x=" + heredocs[2:-8]], ["rm", "y"]]), ("(" * 5000, [])):
+            with self.subTest(command=command[:20]):
+                start = time.process_time()
+                parts = self.lib.split_command(command)
+                self.assertLess(time.process_time() - start, 3)
+                self.assertEqual([part.words for part in parts if not part.marker][:2], last)
+
     def test_split_command_heredocs(self):
         self.check(HEREDOCS)
 
@@ -738,10 +795,11 @@ class LibShellwalkTests(unittest.TestCase):
             (["env", "-u", "A", "-iu", "B", "--unset", "C", "-C", "dir", "X=1", "rm", "x"], ["rm", "x"]),
             (["env", "-uA", "--unset=B", "-i", "rm", "x"], ["rm", "x"]),
             (["time", "-p", "rm", "x"], ["rm", "x"]),
-            (["/usr/bin/time", "-l", "-o", "f", "rm", "x"], ["rm", "x"]),
+            (["/usr/bin/time", "-l", "rm", "x"], ["rm", "x"]),
             (["time", "{", "time", "rm", "x"], ["rm", "x"]),
-            (["nohup", "caffeinate", "-i", "-t", "60", "-w", "1", "rm", "x"], ["rm", "x"]),
-            (["noglob", "nocorrect", "rm", "x"], ["rm", "x"]),
+            (["nohup", "caffeinate", "-i", "-t", "60", "-w", "$PID", "rm", "x"], ["rm", "x"]),
+            (["nice", "-n", "$N", "rm", "x"], ["rm", "x"]),
+            (["noglob", "nocorrect", "coproc", "rm", "x"], ["rm", "x"]),
             (["X=/usr/bin/env", "-u", "x"], ["-u", "x"]),
             (["xargs", "-n", "1", "rm"], ["rm"]),
             (["xargs", "-I", "{}", "rm", "{}"], ["rm", "{}"]),
@@ -767,7 +825,8 @@ class LibShellwalkTests(unittest.TestCase):
                 self.assertEqual(self.lib.command_words(words), expected)
 
     def test_wrapped(self):
-        """Where the command's name stands behind its wrappers, and the folder that `env -C` runs it in."""
+        """Where the command's name stands behind its wrappers, and the folder that `env -C` runs it in. `env -S` makes
+        the command itself, from its text."""
         for command, name, folders in (
             ("rm -C x", 0, []),
             ("X=1 env -u A rm x", 4, []),
@@ -782,6 +841,11 @@ class LibShellwalkTests(unittest.TestCase):
             ("nice -n 5 timeout -k 5 60 rm x", 7, []),
             ("env -C sub", 3, ["sub"]),
             ("env -C", 2, [""]),
+            ("env -S x rm y", 0, []),
+            ("nohup env -iSx rm y", 1, []),
+            ("env -C a env --split-string=x rm y", 3, ["a"]),
+            ("xargs -S 9 rm x", 3, []),
+            ("time -o f rm x", 2, []),
         ):
             with self.subTest(command=command):
                 k, found = self.lib.wrapped(command.split())
@@ -822,6 +886,8 @@ class LibShellwalkTests(unittest.TestCase):
             ("($'\\')' b) c", 0, 9),
             ("f(1 << 3)\n x)", 1, 8),  # the guards read Python code with it, where << opens no heredoc
             ("f(a # b)\n)", 1, 7),
+            ("(1 <<a\n,'\na\n)')", 0, 14),
+            ('f("$(", a) b)', 1, 9),
         ):
             with self.subTest(text=text):
                 self.assertEqual(self.lib.closing(text, i), expected)
@@ -830,6 +896,9 @@ class LibShellwalkTests(unittest.TestCase):
         for text, i, expected, inner in (
             ("$((1+2)) x", 0, 8, []),
             ("$(( (1+2) )) q", 0, 12, []),
+            ("$(((1+2)*3)) q", 0, 12, []),
+            ("$(( #a )) q", 0, 9, []),
+            ("$((a); b) q", 0, 9, ["(a); b"]),
             ("$(ls -la) y", 0, 9, ["ls -la"]),
             ("`pwd` z", 0, 5, ["pwd"]),
             ("$(a $(b) c) d", 0, 11, ["a $(b) c"]),
