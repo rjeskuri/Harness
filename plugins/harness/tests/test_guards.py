@@ -430,7 +430,12 @@ class BranchGuardBashTests(GuardTestCase):
             f"echo x | xargs -I {{}} {push}",
             f"timeout -k 5 60 {push}",
             f"/usr/bin/time -l {push}",
+            f"/usr/bin/time -o /dev/null {push}",
+            f"env -S 'X=1' {push}",
             f"caffeinate -i {push}",
+            f'echo "$(echo $(( #a )))"; {push}',
+            f'echo "$(echo $(( 1 << 2 )))"; {push}',
+            f"sh -c 'true $${{; {push}'",
         ):
             with self.subTest(command=command):
                 self.assertIn("a force push rewrites history", self.bash(command, cwd=wt) or "")

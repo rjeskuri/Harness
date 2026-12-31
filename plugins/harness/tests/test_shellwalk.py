@@ -749,6 +749,24 @@ class LibShellwalkTests(unittest.TestCase):
             ("[[ $x == (#i)a ]] && rm y", [["[[", "$x", "=="], ["#i"], ["a", "]]"], ["rm", "y"]]),
             ("(# it's\nrm y)", [["rm", "y"]]),
             ("((rm y); ls) && ls", [["rm", "y"], ["ls"], ["ls"]]),
+            ('echo "$(echo $(( #a )))"; rm y', [["echo", '$(echo $(( #a )))'], ["rm", "y"], ["echo", "$(( #a ))"]]),
+            (
+                'echo "$(echo $(( 1 << 2 )))"; rm y',
+                [["echo", '$(echo $(( 1 << 2 )))'], ["rm", "y"], ["echo", "$(( 1 << 2 ))"]],
+            ),
+            ("echo $(echo $(( #a ))); rm y", [["echo", "$(echo $(( #a )))"], ["rm", "y"], ["echo", "$(( #a ))"]]),
+            (
+                "echo $(echo $(( 1 << 2 ))); rm y",
+                [["echo", "$(echo $(( 1 << 2 )))"], ["rm", "y"], ["echo", "$(( 1 << 2 ))"]],
+            ),
+            (
+                "echo $(echo ${x:-$(( #a ))}); rm y",
+                [["echo", "$(echo ${x:-$(( #a ))})"], ["rm", "y"], ["echo", "${x:-$(( #a ))}"]],
+            ),
+            ("true $${; rm y", [["true", "$${"], ["rm", "y"]]),
+            ("echo $$${x:-a #}; rm y", [["echo", "$$${x:-a #}"], ["rm", "y"]]),
+            ('echo "$$(rm z)"; rm y', [["echo", "$$(rm z)"], ["rm", "y"]]),
+            ('echo "$$$(rm z)"; rm y', [["echo", "$$$(rm z)"], ["rm", "y"], ["rm", "z"]]),
         ):
             with self.subTest(command=command):
                 parts = self.lib.split_command(command)
@@ -795,7 +813,8 @@ class LibShellwalkTests(unittest.TestCase):
             (["env", "-u", "A", "-iu", "B", "--unset", "C", "-C", "dir", "X=1", "rm", "x"], ["rm", "x"]),
             (["env", "-uA", "--unset=B", "-i", "rm", "x"], ["rm", "x"]),
             (["time", "-p", "rm", "x"], ["rm", "x"]),
-            (["/usr/bin/time", "-l", "rm", "x"], ["rm", "x"]),
+            (["/usr/bin/time", "-l", "-o", "f", "rm", "x"], ["rm", "x"]),
+            (["env", "-S", "X=1", "rm", "x"], ["rm", "x"]),
             (["time", "{", "time", "rm", "x"], ["rm", "x"]),
             (["nohup", "caffeinate", "-i", "-t", "60", "-w", "$PID", "rm", "x"], ["rm", "x"]),
             (["nice", "-n", "$N", "rm", "x"], ["rm", "x"]),
@@ -825,8 +844,7 @@ class LibShellwalkTests(unittest.TestCase):
                 self.assertEqual(self.lib.command_words(words), expected)
 
     def test_wrapped(self):
-        """Where the command's name stands behind its wrappers, and the folder that `env -C` runs it in. `env -S` makes
-        the command itself, from its text."""
+        """Where the command's name stands behind its wrappers, and the folder that `env -C` runs it in."""
         for command, name, folders in (
             ("rm -C x", 0, []),
             ("X=1 env -u A rm x", 4, []),
@@ -841,11 +859,11 @@ class LibShellwalkTests(unittest.TestCase):
             ("nice -n 5 timeout -k 5 60 rm x", 7, []),
             ("env -C sub", 3, ["sub"]),
             ("env -C", 2, [""]),
-            ("env -S x rm y", 0, []),
-            ("nohup env -iSx rm y", 1, []),
-            ("env -C a env --split-string=x rm y", 3, ["a"]),
+            ("env -S x rm y", 3, []),
+            ("nohup env -iSx rm y", 3, []),
+            ("env -C a env --split-string=x rm y", 5, ["a"]),
             ("xargs -S 9 rm x", 3, []),
-            ("time -o f rm x", 2, []),
+            ("time -o f rm x", 3, []),
         ):
             with self.subTest(command=command):
                 k, found = self.lib.wrapped(command.split())

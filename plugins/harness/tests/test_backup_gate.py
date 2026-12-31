@@ -1264,6 +1264,11 @@ class Directory(GateTest):
             ("env -C {sub} rm -rf {d}", "", ["{sub}/{d}"], False),
             ("env -u X -C{sub} sh -c 'rm -rf {d}'", "", ["{sub}/{d}"], False),             # its child runs there too
             ("env -C {sub} true; rm -rf {d}", "", ["{d}"], True),                         # env moves this part only
+            ("env -S 'X=1' rm -rf {d}", "", ["{d}"], False),                              # env -S may move or run more
+            ("rm -f {nope}; env -S 'X=1' true", "", [], False),                           # env -S is never harmless
+            ("/usr/bin/time -o /dev/null rm -rf {d}", "", ["{d}"], False),                # time -o writes a file
+            ("rm -f {nope}; /usr/bin/time -o test rm -rf {d}", "", ["{d}"], False),       # time -o never hides rm
+            ("rm -f {nope}; /usr/bin/time -o /dev/null true", "", [], False),             # time -o is never harmless
             ("time for i in 1 2; do rm -rf {d}; cd {sub}; done", "", ["{d}", "{sub}/{d}"], False),
         )
         main, wt, n = self.scene()
