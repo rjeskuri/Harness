@@ -29,6 +29,7 @@ from harness_lib.shellwalk import (
     NUMBER,
     WRAPPER_OPTIONS,
     after_bodies,
+    arithmetic,
     closing,
     command_words,
     option_at,
@@ -231,9 +232,9 @@ def _scan_secret_value_end(
                     i += 1
                     continue
                 break
-            if not is_flag and (ch in (";", "&") or ch.isspace()):
+            if not is_flag and (ch.isspace() or (i > start and ch in (";", "&"))):
                 break
-            if ch == '"':
+            if not is_flag and ch == '"':
                 i += 1
                 while i < n and text[i] != "'":
                     if text[i] == "\\" and i + 1 < n and text[i + 1] != "'":
@@ -258,11 +259,14 @@ def _scan_secret_value_end(
                     i += 1
                     continue
                 break
-            if not is_flag and (ch in (";", "&") or ch.isspace()):
+            if not is_flag and (ch.isspace() or (i > start and ch in (";", "&"))):
                 break
-            if ch == "'":
+            if not is_flag and ch == "'":
                 i += 1
                 while i < n and text[i] != '"':
+                    if text[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
                     if text[i] == "'":
                         i += 1
                         break
@@ -840,7 +844,7 @@ def _top_level_subshell_redirs(command: str) -> list[tuple[bool, bool]]:
         if command.startswith(("$(", "<(", ">("), i):
             i = closing(command, i + 1, shell=1) + 1
             continue
-        if command.startswith("((", i):
+        if command.startswith("((", i) and arithmetic(command, i):
             i = closing(command, i, shell=0) + 1
             continue
         if ch == "(":
@@ -898,24 +902,31 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                 or (bool(p_nested) and _command_reads_stdin_shell(p_nested, _depth=_depth + 1))
             )
 
+        def _pipe_syntax_after_close(close_idx: int) -> int:
+            """Return the part index where a pipe (`|`, not `||`) syntactically follows closing `)` at
+            `close_idx`, or -1 when no pipe immediately follows (stopping at an outer `)`)."""
+            k = close_idx + 1
+            if k < len(parts) and not parts[k].marker and not parts[k].words:
+                return (k + 1) if parts[k].sep == "|" else -1
+            while k < len(parts) and parts[k].marker == "(":
+                k += 1
+            if k >= len(parts) or parts[k].marker == ")":
+                return -1
+            after_close = parts[k].lead.rsplit(")", 1)[-1]
+            if after_close.startswith("|") and not after_close.startswith("||"):
+                return close_idx + 1
+            return -1
+
         def _pipe_after_close(close_idx: int) -> int:
-            """Return the part index where a pipe (`|`, not `||`) resumes after closing `)` at `close_idx`,
-            or -1 when no pipe continues or post-subshell redirections divert FD-1 stdout."""
+            """Return the part index where stdout flows into a pipe (`|`, not `||`) after closing `)` at
+            `close_idx`, or -1 when no pipe continues or post-subshell redirections divert FD-1 stdout."""
             if close_marker_stdout_redir.get(close_idx, False):
                 return -1
             k = close_idx + 1
             if k < len(parts) and not parts[k].marker and not parts[k].words:
                 if _text_has_stdout_redir(parts[k].text):
                     return -1
-                return (k + 1) if parts[k].sep == "|" else -1
-            while k < len(parts) and parts[k].marker:
-                k += 1
-            if k >= len(parts):
-                return -1
-            after_close = parts[k].lead.rsplit(")", 1)[-1]
-            if after_close.startswith("|") and not after_close.startswith("||"):
-                return close_idx + 1
-            return -1
+            return _pipe_syntax_after_close(close_idx)
 
         has_herestring = "<<<" in part.text and bool(part.inputs)
         if part.heredocs or has_herestring:
@@ -961,7 +972,7 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                                     prev_p is not None
                                     and (
                                         prev_p.sep == "|"
-                                        or (prev_p.marker == ")" and _pipe_after_close(j - 1) != -1)
+                                        or (prev_p.marker == ")" and _pipe_syntax_after_close(j - 1) != -1)
                                     )
                                 )
                                 parent_frame = sub_stack[-1]
@@ -984,10 +995,10 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                                 and closed_frame[1]
                                 and not close_marker_stdout_redir.get(j, False)
                             )
-                            nxt_after = _pipe_after_close(j)
-                            if nxt_after != -1:
-                                sub_stack[-1][2] = child_out
-                                j = nxt_after
+                            nxt_syn = _pipe_syntax_after_close(j)
+                            if nxt_syn != -1:
+                                sub_stack[-1][2] = child_out and (_pipe_after_close(j) != -1)
+                                j = nxt_syn
                                 continue
                             sub_stack[-1][2] = False
                             if child_out:

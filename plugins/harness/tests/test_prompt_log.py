@@ -2402,6 +2402,31 @@ class TestPromptLog(unittest.TestCase):
             self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | (cat 0</dev/null | (bash /dev/stdin))"))
             self.assertTrue(prompt_log.is_ask_first("cat <<< 'mail demo' | (false || bash /dev/stdin)"))
 
+    def test_codex_round18_edge_cases(self):
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            # 1) Quoted KV assignment starting with `&` (`env 'PASSWORD=&DEMO_VALUE' tool`) must redact completely.
+            kv_amp = prompt_log.redact_text("env 'PASSWORD=&DEMO_VALUE' tool", shell_command=True)
+            self.assertNotIn("DEMO_VALUE", kv_amp, kv_amp)
+            self.assertIn("<redacted-secret>", kv_amp, kv_amp)
+
+            # 2) Double-quoted flag with apostrophe + escaped quote (`mysql "--password=O'Brien\" DEMO_VALUE"`) redacts cleanly.
+            for cmd in (
+                'mysql "--password=O\'Brien\\" DEMO_VALUE"',
+                'mysql "--password=O\'Brien\\"&DEMO_VALUE" --token \'&DEMO_OTHER\'',
+            ):
+                red = prompt_log.redact_text(cmd, shell_command=True)
+                self.assertNotIn("DEMO_VALUE", red, (cmd, red))
+                self.assertNotIn("DEMO_OTHER", red, (cmd, red))
+                self.assertNotIn("Brien", red, (cmd, red))
+
+            # 3) Nested subshell edge cases: double parens, `((cat) | bash) </dev/null`, and `( (cat) 1>&2 | (bash) )`.
+            self.assertTrue(prompt_log.is_ask_first("cat <<< 'mail demo' | ( (cat) ) | bash /dev/stdin"))
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | ((cat) | bash /dev/stdin) </dev/null"))
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | ( (cat) 1>&2 | (bash /dev/stdin))"))
+
 
 if __name__ == "__main__":
     unittest.main()
