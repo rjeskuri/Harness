@@ -103,7 +103,7 @@ try:
     from harness_lib.paths import canonical_path
     from harness_lib.repo import main_checkout, worktree_entries
     from harness_lib.settings import claude_project_dir, glob_match, setting, settings_env
-    from harness_lib.shellwalk import KEYWORDS
+    from harness_lib.shellwalk import KEYWORDS, WRAPPER_OPTIONS, WRAPPERS, option_at
 except Exception as exc:  # fail open, like the __main__ wrapper below: one line, exit 0
     sys.stderr.write(f"backup_gate.py: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}\n")
     sys.exit(0)
@@ -171,11 +171,31 @@ def git(cwd, *args, names=False):
 # ---------- the command ----------
 
 
+def unsafe_wrapper(wrappers) -> bool:
+    """Whether `wrappers` holds `env -S`/`--split-string` (which makes a command of its own) or `time -o`/`--output`
+    (which writes a file)."""
+    active, k = "", 0
+    while k < len(wrappers):
+        word, base = wrappers[k], os.path.basename(wrappers[k])
+        if base in ("env", "time"):
+            active, k = base, k + 1
+        elif word.startswith("-") and active in ("env", "time"):
+            option, _, k = option_at(wrappers, k, WRAPPER_OPTIONS[active])
+            if active == "env" and option in ("-S", "--split-string") or active == "time" and option in ("-o", "--output"):
+                return True
+        else:
+            if base in WRAPPERS:
+                active = ""
+            k += 1
+    return False
+
+
 def steps(guard, command, cwd, moves):
     """(part, name, args, its directory or None, run by xargs) for each simple command, in the walker's order. After
     a cd or pushd the walker's directory is kept only where `landing` gives it (each such folder goes into `moves`);
     otherwise, and after popd, it is unknown until the subshell or child shell holding the cd ends. A removal or a git
-    part inside a loop is unknown too: a later pass may run it elsewhere."""
+    part inside a loop is unknown too: a later pass may run it elsewhere. So is what runs behind `env -C`, `env -S`
+    or `time -o`."""
     state = {"cwd": cwd, "repos": {}}
     opened = []  # the compound commands open around this part
     for part, name, args in guard.walk(state, command):
@@ -184,10 +204,14 @@ def steps(guard, command, cwd, moves):
                 opened.append(word)
             elif word in CLOSERS and opened:
                 opened.pop()
-        here = None if name in REMOVERS | {"git"} and LOOPS.intersection(opened) else state["cwd"]
-        wrappers = part.words[: max(len(part.words) - len(args) - 1, 0)]
+        prefix, moved = guard.wrapped(part.words)
+        wrappers = part.words[:prefix]
+        unsafe = unsafe_wrapper(wrappers)
+        here = None if moved or unsafe or name in REMOVERS | {"git"} and LOOPS.intersection(opened) else state["cwd"]
         yield part, name, args, here, any(os.path.basename(w) == "xargs" for w in wrappers)
-        if name in ("cd", "pushd", "popd"):
+        if moved or unsafe and guard.shell_script(name, args, part) is not None:
+            state["cwd"] = None  # for a child shell of this part; the walker then puts it back
+        elif name in ("cd", "pushd", "popd"):
             folder = landing(part, name, args, here, opened, wrappers)
             if folder is None:
                 state["cwd"] = None  # the walker's cd_target(None, ...) keeps it None
@@ -308,10 +332,13 @@ def named_paths(word, here):
     return found or None
 
 
-def harmless(part, name, form):
+def harmless(guard, part, name, args, form):
     """A part whose only effect is to move or to print: one of HARMLESS (or a removal, a git part with a form, or a
-    bare keyword such as fi) redirecting to nothing but /dev/null or a descriptor."""
+    bare keyword such as fi) redirecting to nothing but /dev/null or a descriptor, and behind no `env -S` or `time -o`."""
     if not all(QUIET.match(target) for target in part.targets):
+        return False
+    wrappers = part.words[: guard.wrapped(part.words)[0]]
+    if unsafe_wrapper(wrappers):
         return False
     if name:
         return name in HARMLESS or name in REMOVERS or form is not None
@@ -902,7 +929,7 @@ def decide(data, command):
         manifest = backups.create(items, main=main, cwd=cwd, command=command, leave_out=leave,
                                   session=session if isinstance(session, str) else None, refs=list(keeps.values()))
         sid, count, refs = manifest["id"], len(manifest["items"]), len(manifest["refs"])
-    if not all(harmless(part, name, forms.get(id(part), (None,))[0]) for part, name, _a, _h, _x in parts):
+    if not all(harmless(guard, part, name, args, forms.get(id(part), (None,))[0]) for part, name, args, _h, _x in parts):
         return None
     if sid is None:
         return answer("allow", "Nothing to back up: what this destroys is build output, not there, or committed.")

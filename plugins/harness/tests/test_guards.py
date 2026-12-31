@@ -417,6 +417,63 @@ class BranchGuardBashTests(GuardTestCase):
                     f'Refused "{command}": a force push rewrites history. {FORCE_ADVICE}',
                 )
 
+    def test_a_force_push_is_found_behind_a_commit_text_and_a_wrapper(self):
+        """What the shell runs after a commit text with an apostrophe, or through a wrapper with options, is judged."""
+        wt = self.worktree(self.repo)
+        push = f"git push --force origin {BRANCH}"
+        text = "git commit -m \"$(cat <<'EOF'\nDon't stop :(\nEOF\n)\""
+        self.assertIsNone(self.bash(text, cwd=wt))
+        for command in (
+            f"{text} && {push}",
+            f"git commit -m $'it\\'s done' && {push}",
+            f"env -u GIT_DIR {push}",
+            f"echo x | xargs -I {{}} {push}",
+            f"timeout -k 5 60 {push}",
+            f"/usr/bin/time -l {push}",
+            f"/usr/bin/time -o /dev/null {push}",
+            f"env -S 'X=1' {push}",
+            f"env -S '{push}'",
+            f"env -S 'X=1' sh <<'EOF'\n{push}\nEOF",
+            f"caffeinate -i {push}",
+            f'echo "$(echo $(( #a )))"; {push}',
+            f'echo "$(echo $(( 1 << 2 )))"; {push}',
+            f"sh -c 'true $${{; {push}'",
+            f"(#TODO: don't forget\n true) && {push}",
+        ):
+            with self.subTest(command=command):
+                self.assertIn("a force push rewrites history", self.bash(command, cwd=wt) or "")
+        self.assertIsNone(self.bash(f"env -S echo {push}", cwd=wt))
+        self.assertIsNone(self.bash("env -S git status", cwd=wt))
+        self.assertIn("xargs touch changes files", self.bash("env -S 'xargs -0 touch'", cwd=self.repo) or "")
+
+    def test_a_commit_behind_env_is_judged_in_the_folder_env_names(self):
+        wt = self.worktree(self.repo)
+        commit = "git commit -m x"
+        for command, cwd, refused in (
+            (f"env -C {self.repo} {commit}", wt, True),
+            (f"env -C {self.repo} sh -c '{commit}'", wt, True),
+            (f"env -C {wt} {commit}", self.repo, False),
+            (f"env -C {wt} true; {commit}", self.repo, True),
+            (f"env -C {wt} cd .; {commit}", self.repo, True),
+            (f"sh -c 'cd {wt}'; {commit}", self.repo, True),
+            (f"env -C {self.repo} true; {commit}", wt, False),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual("git commit changes main" in (self.bash(command, cwd=cwd) or ""), refused)
+
+    def test_a_redirection_behind_env_is_judged_in_the_folder_of_the_shell(self):
+        wt = self.worktree(self.repo)
+        for command, cwd, refused in (
+            (f"env -C {wt} echo x > README.md", self.repo, True),
+            (f"env -C {self.repo} git status > README.md", wt, False),
+            (f"env -C {wt} sh -c 'echo x > README.md'", self.repo, False),
+            (f"env -C {self.repo} sh -c 'echo x > README.md'", wt, True),
+        ):
+            with self.subTest(command=command, cwd=str(cwd)):
+                self.assertEqual("README.md through a redirection" in (self.bash(command, cwd=cwd) or ""), refused)
+        parts = load_hook("branch_guard").walk({"cwd": "/a"}, "env -C b echo >c >$NOT_SET/d >/e")
+        self.assertEqual([part.targets for part, _, _ in parts], [["/a/c", "$NOT_SET/d", "/e"]])
+
     def test_harness_allow_main_and_the_verify_command(self):
         self.assertIsNone(self.bash("git commit -m x", env={"HARNESS_ALLOW_MAIN": "1"}))
         self.assertIsNone(
