@@ -2342,6 +2342,40 @@ class TestPromptLog(unittest.TestCase):
             self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | (cat 0</dev/null | cat) | bash /dev/stdin"))
             self.assertFalse(prompt_log.is_ask_first("(cat <<< 'mail demo' | cat 1>/dev/null;) | bash /dev/stdin"))
 
+    def test_codex_round16_edge_cases(self):
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            # 1) Quoted flag starting with `&`, concatenated `'password='DEMO_VALUE`, and escaped semicolon `\;` redact fully.
+            for cmd, secret in (
+                ("mysql '--password=&DEMO_VALUE'", "DEMO_VALUE"),
+                ("curl --data 'password='DEMO_VALUE", "DEMO_VALUE"),
+                (r"mysql --password=DEMO\;VALUE", "VALUE"),
+            ):
+                red = prompt_log.redact_text(cmd, shell_command=True)
+                self.assertNotIn(secret, red, (cmd, red))
+                self.assertIn("<redacted-secret>", red, (cmd, red))
+
+            # 2) ANSI-C outer quote `$'password=ONE'` must NOT swallow following `--data 'api_key= "DEMO_VALUE"'`.
+            ansi_multi = "curl --data $'password=ONE' --data 'api_key= \"DEMO_VALUE\"'"
+            ansi_red = prompt_log.redact_text(ansi_multi, shell_command=True)
+            self.assertNotIn("ONE", ansi_red, ansi_red)
+            self.assertNotIn("DEMO_VALUE", ansi_red, ansi_red)
+            self.assertEqual(
+                ansi_red,
+                "curl --data $'password=<redacted-secret>' --data 'api_key= <redacted-secret>'",
+            )
+
+            # 3) FD duplication `1>&2` diverts stdout away from the pipe.
+            self.assertFalse(prompt_log.is_ask_first("(cat <<< 'mail demo') 1>&2 | bash /dev/stdin"))
+
+            # 4) Inner subshell pipe disconnects (`0</dev/null | bash` and `cat 1>/dev/null;`) sever propagation,
+            # while connected inner pipe `(cat | bash /dev/stdin)` still detects ask-first.
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | (cat 0</dev/null | bash /dev/stdin)"))
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | (cat 1>/dev/null;) | bash /dev/stdin"))
+            self.assertTrue(prompt_log.is_ask_first("cat <<< 'mail demo' | (cat | bash /dev/stdin)"))
+
 
 if __name__ == "__main__":
     unittest.main()
