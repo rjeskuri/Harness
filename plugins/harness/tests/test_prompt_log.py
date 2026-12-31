@@ -1819,11 +1819,11 @@ class TestPromptLog(unittest.TestCase):
 
             # 1) Empty secret env assignment (`GH_TOKEN= `) must NOT consume the following token or assignment.
             self.assertEqual(prompt_log.analyze_command("GH_TOKEN= git status")[0], "git status")
-            red_empty = prompt_log.redact_text('GH_TOKEN= TOOL_SECRET="first\nsecond')
+            red_empty = prompt_log.redact_text('GH_TOKEN= TOOL_SECRET="first\nsecond', shell_command=True)
             self.assertNotIn("first", red_empty, red_empty)
             self.assertNotIn("second", red_empty, red_empty)
             self.assertEqual(red_empty, "GH_TOKEN= TOOL_SECRET=<redacted-secret>")
-            red_full = prompt_log.redact_text('GH_TOKEN= TOOL_SECRET="first\\\nsecond" git status')
+            red_full = prompt_log.redact_text('GH_TOKEN= TOOL_SECRET="first\\\nsecond" git status', shell_command=True)
             self.assertEqual(red_full, "GH_TOKEN= TOOL_SECRET=<redacted-secret> git status")
             self.assertEqual(prompt_log.analyze_command('GH_TOKEN= TOOL_SECRET="first\\\nsecond" git status')[0], "git status")
 
@@ -1983,7 +1983,7 @@ class TestPromptLog(unittest.TestCase):
             )
             self.assertEqual(prompt_log.analyze_command("GH_TOKEN= git status")[0], "git status")
             self.assertEqual(
-                prompt_log.redact_text('GH_TOKEN= TOOL_SECRET="first\nsecond'),
+                prompt_log.redact_text('GH_TOKEN= TOOL_SECRET="first\nsecond', shell_command=True),
                 "GH_TOKEN= TOOL_SECRET=<redacted-secret>",
             )
 
@@ -2219,6 +2219,54 @@ class TestPromptLog(unittest.TestCase):
 
             # 6) `env -- GH_TOKEN= git status` skips env assignment after `--` and reports prefix `git status`.
             self.assertEqual(prompt_log.analyze_command("env -- GH_TOKEN= git status")[0], "git status")
+
+    def test_codex_round13_edge_cases(self):
+        import datetime as dt
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # 1) Single-padded base64 and `=`-containing secrets in free-form reasons must redact completely.
+            for raw_reason in ("password= YWJjZGU=", "password= foo=bar"):
+                r_log = self.home / ".claude" / "harness" / "prompts" / f"events-r13-{hash(raw_reason) & 0xffff}.jsonl"
+                prompt_log.record_prompt(
+                    "gemini",
+                    repo="Harness",
+                    source="sandbox_bypass",
+                    tool="run_command",
+                    command="curl https://example.org",
+                    reason=raw_reason,
+                    ts=now_iso,
+                    path=r_log,
+                )
+                rep = prompt_log.build_report(days=7, path=r_log)
+                self.assertEqual(rep["clusters"][0]["sample_reason"], "password= <redacted-secret>", rep)
+
+            # 2) Concatenated ANSI-C / quoted shell values must not leak unquoted suffixes.
+            self.assertEqual(
+                prompt_log.redact_text("GH_TOKEN=$'DEMO_'VALUE== git status", shell_command=True),
+                "GH_TOKEN=<redacted-secret> git status",
+            )
+            self.assertEqual(
+                prompt_log.redact_text("curl --password $'DEMO_'VALUE== https://example.org", shell_command=True),
+                "curl --password <redacted-secret> https://example.org",
+            )
+
+            # 3) Subshell multiline heredoc pipe and redirected subshell source still detect ask-first;
+            # intermediate subshell disconnecting stdin (`0</dev/null`) breaks the pipe so ask-first is False.
+            self.assertTrue(prompt_log.is_ask_first("(cat <<'END' | cat\nmail demo\nEND\n) | (bash /dev/stdin)"))
+            self.assertTrue(prompt_log.is_ask_first("(cat <<< 'mail demo') 2>/dev/null | (bash /dev/stdin)"))
+            self.assertFalse(prompt_log.is_ask_first("(cat <<< 'mail demo') 2>/dev/null; (bash /dev/stdin)"))
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | (cat) 2>&1 0</dev/null | (bash /dev/stdin)"))
+            self.assertFalse(prompt_log.is_ask_first("cat <<< 'mail demo' | cat </dev/null | bash /dev/stdin"))
+
+            # 4) Quoted executable after empty env assignment preserves prefix and ask_first classification.
+            self.assertEqual(prompt_log.analyze_command('env -- GH_TOKEN= "git" status')[0], "git status")
+            hp_cmd = 'env -- GH_TOKEN= "harness-perms" allow git'
+            self.assertEqual(prompt_log.analyze_command(hp_cmd)[0], "harness-perms allow")
+            self.assertTrue(prompt_log.is_ask_first(hp_cmd))
 
 
 if __name__ == "__main__":

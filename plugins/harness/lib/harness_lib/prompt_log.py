@@ -49,14 +49,19 @@ _TOKEN_RE = re.compile(
 )
 _BEARER_RE = re.compile(r"(\bBearer\s+)[^\s'\"\\]+", re.IGNORECASE)
 _URL_CRED_RE = re.compile(r"(https?://[^/\s:@'\"\\]+:)([^/\s@'\"\\]+)(@)", re.IGNORECASE)
+_Q_ANSI = r"\$'(?:\\[\s\S]|[^'\\])*(?:\\)?(?:'|$)"
+_Q_SINGLE = r"'[^']*(?:'|$)"
+_Q_DOUBLE = r"\"(?:\\[\s\S]|[^\"\\])*(?:\\)?(?:\"|$)"
+_Q_ANY = f"(?:{_Q_ANSI}|{_Q_SINGLE}|{_Q_DOUBLE})"
+_SECRET_VAL = f"(?:{_Q_ANY}(?:{_Q_ANY}|[^\\s;'\"`])*|[^\\s;'\"`]+(?:{_Q_ANSI}[^\\s;'\"`]*)*)"
 _KV_SECRET_RE = re.compile(
     r"(\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH_KEY|PRIVATE_KEY|ACCESS_KEY)\s*=\s*)"
-    r"(\$'(?:\\[\s\S]|[^'\\])*(?:\\)?(?:'|$)|'[^']*(?:'|$)|\"(?:\\[\s\S]|[^\"\\])*(?:\\)?(?:\"|$)|[^\s;'\"`]+)",
+    f"({_SECRET_VAL})",
     re.IGNORECASE,
 )
 _FLAG_SECRET_RE = re.compile(
     r"(--(?:token|password|passwd|secret|api-key|auth-token)(?:=|\s+))"
-    r"(?:\$'(?:\\[\s\S]|[^'\\])*(?:\\)?(?:'|$)|'[^']*(?:'|$)|\"(?:\\[\s\S]|[^\"\\])*(?:\\)?(?:\"|$)|\S+)",
+    f"(?:{_SECRET_VAL})",
     re.IGNORECASE,
 )
 _PRIVKEY_RE = re.compile(
@@ -196,17 +201,13 @@ def _scrub_kv_secrets(text: str, *, shell_command: bool = False) -> str:
             out.append(text[pos:])
             break
         prefix = match.group(1)
-        val = match.group(2)
         eq_idx = prefix.find("=")
-        has_trailing_space_only = (
-            eq_idx > 0
+        is_empty_shell_env = (
+            shell_command
+            and eq_idx > 0
             and not prefix[eq_idx - 1].isspace()
             and len(prefix) > eq_idx + 1
-            and not val.startswith(("'", '"', "$'"))
-        )
-        next_is_assignment = bool(re.match(r"^[A-Za-z_][A-Za-z0-9_]*=(?!=)", val))
-        is_empty_shell_env = has_trailing_space_only and (
-            next_is_assignment or (shell_command and _is_unquoted_shell_env_pos(text, match.start()))
+            and _is_unquoted_shell_env_pos(text, match.start())
         )
         if is_empty_shell_env:
             end_eq = match.start() + eq_idx + 1
@@ -677,14 +678,20 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                 or (bool(p_nested) and _command_reads_stdin_shell(p_nested, _depth=_depth + 1))
             )
 
-        def _continues_pipe_after_close(close_idx: int) -> bool:
+        def _pipe_after_close(close_idx: int) -> int:
+            """Return the part index where a pipe (`|`, not `||`) resumes after closing `)` at `close_idx`,
+            or -1 when no pipe continues (skipping post-subshell redirection parts like `2>/dev/null`)."""
             k = close_idx + 1
+            if k < len(parts) and not parts[k].marker and not parts[k].words:
+                return (k + 1) if parts[k].sep == "|" else -1
             while k < len(parts) and parts[k].marker:
                 k += 1
             if k >= len(parts):
-                return False
+                return -1
             after_close = parts[k].lead.lstrip(")")
-            return after_close.startswith("|") and not after_close.startswith("||")
+            if after_close.startswith("|") and not after_close.startswith("||"):
+                return close_idx + 1
+            return -1
 
         has_herestring = "<<<" in part.text and bool(part.inputs)
         if part.heredocs or has_herestring:
@@ -705,9 +712,11 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                         elif mk == ")":
                             if inner_depth > 0:
                                 inner_depth -= 1
-                            elif _continues_pipe_after_close(k):
-                                scan_start = k + 1
-                                break
+                            else:
+                                nxt_after = _pipe_after_close(k)
+                                if nxt_after != -1:
+                                    scan_start = nxt_after
+                                    break
                         k += 1
                 if scan_start != -1:
                     j = scan_start
@@ -715,23 +724,41 @@ def _has_command_binary(command: str, binaries: frozenset[str], *, _depth: int =
                     while j < len(parts):
                         marker = parts[j].marker
                         if marker == "(":
+                            is_redir = open_marker_redir.get(j, False)
+                            if not sub_stack and is_redir:
+                                # This top-level pipeline stage disconnects FD-0 stdin, severing the pipe.
+                                break
                             parent_redir = bool(sub_stack and sub_stack[-1])
-                            sub_stack.append(parent_redir or open_marker_redir.get(j, False))
+                            sub_stack.append(parent_redir or is_redir)
                             j += 1
                             continue
                         if marker == ")":
                             if sub_stack:
                                 sub_stack.pop()
-                            if not sub_stack and not _continues_pipe_after_close(j):
-                                break
+                            if not sub_stack:
+                                nxt_after = _pipe_after_close(j)
+                                if nxt_after == -1:
+                                    break
+                                j = nxt_after
+                                continue
                             j += 1
                             continue
+                        if not sub_stack and parts[j].words and parts[j].inputs and _text_has_non_stdin_fd0_redir(parts[j].text):
+                            # Top-level pipeline stage disconnects FD-0 stdin, severing the pipe.
+                            break
                         if not (sub_stack and sub_stack[-1]):
                             down_words, down_nested = unwrapped[j]
                             if _reads_upstream_stdin(parts[j], down_words, down_nested):
                                 feeds_shell = True
                                 break
-                        if not sub_stack and parts[j].sep not in ("|", ")"):
+                        if not sub_stack:
+                            sep = parts[j].sep
+                            if sep == "|" or sep == ")":
+                                j += 1
+                                continue
+                            if sep == "" and j + 1 < len(parts) and parts[j + 1].marker == ")":
+                                j += 1
+                                continue
                             break
                         j += 1
             if feeds_shell:
