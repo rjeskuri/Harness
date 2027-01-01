@@ -3,8 +3,8 @@ task comes first. The labels on GitHub decide what may run, this decides only th
 
 queue.json has the lines that he placed; manager_state.py writes it, under its lock. What has no line comes after them,
 in the order that Next has without them (manager.py). `move` and `drop` list first, so that an item can be a number of
-the list as it is now. Nothing reads the switch before the starter of the queue, #940. Contract:
-docs/contracts/bin-tools.md, harness-manager.
+the list as it is now. While the queue is on, the watchdog starts what is next in this order (manager_queue.py, #940).
+Contract: docs/contracts/bin-tools.md, harness-manager.
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -95,5 +95,5 @@ def drop_task(name):
 def queue(state):
     """`harness-manager queue`: switch the queue `on` or `off`, or without `state` only say which it is."""
     now = change_queue(lambda queue: {**queue, "on": state == "on"}) if state else stored_queue(tell=True)
-    return ("the queue is on, but nothing reads this switch yet: the starter that works through the queue is #940"
-            if now["on"] else "the queue is off")
+    return ("the queue is on: each tick of `harness-work watchdog` starts what is next, in your order, while a worker's "
+            "place is free" if now["on"] else "the queue is off")

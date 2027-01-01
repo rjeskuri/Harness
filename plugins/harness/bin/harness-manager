@@ -17,7 +17,7 @@ Usage:
     harness-manager start                 # start the tasks and tickets that wait, oldest first, while places are free
     harness-manager move <item> first|last|before <item>|after <item>         # one order of all projects, as in Next
     harness-manager drop <item>           # forget the place of a ticket, or remove a stored task
-    harness-manager queue [on|off]        # the switch of the queue; nothing reads it before #940
+    harness-manager queue [on|off]        # while it is on, the watchdog starts what is next, in that order
     harness-manager hold <project>        # by its name or path: one line in the list, nothing of it suggested
     harness-manager release <project>
 
