@@ -7,8 +7,13 @@ ticket worktrees under .claude/worktrees/ (one stale, one old but with an open P
 worktree elsewhere; beta has no remote; gamma and delta have an origin and nothing waiting. Every test has its own
 temporary HOME with the registry, budgets.json and run records. A `fakebin` first on PATH holds gh (a
 wrapper around fakegh.py) and recorders for terminal-notifier, osascript, claude and launchctl, and the tests of the
-grouping (#872) set HARNESS_CLAUDE to the scripted claude of claude_support.py, so nothing here reads the real ~/.claude, shows a notification, starts a model, loads a LaunchAgent or needs the network. The fake
-executables are written once: macOS checks a new executable on its first run, which costs time.
+grouping (#872) and the check after it (#958) set HARNESS_CLAUDE to the scripted claude of claude_support.py, so
+nothing here reads the real ~/.claude, shows a notification, starts a model, loads a LaunchAgent or needs the network.
+The fake executables are written once: macOS checks a new executable on its first run, which costs time.
+
+Left open of #958 (not pinned): whether a project is checked right after its own grouping or after all of them, where
+a planned pattern stands among the three, the order of a pattern's marks, what the JSON has in place of a private
+pattern's title and change, and how much of the limit a check uses up that was ended at its time limit.
 """
 from __future__ import annotations
 
@@ -334,7 +339,8 @@ STEP, INPUT, DATES = ("A scheduled step stops and nobody is told", "Missing inpu
                       "A date is compared as text")
 REPORT, FAIL, COMPARE = ("Every scheduled job reports its own failure.", "A check that cannot read its input fails.",
                          "Dates are compared as dates.")
-PLAN_LINE = "- plan one fix with `/harness:plan fix bug pattern <n>`"
+PATTERN_LINE = re.compile(r"- (\d+) times: (.*) \(pattern (\d+)((?:, [^(),]+)*)\)(?:\. Change: (.*))?")
+COMMAND_LINE = re.compile(r"\s+- .*`/harness:plan fix bug pattern (\d+)`.*")  # indented: below its pattern
 TYPED = "- Typed by hand, so it has no id and no date yet."
 BROKEN = "- A bug with marks nobody knows. [1a2b3c00 @5@ sometimes]"
 NOTHING_TO_SAY = {"top": [], "more": 0, "overdue": None}
@@ -362,6 +368,21 @@ def pattern(number, title, change, lines, *keys):
     return "\n".join([f"## {number}. {title}", "", f"Change: {change}", *keys, "", *lines, ""])
 
 
+def plan(number):
+    """The line under a pattern that is a proposal."""
+    return f"  - plan one fix with `/harness:plan fix bug pattern {number}`"
+
+
+def said(line):
+    """What a line of the block says, without what is left open: the order of a pattern's marks, and the words around
+    the command. Any other line is itself."""
+    shown, command = PATTERN_LINE.fullmatch(line), COMMAND_LINE.fullmatch(line)
+    if shown:
+        count, title, number, marks, change = shown.groups()
+        return number, count, title, sorted(marks.split(", ")[1:]), change
+    return ("command", command[1]) if command else line
+
+
 def bugs_md(*patterns, grouped=2, failed=None, still_open=()):
     """A bugs.md last grouped `grouped` days ago (None: never), its last run failed for the reason `failed`."""
     head = [] if grouped is None else [f"Grouped: @{grouped}@T08:31:04Z, open 5b1e77a0"]
@@ -375,6 +396,23 @@ TO_GROUP_LINES = [f"- A missing report counts as a pass, case {n}. [{id_} @1@ #{
                   for n, id_ in enumerate(TO_GROUP_IDS)]
 TO_GROUP = bugs_md(grouped=None, still_open=TO_GROUP_LINES)
 SHORT = 2                   # seconds for one project's grouping in the test of a hanging one; one takes about 0.3
+
+# The check after it (#958). Every repository's README.md holds the text README, and only the prompt of a check has a
+# project's files. CHECKED is Claude's answer to one.
+README = "Initial commit"
+CHECKED_CHANGE = "One reader opens every input and fails loudly."
+CHECKED = {"verdict": "real", "change": CHECKED_CHANGE, "places": [{"at": "README.md:1", "why": "It reads nothing."}],
+           "tickets": []}
+FIVE = 5                    # seconds for one project's check in the test of a hanging one; one takes about 0.5
+# What the log says of a project's grouping or check, after its name.
+NOT_DUE, NO_CLAUDE = r"(?i)\bnot.due\b", r"\bfailed: .*Claude Code executable not found"
+NOTHING, CHECKED_ONE = r"\bnothing to check\b", r"\bchecked 1\b"
+OVER_LIMIT = r"(?i)\bchecked 0\b.*(\blimit\b|\bsix\b|\b6\b)"
+
+
+def to_check(*titles):
+    """A bugs.md with these patterns, none of them checked yet, whose next grouping is not due."""
+    return bugs_md(*(pattern(n, title, REPORT, bugs(4, 2)) for n, title in enumerate(titles, 1)), grouped=1)
 
 
 class Digest(unittest.TestCase):
@@ -992,7 +1030,8 @@ class Digest(unittest.TestCase):
         return lines
 
     def assertBugs(self, text, today, expected, name="gamma"):
-        self.assertEqual(self.bug_block(text, name), [dated(line, today) for line in expected])
+        self.assertEqual([said(line) for line in self.bug_block(text, name)],
+                         [said(dated(line, today)) for line in expected])
 
     def assertTop(self, found, *expected):
         """`found` has the expected patterns, in order; the keys the ticket names count, others may stand beside."""
@@ -1008,10 +1047,11 @@ class Digest(unittest.TestCase):
             pattern(5, "Only a topic", "None.", bugs(8), "Checked: @3@ topic 8"))})
         self.assertBugs(text, today, [
             f"- 12 times: {INPUT} (pattern 2, not checked yet). Change: {FAIL}",
-            f"- 9 times: {STEP} (pattern 1, 2 private). Change: {REPORT}",
-            f"- 7 times: {DATES} (pattern 3). Change: {COMPARE}",
-            "- 1 more pattern",
-            PLAN_LINE])
+            f"- 9 times: {STEP} (pattern 1, 2 private, 0 other places). Change: {REPORT}",
+            plan(1),
+            f"- 7 times: {DATES} (pattern 3, 0 other places). Change: {COMPARE}",
+            plan(3),
+            "- 1 more pattern"])
         self.assertNotIn("Only a topic", text)
         found = self.bugs_of(data)
         self.assertTop(found, (2, INPUT, FAIL, 12, 0, True, None), (1, STEP, REPORT, 9, 2, False, None),
@@ -1027,34 +1067,99 @@ class Digest(unittest.TestCase):
             pattern(4, DATES, COMPARE, bugs(3)), pattern(5, "A flag is read twice", "Flags are read once.", bugs(3)))})
         self.assertBugs(text, today, [
             f"- 6 times: {INPUT} (pattern 2, not checked yet). Change: {FAIL}",
-            f"- 5 times: {STEP} (pattern 1). Change: {REPORT}",
-            f"- 4 times: {'T' * 159}… (pattern 3). Change: {change}",                    # the digest's 160 characters
-            "- 2 more patterns",
-            PLAN_LINE])
+            f"- 5 times: {STEP} (pattern 1, 0 other places). Change: {REPORT}",
+            plan(1),
+            f"- 4 times: {'T' * 159}… (pattern 3, 0 other places). Change: {change}",    # the digest's 160 characters
+            plan(3),
+            "- 2 more patterns"])
         found = self.bugs_of(data)
         self.assertEqual([(x["number"], x["needs_check"]) for x in found["top"]], [(2, True), (1, False), (3, False)])
         self.assertEqual(found["more"], 2)
 
     def test_a_fixed_pattern_returns_with_new_lines(self):
         other = pattern(2, INPUT, FAIL, bugs(3), "Checked: @3@ real 3")
-        other_line = f"- 3 times: {INPUT} (pattern 2). Change: {FAIL}"
+        other_lines = [f"- 3 times: {INPUT} (pattern 2, 0 other places). Change: {FAIL}", plan(2)]
         first, older, later = bugs(5, 20), bugs(1, 15) + bugs(1, 10), bugs(1, 9) + bugs(1, 1)
         for case, lines in (("as it was fixed", first), ("older lines joined", first + older)):
             with self.subTest(case):                                     # a line of the day of the fix is older too
                 data, text, today = self.bug_digest({"gamma": bugs_md(
                     pattern(1, STEP, REPORT, lines, "Checked: @12@ real 7", "Fixed: @10@ 5"), other)})
-                self.assertBugs(text, today, [other_line, PLAN_LINE])
+                self.assertBugs(text, today, other_lines)
                 found = self.bugs_of(data)
                 self.assertTop(found, (2, INPUT, FAIL, 3, 0, False, None))
                 self.assertEqual(found["more"], 0)
 
         data, text, today = self.bug_digest({"gamma": bugs_md(
             pattern(1, STEP, REPORT, first + older + later, "Checked: @12@ real 7", "Fixed: @10@ 5"), other)})
-        lines = self.bug_block(text)
-        self.assertEqual(lines[1:], [other_line, PLAN_LINE])
-        self.assertRegex(lines[0], dated(rf"^- 9 times: {STEP} \(pattern 1\b.*\b2 more since it was fixed on @10@\b.*\)"
-                                         rf"\. Change: {re.escape(REPORT)}$", today))
+        self.assertBugs(text, today, [
+            f"- 9 times: {STEP} (pattern 1, 0 other places, 2 more since it was fixed on @10@). Change: {REPORT}", plan(1),
+            *other_lines])
         self.assertTop(self.bugs_of(data), (1, STEP, REPORT, 9, 0, False, 2), (2, INPUT, FAIL, 3, 0, False, None))
+
+    def test_a_real_pattern_is_a_proposal(self):
+        """Checked, it has its own command; a topic is not shown, and one that waits for its check has no command."""
+        topic = "Only a topic"
+        data, text, today = self.bug_digest({"gamma": bugs_md(
+            pattern(1, STEP, REPORT, bugs(4), "Checked: @3@ real 4", "Also at: bin/watch:77 | It sends nothing.",
+                    "Also at: bin/scan:5 | It ends unseen.", "Covered by: #901"),
+            pattern(2, topic, "None.", bugs(9), "Checked: @3@ topic 9"),
+            pattern(3, INPUT, FAIL, bugs(5)),
+            pattern(4, DATES, COMPARE, bugs(3), "Checked: @3@ real 3", "Also at: bin/report:19 | It sorts text."))})
+        self.assertBugs(text, today, [
+            f"- 5 times: {INPUT} (pattern 3, not checked yet). Change: {FAIL}",
+            f"- 4 times: {STEP} (pattern 1, 2 other places). Change: {REPORT}", plan(1),
+            f"- 3 times: {DATES} (pattern 4, 1 other place). Change: {COMPARE}", plan(4)])
+        self.assertNotIn(topic, text)
+        keys = ("number", "places", "planned")
+        self.assertEqual([tuple(entry.get(key, "no key") for key in keys) for entry in self.bugs_of(data)["top"]],
+                         [(3, 0, None), (1, 2, None), (4, 1, None)])
+
+    def test_a_planned_pattern_yields_its_place(self):
+        """It says its ticket and proposes nothing; where among the three it stands is left open."""
+        planned = pattern(1, STEP, REPORT, bugs(12), "Checked: @3@ real 12", "Also at: bin/watch:77 | It is silent.",
+                          "Planned: @2@ #44 12")
+        others = [pattern(2, INPUT, FAIL, bugs(9), "Checked: @3@ real 9"), pattern(3, DATES, COMPARE, bugs(7))]
+        planned_line = f"- 12 times: {STEP} (pattern 1, planned in #44)"
+        other_lines = [f"- 9 times: {INPUT} (pattern 2, 0 other places). Change: {FAIL}", plan(2),
+                       f"- 7 times: {DATES} (pattern 3, not checked yet). Change: {COMPARE}"]
+        data, text, _ = self.bug_digest({"gamma": bugs_md(planned, *others)})
+        lines = [said(line) for line in self.bug_block(text)]
+        self.assertIn(said(planned_line), lines)
+        self.assertEqual([line for line in lines if line != said(planned_line)], [said(line) for line in other_lines])
+        self.assertEqual({entry["number"]: entry.get("planned", "no key") for entry in self.bugs_of(data)["top"]},
+                         {1: 44, 2: None, 3: None})
+
+        flag = pattern(4, "A flag is read twice", "Flags are read once.", bugs(3))
+        data, text, today = self.bug_digest({"gamma": bugs_md(planned, *others, flag)})
+        self.assertBugs(text, today, [
+            *other_lines, "- 3 times: A flag is read twice (pattern 4, not checked yet). Change: Flags are read once.",
+            "- 1 more pattern"])
+        found = self.bugs_of(data)
+        self.assertEqual(([x["number"] for x in found["top"]], found["more"]), ([2, 3, 4], 1))
+
+    def test_a_private_pattern_shows_only_its_number_and_its_count(self):
+        """All its lines are private, so its title and its change would tell what they hide; also where nobody reads
+        it, in the JSON. With one line that is not private it is shown as any other."""
+        title, change, why = "The client's export drops rows", "The export counts its rows.", "It drops the last one."
+        checked = ("Checked: @3@ real 3", f"Also at: bin/export:7 | {why}")
+        rows = (("not checked", ()), ("checked", checked), ("planned", (*checked, "Planned: @2@ #44 3")),
+                ("grown", ("Checked: @3@ real 2", checked[1])))
+        for case, keys in rows:
+            with self.subTest(case):
+                data, text, _ = self.bug_digest({"gamma": bugs_md(
+                    pattern(3, title, change, bugs(3, marks=" private"), *keys))})
+                self.assertRegex("\n".join(self.bug_block(text)),
+                                 r"\A- 3 times: .*\bprivate\b.* \(pattern 3, 3 private\)\Z")      # this line alone
+                for shown in (text, json.dumps(data, ensure_ascii=False)):
+                    for hidden in (title, change, why, "bin/export", "A job fails unseen", "/harness:plan"):
+                        self.assertNotIn(hidden, shown)
+                self.assertEqual([(entry["number"], entry["count"], entry["private"])
+                                  for entry in self.bugs_of(data)["top"]], [(3, 3, 3)])
+
+        _, text, today = self.bug_digest({"gamma": bugs_md(
+            pattern(3, title, change, bugs(3, marks=" private") + bugs(1), *checked))})
+        self.assertBugs(text, today, [f"- 4 times: {title} (pattern 3, 3 private, 1 other place). Change: {change}",
+                                      plan(3)])
 
     def test_an_overdue_grouping_is_loud(self):
         # The days are UTC days: the zone's own date is another one. The lines of a fixed pattern count as lines, and
@@ -1113,7 +1218,7 @@ class Digest(unittest.TestCase):
 
     def test_patterns_alone_do_not_notify(self):
         data, text, today = self.bug_digest({"gamma": bugs_md(pattern(1, STEP, REPORT, bugs(4)))})
-        self.assertBugs(text, today, [f"- 4 times: {STEP} (pattern 1, not checked yet). Change: {REPORT}", PLAN_LINE])
+        self.assertBugs(text, today, [f"- 4 times: {STEP} (pattern 1, not checked yet). Change: {REPORT}"])
         self.assertFalse(data["notified"])
         self.assertEqual(self.messages(), [])
 
@@ -1161,8 +1266,8 @@ class Digest(unittest.TestCase):
                 data, text, today = self.bug_digest({"alpha": late, "gamma": None}, **extra)
                 self.assertIn(reason, data["projects"][0]["error"])
                 self.assertIn(f"- could not read it: {data['projects'][0]['error']}", section(text, "alpha"))
-                self.assertBugs(text, today, [f"- 4 times: {STEP} (pattern 3). Change: {REPORT}",
-                                              "- not grouped since @9@: timed out after 900 s", PLAN_LINE], "alpha")
+                self.assertBugs(text, today, [f"- 4 times: {STEP} (pattern 3, 0 other places). Change: {REPORT}", plan(3),
+                                              "- not grouped since @9@: timed out after 900 s"], "alpha")
                 self.assertEqual(self.bugs_of(data, "alpha")["overdue"],
                                  {"since": dated("@9@", today), "reason": "timed out after 900 s"})
                 (message,) = self.messages()
@@ -1174,7 +1279,7 @@ class Digest(unittest.TestCase):
         # without a check, a late grouping.
         text = bugs_md(pattern(1, STEP, REPORT, bugs(4)), grouped=9, still_open=[TYPED, *bugs(6)])
         _, shown, today = self.bug_digest({"gamma": text, "delta": None})
-        self.assertEqual(len(self.bug_block(shown)), 3, shown)
+        self.assertEqual(len(self.bug_block(shown)), 2, shown)      # the pattern, the late grouping
         folder = os.path.join(W["gamma"], ".git", "harness-bugs")
         with open(os.path.join(folder, "bugs.md"), "rb") as fh:
             self.assertEqual(fh.read(), dated(text, today).encode("utf-8"))
@@ -1183,25 +1288,50 @@ class Digest(unittest.TestCase):
         self.assertEqual([x[0] for x in self.lines(self.notifylog)], ["terminal-notifier"])      # and no claude
 
     # ------------------------------------------------------------ the grouping after the digest (#872)
-    def grouping(self, *registered, scenario=None, during=None, **files):
-        """Register the projects, those in `files` with that text as their bugs.md, and script Claude's answer: the
-        three TO_GROUP lines are one new pattern. `during`: a Python script, and its arguments, that runs while Claude
-        works. The environment for the digest; harness-bugs' clock stands at noon of today, UTC."""
+    def grouping(self, *registered, scenario=None, during=None, refused=(), **files):
+        """Register the projects, those in `files` with that text as their bugs.md, and script Claude's answers: the
+        three TO_GROUP lines are one new pattern, and a check finds CHECKED, but a pattern with one of the `refused`
+        titles gets no usable answer. `during`: a Python script, and its arguments, that runs while Claude works. The
+        environment for the digest; harness-bugs' clock stands at noon of today, UTC."""
         today = utc_day()
         self.registry(*registered)
         self.gh(scenario or {"calls": [], "default": {"stdout": "[]"}})
         self.bug_files(files, today)
         answer = {"lines": [{"id": id_, "pattern": "a"} for id_ in TO_GROUP_IDS],
                   "new": [{"key": "a", "title": INPUT, "change": FAIL}]}
-        claude_support.provide(W["native"], [""], reply=json.dumps(answer), during=during and {
+        replies = {**dict.fromkeys(refused, "I cannot say."), README: json.dumps(CHECKED), "": json.dumps(answer)}
+        claude_support.provide(W["native"], replies, during=during and {
             "args": [sys.executable, "-c", *during], "env": base_env(self.home)})
         self.addCleanup(self.stop_leftovers)
         self.noon = f"{today}T12:00:00Z"
         return {"HARNESS_CLAUDE": W["claude"], "USER": claude_support.CALLER_USER, "HARNESS_NOW": self.noon}
 
+    def prompts(self):
+        """What Claude was asked since `grouping`, in order; the check of a start asks nothing."""
+        return [call["stdin"] for call in claude_support.invocations(W["native"]) if call.get("query") is True]
+
+    def checked_titles(self, titles):
+        """For each prompt, in order, which of the titles it has, once all of them are those of a check."""
+        prompts = self.prompts()
+        self.assertEqual([prompt for prompt in prompts if README not in prompt], [])
+        return [[title for title in titles if title in prompt] for prompt in prompts]
+
+    def scheduled_here(self, env, **budgets):
+        """(stdout, stderr) of the scheduled digest in this process, with these values for the tool's constants. It
+        returns, so its exit code is 0."""
+        tool = load_tool()
+        for name, seconds in budgets.items():
+            setattr(tool, name, seconds)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.env(**env), clear=True), \
+                mock.patch.object(sys, "argv", [TOOL, "--scheduled"]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            tool.main()
+        return out.getvalue(), err.getvalue()
+
     def leftovers(self):
-        """The processes a grouping left running, {pid: command}. harness-bugs has a project's path in its command,
-        Claude and what it starts have another path in this module's folder."""
+        """The processes a grouping or a check left running, {pid: command}. harness-bugs has a project's path in its
+        command, Claude and what it starts have another path in this module's folder."""
         p = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True, check=True,
                            timeout=20)
         rows = (line.split(None, 1) for line in p.stdout.splitlines() if W["root"] in line)
@@ -1241,15 +1371,21 @@ class Digest(unittest.TestCase):
         self.assertEqual([id_ for id_ in TO_GROUP_IDS if id_ not in in_pattern], [], text)
 
     def assertLogged(self, out, err, **expected):
-        """The job's log (its stdout and stderr) has the digest and exactly one line about each project in `expected`,
-        which matches that pattern."""
+        """The job's log (its stdout and stderr) has the digest and exactly two lines about each project in `expected`,
+        given as two regexes: first the result of its grouping, later that of its check (#958). No other project has
+        such a line."""
         text = self.digest_text()
         self.assertTrue(out.startswith(text), f"the digest is not printed first:\n{out}")
         log = out[len(text):].splitlines() + err.splitlines()
-        for name, regex in expected.items():
+        for name, regexes in expected.items():
             about = [line for line in log if re.search(rf"\b{name}\b", line)]
-            self.assertEqual(len(about), 1, f"lines about {name} in {log}")
-            self.assertRegex(about[0], regex)
+            self.assertEqual(len(about), 2, f"lines about {name} in {log}")
+            for line, kind, regex in zip(about, ("lines", "patterns"), regexes):
+                _, found, result = line.partition(f"bug {kind} of {name}: ")
+                self.assertTrue(found, f"not about the bug {kind}: {line}")
+                self.assertRegex(result, regex)
+        self.assertEqual(len([line for line in log if re.search(r"\bbug (lines|patterns) of ", line)]),
+                         2 * len(expected), log)
 
     def test_the_scheduled_digest_groups_the_bugs(self):
         # beta has no remote, so the digest does not show it, but it is registered and has a bugs.md.
@@ -1263,20 +1399,21 @@ class Digest(unittest.TestCase):
         for name in ("alpha", "beta"):
             with self.subTest(name):
                 self.assertGrouped(name)
-        self.assertLogged(p.stdout, p.stderr, alpha=r"\bgrouped\b", beta=r"\bgrouped\b")
+        self.assertLogged(p.stdout, p.stderr, alpha=(r"\bgrouped\b", CHECKED_ONE), beta=(r"\bgrouped\b", CHECKED_ONE))
         self.assertFalse(os.path.exists(os.path.join(W["gamma"], ".git", "harness-bugs")))
         self.assertEqual(self.messages(), ["Harness digest: 1 PRs to review, 2 need input, 2 stale"])
 
-        # Claude got the lines of one project after the other, with the digest written and its notification sent.
+        # Claude got one thing after the other, a project's lines before its new pattern, with the digest written and
+        # its notification sent.
         rows = self.lines(seen)
-        self.assertEqual([row[0] for row in rows], ["start", "end", "start", "end"])
+        self.assertEqual([row[0] for row in rows], ["start", "end"] * 4)
         for _, written, sent in rows[::2]:
             self.assertEqual(written, text)
             self.assertIn("Harness digest: 1 PRs to review", sent or "nothing sent")
 
     def test_a_digest_by_hand_starts_no_model(self):
-        env = self.grouping("alpha", "beta", scenario=alpha_scenario(), alpha=TO_GROUP, beta=TO_GROUP)
-        before = [self.bugs_file(name) for name in ("alpha", "beta")]
+        env = self.grouping("alpha", "beta", scenario=alpha_scenario(), alpha=to_check(STEP), beta=TO_GROUP)
+        before =[self.bugs_file(name) for name in ("alpha", "beta")]
         for run, args in ((self.run_tool, []), (self.run_here, ["--json"])):
             with self.subTest(args=args):
                 p = run(*args, **env)
@@ -1294,19 +1431,13 @@ class Digest(unittest.TestCase):
         self.assertEqual(self.digest_text(), text)
         self.assertEqual(self.messages(), ["Harness digest: 1 PRs to review, 2 need input, 2 stale",
                                            "Harness bugs: grouping failed in 2 of 2 projects"])
-        reason = "Claude Code executable not found"
-        self.assertLogged(p.stdout, p.stderr, alpha=reason, beta=reason)
+        self.assertLogged(p.stdout, p.stderr, alpha=(NO_CLAUDE, NOTHING), beta=(NO_CLAUDE, NOTHING))
 
     def test_a_hanging_grouping_does_not_stop_the_next(self):
         hung = os.path.join(self.tmp, "hung")
-        env = self.env(**self.grouping("alpha", "beta", alpha=TO_GROUP, beta=TO_GROUP, during=[HANG, hung]))
-        tool = load_tool()
-        self.assertEqual(getattr(tool, "GROUP_BUDGET", "no limit"), 1200)
-        tool.GROUP_BUDGET = SHORT
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "argv", [TOOL, "--scheduled"]), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            tool.main()                                                  # it returns, so the exit code is 0
+        env = self.grouping("alpha", "beta", alpha=TO_GROUP, beta=TO_GROUP, during=[HANG, hung])
+        self.assertEqual(getattr(load_tool(), "GROUP_BUDGET", "no limit"), 1200)
+        out, err = self.scheduled_here(env, GROUP_BUDGET=SHORT)
         self.assertTrue(os.path.exists(hung), "Claude never got the first project's lines")
         # Claude runs in a session of its own under harness-bugs: killing only harness-bugs' group leaves it running.
         self.assertTrue(wait_for(lambda: not self.leftovers(), timeout=3), f"still running: {self.leftovers()}")
@@ -1314,7 +1445,7 @@ class Digest(unittest.TestCase):
         self.assertGrouped("beta")
         self.assertEqual(self.messages(), ["Harness digest: 0 PRs to review, 0 need input, 2 stale",
                                            "Harness bugs: grouping failed in 1 of 2 projects"])
-        self.assertLogged(out.getvalue(), err.getvalue(), alpha=r"(?i)time|limit", beta=r"\bgrouped\b")
+        self.assertLogged(out, err, alpha=(r"(?i)time|limit", NOTHING), beta=(r"\bgrouped\b", CHECKED_ONE))
 
     def test_a_project_that_is_not_due_is_quiet(self):
         env = self.grouping("gamma", gamma=bugs_md(grouped=1, still_open=TO_GROUP_LINES))
@@ -1324,7 +1455,95 @@ class Digest(unittest.TestCase):
         self.assertEqual(claude_support.invocations(W["native"]), [])
         self.assertEqual(self.bugs_file("gamma"), before)
         self.assertEqual(self.lines(self.notifylog), [])
-        self.assertLogged(p.stdout, p.stderr, gamma=r"(?i)\bnot.due\b")
+        self.assertLogged(p.stdout, p.stderr, gamma=(NOT_DUE, NOTHING))
+
+    # ------------------------------------------------------------ the check after the grouping (#958)
+    def test_the_scheduled_digest_checks_new_patterns(self):
+        # alpha's pattern comes from the grouping of this run. gamma's was checked before, delta has no bugs.md.
+        known = pattern(1, DATES, COMPARE, bugs(5), "Checked: @3@ real 4")
+        env = self.grouping("alpha", "delta", "gone", "gamma", alpha=TO_GROUP, delta=None,
+                            gamma=bugs_md(known, grouped=1))
+        before = self.bugs_file("gamma")
+        p = self.run_tool("--scheduled", **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertLogged(p.stdout, p.stderr, alpha=(r"\bgrouped\b", CHECKED_ONE), gamma=(NOT_DUE, NOTHING))
+        prompts = self.prompts()
+        self.assertEqual([README in prompt for prompt in prompts], [False, True])     # the grouping, then one check
+        self.assertIn(INPUT, prompts[1])
+        self.assertEqual(self.bugs_file("gamma"), before)
+        self.assertEqual(self.messages(), ["Harness digest: 0 PRs to review, 0 need input, 2 stale"])
+
+        # The next morning's digest proposes it.
+        text = self.by_hand(env)
+        self.assertBugs(text, utc_day(), [f"- 3 times: {INPUT} (pattern 1, 1 other place). Change: {CHECKED_CHANGE}",
+                                          plan(1)], "alpha")
+
+    def test_a_failed_check_is_told_once(self):
+        """One notification for the run, whatever failed in it."""
+        both = bugs_md(pattern(1, STEP, REPORT, bugs(4, 2)), grouped=None, still_open=TO_GROUP_LINES)
+        rows = (("the check", to_check(STEP), NOT_DUE, "check failed in 2 of 2 projects"),
+                ("the grouping too", both, NO_CLAUDE,
+                 "grouping failed in 1 of 2 projects, check failed in 2 of 2 projects"))
+        for row, (case, gamma, grouped, told) in enumerate(rows):
+            with self.subTest(case):
+                env = self.grouping("gamma", "gone", "delta", "beta", gamma=gamma, delta=to_check(INPUT), beta=None)
+                env["HARNESS_CLAUDE"] = os.path.join(self.tmp, "no-such-claude")
+                text = self.by_hand(env)
+                p = (self.run_here if row else self.run_tool)("--scheduled", **env)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual(self.digest_text(), text)
+                self.assertEqual(self.messages(), [f"Harness bugs: {told}"])
+                self.assertLogged(p.stdout, p.stderr, gamma=(grouped, NO_CLAUDE), delta=(NOT_DUE, NO_CLAUDE))
+
+    def test_a_hanging_check_does_not_stop_the_next(self):
+        hung = os.path.join(self.tmp, "hung")
+        env = self.grouping("gamma", "delta", gamma=to_check(STEP), delta=to_check(INPUT), during=[HANG, hung])
+        before = self.bugs_file("gamma")
+        self.assertEqual(getattr(load_tool(), "CHECK_BUDGET", "no limit"), 2100)
+        out, err = self.scheduled_here(env, CHECK_BUDGET=FIVE)
+        self.assertTrue(os.path.exists(hung), "Claude never got the first project's pattern")
+        # As for a grouping: HANG ends by itself only after 20 seconds, so what is gone now was stopped.
+        self.assertTrue(wait_for(lambda: not self.leftovers(), timeout=3), f"still running: {self.leftovers()}")
+        self.assertEqual(self.checked_titles([STEP, INPUT]), [[STEP], [INPUT]])
+        self.assertEqual(self.bugs_file("gamma"), before)
+        self.assertIn(CHECKED_CHANGE, self.bugs_file("delta"))
+        self.assertEqual(self.messages(), ["Harness bugs: check failed in 1 of 2 projects"])
+        self.assertLogged(out, err, gamma=(NOT_DUE, r"(?i)\bfailed: .*(time|limit)"), delta=(NOT_DUE, CHECKED_ONE))
+
+    def test_six_patterns_in_one_run(self):
+        names = ("alpha", "gamma", "delta", "beta")
+        titles = {name: [f"Kind {n} of {name}" for n in (1, 2)] for name in names}
+        every = [title for name in names for title in titles[name]]
+        env = self.grouping(*names, **{name: to_check(*titles[name]) for name in names})
+        two = (NOT_DUE, r"\bchecked 2\b")
+        p = self.run_tool("--scheduled", **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.checked_titles(every), [[title] for title in every[:6]])
+        self.assertLogged(p.stdout, p.stderr, alpha=two, gamma=two, delta=two, beta=(NOT_DUE, OVER_LIMIT))
+
+        # The other two have their turn in the next run, whose stdout is the JSON alone.
+        p = self.run_here("--scheduled", "--json", **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(json.loads(p.stdout)["file"], self.digest_file())
+        self.assertEqual(self.checked_titles(every), [[title] for title in every])
+        none = (NOT_DUE, NOTHING)
+        self.assertLogged(self.digest_text(), p.stderr, alpha=none, gamma=none, delta=none, beta=two)
+        self.assertEqual([x for x in self.messages() if x.startswith("Harness bugs")], [])
+
+    def test_the_limit_counts_failed_patterns_and_what_is_left(self):
+        """gamma has one pattern, so a sixth is left for beta, which has two. alpha's first answer is refused: that one
+        was asked about too, and it does not keep the other from its check."""
+        names = {"alpha": 2, "gamma": 1, "delta": 2, "beta": 2}
+        titles = {name: [f"Kind {n} of {name}" for n in range(1, count + 1)] for name, count in names.items()}
+        every = [title for name in names for title in titles[name]]
+        env = self.grouping(*names, refused=every[:1], **{name: to_check(*titles[name]) for name in names})
+        p = self.run_tool("--scheduled", **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.checked_titles(every), [[title] for title in every[:6]])
+        self.assertEqual(self.bugs_file("alpha").count(CHECKED_CHANGE), 1)
+        self.assertLogged(p.stdout, p.stderr, alpha=(NOT_DUE, r"\bfailed: .*JSON"), gamma=(NOT_DUE, CHECKED_ONE),
+                          delta=(NOT_DUE, r"\bchecked 2\b"), beta=(NOT_DUE, CHECKED_ONE))
+        self.assertEqual(self.messages()[1:], ["Harness bugs: check failed in 1 of 4 projects"])
 
     # ------------------------------------------------------------ launchd
     def test_install_and_uninstall_launchd(self):

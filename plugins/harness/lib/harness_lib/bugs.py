@@ -14,8 +14,9 @@ which the next success takes away (#868).
 
 `check` stores what a look into the code found (#869): `Change:`, `Checked: <day> real|topic <lines>`, up to ten
 `Also at: <path>:<line> | <why>` and `Covered by: #<ticket>, ...`; `not 1,4` in a line's bracket names the patterns that
-a check took it out of. `fixed` stores `Fixed: <day> <lines>`. A line with one of these keys in another form is the
-owner's own text and stays.
+a check took it out of. `fixed` stores `Fixed: <day> <lines>` and `planned` `Planned: <day> #<ticket> <lines>` (#958),
+which goes with the first check that the pattern needs because it has grown since. A line with one of these keys in
+another form is the owner's own text and stays.
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -59,11 +60,12 @@ NOTES = ("Grouped: ", "Failed: ")  # how the head's lines start that tell of the
 GROUPED = re.compile(r"Grouped: ([0-9]{4}-[0-9]{2}-[0-9]{2})T[0-9:]+Z, open ([0-9a-f]{8})\s*")
 KEY = re.compile(r"([A-Za-z][A-Za-z -]*):(?: (.*))?")
 DAY = "([0-9]{4}-[0-9]{2}-[0-9]{2})"
-FORMS = {  # the values that `check` and `fixed` write, by their key
+FORMS = {  # the values that `check`, `fixed` and `planned` write, by their key
     "Checked": re.compile(DAY + " (real|topic) ([0-9]{1,9})"),
     "Also at": re.compile(r"(.+?:[0-9]{1,9}) \| (.+)"),
     "Covered by": re.compile("#[0-9]{1,9}(?:, #[0-9]{1,9})*"),
     "Fixed": re.compile(DAY + " ([0-9]{1,9})"),
+    "Planned": re.compile(DAY + " #([1-9][0-9]{0,8}) ([0-9]{1,9})"),
 }
 UNWRITABLE = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")  # control characters, and halves that UTF-8 cannot hold
 
@@ -242,7 +244,7 @@ def _tickets(bugs):
 
 
 def _stored(pattern, key):
-    """What `check` or `fixed` stored under `key`, a match of its form for each line."""
+    """What `check`, `fixed` or `planned` stored under `key`, a match of its form for each line."""
     found = (FORMS[key].fullmatch(value) for name, value in pattern["head"].values() if name == key)
     return [match for match in found if match]
 
@@ -257,13 +259,24 @@ def _is_topic(pattern):
     return (_check(pattern) or {}).get("verdict") == "topic"
 
 
+def _needs_check(last, count):
+    """Whether a pattern of `count` lines needs a check after its `last` one; a topic never does."""
+    return last is None or last["verdict"] != "topic" and 2 * count >= 3 * last["count"]
+
+
 def _state(pattern, bugs):
-    """The pattern's check, whether it needs one (a topic never does), and how many of its lines `bugs` are dated after
-    the day it was marked fixed, None when it never was."""
-    last, fix = _check(pattern), _stored(pattern, "Fixed")
-    return {"check": last,
-            "needs_check": last is None or not _is_topic(pattern) and 2 * len(bugs) >= 3 * last["count"],
-            "since_fixed": sum((entry["date"] or "") > fix[0][1] for entry in bugs) if fix else None}
+    """The pattern's check, whether it needs one, how many of its lines `bugs` are dated after the day it was marked
+    fixed, None when it never was, and the ticket its fix is planned in, None without one."""
+    last, fix, plan = _check(pattern), _stored(pattern, "Fixed"), _stored(pattern, "Planned")
+    return {"check": last, "needs_check": _needs_check(last, len(bugs)),
+            "since_fixed": sum((entry["date"] or "") > fix[0][1] for entry in bugs) if fix else None,
+            "planned": int(plan[0][2]) if plan else None}
+
+
+def _is_private(pattern):
+    """Whether all lines of the pattern, as `read` gives it, are private: then its title and its change would tell what
+    they hide."""
+    return 0 < pattern["private"] == pattern["count"]
 
 
 def _read(path):
@@ -295,11 +308,11 @@ def _numbered(patterns, number):
 def show(path, number, public=False):
     """Pattern `number` as `read` gives it, with the other `places`, the tickets it is `covered_by` and its `lines`.
     `public` leaves out the private lines and, when there is one, every place, their number then being `other_places`;
-    it is a Problem when all lines are private, because the title and the change would tell what they hide."""
+    it is a Problem for a private pattern."""
     data, patterns, _lines = _read(path)
     stored = _numbered(patterns, number)
     pattern = next(p for p in data["patterns"] if p["number"] == number)
-    if public and pattern["private"] and pattern["private"] == pattern["count"]:
+    if public and _is_private(pattern):
         raise Problem(f"pattern {number} is private")
     places = [{"at": place[1], "why": place[2]} for place in _stored(stored, "Also at")]
     hidden = {"places": [], "other_places": len(places)} if public and pattern["private"] and places else {}
@@ -478,8 +491,10 @@ def _overdue(lines, bugs, today):
 
 def summary(common_dir, today):
     """What the digest says about the bug list on the UTC day `today`, a date (#870); None without a file. {"top": the
-    TOP largest patterns, "more": how many others there are, "overdue": see `_overdue`}. Left out are topics, patterns
-    without a line and fixed ones without a later line; `fixed` is the day of the fix, None without one. Only reads."""
+    TOP largest patterns, one with a planned fix after all without, "more": how many others there are, "overdue": see
+    `_overdue`}. Left out are topics, patterns without a line and fixed ones without a later line; `fixed` is the day of
+    the fix, None without one, `places` the number of other places. A private pattern's title and change are None. Only
+    reads."""
     path = _list_path(common_dir)
     try:
         os.stat(path)
@@ -490,11 +505,14 @@ def summary(common_dir, today):
     data, patterns, lines = _read(path)
     shown = [pattern for pattern in data["patterns"] if pattern["count"] and pattern["since_fixed"] != 0
              and not _is_topic(patterns[pattern["number"]])]
+    shown.sort(key=lambda pattern: pattern["planned"] is not None)      # stable: the largest first in each half
     top = []
     for pattern in shown[:TOP]:
-        fix = _stored(patterns[pattern["number"]], "Fixed")
+        fix, places = (_stored(patterns[pattern["number"]], key) for key in ("Fixed", "Also at"))
         top.append({**{key: pattern[key] for key in ("number", "title", "change", "count", "private", "needs_check",
-                                                     "since_fixed")}, "fixed": fix[0][1] if fix else None})
+                                                     "since_fixed", "planned")},
+                    "fixed": fix[0][1] if fix else None, "places": len(places),
+                    **({"title": None, "change": None} if _is_private(pattern) else {})})
     return {"top": top, "more": len(shown) - len(top), "overdue": _overdue(lines, data["lines"], today)}
 
 
@@ -696,7 +714,7 @@ def _regrouped(lines, moved, into, added, freed, fresh, note):
     return out
 
 
-# --------------------------------------------------------------- a check and a fix
+# --------------------------------------------------------------- a check, a plan and a fix
 def _result(text):
     """The checked result in `text`, {"verdict", "keep", "change", "places", "tickets"}: `keep` None without one, the
     `change` "" for a topic without one. Problem, without the value, for the first thing in it that must not be."""
@@ -742,7 +760,7 @@ def _existing(common_dir, places):
 
 
 def _others(lines, pattern, *keys):
-    """The pattern's `Key: value` lines but for what `check` or `fixed` stored under `keys`."""
+    """The pattern's `Key: value` lines but for what `check`, `fixed` or `planned` stored under `keys`."""
     return [lines[i] for i, (key, value) in pattern["head"].items()
             if not (key in keys and FORMS[key].fullmatch(value))]
 
@@ -779,9 +797,10 @@ def check(path, number, text, asked=None, tickets=None):
     (Problem). The lines that its `keep` does not name are open again and marked. When too few would stay, the pattern
     is a topic; a topic keeps its lines and its change. `asked` is what `checkable` gave before the look: when the
     pattern is not the same any more, its number may be another one's, and the result is refused. Of the result's
-    tickets only those in `tickets` are stored, unless that is None. {"number", "verdict", "why": what made it a topic
-    though the result says otherwise, or None, "stay", "back", "places": how many are stored, "left_out": how many do
-    not exist, "over_limit": how many exist beyond the first PLACES}."""
+    tickets only those in `tickets` are stored, unless that is None. The note of a planned fix goes when the pattern
+    needs this check and did not need one with the lines it was planned for. {"number", "verdict", "why": what made it a
+    topic though the result says otherwise, or None, "stay", "back", "places": how many are stored, "left_out": how many
+    do not exist, "over_limit": how many exist beyond the first PLACES}."""
     result = _result(text)
     if tickets is not None:
         result["tickets"] = [n for n in result["tickets"] if n in tickets]
@@ -802,9 +821,12 @@ def check(path, number, text, asked=None, tickets=None):
             topic = why is not None
             back = [] if topic else [i for bug, i in bugs.items() if bug not in keep]
         change, stay = pattern["change"] if topic else result["change"], len(bugs) - len(back)
-        others = _others(lines, pattern, "Checked", "Also at", "Covered by")
+        others = _others(lines, pattern, "Checked", "Also at", "Covered by", "Planned")
         if pattern["change"]:      # the first one with a value counts; another one is left alone
             others.remove(next(lines[i] for i, (key, value) in pattern["head"].items() if key == "Change" and value))
+        last, plan = _check(pattern), _stored(pattern, "Planned")
+        if plan and (not _needs_check(last, len(bugs)) or _needs_check(last, int(plan[0][3]))):
+            others.append(f"Planned: {plan[0][1]} #{plan[0][2]} {stay}")      # growth counts from this check on
         freed = []
         for i in back:
             entries[i]["not"] = sorted({*entries[i].get("not", ()), number})
@@ -823,17 +845,30 @@ def check(path, number, text, asked=None, tickets=None):
             "over_limit": len(found[PLACES:])}
 
 
-def fixed(path, number):
-    """Note that pattern `number` was fixed today; {"number", "date", "count"}. Its lines typed by hand get their date
-    now, because a later one would make them count as come back."""
+def _note(path, number, key, mark=""):
+    """Store `<key>: <today> <mark><lines>` with pattern `number`, in place of an earlier one; {"number", "date",
+    "count"}. Its lines typed by hand get their date now, because a later one would make them count as come back after
+    a fix."""
     with _lock(path):
         lines, entries, patterns = _load(path)
         pattern, day = _numbered(patterns, number), today()
         _give_ids(lines, entries)
         count = len(pattern["bugs"])
-        _set_head(lines, pattern, [*_others(lines, pattern, "Fixed"), f"Fixed: {day} {count}"])
+        _set_head(lines, pattern, [*_others(lines, pattern, key), f"{key}: {day} {mark}{count}"])
         _write(path, lines)
     return {"number": number, "date": day, "count": count}
+
+
+def planned(path, number, ticket):
+    """Note that the fix of pattern `number` was planned today in `ticket`; {"number", "date", "count", "ticket"}."""
+    if ticket >= 10 ** 9:      # its line could not be read back
+        raise Problem(f"#{ticket} is no ticket number")
+    return {**_note(path, number, "Planned", f"#{ticket} "), "ticket": ticket}
+
+
+def fixed(path, number):
+    """Note that pattern `number` was fixed today; {"number", "date", "count"}."""
+    return _note(path, number, "Fixed")
 
 
 # --------------------------------------------------------------- the reviews' lines
