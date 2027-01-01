@@ -2,7 +2,8 @@
 no longer agree, in `<git common dir>/harness-golden/findings.json`, one file for the main checkout and every linked
 worktree, never in git status. See docs/design.md (State).
 
-The file is {"findings": [...]}; keys this version does not know stay. A finding has `number`, `kind`, `title`,
+The file is {"findings": [...], "reviewed": {"sha", "at"}}, `reviewed` being the commit of the last review whose answer
+was good and the time that it was stored; keys this version does not know stay. A finding has `number`, `kind`, `title`,
 `change`, `private`, `proof` ([{"at": "<path>:<line>", "quote"}]), `sha`, the commit it was proven in, `state` (`open`,
 `closed`: it no longer holds, `dropped`: the owner ended it) and `why` it ended, null while it is open. An ended finding
 stays, so its number is never given again.
@@ -18,6 +19,7 @@ import posixpath
 import re
 
 from harness_lib import bugs, golden
+from harness_lib.backups import SHA_RE
 from harness_lib.cli import Problem
 from harness_lib.snapshot import common_dir
 from harness_lib.text import one_line, write_json
@@ -75,6 +77,13 @@ def _numbered(data, number):
 def listed(path, ended=False):
     """The open findings in the order of their numbers, with `ended` also the closed and dropped ones."""
     return [finding for finding in _load(path)["findings"] if ended or finding["state"] == "open"]
+
+
+def reviewed(path):
+    """The commit of the last review whose answer was good, None when the file names none."""
+    last = _load(path).get("reviewed")
+    sha = last.get("sha") if isinstance(last, dict) else None
+    return sha if isinstance(sha, str) and SHA_RE.fullmatch(sha) else None
 
 
 def show(path, number, public=False):
@@ -190,13 +199,13 @@ def _keys(finding):
 def review(repo, text, sha=None):
     """Store what the answer in `text` found in the commit `sha` (None: the project's main branch), or change nothing
     (Problem). First the open findings that no longer hold are closed. Then a proven finding is new unless an open or a
-    dropped one is the same.
+    dropped one is the same. The commit is the reviewed one from now on, also when nothing was found.
     {"sha", "new": [finding], "closed": [finding], "refused": [{"title", "why"}], "known", "left", "unknown"}, the last
     three counts: known findings, new ones beyond the five, and numbers in the answer's `known` that no finding has."""
     items, said = _answer(text)
     top = golden.toplevel(repo)
     path = findings_path(top)
-    sha = golden.resolve(top, golden.MAIN_REFS if sha is None else (sha,))
+    sha, now = golden.resolve(top, golden.MAIN_REFS if sha is None else (sha,)), bugs.now()
     done = {"sha": sha, "new": [], "closed": [], "refused": [], "known": 0, "left": 0, "unknown": 0}
     with bugs.lock(path):
         data = _load(path)
@@ -225,6 +234,6 @@ def review(repo, text, sha=None):
                 seen |= _keys(finding)
                 stored.append(finding)
                 done["new"].append(finding)
-        if done["new"] or done["closed"]:
-            _write(path, data)
+        data["reviewed"] = {"sha": sha, "at": now}
+        _write(path, data)
     return done
