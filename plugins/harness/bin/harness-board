@@ -64,6 +64,7 @@ try:
     from harness_lib.repo import RepoError, repo_facts
     from harness_lib.gh import describe, gh as lib_gh, gh_json as lib_gh_json
     from harness_lib.issues import Issues, Rest
+    from harness_lib.manager_chats import own_session_ids, stored_tasks
     from harness_lib.owner_comments import BOT_LOGINS, MARKER, NEEDS_INPUT, question_times, replies_since
     from harness_lib.providers import BUDGETS, stage_preview, stage_provider
     from harness_lib.reviews import text_sha256
@@ -607,8 +608,6 @@ def owner_approves(labels):
     the owner. gh takes several names in one --label and GitHub ignores their case, so a label counts that holds it."""
     if not any("status:ready" in name.casefold() for name in labels):
         return
-    from harness_lib.manager_state import stored_tasks      # here: no other command needs them
-    from harness_lib.work_runs import own_session_ids
     if own_session_ids() & {task["bg_id"] for task in stored_tasks()}:
         raise Problem("the manager started this chat, so only the owner approves its tickets; create them with "
                       "--proposed, and he promotes them from his own terminal")

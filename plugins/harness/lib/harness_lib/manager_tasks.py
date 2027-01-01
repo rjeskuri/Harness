@@ -19,7 +19,8 @@ import subprocess
 import time
 
 from harness_lib.cli import Problem
-from harness_lib.manager_state import folder_of, holds, save_task, settled, stored_tasks, tasks
+from harness_lib.manager_chats import stored_tasks
+from harness_lib.manager_state import folder_of, holds, save_task, settled, tasks
 from harness_lib.owner_words import typed_messages, typed_part
 from harness_lib.registry import find_project, load_registry
 from harness_lib.repo import main_checkout

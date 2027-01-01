@@ -25,18 +25,14 @@ import os
 from contextlib import contextmanager
 
 from harness_lib.cli import Problem, warn
-from harness_lib.text import harness_home, parse_iso, read_json
+from harness_lib.manager_chats import path_of, stored_tasks
+from harness_lib.text import parse_iso, read_json
 from harness_lib.work_core import iso, now, write_json
 
 KEEP = dt.timedelta(hours=24)
 CHATS = ("chat:", "done:chat:")     # how the item of a background chat starts
-TASK_STATES = ("waiting", "starting", "started", "ended")
 CONFIRM = dt.timedelta(minutes=5)       # a start that nothing has confirmed by then is over
 UNCONFIRMED = "not confirmed, please type it again"
-
-
-def path_of(name):
-    return harness_home("manager", name)
 
 
 def folder_of(project):
@@ -158,29 +154,6 @@ def set_hold(project, on):
     with _lock():
         folders = holds() - {folder_of(project)} | ({folder_of(project)} if on else set())
         write_json(path_of("holds.json"), {"projects": sorted(folders)})
-
-
-def _whole_task(task):
-    return (isinstance(task, dict) and task.get("state") in TASK_STATES and task.get("kind") in ("code", "task")
-            and all(isinstance(task.get(key), str) for key in ("project", "path", "words"))
-            and isinstance(task.get("bg_id") or "", str) and parse_iso(task.get("at")) is not None)
-
-
-def stored_tasks(tell=False):
-    """The tasks (#917) as their files have them, the oldest first, each with its `id`. A damaged file counts as no
-    task; with `tell` a warning names it."""
-    folder, found = path_of("tasks"), []
-    try:
-        names = [name for name in os.listdir(folder) if name.endswith(".json") and not name.startswith(".")]
-    except OSError:
-        return []
-    for name in names:
-        task = read_json(os.path.join(folder, name))
-        if _whole_task(task):
-            found.append({"bg_id": None, **task, "id": name[:-len(".json")]})
-        elif tell:
-            warn("harness-manager", f"{os.path.join(folder, name)} is damaged and counts as no task; remove it")
-    return sorted(found, key=lambda task: (parse_iso(task["at"]), task["id"]))
 
 
 def settled(task):

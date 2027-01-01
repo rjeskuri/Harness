@@ -28,6 +28,7 @@ import time
 from urllib.parse import quote
 
 from harness_lib import manager_state
+from harness_lib.manager_chats import own_session_ids
 from harness_lib.work_core import *
 from harness_lib.work_budgets import *
 
@@ -518,19 +519,6 @@ def mtime_iso(path):
         return iso(dt.datetime.fromtimestamp(os.path.getmtime(path), dt.timezone.utc))
     except (OSError, TypeError, ValueError):
         return iso(now())
-
-
-def own_session_ids():
-    """The short ids (a bg run record's bg_id) of the session this process runs in (#491): the first 8 characters of
-    CLAUDE_CODE_SESSION_ID and the basename of CLAUDE_JOB_DIR (~/.claude/jobs/<short id>), either one alone."""
-    ids = set()
-    session = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
-    if session:
-        ids.add(session[:8])
-    job = os.environ.get("CLAUDE_JOB_DIR", "").strip().rstrip("/")
-    if job:
-        ids.add(os.path.basename(job))
-    return ids
 
 
 def sweep(records, agents, as_json=False, dry_run=False, protect=()):
