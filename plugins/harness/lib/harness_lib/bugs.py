@@ -273,7 +273,7 @@ def _state(pattern, bugs):
             "planned": int(plan[0][2]) if plan else None}
 
 
-def _is_private(pattern):
+def is_private(pattern):
     """Whether all lines of the pattern, as `read` gives it, are private: then its title and its change would tell what
     they hide."""
     return 0 < pattern["private"] == pattern["count"]
@@ -312,7 +312,7 @@ def show(path, number, public=False):
     data, patterns, _lines = _read(path)
     stored = _numbered(patterns, number)
     pattern = next(p for p in data["patterns"] if p["number"] == number)
-    if public and _is_private(pattern):
+    if public and is_private(pattern):
         raise Problem(f"pattern {number} is private")
     places = [{"at": place[1], "why": place[2]} for place in _stored(stored, "Also at")]
     hidden = {"places": [], "other_places": len(places)} if public and pattern["private"] and places else {}
@@ -489,12 +489,31 @@ def _overdue(lines, bugs, today):
     return {"since": success.isoformat() if success else None, "reason": reason[0] if reason else "no run since"}
 
 
+def is_proposal(pattern):
+    """Whether the digest and the manager's list (#966) propose the fix of a pattern that `_current` gives: it needs no
+    check, and no ticket has its fix yet."""
+    return not pattern["planned"] and not pattern["needs_check"]
+
+
+def _current(data, patterns):
+    """The patterns of `_read` that are not dealt with, the largest first: no topic, none without a line and no fixed
+    one without a later line. A private one's title and change are None."""
+    return [{**pattern, **({"title": None, "change": None} if is_private(pattern) else {})}
+            for pattern in data["patterns"] if pattern["count"] and pattern["since_fixed"] != 0
+            and not _is_topic(patterns[pattern["number"]])]
+
+
+def proposals(path):
+    """Every pattern whose fix is proposed (`is_proposal`), as `_current` gives it; none without a file. Only reads."""
+    data, patterns, _lines = _read(path)
+    return [pattern for pattern in _current(data, patterns) if is_proposal(pattern)]
+
+
 def summary(common_dir, today):
     """What the digest says about the bug list on the UTC day `today`, a date (#870); None without a file. {"top": the
-    TOP largest patterns, one with a planned fix after all without, "more": how many others there are, "overdue": see
-    `_overdue`}. Left out are topics, patterns without a line and fixed ones without a later line; `fixed` is the day of
-    the fix, None without one, `places` the number of other places. A private pattern's title and change are None. Only
-    reads."""
+    TOP largest patterns of `_current`, one with a planned fix after all without, "more": how many others there are,
+    "overdue": see `_overdue`}. `fixed` is the day of the fix, None without one, `places` the number of other places.
+    Only reads."""
     path = _list_path(common_dir)
     try:
         os.stat(path)
@@ -503,16 +522,14 @@ def summary(common_dir, today):
     except OSError:      # _load says why it cannot be opened
         pass
     data, patterns, lines = _read(path)
-    shown = [pattern for pattern in data["patterns"] if pattern["count"] and pattern["since_fixed"] != 0
-             and not _is_topic(patterns[pattern["number"]])]
+    shown = _current(data, patterns)
     shown.sort(key=lambda pattern: pattern["planned"] is not None)      # stable: the largest first in each half
     top = []
     for pattern in shown[:TOP]:
         fix, places = (_stored(patterns[pattern["number"]], key) for key in ("Fixed", "Also at"))
         top.append({**{key: pattern[key] for key in ("number", "title", "change", "count", "private", "needs_check",
                                                      "since_fixed", "planned")},
-                    "fixed": fix[0][1] if fix else None, "places": len(places),
-                    **({"title": None, "change": None} if _is_private(pattern) else {})})
+                    "fixed": fix[0][1] if fix else None, "places": len(places)})
     return {"top": top, "more": len(shown) - len(top), "overdue": _overdue(lines, data["lines"], today)}
 
 

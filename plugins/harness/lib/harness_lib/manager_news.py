@@ -16,7 +16,7 @@ from __future__ import annotations
 import math
 import os
 
-from harness_lib import manager
+from harness_lib import manager, manager_golden
 from harness_lib.manager_chats import stored_queue
 from harness_lib.manager_state import folder_of, update
 from harness_lib.notify import notify
@@ -30,7 +30,8 @@ from harness_lib.work_runs import latest_runs, load_runs
 GROUP = "harness-manager"                   # a newer notification takes the place of the one before
 NAMED = 3                                   # so many items are named, the others counted
 TITLE_MAX = 60
-ANNOUNCED = ("question", "parked", "pr")    # harness-board and harness-pr have sent a notification of these
+# harness-board and harness-pr have sent a notification of these, and the digest tells the last three (#966).
+ANNOUNCED = ("question", "parked", "pr", *manager_golden.KINDS)
 FROM_GITHUB = ("close", "plan")             # not known before the first reading of their project
 KEYS = ("items", "runs", "read")
 

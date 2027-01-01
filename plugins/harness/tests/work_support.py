@@ -1086,6 +1086,7 @@ class ProjectsTest(WorkTest):
                 "beta-app": {AUTODISPATCH: 1},
                 "gamma-app": {"CLAUDE_VERIFY_CMD": "make check"},
                 "delta-app": {AUTODISPATCH: "1"}}
+    GOLDEN_PAGE = None          # the text of every project's docs/golden.md; None: it has none
     ran_a_process = False
 
     @classmethod
@@ -1117,6 +1118,8 @@ class ProjectsTest(WorkTest):
             write(os.path.join(main, ".worktreeinclude"), "# copied into new worktrees\n.env\n.env.*\n")
             if settings is not None:
                 write(os.path.join(main, ".claude", "settings.json"), json.dumps({"env": settings}))
+            if cls.GOLDEN_PAGE is not None:
+                write(os.path.join(main, "docs", "golden.md"), cls.GOLDEN_PAGE)
             git(main, "add", "-A")
             git(main, "commit", "-q", "-m", "First", GIT_AUTHOR_DATE=TEN_DAYS_AGO, GIT_COMMITTER_DATE=TEN_DAYS_AGO)
             git(main, "remote", "add", "origin", origin)
