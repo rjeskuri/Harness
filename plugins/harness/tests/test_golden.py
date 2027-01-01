@@ -24,11 +24,13 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from gitrepo_support import GIT, copy_repo, make_template, run_in_process  # noqa: E402
+from golden_support import PARTS, TEMPLATE, placeholders  # noqa: E402
 
 TOOL = os.path.join(os.path.dirname(HERE), "bin", "harness-golden")
 PATH = os.pathsep.join([os.path.dirname(GIT), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
 DATE = "2027-01-01T08:00:00Z"
-KEYS = {"project", "path", "sha", "docs", "missing", "dead_links", "gone_paths", "commits_behind", "stale", "ok"}
+KEYS = {"project", "path", "sha", "docs", "missing", "dead_links", "gone_paths", "commits_behind", "stale", "unfilled",
+        "ok"}
 ENTRY = "docs/golden.md"
 SETTINGS = ".claude/settings.json"
 PAGE = "# Golden\n\nThe parts are in [design](design.md), the program is `src/app.py`.\n"
@@ -151,7 +153,7 @@ class Golden(unittest.TestCase):
         self.assertTrue(os.path.isfile(TOOL), f"no tool at {TOOL}")
         self.assertTrue(os.access(TOOL, os.X_OK), "the tool is not executable")
         good = {"sha": git(self.repo, "rev-parse", "HEAD"), "docs": [ENTRY], "missing": False, "dead_links": [],
-                "gone_paths": [], "commits_behind": 0, "stale": False, "ok": True}
+                "gone_paths": [], "commits_behind": 0, "stale": False, "unfilled": [], "ok": True}
         data = self.check()
         self.assertEqual({key: data[key] for key in good}, good)
         self.assertEqual(os.path.realpath(data["path"]), self.repo)
@@ -168,7 +170,7 @@ class Golden(unittest.TestCase):
 
         def assert_missing():
             data = self.check()
-            self.assertEqual((data["missing"], data["ok"]), (True, False))
+            self.assertEqual((data["missing"], data["unfilled"], data["ok"]), (True, [], False))
 
         assert_missing()
         write(self.repo, ENTRY, PAGE)
@@ -207,6 +209,66 @@ See [the site](https://example.invalid/gone.md), [the code](../src), [the readme
                 self.assertEqual({key: len(data[key]) for key in ("dead_links", "gone_paths")},
                                  {"dead_links": 0, "gone_paths": 0, name: 1})
                 self.assertIs(data["ok"], False)
+
+    def assertUnfilled(self, page, lines):
+        """Commit `page`: the check lists `lines` of it, in --json and as text, and is ok only without any."""
+        commit(self.repo, "Write the page", {ENTRY: page, "CLAUDE.md": "# Project\n"})
+        places = [f"{ENTRY}:{line}" for line in lines]
+        data = self.check()
+        self.assertCountEqual([found["at"] for found in data["unfilled"]], places)
+        clean = {"missing": False, "dead_links": [], "gone_paths": [], "stale": False, "ok": not lines}
+        self.assertEqual({key: data[key] for key in clean}, clean)
+        state, *findings = self.ok("check").splitlines()
+        self.assertEqual("not ok" in state, bool(lines), state)
+        self.assertCountEqual([finding.strip().split(": ")[0] for finding in findings], places)
+
+    def test_an_unfilled_page_is_reported(self):
+        self.assertTrue(os.path.isfile(TEMPLATE), "no template golden.md")
+        with open(TEMPLATE, encoding="utf-8") as fh:
+            template = fh.read()
+        found = placeholders(template)
+        self.assertEqual(len(found), PARTS, found)
+        self.assertUnfilled(template, [line for line, _ in found])
+
+        # Other text in angle brackets is no placeholder, nor is an answer that was written inside them.
+        answers = ["Run `harness-board show <path>` for one.", "The file is <path>.", "See <https://example.invalid/>.",
+                   "<We ship the parser>", "\n```\ncp <from> <to>\n```\n", "One<br>two, and `a <b> c`."]
+
+        def page(left, before=""):
+            """The template under `before`, with every placeholder answered but those numbered in `left`."""
+            text = before + template
+            for number, (_, placeholder) in enumerate(found):
+                if number not in left:
+                    text = text.replace(placeholder, answers[number])
+            return text
+
+        self.assertUnfilled(page(()), [])
+        # Partly filled: just the lines of this page that still hold a placeholder, also with text beside it.
+        for number, left in enumerate([(n,) for n in range(PARTS)] + [(1, 4)]):
+            with self.subTest(left=left):
+                text = page(left, before="Filled in part.\n" * (number + 1))
+                for n in left:
+                    text = text.replace(found[n][1], f"So far: {found[n][1]}")
+                self.assertUnfilled(text, [line for line, row in enumerate(text.split("\n"), 1)
+                                           if any(found[n][1] in row for n in left)])
+
+    def test_the_placeholders_are_those_of_the_installed_template(self):
+        plugin = os.path.join(self.tmp, "plugin")
+        for folder in ("bin", "lib", "templates"):
+            shutil.copytree(os.path.join(os.path.dirname(HERE), folder), os.path.join(plugin, folder),
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        copy = os.path.join(plugin, "templates", "golden.md")
+        self.assertTrue(os.path.isfile(copy), "no template golden.md")
+        with open(copy, encoding="utf-8") as fh:
+            template = fh.read()
+        old, new = placeholders(template)[0][1], "<What only this installed template asks for>"
+        write(plugin, "templates/golden.md", template.replace(old, new))
+        commit(self.repo, "Write the page", {ENTRY: f"# Golden\n\n{old}\n{new}\n"})
+        p = subprocess.run([sys.executable, os.path.join(plugin, "bin", "harness-golden"), "check", "--json"],
+                           cwd=self.repo, env=environment(self.home), capture_output=True, text=True,
+                           encoding="utf-8", stdin=subprocess.DEVNULL, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([found["at"] for found in json.loads(p.stdout).get("unfilled", [])], [f"{ENTRY}:4"])
 
     def test_counts_source_commits_since_the_last_change(self):
         self.change("src/app.py")
