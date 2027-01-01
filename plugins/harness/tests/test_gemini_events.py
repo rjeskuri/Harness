@@ -96,6 +96,50 @@ class GeminiEventsTest(unittest.TestCase):
         self.assertIsInstance(msg, str)
         self.assertTrue(msg.strip(), data)
 
+    def test_session_start_names_the_golden_page(self):
+        page = "docs/golden.md"
+        wt = self.tmp / "wt"
+        subprocess.run(
+            [GIT, "-C", str(self.repo), "worktree", "add", "-q", "-b", "t/12-fix-login", str(wt)],
+            env=self.env(),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        def split(cwd):
+            """(the lines of agy's injected message that name the page, its other lines)"""
+            data, err = self.run_hook(
+                {
+                    "conversationId": "conv-golden",
+                    "workspacePaths": [str(cwd)],
+                    "cwd": str(cwd),
+                    "modelName": "gemini-4-neon-high",
+                    "hookEventName": "SessionStart",
+                }
+            )
+            self.assertEqual(err, "")
+            steps = data.get("injectSteps") or []
+            lines = [ln for step in steps for ln in step["systemMessage"]["systemMessage"].splitlines()]
+            return [ln for ln in lines if page in ln], [ln for ln in lines if page not in ln]
+
+        named, others = split(self.repo)
+        self.assertEqual(named, [])
+        self.assertTrue(others)
+        for checkout in (self.repo, wt):
+            (checkout / "docs/agent").mkdir(parents=True)
+            (checkout / page).write_text("# Zanzibar ledger\n", encoding="utf-8")
+        for cwd in (self.repo, wt / "docs/agent"):
+            with self.subTest(cwd=str(cwd.relative_to(self.tmp))):
+                named, others = split(cwd)
+                self.assertEqual(len(named), 1, named)
+                self.assertTrue(others)
+        own = {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "true"}]}]}}
+        (self.repo / ".claude").mkdir()
+        (self.repo / ".claude/settings.json").write_text(json.dumps(own), encoding="utf-8")
+        named, others = split(self.repo)
+        self.assertEqual((len(named), others), (1, []))
+
     def test_post_tool_use_scans_written_file_for_secrets(self):
         clean = self.repo / "clean.txt"
         clean.write_text("hello world\n", encoding="utf-8")
