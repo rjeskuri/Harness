@@ -28,7 +28,8 @@ import time
 from urllib.parse import quote
 
 from harness_lib import manager_state
-from harness_lib.manager_chats import own_session_ids
+from harness_lib.manager_chats import own_session_ids, stored_queue
+from harness_lib.owner_comments import last_asked
 from harness_lib.work_core import *
 from harness_lib.work_budgets import *
 
@@ -1523,24 +1524,37 @@ def latest_runs(records):
     return latest
 
 
-def counted_tries(records):
+def counted_tries(records, since=None):
     """{ticket: its tries that count toward REDISPATCH_MAX} among one repository's `records`: the runs that ended
     within the window. One that ended UNCOUNTED (billing, auth and usage-limit: the budget's failure, not the
-    ticket's) does not count, unless the watchdog started it: each of its starts counts, whatever became of it (#836)."""
-    cutoff, tries = now() - REDISPATCH_WINDOW, {}
+    ticket's) does not count, unless the watchdog started it: each of its starts counts, whatever became of it (#836).
+    `since` ({ticket: a datetime or None}): only the tries of that ticket that began after that time count."""
+    cutoff, tries, since = now() - REDISPATCH_WINDOW, {}, since or {}
     for record in records:
         n, ended = record.get("ticket"), parse_iso(record.get("ended_at"))
         if not isinstance(n, int) or ended is None or ended < cutoff:
+            continue
+        if since.get(n) and (parse_iso(record.get("started_at")) or now()) <= since[n]:
             continue
         if record.get("started_by") == WATCHDOG or record.get("outcome") not in UNCOUNTED:
             tries[n] = tries.get(n, 0) + 1
     return tries
 
 
+def tries_to_limit(repo, records, n):
+    """Ticket n's tries among `records` (counted_tries) that count to REDISPATCH_MAX. While the queue is on, only those
+    that began after the ticket's newest question or parking (#944). Its comments are read only when it is at the limit;
+    Problem when they cannot be."""
+    tries = counted_tries(records).get(n, 0)
+    if tries < REDISPATCH_MAX or not stored_queue()["on"]:
+        return tries
+    return counted_tries(records, {n: last_asked(issues(repo).comments(n), gh_login(repo, {}))}).get(n, 0)
+
+
 def redispatch_candidates(repo, records, live, *, capped_only=False, only=None):
     """Tickets whose last run ended (within the window) before the work did: in progress without a ready pull request
     (without_pr), or in review before the land of its ready one (before_landing, #422). Dispatched again, by either
-    driver, unless REDISPATCH_MAX tries of the ticket, of both drivers, count within the window (counted_tries).
+    driver, unless REDISPATCH_MAX tries of the ticket, of both drivers, count within the window (tries_to_limit).
     (candidates, skipped, the id of the record each skipped ticket's cap rests on: its latest started). `capped_only`
     skips the gh check for tickets under the cap, whose answer the caller would discard. `only` (a set of ticket
     numbers) considers just those tickets. One the owner stopped (owner_held, #842) is skipped before the cap counts."""
@@ -1556,6 +1570,7 @@ def redispatch_candidates(repo, records, live, *, capped_only=False, only=None):
         try:
             issue = (without_pr(repo, n, record.get("branch"))
                      or before_landing(repo, n, record.get("branch")))
+            tries = tries_to_limit(repo, records, n) if issue and not owner_held(record) else 0
         except Problem as err:
             warn(f"#{n}: cannot check whether its ended run needs another: {err}")
             continue
@@ -1565,14 +1580,14 @@ def redispatch_candidates(repo, records, live, *, capped_only=False, only=None):
             skipped.append({"number": n, "why": stopped_why(n)})
             continue
         again = record.get("outcome") or "ended"
-        if ended_runs.get(n, 0) >= REDISPATCH_MAX:
+        if tries >= REDISPATCH_MAX:
             days = REDISPATCH_WINDOW.days
             how = (f"in {days} days with PR #{issue['ready_pr']} still not landed" if issue.get("ready_pr") else
                    f"without a ready pull request in {days} days")
-            skipped.append({"number": n, "why": f"{ended_runs[n]} runs ended {how} (last: {again} at "
+            skipped.append({"number": n, "why": f"{tries} runs ended {how} (last: {again} at "
                                                 f"{record.get('ended_at')}); run it in this session with "
                                                 f"/harness:work {n}, or wait for the window",
-                            "runs": ended_runs[n], "window_days": days, "advice": f"/harness:work {n}"})
+                            "runs": tries,"window_days": days, "advice": f"/harness:work {n}"})
             capped_ids[n] = record.get("id")
             continue
         out.append({"number": n, "title": issue.get("title") or "", "tier": None, "again": again,

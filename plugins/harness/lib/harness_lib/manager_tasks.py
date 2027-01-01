@@ -1,6 +1,7 @@
 """New tasks in the owner's own typed words (#917): `harness-manager add` stores one and `harness-manager start` starts
 what waits, each as a background Claude chat in the main checkout of its project, and with it the tickets that wait for
-a start (#942), which manager_plans.py approved.
+a start (#942), which manager_plans.py approved. While the queue is on, both make a pass of it instead
+(manager_queue.py, #944).
 
 add() takes only words that stand in the newest message the owner typed in the chat that calls (owner_words.py), and
 each stretch of them once for a project. start_waiting() gives the free places of this machine to the oldest tasks and
@@ -24,7 +25,7 @@ import time
 
 from harness_lib.cli import Problem
 from harness_lib.issues import Issues, Rest
-from harness_lib.manager_chats import stored_tasks
+from harness_lib.manager_chats import stored_queue, stored_tasks
 from harness_lib.manager_state import folder_of, holds, save_task, set_start, settled, starts, tasks
 from harness_lib.owner_words import typed_messages, typed_part
 from harness_lib.registry import find_project, load_registry
@@ -56,6 +57,12 @@ NAME = 80                           # characters of a chat's name
 # The marks of the calling session, which would make the chat count as that tool's or that project's.
 MARKS = ("HARNESS_ACTIVE_CLI", "CODEX_THREAD_ID", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID",
          "HARNESS_SESSION_PROJECT")
+# The settings of a project (docs/contracts/settings.md) that CALLER_ENV does not have.
+PROJECT_SETTINGS = tuple(f"HARNESS_{name}" for name in (
+    "TEST_MAP", "TEST_PATTERNS", "SOURCE_EXEMPT", "GOLDEN_DOCS", "ALLOW_MAIN", "TEST_TIMEOUT", "TEST_JOBS",
+    "SMOKE_TIMEOUT", "GPT", "GPT_OMIT_PRIVATE", "GPT_ATTACH_ROOTS", "PLAN_COUNCIL", "SENSITIVE_PATHS", "READONLY_ALLOW",
+    "BACKUP", "BACKUP_CAP_MB", "CODE_TIER", "CODE_EFFORT", "REVIEW_TIER", "WAVE_REVIEW", "DRIVER_ORDER", "BUILD_DRIVER",
+    "REVIEW_DRIVER", "GEMINI_DATA", "AUTODISPATCH", "DISPATCH_MCP"))
 
 
 # --------------------------------------------------------------- the owner's words
@@ -116,7 +123,8 @@ def taken(words, message, path):
 
 # --------------------------------------------------------------- the commands
 def add(name, kind, words):
-    """`harness-manager add`: store a task and start what can start. What it prints."""
+    """`harness-manager add`: store a task and start what can start, in the owner's order while the queue is on (#944).
+    What it prints."""
     words, messages = one_line(words), typed_here()
     project = find_project(load_registry(), name)
     if folder_of(project) in holds():
@@ -135,13 +143,33 @@ def add(name, kind, words):
             save_task(task)
     if held:
         return f'{project.name}: nothing started, the task "{held["words"]}" has these words of the message already'
-    started, why = start_waiting()
+    queue_on = stored_queue()["on"]
+    if queue_on:        # imported here, since this module imports that one
+        from harness_lib import manager_queue
+        report = manager_queue.start_pass()
+    else:
+        started, why = start_waiting()
     mine = next(each for each in tasks() if each["id"] == task["id"])
+    if queue_on:
+        why = {row["line"]: row["why"] for row in report["not_started"]}.get(f"task:{mine['id']}") or report["why"]
+        if mine["state"] == "waiting":
+            return f'{mine["project"]}: "{mine["words"]}" waits under Next' + (f": {why}" if why else "")
+        return line(mine, {mine["id"]: why})
     return "\n".join(line(each, why) for each in [*(each for each in started if each["id"] != mine["id"]), mine])
 
 
 def start():
-    """`harness-manager start`: start the stored tasks and the tickets (#942) that can start. What it prints."""
+    """`harness-manager start`: start the stored tasks and the tickets (#942) that can start, or while the queue is on
+    make a pass of it (#944). What it prints."""
+    if stored_queue()["on"]:
+        from harness_lib import manager_queue
+        report = manager_queue.start_pass()
+        stored = {f"task:{task['id']}": task for task in tasks()}
+        why = {row["line"].removeprefix("task:"): row["why"] for row in report["not_started"]}
+        names = [*report["started"], *(row["line"] for row in report["not_started"])]
+        said = [line(stored.get(name) or {"id": name, "ticket": name}, why) for name in names]
+        said += [f"nothing more is started: {report['why']}"] if report["why"] else []
+        return "\n".join(said) or "nothing waits for a start"
     tickets = starts(tell=True)
     started, why = start_waiting()
     left = [task for task in tasks(tell=True) if task["state"] == "waiting" or task["id"] in why]
@@ -160,12 +188,13 @@ def line(task, why):
 
 
 # --------------------------------------------------------------- starting
-def leave_caller():
-    """Take out of this process's environment what the calling session has from its own project, and its marks."""
+def leave_caller(of_any_project=False):
+    """Take out of this process's environment what the calling session has from its own project, and its marks. For a
+    pass of the queue also every other setting `of_any_project`, wherever the session has it from (#944)."""
     project = (os.environ.get("HARNESS_SESSION_PROJECT", "").strip() or os.environ.get("CLAUDE_PROJECT_DIR", "").strip()
                or os.getcwd())
     own = {**settings_env(project), **settings_env(main_checkout(project) or project)}
-    for name in (*CALLER_ENV, *MARKS, *own):
+    for name in (*CALLER_ENV, *MARKS, *own, *(PROJECT_SETTINGS if of_any_project else ())):
         os.environ.pop(name, None)
 
 

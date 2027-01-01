@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import datetime as dt
 import fcntl
 import glob
@@ -106,7 +106,28 @@ def wake_handoffs():
         warn(f"cannot wake held dispatches: {err}")
 
 
-def recheck_handoffs(pending, limit, *, all_projects=False, deadline=None):
+def start_apart(main):
+    """Run `harness-manager start` in a process of its own. It takes the settings of the calling session's project out
+    of its environment, so it has to know which one that is: `main`, unless the session says so itself. It keeps the
+    session's id, so that its sweep does not end the session. OSError when it cannot start."""
+    subprocess.Popen([sys.executable, os.path.join(HERE, "harness-manager"), "start"], cwd=main, start_new_session=True,
+                     env={"HARNESS_SESSION_PROJECT": main, **os.environ}, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def leave_to_queue(repo, args):
+    """`dispatch --after N` while the queue is on (#944): the pass decides what starts next."""
+    said = "the queue is on, so its order decides what starts next"
+    if not args.dry_run:
+        try:
+            start_apart(repo.main)
+        except OSError as err:
+            warn(f"dispatch after #{args.after}: cannot start the pass of the queue, the watchdog makes one: {err}")
+    emit(args.json, {"queue": True, "launched": []},
+         f"after #{args.after}: {said}" + (" (dry run, nothing started)" if args.dry_run else ""))
+
+
+def recheck_handoffs(pending, limit,*, all_projects=False, deadline=None):
     """Try these saved starts again. None while the queue is on (#940): the watchdog starts the tickets then, in the
     owner's order."""
     if not pending or stored_queue()["on"]:
@@ -233,7 +254,11 @@ def spillover_candidate_blocker(repo, candidate, dry_run):
 def cmd_dispatch(repo, args, *, recheck=False, save_run_fn=None):
     if args.max < 1:
         raise Problem("--max must be at least 1")
-    args.handoff = read_handoff(handoff_path(repo, args.after)) if args.after is not None else None
+    if args.after is not None and stored_queue()["on"]:
+        if not recheck:
+            leave_to_queue(repo, args)
+        return
+    args.handoff =read_handoff(handoff_path(repo, args.after)) if args.after is not None else None
     if recheck and (args.handoff is None or args.handoff.get("served")):
         return
     ordinary = args.after is None and args.only is None and args.venue is None
@@ -608,7 +633,7 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
     stopped = []                    # ready tickets the owner stopped (#842)
     held = []                       # tickets a live role run keeps from a new orchestrator (#568), no slot taken
     skip_local = skip_local_enabled(args)
-    tries, at_limit = counted_tries(mine) if watchdog else {}, []
+    at_limit = []
     eligible = []
     for row in candidates:
         if row["number"] in live:
@@ -637,10 +662,10 @@ def dispatch_repo(repo, args, routing, records, inactive, env_limit=None, previe
                 held.append({"number": row["number"], "why": why})
                 skipped.append(held[-1])
                 continue
-            if tries.get(row["number"], 0) >= REDISPATCH_MAX:
+            tries = tries_to_limit(repo, mine, row["number"]) if watchdog else 0
+            if tries >= REDISPATCH_MAX:
                 at_limit.append(row["number"])
-                skipped.append({"number": row["number"], "why": f"{tries[row['number']]} tries in "
-                                                                f"{REDISPATCH_WINDOW.days} days"})
+                skipped.append({"number": row["number"], "why": f"{tries} tries in {REDISPATCH_WINDOW.days} days"})
                 continue
             eligible.append(row)
     wave0, overlap_skips = waves.overlap_deferrals(
@@ -995,7 +1020,7 @@ def alert_at_limit(repo, numbers, exhausted):
     for n in numbers:
         if not any(e["repo"] == repo.name and e["ticket"] == n for e in exhausted):
             ours = [r for r in load_runs(strict=True) if of_repo(r, repo)]
-            exhausted.append(_watchdog_exhausted(repo, latest_runs(ours)[n], counted_tries(ours)[n], False))
+            exhausted.append(_watchdog_exhausted(repo, latest_runs(ours)[n], tries_to_limit(repo, ours, n), False))
 
 
 def watchdog_dispatch(repo, driver, args, inactive, only=None, save_run_fn=None):
@@ -1012,6 +1037,41 @@ def watchdog_dispatch(repo, driver, args, inactive, only=None, save_run_fn=None)
     return venue, data, failed
 
 
+def mark_path():
+    return Path(harness_home("dispatch", "watchdog.again"))
+
+
+@contextmanager
+def watchdog_lease(mark=False):
+    """Hold the lock of the one pass at a time: True, or False while another process has it. With `mark` (#944) that
+    one is then asked to make one more pass. The lock is tried again after the mark is there, and its holder looks for
+    the mark after it has let go, so one of the two makes that pass."""
+    os.makedirs(harness_home("dispatch"), exist_ok=True)
+    with open(harness_home("dispatch", "watchdog.lock"), "a", encoding="utf-8") as lease:
+        def taken():
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+        mine = taken()
+        if not mine and mark:
+            mark_path().touch()
+            mine = taken()
+        yield mine
+
+
+def clear_mark():
+    """For the holder of the lock, before its pass reads anything."""
+    with suppress(FileNotFoundError):
+        mark_path().unlink()
+
+
+def pass_asked():
+    """Whether somebody asked for one more pass, by a mark, and the queue is still on."""
+    return mark_path().exists() and stored_queue()["on"]
+
+
 def cmd_watchdog(args, *, save_run_fn=None):
     """Self-healing periodic watchdog across all drivers (Claude, Codex, Gemini):
     1. Sweep dead/orphaned/early runs and recover pending handoffs.
@@ -1023,27 +1083,26 @@ def cmd_watchdog(args, *, save_run_fn=None):
     A ticket the owner stopped (owner_held, #842) gets none of 2 to 5, only a skip line, until he releases it.
     While the queue is on (#940), one pass over the owner's order (manager_queue.py) takes the place of 5 and of the
     pending handoffs, and a project on hold gets none of 2 to 5; a damaged holds.json ends the tick after the sweep.
+    Step 3 leaves ready tickets to the pass then, and counts tries as tries_to_limit does. When a start asked for one
+    more pass during the tick, `harness-manager start` makes it after the lock is let go (#944).
     The last line carries the time and calls the queues healthy only when every project could be read (#855)."""
     if args.max < 1:
         raise Problem("--max must be at least 1")
     as_json = wants_json(args)
-    lock_dir = harness_home("dispatch")
-    os.makedirs(lock_dir, exist_ok=True)
-    lock_path = os.path.join(lock_dir, "watchdog.lock")
-    with open(lock_path, "a", encoding="utf-8") as lease:
-        try:
-            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with watchdog_lease() as mine:
+        if not mine:
             at = iso(now())
             report = {"skipped": "locked", "at": at, "dry_run": args.dry_run, "rolled_back": [], "restarted": [],
                       "exhausted": [], "blocked": [], "unread": [], "projects": 0}
             emit(as_json, report, f"Watchdog {at}: already running (locked).")
             return
 
+        if not args.dry_run and not args.repo:
+            clear_mark()                        # this tick's own pass is still to come
         queue_on, held = stored_queue()["on"], set()
         if queue_on:        # imported here, since these modules import this one
             from harness_lib import manager_queue, manager_tasks
-            manager_tasks.leave_caller()        # before the settings of any project are read
+            manager_tasks.leave_caller(of_any_project=True)     # before the settings of any project are read
         agents = Agents()
         records = load_runs(strict=True)
         sweep(records, agents, as_json, dry_run=args.dry_run)
@@ -1087,8 +1146,7 @@ def cmd_watchdog(args, *, save_run_fn=None):
             mine = [r for r in snapshot if of_repo(r, repo)]
             live = live_runs(mine, agents)
 
-            tries = counted_tries(mine)
-            told = set()                    # stopped tickets (#842) whose skip line is printed
+            told = set()                  # stopped tickets (#842) whose skip line is printed
 
             for n, latest in sorted(latest_runs(mine).items()):
                 if n in live or not in_window(latest):
@@ -1129,9 +1187,15 @@ def cmd_watchdog(args, *, save_run_fn=None):
                     if rollback_clean_start(repo, latest, dry_run=args.dry_run):
                         rolled_back.append({"repo": repo.name, "ticket": n, "run": latest["id"]})
 
-                count = tries.get(n, 0)
+                try:
+                    count = tries_to_limit(repo, mine, n)
+                except Problem as err:
+                    warn(f"watchdog: {repo.name} #{n}: cannot read its comments: {err}")
+                    continue
                 if count >= REDISPATCH_MAX:
                     exhausted.append(_watchdog_exhausted(repo, latest, count, args.dry_run))
+                    continue
+                if queue_on and is_ready:       # no crash under way: the pass starts it when its line comes (#944)
                     continue
 
                 driver = latest.get("driver")
@@ -1217,6 +1281,14 @@ def cmd_watchdog(args, *, save_run_fn=None):
             parts.append(f"could not read {len(unread)} of {len(tried)} projects")
         summary = f"Watchdog {at}: " + (", ".join(parts) if parts else "all queues healthy.")
         emit(as_json, report, summary)
+
+    if pass_asked() and not args.dry_run:       # by a `start` that found the lock taken (#944)
+        sys.stdout.flush()
+        try:        # a process of its own reads GitHub and Claude's sessions anew
+            subprocess.run([sys.executable, os.path.join(HERE, "harness-manager"), "start"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL if as_json else None)
+        except OSError as err:
+            warn(f"watchdog: cannot make one more pass, the next tick does: {err}")
 
 
 def tickets_text(numbers):

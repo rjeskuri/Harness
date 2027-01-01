@@ -10,7 +10,6 @@ started is in progress for the next tick. `placed` writes the owner's order, wit
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import subprocess
@@ -24,7 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fakegh  # noqa: E402
 from manager_support import (  # noqa: E402
-    DARK, NOW, SORT, TasksTest, ago, ahead, issue, plan, proposed, ready, setUpModule, task, tearDownModule)
+    DARK, NOW, SORT, QueueTest, ago, ahead, issue, plan, proposed, ready, setUpModule, task, tearDownModule)
 from work_support import AUTODISPATCH, sha12, wait_for, write  # noqa: E402
 
 __all__ = ["setUpModule", "tearDownModule"]
@@ -32,24 +31,10 @@ __all__ = ["setUpModule", "tearDownModule"]
 BROKEN = {"exit": 1, "stderr": "HTTP 502: Bad gateway (https://api.github.com/graphql)\n"}
 
 
-class ManagerQueue(TasksTest):
+class ManagerQueue(QueueTest):
     PROJECTS = {"alpha": None, "beta": None, "gamma": None, "delta": None}
-    machine_max = "2"
 
-    def setUp(self):
-        super().setUp()
-        self.tool_env = {"FAKECLAUDE_LIST_STARTED": "1"}        # what a tick starts works from then on
-        self.queue_path = os.path.join(self.state, "queue.json")
-        for name in self.PROJECTS:
-            self.live_github(name)
-
-    # ----------------------------------------------------------- the order, and what a tick finds
-    def placed(self, *lines, on=True):
-        write(self.queue_path, json.dumps({"version": 1, "on": on, "lines": list(lines)}))
-
-    def lines(self):
-        return self.read_json(self.queue_path)["lines"]
-
+    # ----------------------------------------------------------- what a tick finds
     def saved_start(self, name, parent, number, left):
         """A start of project `name`'s ticket `number` that was saved for later when `parent` landed. By itself it is
         tried again for `left` more seconds of the real clock, and below zero only by a tick or a dispatch."""
@@ -60,18 +45,7 @@ class ManagerQueue(TasksTest):
 
     def saved_starts_are_over(self):
         """Wait for the process that tries the saved starts again, when a tick has started one."""
-        path = os.path.join(self.home, ".claude", "harness", "dispatch", "handoffs.lock")
-
-        def over():
-            if not os.path.exists(path):
-                return True
-            with open(path, "a", encoding="utf-8") as lease:
-                try:
-                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return False
-            return True
-        wait_for(over, timeout=30)
+        wait_for(lambda: self.is_free("handoffs.lock"), timeout=30)
 
     def live_role(self, name, number):
         """A role of project `name`'s ticket that still runs, while the ticket has no run."""
@@ -100,16 +74,6 @@ class ManagerQueue(TasksTest):
         """The one run record of ticket `number`."""
         [record] = [record for record in self.run_records() if record["ticket"] == number]
         return record
-
-    # ----------------------------------------------------------- the tools
-    def harness_work(self, *args, now=NOW, cwd=None):
-        """harness-work in the environment of the manager's tests, from a folder in no repository."""
-        return self.work(*args, cwd=cwd or self.elsewhere, env=self.at(now))
-
-    def tick(self, *flags, now=NOW, cwd=None):
-        p = self.harness_work("watchdog", *flags, now=now, cwd=cwd)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        return p
 
     # ----------------------------------------------------------- the tests that the ticket names
     def test_the_pass_follows_his_order(self):

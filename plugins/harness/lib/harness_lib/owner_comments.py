@@ -1,6 +1,6 @@
 """The owner's comments on a ticket (#513): which comments are the harness's own, which are the owner's answers and
-which ask a needs-input question, as `harness-board answers` reads them, plus every question round of a ticket's
-history for a reader that needs the whole of it.
+which ask a needs-input question, as `harness-board answers` reads them, when a ticket last asked or was parked, plus
+every question round of a ticket's history for a reader that needs the whole of it.
 
 A comment is in harness_lib.issues.Issues.comments' shape, {"author": {"login"} | None, "body", "createdAt", "url"},
 and a list of them is oldest first. `login` is the authenticated user's (the owner's; the harness posts under it),
@@ -23,6 +23,7 @@ from harness_lib.owner_words import MARKS
 from harness_lib.text import first_line, parse_iso
 
 NEEDS_INPUT = "**Needs your input**"
+PARKED = "**Parked**"           # the first line of the comment `harness-board park` posts
 MARKER = "<!-- harness -->"     # the last line of every comment harness-board posts
 BOT_LOGINS = ("github-actions[bot]", "github-actions")   # the deploy guard's author (REST, GraphQL), casefolded
 # the harness's own comments from before the marker, as their bodies start
@@ -62,6 +63,13 @@ def is_question(c, login):
 def question_times(comments, login):
     """When each needs-input question was asked (datetimes), in the order given."""
     return [parse_iso(c.get("createdAt")) for c in comments if is_question(c, login)]
+
+
+def last_asked(comments, login):
+    """When the ticket's newest question or parking comment was posted (a datetime), None without one (#944)."""
+    parked = [parse_iso(c.get("createdAt")) for c in comments if login and author_login(c) == login.casefold()
+              and (c.get("body") or "").lstrip().startswith(PARKED)]
+    return max(filter(None, [*question_times(comments, login), *parked]), default=None)
 
 
 def replies_since(comments, login, since):

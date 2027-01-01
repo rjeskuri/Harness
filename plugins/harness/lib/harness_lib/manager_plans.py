@@ -18,17 +18,16 @@ from __future__ import annotations
 
 import contextlib
 import os
-import subprocess
-import sys
 
 from harness_lib.bugs import counted
 from harness_lib.cli import Problem
-from harness_lib.manager_chats import own_session_ids, stored_tasks
+from harness_lib.manager_chats import own_session_ids, stored_queue, stored_tasks
 from harness_lib.manager_runs import chat_plans
 from harness_lib.manager_state import folder_of, holds, save_task, set_start, take_line
 from harness_lib.registry import find_project, load_registry
 from harness_lib.repo import main_checkout
-from harness_lib.work_core import HERE, dispatch_lock, iso, now
+from harness_lib.work_core import dispatch_lock, iso, now
+from harness_lib.work_dispatch import start_apart
 
 SMALL = 3       # the most tickets of a plan that code approves
 
@@ -105,12 +104,8 @@ def approve(chat, tickets, ticket):
             set_start(plan["first"], iso(now()))
         save_task({**task, "plan": plan, "result": f"plan {plan['project']}#{plan['epic']}, approved by code"
                                                    + (f", starts with {plan['first']}" if ticket else "")})
-    # `start` takes the settings of this chat's project out of the environment, so it has to know which one that is.
-    # When the process cannot start, the ticket waits for the next `start`.
-    with contextlib.suppress(OSError):
-        subprocess.Popen([sys.executable, os.path.join(HERE, "harness-manager"), "start"], start_new_session=True,
-                         env={"HARNESS_SESSION_PROJECT": task["path"], **os.environ}, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with contextlib.suppress(OSError):      # the ticket waits for the next `start` then
+        start_apart(task["path"])
     return plan
 
 
@@ -128,7 +123,10 @@ def note(plan):
     if not plan["approved"]:
         return f"{name} stays proposed, since {plan['why']}; it waits for the owner, who approves or closes it"
     first = "no ticket of it can start"
-    if plan["first"]:
+    if plan["first"] and stored_queue()["on"]:
+        first = (f"{plan['first']} starts when its line comes: a pass of the queue runs by itself now, and the "
+                 "watchdog makes the next ones")
+    elif plan["first"]:
         first = (f"{plan['first']} waits for a start: `harness-manager start` runs by itself now, and when no worker's "
                  "place is free, the next `harness-manager start` starts it later")
     return f"{name} and its tickets are approved by code, since the owner typed the task; {first}"

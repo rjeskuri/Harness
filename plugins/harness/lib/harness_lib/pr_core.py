@@ -129,7 +129,7 @@ from harness_lib.dismissals import (apply as apply_dismissals, github_snapshots,
                                     review_findings as lib_review_findings)
 from harness_lib.autoland import (CONVERSATION, behind_main, check_entries as lib_check_entries,
                                   evaluate, fetch_origin, gate_settings, gather_facts, overall, review_counts)
-from harness_lib.owner_comments import answer_rounds, fetch as fetch_owner_comments
+from harness_lib.owner_comments import PARKED, answer_rounds, fetch as fetch_owner_comments
 from harness_lib.reviews import (add_rulings, add_ticket, dismissed as round_dismissed, finding_key, finding_pattern,
                                  latest_round, load_rounds, load_rulings, load_tickets, reviews_dir, save_round,
                                  text_sha256)
@@ -188,7 +188,6 @@ TITLE_SENTENCE = 60          # an out-of-scope ticket's title: at most this much
 AWAIT_FIELDS = "number,title,isDraft,createdAt,url,headRefName,closingIssuesReferences,statusCheckRollup"
 SHA_TEXT = re.compile(r"[0-9a-fA-F]{7,40}")
 INCIDENT = "incident"
-PARKED = "**Parked**"                    # the first line of the comment `harness-board park` posts
 DEFAULT_REASON = "no reason given"
 EVIDENCE_TAIL_LINES = 40
 SMOKE_TIMEOUT = 300.0        # seconds it may take (HARNESS_SMOKE_TIMEOUT)
