@@ -1,9 +1,15 @@
-"""Tests for the findings of the daily review (ticket #957): `harness-golden review --answer`, `list`, `show`, `drop`.
+"""Tests for the findings of the daily review (ticket #957): `harness-golden review --answer`, `list`, `show`, `drop`,
+and `planned` (#964).
 
     python3 -m unittest discover -s plugins/harness/tests -p test_golden_findings.py
 
-The fixtures are in golden_support.py. An answer is `{"findings": [...], "known": [...]}`. Of the output as text the
-tests read the numbers of `<n> new`, `<n> closed` and `<n> refused`, and of `--json` the fields that the ticket names.
+The fixtures are in golden_support.py, and golden_review_support.py has the scripted `gh` that every run here gets. An
+answer is `{"findings": [...], "known": [...]}`. Of the output as text the tests read the numbers of `<n> new`,
+`<n> closed` and `<n> refused`, and of `--json` the fields that the ticket names.
+
+Settled here for #964: a planned finding is still in `list`, and in the prompt of the next review, or no review could
+say that it still holds. Left open: its key and its state in the file and in `--json`; which call of gh asks for the
+ticket; what a review means that says nothing of a planned finding; planning a finding that has ended.
 """
 
 from __future__ import annotations
@@ -19,8 +25,8 @@ sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from golden_support import (ENTRY, TOOL, GoldenTest, commit, environment, git, setUpModule,  # noqa: E402,F401
-                            tearDownModule, write)
+from golden_review_support import ReviewTest, setUpModule, tearDownModule  # noqa: E402,F401
+from golden_support import ENTRY, TOOL, commit, environment, git, write  # noqa: E402
 
 APP = "src/app.py"
 NIGHT = "The job runs every night at 05:30."
@@ -49,19 +55,19 @@ def still(number, holds, why="The code was read again."):
     return {"number": number, "holds": holds, "why": why}
 
 
-class Findings(GoldenTest):
+class Findings(ReviewTest):
     def setUp(self):
         super().setUp()
         commit(self.repo, "Add what the findings are about", {
             ENTRY: GOLDEN_TEXT, APP: APP_TEXT, DOC: "".join(f"Part {name} is on.\n" for name in PARTS),
             CODE: "".join(f"{name} = False\n" for name in PARTS)})
         self.file = os.path.join(self.repo, ".git", "harness-golden", "findings.json")
-        self.answers = 0
+        self.written = 0
 
     def answer(self, *findings, known=(), text=None):
         """The path of a new file with this answer, or with `text` as it is."""
-        self.answers += 1
-        name = f"answer-{self.answers}.json"
+        self.written += 1
+        name = f"answer-{self.written}.json"
         write(self.tmp, name, json.dumps({"findings": findings, "known": known}) if text is None else text)
         return os.path.join(self.tmp, name)
 
@@ -237,6 +243,66 @@ class Findings(GoldenTest):
                 self.assertReviewed(self.review(), closed=1 - len(left), new=0)
                 self.assertEqual(list(self.titles()), left)
         self.assertEqual(sorted(self.titles("--all")), [1, 2])
+
+    def tickets(self, **states):
+        """The tickets that gh can read from now on, t44="OPEN", whichever way the tool asks; without any, gh fails."""
+        rows = [{"number": int(name[1:]), "title": "Fix it", "body": "", "state": state, "labels": []}
+                for name, state in states.items()]
+        calls = [{"match": ["issue", "view", str(row["number"])], "fields": True, "stdout_json": row} for row in rows]
+        calls += [{"issue": row["number"], "data": row} for row in rows]
+        write(self.tmp, "gh.json", json.dumps({"calls": calls}))
+
+    def planned(self):
+        """{number: the ticket that `list` says its fix is planned in, None without one} of the open findings."""
+        rows = {}
+        for line in self.ok("list").splitlines():
+            number, ticket = re.match(r"\W*(\d+)\b", line), re.search(r"\bplanned in #(\d+)", line)
+            if number:
+                rows[int(number[1])] = int(ticket[1]) if ticket else None
+        return rows
+
+    def test_a_planned_finding_waits_for_its_ticket(self):
+        git(self.repo, "remote", "add", "origin", "https://github.com/o/r.git")
+        log = {"FAKEGH_LOG": os.path.join(self.tmp, "gh.log")}
+        self.tickets()
+        self.review(finding(), part("echo"), part("golf"))
+        self.ok("planned", "1", "--ticket", "44", **log)
+        self.ok("planned", "2", "--ticket", "44", "--json", **log)
+        self.assertEqual(self.planned(), {1: 44, 2: 44, 3: None})
+        self.ok("list", **log)
+        self.assertFalse(os.path.exists(log["FAKEGH_LOG"]), "gh was asked outside a review")
+        self.assertTrue(TITLE in self.ok("review", "--print"), "the next review is not asked about it")
+
+        holds = [still(1, True), still(2, True), still(3, True)]
+        for name, states in (("open", {"t44": "OPEN"}), ("gh cannot read it", {})):
+            with self.subTest(name):
+                self.tickets(**states)
+                # It is known while its fix is planned, so finding it again stores nothing.
+                self.assertReviewed(self.review(finding(), known=holds), closed=0, new=0)
+                self.assertEqual(self.planned(), {1: 44, 2: 44, 3: None})
+
+        # The ticket is closed: what still holds is open again, and what does not is done.
+        self.tickets(t44="CLOSED")
+        out = self.review(known=[still(1, True), still(2, False, "It is said once now."), still(3, True)])
+        self.assertReviewed(out, closed=1, new=0)
+        self.assertEqual(self.planned(), {1: None, 3: None})
+        self.assertIn("It is said once now.", self.ok("show", "2"))
+
+        # It can be planned again, and it also ends while that ticket is open.
+        self.ok("planned", "1", "--ticket", "45")
+        self.tickets(t44="CLOSED", t45="OPEN")
+        self.assertReviewed(self.review(known=[still(1, True)]), closed=0)
+        self.assertEqual(self.planned(), {1: 45, 3: None})
+        self.assertReviewed(self.review(known=[still(1, False)]), closed=1)
+        self.assertEqual(self.planned(), {3: None})
+
+    def test_what_cannot_be_planned_is_refused(self):
+        self.review(finding())
+        before = self.read()
+        for args in (("9", "--ticket", "44"), ("1", "--ticket", "0"), ("1", "--ticket", "x")):
+            with self.subTest(args=args):
+                self.assertNotIn("invalid choice", self.refused("planned", *args))      # the command is there
+                self.assertEqual(self.read(), before)
 
     def test_five_at_most(self):
         seven = [part(name) for name in PARTS]

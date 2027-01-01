@@ -18,6 +18,7 @@ Usage:
     harness-golden review --answer FILE [--sha SHA] [--repo PATH] [--json]      # store what a reviewer's answer proves
     harness-golden list [--all] [--repo PATH] [--json]      # the open findings; --all also those that have ended
     harness-golden show N [--public] [--repo PATH] [--json]      # one finding; --public refuses a private one
+    harness-golden planned N --ticket M [--repo PATH] [--json]      # note the ticket that its fix is planned in
     harness-golden drop N --why TEXT [--repo PATH] [--json]      # end one for good
 """
 from __future__ import annotations
@@ -74,6 +75,8 @@ def row(finding):
         marks.append(finding["state"])
     if finding["private"]:
         marks.append("private")
+    if finding.get("planned"):
+        marks.append(f"planned in #{finding['planned']}")
     return f"{finding['number']}. {finding['title']} [{', '.join(marks)}]"
 
 
@@ -183,6 +186,11 @@ def cmd_show(args):
     emit(args.json, finding, "\n".join(lines))
 
 
+def cmd_planned(args):
+    finding = golden_findings.planned(golden_findings.findings_path(args.repo), args.number, args.ticket)
+    emit(args.json, finding, row(finding))
+
+
 def cmd_drop(args):
     finding = golden_findings.drop(golden_findings.findings_path(args.repo), args.number, args.why)
     emit(args.json, finding, f"dropped {row(finding)}")
@@ -223,12 +231,16 @@ def main():
     listing.add_argument("--all", action="store_true", help="also the closed and dropped ones")
     show = sub.add_parser("show", help="print one finding with its proof")
     show.add_argument("--public", action="store_true", help="refuse a private finding, for a public board")
+    planned = sub.add_parser("planned", help="note the ticket that a finding's fix is planned in, so that the digest "
+                                             "stops proposing it")
+    planned.add_argument("--ticket", metavar="M", type=positive, required=True, help="the epic, else the ticket")
     drop = sub.add_parser("drop", help="end a finding for good: a later review does not store it again")
     drop.add_argument("--why", metavar="TEXT", required=True,
                       help=f"the reason, at most {golden_findings.WHY_LIMIT} characters")
-    for command in (show, drop):
+    for command in (show, planned, drop):
         command.add_argument("number", metavar="N", type=int, help="the finding's number")
-    for command, func in ((review, cmd_review), (listing, cmd_list), (show, cmd_show), (drop, cmd_drop)):
+    for command, func in ((review, cmd_review), (listing, cmd_list), (show, cmd_show), (planned, cmd_planned),
+                          (drop, cmd_drop)):
         command.add_argument("--repo", metavar="PATH", default=".", help="the project (default: the current directory)")
         command.add_argument("--json", action="store_true", help="print JSON")
         command.set_defaults(func=func)
