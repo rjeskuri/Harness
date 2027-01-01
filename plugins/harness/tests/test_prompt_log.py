@@ -1101,6 +1101,10 @@ class TestPromptLog(unittest.TestCase):
         logs.mkdir(parents=True)
         asked, quiet, unlogged = "aaaaaaaa-1111", "bbbbbbbb-2222", "cccccccc-3333"
         both, one, late = "dddddddd-4444", "eeeeeeee-5555", "ffffffff-6666"
+        hooked, queued = "99999999-7777", "88888888-8888"
+
+        def shown(minutes, step):
+            return line(minutes, f'tool_confirmation_manager.go:301] Surfacing tool confirmation: "Bash" at step {step}')
 
         def at(minutes):
             return start + dt.timedelta(minutes=minutes)
@@ -1124,16 +1128,19 @@ class TestPromptLog(unittest.TestCase):
             # Two sent together, one answered: the log names its command.
             answer(63, one, "command(rsync first)"),
             # An answer to a command that left no request, long after one that agy settled.
-            line(80, 'tool_confirmation_manager.go:301] Surfacing tool confirmation: "Bash" at step 11'),
-            answer(81, late, "", step=11),
+            shown(80, 11), answer(81, late, "", step=11),
+            # The harness's own hook asked about the second of two commands.
+            shown(82.1, 12), answer(85, hooked, "", step=12),
+            # Two sent together; the second is shown only after the first was answered, minutes later.
+            shown(82.5, 13), answer(87, queued, "", step=13), shown(87.1, 14), answer(89, queued, "", step=14),
             line(90, "quota_manager.go:90] the last line"),
         ]) + "\n", encoding="utf-8")
 
         log_file = self.home / ".claude" / "harness" / "prompts" / "events.jsonl"
 
-        def request(minutes, session, command):
+        def request(minutes, session, command, source="sandbox_bypass"):
             prompt_log.record_prompt(
-                "gemini", repo="blog", session_id=session, source="sandbox_bypass", tool="run_command",
+                "gemini", repo="blog", session_id=session, source=source, tool="run_command",
                 command=command, reason="BypassSandbox approval requested", path=log_file,
                 ts=at(minutes).astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
 
@@ -1149,8 +1156,14 @@ class TestPromptLog(unittest.TestCase):
         request(60, one, "rsync first host:/srv")
         request(60, one, "rsync second host:/srv")
         request(30, late, "rsync ten host:/srv")
+        request(82, hooked, "rsync eleven host:/srv")
+        request(82, hooked, "rsync asked host:/srv", source="pretool_ask")
+        request(75, queued, "rsync twelve host:/srv")
+        request(82, queued, "rsync thirteen host:/srv")
+        request(82, queued, "rsync fourteen host:/srv")
 
-        want = [f"rsync {name} host:/srv" for name in ("eight", "first", "five", "nine", "six", "two")]
+        want = [f"rsync {name} host:/srv" for name in (
+            "asked", "eight", "first", "five", "fourteen", "nine", "six", "thirteen", "two")]
         transcript = {
             "ts": at(12).astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "cli": "gemini", "repo": "blog",
             "session_id": quiet, "source": "transcript", "tool": "run_command", "prefix": "rsync", "shape_flags": [],

@@ -1137,6 +1137,7 @@ def _read_agy_log(file_path: Path) -> tuple[float, float, list[tuple[float, floa
     times: list[float] = []
     answers: list[tuple[float, float, str, list[str]]] = []
     shown_at: dict[str, tuple[str, float]] = {}
+    previous: dict[str, tuple[float, float]] = {}  # session: (when its last answer came, that one's earliest time)
     for line in text.splitlines():
         stamp = _AGY_LOG_LINE_RE.match(line)
         if not stamp:
@@ -1160,6 +1161,10 @@ def _read_agy_log(file_path: Path) -> tuple[float, float, list[tuple[float, floa
             continue
         named = [part.strip() for part in re.split(r"(?:^|\) )command\(", grants.split(")], denyGrants=")[0])]
         earliest = float("-inf") if shown_when is None else shown_when - _AGY_REVIEW_SECONDS
+        answered, before = previous.get(answer.group(1), (float("-inf"), 0.0))
+        if earliest <= answered:  # shown right after the last answer: it may have waited behind that prompt
+            earliest = min(earliest, before)
+        previous[answer.group(1)] = (when, earliest)
         latest = (when if shown_when is None else shown_when) + 1
         answers.append((earliest, latest, answer.group(1), [n for n in named if n and not n.startswith("]")]))
     return (min(times), max(times), answers, text) if times else None
@@ -1170,13 +1175,13 @@ def _drop_unasked_agy(events: list[dict[str, Any]], *, since: float) -> list[dic
 
     The hook and the transcript see only the request. agy's own log names each confirmation a person answered.
     Each answer takes one request of its session that no other answer took: one whose command it names, else the
-    newest one before it. A request that no log covers (its session is in none, or it is outside the log's times)
-    stays counted."""
+    newest one before it. What a harness hook asked about takes its answer too, and always stays counted. So does a
+    request that no log covers (its session is in none, or it is outside the log's times)."""
     requests: dict[str, list[tuple[float, int]]] = {}
     for idx, ev in enumerate(events):
         when = parse_iso(ev.get("ts"))
         if (when is not None and ev.get("session_id") and str(ev.get("cli") or "").lower() == "gemini"
-                and ev.get("source") in ("sandbox_bypass", "transcript")):
+                and ev.get("source") in ("sandbox_bypass", "transcript", "pretool_ask")):
             requests.setdefault(str(ev["session_id"]), []).append((when.timestamp(), idx))
     if not requests:
         return events
@@ -1194,7 +1199,8 @@ def _drop_unasked_agy(events: list[dict[str, Any]], *, since: float) -> list[dic
         first, last, answers, text = log
         for session, rows in requests.items():
             if session in text:
-                covered.update(idx for when, idx in rows if first <= when <= last)
+                covered.update(idx for when, idx in rows
+                               if first <= when <= last and events[idx].get("source") != "pretool_ask")
         for earliest, latest, session, named in answers:
             free = [row for row in requests.get(session, ()) if earliest <= row[0] < latest and row[1] not in asked]
             fits = [row for row in free
