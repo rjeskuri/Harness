@@ -28,11 +28,18 @@ import termios
 import time
 from urllib.parse import quote
 
+from harness_lib import manager_state
+from harness_lib.fleet import WAITING_STATES
 from harness_lib.work_core import *
 from harness_lib.work_budgets import *
 from harness_lib.work_runs import *
 from harness_lib.work_stages import *
 from harness_lib.work_roles import *
+
+# What the calling session can have from its own project; a process that serves another project drops it.
+CALLER_ENV = (*PROJECT_ENV, "HARNESS_DRIVER", "HARNESS_DRIVER_FALLBACK", "HARNESS_DISPATCH_MAX", "HARNESS_CODEX_DATA",
+              "HARNESS_WORKTREE_SETUP")
+
 
 def waiting_handoffs():
     # The stored expiry applies to automatic polling. The request survives it.
@@ -88,8 +95,7 @@ def wake_handoffs():
                 return
             env = child_env()
             # The machine waiter can serve a different repository from the one that woke it.
-            for name in (*PROJECT_ENV, "HARNESS_DRIVER", "HARNESS_DRIVER_FALLBACK", "HARNESS_DISPATCH_MAX",
-                         "HARNESS_CODEX_DATA", "HARNESS_WORKTREE_SETUP"):
+            for name in CALLER_ENV:
                 env.pop(name, None)
             argv = [sys.executable, script_path(), "dispatch", "--handoff-worker", str(lease.fileno())]
             with (folder / "handoffs.log").open("ab") as log:
@@ -333,13 +339,33 @@ def dispatch_budget(venue):
         subscription_hold()         # after the sweep too, which can be what exhausts it
 
 
+def chat_state(task, agents):
+    """`working`, `waiting` or `ended`: the chat of one of the manager's tasks (#917). One that Claude does not list
+    has ended. When Claude does not answer, one that is not known to have ended works."""
+    if not task["bg_id"]:
+        return "working" if task["state"] == "starting" else "ended"
+    listing = agents.get()
+    if listing is None:
+        return "ended" if task["state"] == "ended" else "working"
+    state = listing.get(task["bg_id"], {"state": "done"}).get("state")
+    return "waiting" if state in WAITING_STATES else "ended" if state_ended(state) else "working"
+
+
 def inactive_runs(records, agents):
-    return {r["id"]: r for r in records if not r.get("ended_at") and not run_live(r, agents)}
+    """The runs, and the manager's tasks (#917), that take no place, each as it was before Claude was asked."""
+    return {**{r["id"]: r for r in records if not r.get("ended_at") and not run_live(r, agents)},
+            **{t["id"]: t for t in agents.tasks if chat_state(t, agents) != "working"}}
 
 
 def active_runs(records, inactive):
-    # Records created or updated since the liveness probe are conservatively active.
-    return {r["id"]: r for r in records if not r.get("ended_at") and inactive.get(r["id"]) != r}
+    """The runs, and the manager's tasks (#917), that take a place. A run that was created or updated since the
+    liveness probe is conservatively active, and so is a task whose chat was started since."""
+    def started_since(task):
+        before = inactive.get(task["id"])
+        return before is None or any(before.get(key) != task.get(key) for key in ("bg_id", "started_at"))
+    return {**{r["id"]: r for r in records if not r.get("ended_at") and inactive.get(r["id"]) != r},
+            **{t["id"]: t for t in manager_state.tasks()
+               if (t["bg_id"] or t["state"] == "starting") and started_since(t)}}
 
 
 def positive_limit(value):
@@ -350,7 +376,7 @@ def positive_limit(value):
 
 
 def machine_capacity(active, preview=0):
-    """The local workers among the `active` runs of this machine, and their limit."""
+    """The local workers among the `active` runs and chats (active_runs) of this machine, and their limit."""
     limit = positive_limit(setting_from("HARNESS_MACHINE_MAX",
                                         settings_env(os.path.expanduser("~"), ("settings.json",)))) or MACHINE_MAX
     return {"live": sum(not is_cloud(r) for r in active.values()) + preview, "max": limit}

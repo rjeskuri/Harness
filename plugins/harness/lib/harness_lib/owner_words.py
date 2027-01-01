@@ -1,5 +1,5 @@
 """What the owner typed into a Claude Code session, read from its transcript: the one reader for whoever has to know
-his own words (hooks/land_owner.py), and the marks that tell his comments from the harness's.
+his own words (hooks/land_owner.py, manager_tasks.py), and the marks that tell his comments from the harness's.
 
 Claude Code (2.1.358) writes a typed message in one of two forms. Typed while the session waits, it is an entry whose
 top-level `origin` is {"kind": "human"}. Typed while Claude works, it is an entry of type `attachment` whose
@@ -13,10 +13,13 @@ It reads and never writes. Standard library only; works with the python3 from Xc
 from __future__ import annotations
 
 import json
+import re
 
 # What the harness puts in every comment and review it posts, all of them under the owner's own login: a comment on a
 # ticket or a pull request (owner_comments.MARKER), a review and its threads (autoland.REVIEW_MARKER).
 MARKS = ("<!-- harness -->", "<!-- harness-review -->")
+PASTED = re.compile(r"<pasted_content([^>]*)>")     # its end tag repeats the attributes: </pasted_content id="1">
+CUT = "\0"      # stands where pasted text was, so that no words reach across it; no command line can hold it
 
 
 def message_text(content) -> str:
@@ -26,6 +29,19 @@ def message_text(content) -> str:
     if isinstance(content, list):
         return "\n".join(b["text"] for b in content if isinstance(b, dict) and isinstance(b.get("text"), str))
     return ""
+
+
+def typed_part(text) -> str:
+    """A typed message without the text he pasted into it, CUT in its place (#917). A paste ends at the last end tag
+    with its own id; without one the rest of the message is pasted. So a tag that is itself a part of a pasted text can
+    only make more of the message count as pasted, never less."""
+    typed, at = "", 0
+    for start in PASTED.finditer(text):
+        typed += text[at:start.start()] + CUT       # no text when the tag stands inside another paste
+        end = f"</pasted_content{start[1]}>"
+        last = text.rfind(end, start.end())
+        at = max(at, last + len(end)) if last >= 0 else len(text)
+    return typed + text[at:]
 
 
 def typed_messages(path):

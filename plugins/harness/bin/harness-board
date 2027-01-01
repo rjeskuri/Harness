@@ -64,6 +64,7 @@ try:
     from harness_lib.repo import RepoError, repo_facts
     from harness_lib.gh import describe, gh as lib_gh, gh_json as lib_gh_json
     from harness_lib.issues import Issues, Rest
+    from harness_lib.manager_chats import own_session_ids, stored_tasks
     from harness_lib.owner_comments import BOT_LOGINS, MARKER, NEEDS_INPUT, question_times, replies_since
     from harness_lib.providers import BUDGETS, stage_preview, stage_provider
     from harness_lib.reviews import text_sha256
@@ -602,10 +603,21 @@ def initial_status(args):
     return "status:proposed" if args.proposed else "status:ready"
 
 
+def owner_approves(labels):
+    """Problem when a chat that the manager started (#917) would give a ticket status:ready: what it plans waits for
+    the owner. gh takes several names in one --label and GitHub ignores their case, so a label counts that holds it."""
+    if not any("status:ready" in name.casefold() for name in labels):
+        return
+    if own_session_ids() & {task["bg_id"] for task in stored_tasks()}:
+        raise Problem("the manager started this chat, so only the owner approves its tickets; create them with "
+                      "--proposed, and he promotes them from his own terminal")
+
+
 def cmd_epic_create(repo, args):
     path, stdin = body_file(args.body_file)
     labels = ["epic", initial_status(args)] + ([f"size:{args.size}"] if args.size else []) \
         + ([f"risk:{args.risk}"] if args.risk else [])
+    owner_approves(labels)
     out = gh(repo, ["issue", "create", "--title", args.title, "--body-file", path] + label_args(labels), stdin)
     number, url = created_issue(out)
     emit(args.json, {"number": number, "url": url}, f"#{number} {url}")
@@ -661,6 +673,7 @@ def cmd_task_create(repo, args):
         + ([f"risk:{args.risk}"] if args.risk else []) + (["no-tests"] if args.no_tests else []) \
         + (["needs-local"] if needs_local else []) + (["priority:high"] if args.priority else [])
     labels += [name for name in dict.fromkeys(args.label) if name not in labels]
+    owner_approves(labels)
     number, url = create_issue(repo, args.title, path, stdin, labels)
     result = {"number": number, "url": url, "parent": args.parent, "linked": None, "blocked_by": []}
 
@@ -1074,6 +1087,7 @@ def set_status(repo, number, status, comment=None):
 
 
 def cmd_status(repo, args):
+    owner_approves([f"status:{args.status}"])
     removed = set_status(repo, args.number, args.status, args.comment)
     emit(args.json, {"number": args.number, "status": args.status, "removed": removed},
          f"#{args.number} status:{args.status}")
@@ -1081,6 +1095,7 @@ def cmd_status(repo, args):
 
 def cmd_promote(repo, args):
     """A proposed ticket to ready through set_status: an epic's open proposed sub-issues first, then the epic."""
+    owner_approves(["status:ready"])
     n = args.number
     data = issues(repo).view(n, "labels,state")
     data = data if isinstance(data, dict) else {}

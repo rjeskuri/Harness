@@ -18,7 +18,7 @@ from harness_lib.fleet import ACTIVE_STATES, WAITING_STATES
 from harness_lib.paths import canonical_path, path_key
 from harness_lib.text import as_list, harness_home, parse_iso, read_json
 from harness_lib.work_core import ENDED_STATES, RECENT, USAGE_LIMIT_ERROR, iso, now
-from harness_lib.work_dispatch import machine_capacity
+from harness_lib.work_dispatch import active_runs, inactive_runs, machine_capacity
 from harness_lib.work_runs import (is_bg, latest_runs, load_runs, mtime_iso, refusal_reset, run_live,
                                    session_transcript, tail_lines, usage_limit_refusal)
 
@@ -123,7 +123,7 @@ class Machine:
 
     def workers(self):
         """The workers in use on this Mac and their limit, counted as a dispatch does."""
-        found = machine_capacity({record["id"]: record for record in self.runs if run_live(record, self.agents)})
+        found = machine_capacity(active_runs(self.runs, inactive_runs(self.runs, self.agents)))
         return {"used": found["live"], "max": found["max"]}
 
     def ticket_hours(self):

@@ -39,7 +39,7 @@ from harness_lib.registry import load_registry
 from harness_lib.repo import main_checkout
 from harness_lib.reviews import shortened
 from harness_lib.text import as_list, first_line, one_line, parse_iso
-from harness_lib.work_core import ANSI_RE, MANUAL_LAND, REDISPATCH_MAX, iso, now
+from harness_lib.work_core import ANSI_RE, MANUAL_LAND, RECENT, REDISPATCH_MAX, iso, now
 from harness_lib.work_dispatch import _watchdog_repo as registered_repo
 from harness_lib.work_runs import Agents, counted_tries, epoch_time, is_bg, is_codex, is_gemini
 
@@ -442,6 +442,19 @@ def ended_chat(row, session, end):
     return {**row, "id": f"done:{row['id']}", "ended_at": iso(end), "result": next(lines, clean(session["state"]))}
 
 
+def task_row(name, task):
+    """The row of a stored task (#917) in the project `name`: it waits for a place, or its start was never confirmed."""
+    return {"id": f"task:{clean(task['id'])}", "kind": "task", "project": name, "ticket": None,
+            "title": clean(task["words"])}
+
+
+def unconfirmed_task(name, task):
+    """The row of Done of a task that ended without a chat."""
+    row = task_row(name, task)
+    return {**row, "id": f"done:{row['id']}", "tool": "claude", "stage": None, "started_at": task.get("started_at"),
+            "resets_at": None, "ended_at": task["ended_at"], "result": clean(task["result"])}
+
+
 def _listing(evening=False, github=None):
     """Build the list data and a `{number: target}` map for watchable workers (running or waiting runs and chats)."""
     at, registry, agents, tool = now(), None if github else load_registry(), Agents(), asking_tool()
@@ -454,7 +467,7 @@ def _listing(evening=False, github=None):
     machine = Machine(agents)
     boards = [(manager_state.folder_of(row[0]), *row) for row in github["rows"] if row[1] is not None or row[2]]
     mains = [board.main if isinstance(board, Board) else canonical_path(folder) for folder, _, board, _, _ in boards]
-    chats = machine.chats(mains)
+    chats, stored = machine.chats(mains), manager_state.tasks(tell=True)
 
     projects, waiting, forgotten, on_hold, unread, left_out = [], [], [], [], [], []
     # Each row as (what it is sorted by, its folder, itself).
@@ -494,7 +507,7 @@ def _listing(evening=False, github=None):
         if board and not hold:
             shown = board.asked()
             needs += [(order, folder, item) for order, item in board.needs]
-            tickets += [("priority:high" not in board.labels[n], folder,
+            tickets += [((1, "priority:high" not in board.labels[n]), folder,
                          {"id": f"ticket:{name}#{n}", "kind": "ticket", "project": name, "ticket": n,
                           "title": clean(issues[n]["title"])}) for n in sorted(board.next - set(live))]
             waiting += [[f"{name}#{n}" for n in numbers] for numbers in board.waiting]
@@ -503,9 +516,17 @@ def _listing(evening=False, github=None):
             offers += [(-(parse_iso(issues[item["ticket"]]["createdAt"]) or UNDATED).timestamp(), folder, item)
                        for item in board.proposals() if evening]
 
-        # A hold takes away what asks for the owner, not what runs or ran; its chats are only counted.
+        mine = [task for task in stored if task["path"] == main]
+        waits = [((0, parse_iso(task["at"])), folder, task_row(name, task)) for task in mine
+                 if task["state"] == "waiting"]
+        tickets += [] if hold else waits
+        ends = [(task, parse_iso(task.get("ended_at"))) for task in mine if task["state"] == "ended"]
+        done += [(-end.timestamp(), folder, unconfirmed_task(name, task)) for task, end in ends
+                 if end and task.get("result") and end > at - RECENT]
+
+        # A hold takes away what asks for the owner, not what runs or ran; its chats and its tasks are only counted.
         counts = {"chats": len(chats[main]["works"]), "waiting_chats": len(chats[main]["waits"]),
-                  "waiting_runs": sum(map(machine.waits, live.values()))} if hold else {}
+                  "waiting_runs": sum(map(machine.waits, live.values())), "tasks": len(waits)} if hold else {}
         counts = {key: count for key, count in counts.items() if count}
         for n, record in sorted(live.items()):
             if n in shown:
@@ -618,7 +639,7 @@ def clock(stamp, at):
 def line_of(row, *facts):
     """The one line of a row: its number, where it is, its title and the facts about it."""
     n = row["ticket"] or row.get("pr")
-    where = f"{row['project']} #{n}" if n else f"{row['project'] or 'no project'}, chat"
+    where = f"{row['project']} #{n}" if n else f"{row['project'] or 'no project'}, {row['kind']}"
     parts = (f"{row['number']:>2}", where, shortened(row["title"], WIDTH), ", ".join(filter(None, facts)))
     return "  ".join(filter(None, parts))
 
@@ -772,7 +793,7 @@ def render(data, room=None, columns=None, notes=()):
         """What else the line of a project on hold counts."""
         return "".join(f", {counted(row[key], word)}"
                        for key, word in (("chats", "chat"), ("waiting_chats", "waiting chat"),
-                                         ("waiting_runs", "waiting run")) if key in row)
+                                         ("waiting_runs", "waiting run"), ("tasks", "stored task")) if key in row)
     rest += [f"On hold: {row['project']}, {counted(row['tickets'], 'ticket')}{also(row)}" for row in data["on_hold"]]
     held = {project["name"] for project in data["projects"] if project["on_hold"]}
     unread = [f"Not read: {row['project']}{' (on hold)' if row['project'] in held else ''}{also(row)}"
@@ -794,7 +815,9 @@ def render(data, room=None, columns=None, notes=()):
 def full_text(row, path):
     """The whole text behind a row of the list, whose project is in the folder `path`. For a question, a parking and an
     `ops` ticket that is the owner's newest such comment, for any other ticket, or without that comment, its body. A
-    pull request without a ticket has its own body."""
+    pull request without a ticket has its own body, a stored task its words."""
+    if row["kind"] == "task":
+        return row["title"]
     if row["kind"] == "chat":
         return last_answer(row["id"].split("chat:")[1].split(":")[0])[2]
     n = row["ticket"] or row["pr"]
