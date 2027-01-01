@@ -15,9 +15,10 @@ CLAUDE_PROJECT_DIR, it appends `unset <KEY>` for each harness key (HARNESS_* but
 HARNESS_SESSION_PROJECT, CLAUDE_VERIFY_CMD, CLAUDE_VERIFY_TIMEOUT) in its environment that no
 `env` of ~/.claude/settings.json or the project's .claude/settings.json and settings.local.json
 sets. It preserves an inherited HARNESS_GPT=off. The brief names the dropped keys and their
-source project right after the heading (or alone, where the project has its own SessionStart
-hook). Adds at most 40 lines of context:
+source project after the heading and the golden line (also where the project has its own
+SessionStart hook). Adds at most 40 lines of context:
   ## Session brief: <repo> on <branch>, <n> uncommitted, last commit <age>: <subject>
+  - Read docs/golden.md first: ..., when the checkout has that page (which is never opened);
   - on a ticket branch (t/<N>-...): Ticket #N: <title> (<status>, tier <tier>), up to six
     definition-of-done lines and Red run: <kind> at <time> (or none), from the ticket
     cache and red record in ~/.claude/harness/repos/<key>/ (no network);
@@ -38,9 +39,9 @@ sweeps the backups older than 14 days (harness_lib.backups.sweep) for the sessio
 in one 2 s budget, silently; it adds nothing to the brief.
 
 When the project's .claude/settings.json declares its own SessionStart hook, it prints
-no brief, so a project with a bespoke brief is not briefed twice; only when harness_lib
-cannot be loaded does it still print the one harness_lib warning line there. The sweep
-runs there all the same. Outside a git repo the heading carries no git facts, and the
+no brief, so a project with a bespoke brief is not briefed twice; only the golden line, the
+harness_lib warning line and the dropped keys, each when there is one, are still printed
+there. The sweep runs there all the same. Outside a git repo the heading carries no git facts, and the
 sections are read from the directory itself. Fails open: an error means a shorter brief or none, never a blocked session.
 Without harness_lib it writes one line to stderr, puts one Warning: line naming
 harness_lib in the brief, and leaves out the ticket state and the unset of inherited keys.
@@ -148,6 +149,7 @@ TICKET_BRANCH = re.compile(r"^t/(\d+)-")
 DOD_LINES = 6
 CHECKBOX_RE = re.compile(r"^(?:[-*+]\s+)?(\[[ xX]\]\s+)?")
 
+GOLDEN = "docs/golden.md"  # harness_lib.golden.ENTRY, kept here so the line needs no lib
 HANDOFF = "docs/agent/handoff.md"
 PROGRESS = "docs/PROGRESS.md"
 SPECS = "docs/agent/specs"
@@ -225,6 +227,15 @@ def declares_session_start(root: Path) -> bool:
     hooks = data.get("hooks") if isinstance(data, dict) else None
     entries = hooks.get("SessionStart") if isinstance(hooks, dict) else None
     return bool(entries)
+
+
+def golden_part(root: Path) -> list[str]:
+    """The line that points to the checkout's golden page; none without one. Only the path: the
+    page is not opened, so one that cannot be read is named too."""
+    # os.path.isfile is False where Path.is_file() may raise (a docs/ that cannot be searched).
+    if not os.path.isfile(root / GOLDEN):
+        return []
+    return [f"Read {GOLDEN} first: it says what is true of this project now."]
 
 
 # ---------- heading ----------
@@ -829,9 +840,10 @@ def main() -> int:
             f"Warning: {LIB_PROBLEM}; the guard hooks allow every call"
             " and this brief has no ticket state."
         )
-    notices = [*warning, *dropped]
+    # The golden line comes first, so no number of notices pushes it past MAX_LINES.
+    notices = [*golden_part(root), *warning, *dropped]
     if declares_session_start(root):
-        # The project's own hook replaces the brief and its title, but not the notices, nor the sweep.
+        # The project's own hook replaces the brief and its title, but not these lines, nor the sweep.
         if notices:
             context = "\n".join(clip(ln) for ln in notices)
             out = {"hookEventName": "SessionStart", "additionalContext": context}

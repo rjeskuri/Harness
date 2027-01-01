@@ -171,6 +171,30 @@ class CodexEventsTests(GuardTestCase):
                 for fragment in absent:
                     self.assertNotIn(fragment, text)
 
+    def test_session_start_names_the_golden_page(self):
+        page, ticket = "docs/golden.md", "Ticket #12: Fix login (in-progress, tier opus)"
+        wt = self.worktree(self.repo, "t/12-fix-login", "wt")
+        self.cache_ticket(12, "Fix login", "in-progress", "opus", ["Login accepts a valid user"])
+        self.write(wt / page, "# Zanzibar ledger\n")
+
+        def split(cwd):
+            """(the lines of the session's context that name the page, its other lines)"""
+            lines = self.context(self.adapter(self.session_event(cwd))).splitlines()
+            return [ln for ln in lines if page in ln], [ln for ln in lines if page not in ln]
+
+        for cwd in (wt, wt / "src"):
+            with self.subTest(cwd=str(cwd.relative_to(self.tmp))):
+                named, others = split(cwd)
+                self.assertEqual(len(named), 1, named)
+                self.assertIn(ticket, others)
+        named, others = split(self.repo)  # the main checkout, which has no page
+        self.assertEqual(named, [])
+        self.assertTrue(others)
+        own = {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "true"}]}]}}
+        self.write(wt / ".claude/settings.json", json.dumps(own))
+        named, others = split(wt)
+        self.assertEqual((len(named), others), (1, []))
+
     # ---- PostToolUse
 
     def test_post_patch_runs_secret_scan_per_path(self):
