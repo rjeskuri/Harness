@@ -8,7 +8,8 @@ is there, then the time of the first call that did not find it; the entry stays 
 item gets the number. highest.json, {"highest"}: the highest number ever given. It is written before numbers.json, so
 that it tells which numbers may be taken when that file is damaged. holds.json, {"projects": [<real path>]}.
 github.json is written by manager.py (read_github) and usage.json by manager_usage.py. Both can be read again, so a
-damaged one counts as missing. tasks/<id>.json is one task; its fields are in docs/design.md (State).
+damaged one counts as missing. tasks/<id>.json is one task; its fields are in docs/design.md (State). starts.json has
+the tickets that wait for a start (#942), [{"ticket": "alpha#51", "at"}].
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -22,17 +23,19 @@ import fcntl
 import hashlib
 import itertools
 import os
+import re
 from contextlib import contextmanager
 
 from harness_lib.cli import Problem, warn
 from harness_lib.manager_chats import path_of, stored_tasks
-from harness_lib.text import parse_iso, read_json
+from harness_lib.text import as_list, parse_iso, read_json
 from harness_lib.work_core import iso, now, write_json
 
 KEEP = dt.timedelta(hours=24)
 CHATS = ("chat:", "done:chat:")     # how the item of a background chat starts
 CONFIRM = dt.timedelta(minutes=5)       # a start that nothing has confirmed by then is over
 UNCONFIRMED = "not confirmed, please type it again"
+TICKET = re.compile(r"(.+)#([1-9]\d*)")     # a ticket in starts.json: the name of its project and its number
 
 
 def folder_of(project):
@@ -171,6 +174,28 @@ def tasks(tell=False):
 
 def save_task(task):
     write_json(os.path.join(path_of("tasks"), f"{task['id']}.json"), {k: v for k, v in task.items() if k != "id"})
+
+
+def starts(tell=False):
+    """The tickets that wait for a start (#942): [{"id" (`alpha#51`), "project" (its name), "ticket" (51), "at"}]. An
+    entry that is damaged counts as no ticket; with `tell` a warning names the file."""
+    path, found = path_of("starts.json"), []
+    data = read_json(path)
+    for each in as_list(data):
+        name = TICKET.fullmatch(str(each.get("ticket")))
+        if name and parse_iso(each.get("at")):
+            found.append({"id": name[0], "project": name[1], "ticket": int(name[2]), "at": each["at"]})
+    if tell and os.path.lexists(path) and not (isinstance(data, list) and len(data) == len(found)):
+        warn("harness-manager", f"{path} is damaged, so a ticket may not wait for a start any more; the approved ones "
+                                "are under Next in the list")
+    return found
+
+
+def set_start(ticket, at=None):
+    """Let a ticket (`alpha#51`) wait for a start since `at`; without `at` it waits no longer."""
+    with _lock():
+        kept = [{"ticket": each["id"], "at": each["at"]} for each in starts() if each["id"] != ticket]
+        write_json(path_of("starts.json"), kept + ([{"ticket": ticket, "at": at}] if at else []))
 
 
 def _watch_lock_path(workspace: str) -> str:

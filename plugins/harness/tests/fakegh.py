@@ -37,6 +37,10 @@ request REST routes are answered from the scenario's world:
   route (or below it, unless "exact"; a `*` segment matches any one) with that method (any when absent), and for
   "branch" only a pulls list whose head names that branch, with the entry's response(s), before the world does.
 - "api_fallback" entries: what a `{"match": ["api"]}` answer became (as_rest): any gh api call the world does not route.
+- "live": N makes the writes last (#942), for a test in which one tool reads what another one wrote. `gh issue create`
+  opens issue N, then N + 1, ...; what it, `gh issue edit --add-blocked-by` and the REST writes change (labels,
+  comments, state, sub-issues, blockers) is saved in the scenario's {"issue": ...} entries, which live_issues(path)
+  reads back. `gh api graphql` answers with the open ones, in the shape harness-manager asks for.
 - as_rest(calls, pulls=False) moves a list of gh-command fixtures (`issue view|list|edit|comment|close`, with
   `pulls` also `pr list`) to these entries, the data as it was, and adds {"world": true}.
 Routes: a path (leading "/" or not) under repos/{owner}/{repo}/ or repos/<owner>/<name>/, the query string or -f/-F
@@ -44,8 +48,8 @@ fields (GET) giving the parameters; --paginate, --slurp, -X/--method, -f/--raw-f
 stdin, true/false/null and numbers typed), --input FILE|-, -H and a small --jq (.a.b, .[], .[].a) in any order.
 GET: issues/N, issues/N/comments, issues/N/sub_issues, issues/N/parent (404 without one),
 issues/N/dependencies/blocked_by, issues?labels=a,b&state=open|closed|all, pulls?head=OWNER:BRANCH&state=...
-(a head without OWNER: is refused); lists page at per_page (default 30) unless --paginate. Writes succeed and
-leave the world as it was (each read answers the scenario): POST issues/N/labels, PUT issues/N/labels,
+(a head without OWNER: is refused); lists page at per_page (default 30) unless --paginate. Writes succeed and, without
+"live", leave the world as it was (each read answers the scenario): POST issues/N/labels, PUT issues/N/labels,
 DELETE issues/N/labels/NAME (404 when the issue lacks it), POST issues/N/comments (html_url
 <issue url>#issuecomment-1), PATCH issues/N, POST issues/N/sub_issues, POST issues/N/dependencies/blocked_by.
 
@@ -58,6 +62,7 @@ pull_queries read the reads, the list and pulls queries back.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -135,14 +140,79 @@ def answer_for(argv, stdin, *, env=None, cwd=None):
         if piece is not None and piece not in stdin:
             continue
         return pick(call, index, state, state_path)
-    world = World(scenario)
+    world, live = World(scenario), "live" in scenario
+    if live and argv[:2] == ["api", "graphql"]:
+        return {"stdout_json": [world.graph()]}
+    if live and argv[:1] == ["issue"]:
+        return live_write(scenario_path, argv, stdin, run_env, cwd)
     if world.active:
         answer = world.serve(argv, stdin, state, state_path, cwd=cwd)
         if answer is not None:
+            if live and int(answer.get("exit", 0)) == 0 and parse_api(argv, stdin, cwd=cwd)["method"] != "GET":
+                live_write(scenario_path, argv, stdin, run_env, cwd)
             return dict(answer, world=True)
     if "default" in scenario:
         return scenario["default"]
     return {"none": True}
+
+
+# --------------------------------------------------------------- "live": writes that last
+def issue_data(scenario):
+    """{number: data} of the scenario's {"issue": N, "data": ...} entries."""
+    return {int(c["issue"]): c["data"] for c in scenario["calls"] if str(c.get("issue", "")).isdigit()}
+
+
+def live_issues(path):
+    """issue_data of the scenario at `path`, as it is now."""
+    with open(path, encoding="utf-8") as fh:
+        return issue_data(json.load(fh))
+
+
+def live_write(path, argv, stdin, env, cwd=None):
+    """Save in the scenario at `path` what this write changes, one call at a time; what `gh issue` prints."""
+    with open(path + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(path, encoding="utf-8") as fh:
+            scenario = json.load(fh)
+        issues, out = issue_data(scenario), ""
+        at = env.get("HARNESS_NOW") or "2026-01-01T00:00:00Z"
+        if argv[:2] == ["issue", "create"]:
+            n, opts = scenario["live"], options(argv[2:])[0]
+            labels = [name for flag, value in zip(argv, argv[1:]) if flag == "--label" for name in value.split(",")]
+            url = f"https://github.com/{scenario.get('slug') or DEFAULT_SLUG}/issues/{n}"
+            body = stdin if opts["--body-file"] == "-" else read_file(opts["--body-file"], cwd)
+            scenario["live"], out = n + 1, url + "\n"
+            scenario["calls"].append(issue_entry(
+                n, title=opts["--title"], body=body, state="OPEN", url=url, createdAt=at, comments=[], sub_issues=[],
+                blockedBy=[], labels=[{"name": name} for name in labels]))
+        elif argv[:2] == ["issue", "edit"]:
+            issues[int(argv[2])].setdefault("blockedBy", []).append(int(options(argv[3:])[0]["--add-blocked-by"]))
+        else:
+            live_rest_write(issues, parse_api(argv, stdin, cwd=cwd), scenario.get("login") or DEFAULT_LOGIN, at)
+        with open(path + ".live", "w", encoding="utf-8") as fh:
+            json.dump(scenario, fh)
+        os.replace(path + ".live", path)
+    return {"stdout": out}
+
+
+def live_rest_write(issues, req, login, at):
+    """Make the REST write `req` in `issues`. The id of issue N is 1000000 + N, as rest_issue gives it."""
+    _, n, *rest = req["route"].split("/")
+    data, write = issues[int(n)], issue_write(req)
+    if rest == ["sub_issues"]:
+        child = int(req["body"]["sub_issue_id"]) - 1000000
+        data.setdefault("sub_issues", []).append(child)
+        issues[child]["parent"] = int(n)
+    elif rest == ["dependencies", "blocked_by"]:
+        data.setdefault("blockedBy", []).append(int(req["body"]["issue_id"]) - 1000000)
+    elif write[0] == "comment":
+        data.setdefault("comments", []).append({"author": {"login": login}, "body": write[2], "createdAt": at,
+                                                "url": f"{data['url']}#issuecomment-1"})
+    elif write[0] in ("close", "reopen"):
+        data["state"] = {"close": "CLOSED", "reopen": "OPEN"}[write[0]]
+    else:
+        names = [] if write[0] == "set" else [x for x in label_names(data.get("labels")) if x not in write[2]]
+        data["labels"] = [{"name": x} for x in names + ([] if write[0] == "remove" else list(write[2]))]
 
 
 def load_state(path):
@@ -670,6 +740,23 @@ class World:
         return None
 
     # ---------------------------------------------------- shapes
+    def graph(self):
+        """A page with the open issues, in the shape of harness-manager's GraphQL query."""
+        nodes = []
+        for issue in self.issues.values():
+            rest = self.rest_issue(issue, None)
+            if rest["state"] != "open":
+                continue
+            blockers = [self.row(b) for b in issue.get("blockedBy") or []]
+            nodes.append({
+                "number": rest["number"], "title": rest["title"], "url": rest["html_url"],
+                "createdAt": issue.get("createdAt"), "labels": {"nodes": [{"name": x["name"]} for x in rest["labels"]]},
+                "blockedBy": {"nodes": [{"number": b["number"], "state": str(b.get("state") or "OPEN").upper()}
+                                        for b in blockers]},
+                "subIssuesSummary": rest["sub_issues_summary"], "comments": {"nodes": issue.get("comments") or []}})
+        return {"data": {"viewer": {"login": self.login}, "repository": {"issues": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}}
+
     def issue(self, n):
         """Issue n's entry, else the any-issue entry under number n, else None."""
         found = self.issues.get(int(n))

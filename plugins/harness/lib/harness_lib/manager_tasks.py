@@ -1,11 +1,13 @@
 """New tasks in the owner's own typed words (#917): `harness-manager add` stores one and `harness-manager start` starts
-what waits, each as a background Claude chat in the main checkout of its project.
+what waits, each as a background Claude chat in the main checkout of its project, and with it the tickets that wait for
+a start (#942), which manager_plans.py approved.
 
 add() takes only words that stand in the newest message the owner typed in the chat that calls (owner_words.py), and
-each stretch of them once for a project. start_waiting() gives the free places of this machine to the oldest tasks.
-Claude is asked for its sessions before the dispatch lock is taken, a task is `starting` under the lock, and its chat is
-started after it, so no other command waits for Claude. manager_state.py reads the files, work_dispatch.py counts the
-chats that work among the workers. Contract: docs/contracts/bin-tools.md, harness-manager.
+each stretch of them once for a project. start_waiting() gives the free places of this machine to the oldest tasks and
+tickets. Claude is asked for its sessions before the dispatch lock is taken, a task is `starting` under the lock, and
+its chat is started after it, so no other command waits for Claude. A ticket is started by `harness-work dispatch`,
+which looks for a place again. manager_state.py reads the files, work_dispatch.py counts the chats that work among the
+workers. Contract: docs/contracts/bin-tools.md, harness-manager.
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -13,14 +15,17 @@ Standard library only; works with the python3 from Xcode's command line tools (3
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import re
 import subprocess
+import sys
 import time
 
 from harness_lib.cli import Problem
+from harness_lib.issues import Issues, Rest
 from harness_lib.manager_chats import stored_tasks
-from harness_lib.manager_state import folder_of, holds, save_task, settled, tasks
+from harness_lib.manager_state import folder_of, holds, save_task, set_start, settled, starts, tasks
 from harness_lib.owner_words import typed_messages, typed_part
 from harness_lib.registry import find_project, load_registry
 from harness_lib.repo import main_checkout
@@ -28,11 +33,12 @@ from harness_lib.reviews import shortened
 from harness_lib.routing import code_route, load_routing
 from harness_lib.settings import settings_env
 from harness_lib.text import last_line, one_line, parse_iso
-from harness_lib.work_core import (BG_ID_RE, LAUNCH_TIMEOUT, LOCKED_PRESSURE_SECONDS, child_env, dispatch_lock, iso,
-                                   now)
+from harness_lib.work_core import (BG_ID_RE, HERE, LAUNCH_TIMEOUT, LOCKED_PRESSURE_SECONDS, child_env, dispatch_lock,
+                                   iso, now)
 from harness_lib.work_dispatch import (CALLER_ENV, _watchdog_repo as listed_repo, active_runs, capacity_hold,
                                        chat_state, inactive_runs, machine_capacity, memory_pressure, pressure_hold)
-from harness_lib.work_runs import Agents, load_runs, session_transcript, start_bg
+from harness_lib.work_runs import (Agents, held_tickets, load_runs, of_repo, run_live, session_transcript, start_bg,
+                                   stopped_why, sweep)
 
 PROMPTS = {
     "code": "/harness:plan --no-interview ",
@@ -134,14 +140,18 @@ def add(name, kind, words):
 
 
 def start():
-    """`harness-manager start`: start the stored tasks that can start. What it prints."""
+    """`harness-manager start`: start the stored tasks and the tickets (#942) that can start. What it prints."""
+    tickets = starts(tell=True)
     started, why = start_waiting()
     left = [task for task in tasks(tell=True) if task["state"] == "waiting" or task["id"] in why]
-    return "\n".join(line(task, why) for task in [*started, *left]) or "no task waits"
+    left += [ticket for ticket in tickets if ticket["id"] in why]
+    return "\n".join(line(each, why) for each in [*started, *left]) or "nothing waits for a start"
 
 
 def line(task, why):
-    """What became of a task; `why` has the reasons of those without a chat, by id."""
+    """What became of a task or a ticket; `why` has the reasons of those that are not started, by id."""
+    if "ticket" in task:
+        return f'{task["id"]} is ' + (f'not started: {why[task["id"]]}' if task["id"] in why else "started")
     if task["state"] == "started":
         return f'{task["project"]}: chat {task["bg_id"]} is started for "{task["words"]}"'
     reason = why.get(task["id"]) or "another call has just tried to start it"
@@ -159,49 +169,61 @@ def leave_caller():
 
 
 def start_waiting():
-    """Start the waiting tasks, the oldest first, while places are free: (those started, {id: why one has no chat}). Each
-    is tried once. Whatever stops it is the reason of all that still wait."""
+    """Start the waiting tasks and tickets, the oldest first, while places are free: (those started, {id: why one is
+    not}). Each is tried once. Whatever stops it is the reason of all that still wait."""
     started, why = [], {}
     try:
         leave_caller()
-        folders = {main_checkout(project.path): folder_of(project) for project in load_registry()}
+        projects = load_registry()
+        mains = {main_checkout(project.path): project for project in projects}
+
+        def project_of(each):
+            """The registered project of a task, or of a ticket, which has only its name."""
+            if "ticket" in each:
+                return find_project(projects, each["project"])
+            if each["path"] not in mains:
+                raise Problem("its project is not registered, or its folder cannot be read")
+            return mains[each["path"]]
         agents = Agents()           # before the runs are read, and Claude is asked after both
         inactive = inactive_runs(load_runs(strict=True), agents)
         ended = {task["id"] for task in agents.tasks
                  if task["state"] == "started" and chat_state(task, agents) == "ended"}
         while True:
-            task = admit(folders, inactive, ended, why)
+            task = admit(project_of, inactive, ended, why)
             if task is None:
                 break
-            reason = launch_chat(task)
+            reason = launch_ticket(task, project_of(task)) if "ticket" in task else launch_chat(task)
             if reason:
                 why[task["id"]] = reason
             else:
                 started.append(task)
     except (Problem, OSError) as err:
-        for task in tasks():
-            if task["state"] == "waiting":
+        for task in [*tasks(), *starts()]:
+            if task.get("state", "waiting") == "waiting":
                 why.setdefault(task["id"], str(err))
     return started, why
 
 
-def admit(folders, inactive, ended, why):
-    """Give a free place to the oldest task that waits: it is `starting` from here on. None when none can start; `why`
-    then has the reason of each. `folders`: {main checkout: registered folder}; `ended`: the tasks whose chat has ended
-    by Claude's list, which is written down for the time when Claude does not answer."""
+def admit(project_of, inactive, ended, why):
+    """The oldest task or ticket that waits and may have a free place. The task is `starting` from here on; the dispatch
+    of a ticket takes the place itself. None when none can start; `why` then has the reason of each. `ended`: the tasks
+    whose chat has ended by Claude's list, which is written down for the time when Claude does not answer."""
     with dispatch_lock():
         on_hold, full = holds(), None
-        for stored in stored_tasks():
-            task = settled(stored)
-            if task["state"] == "started" and task["id"] in ended:
+        for stored in sorted([*stored_tasks(), *starts()], key=lambda each: parse_iso(each["at"])):
+            task = stored if "ticket" in stored else settled(stored)
+            if task.get("state") == "started" and task["id"] in ended:
                 task = {**task, "state": "ended"}
             if task is not stored:
                 save_task(task)
-            if task["state"] != "waiting" or task["id"] in why:
+            if task.get("state", "waiting") != "waiting" or task["id"] in why:
                 continue
-            if task["path"] not in folders or folders[task["path"]] in on_hold:
-                why[task["id"]] = ("its project is on hold" if task["path"] in folders else
-                                   "its project is not registered, or its folder cannot be read")
+            try:
+                reason = "its project is on hold" if folder_of(project_of(task)) in on_hold else None
+            except Problem as err:
+                reason = str(err)
+            if reason:
+                why[task["id"]] = reason
                 continue
             if full is None:
                 active = active_runs(load_runs(strict=True), inactive)
@@ -210,10 +232,49 @@ def admit(folders, inactive, ended, why):
             if full:
                 why[task["id"]] = full
                 continue
-            task.update(state="starting", started_at=iso(now()))
-            save_task(task)
+            if "ticket" not in task:
+                task.update(state="starting", started_at=iso(now()))
+                save_task(task)
             return task
     return None
+
+
+def launch_ticket(entry, project):
+    """Start a ticket of `project` that waits (#942), with `harness-work dispatch --only N` there: None, or why it is
+    not started. It leaves starts.json once it is started, or is no approved ticket any more."""
+    n = entry["ticket"]
+    try:
+        repo = listed_repo(project.path)
+        if repo is None:
+            return "its project has no folder, git repository or origin"
+        issue = Issues(Rest(repo.main)).view(n, "labels,state")
+        if issue is None:
+            return "GitHub does not show it"
+        status = [label["name"] for label in issue["labels"] if label["name"].startswith("status:")]
+        if issue["state"] != "OPEN" or status != ["status:ready"]:
+            set_start(entry["id"])
+            return (f"it is {' and '.join(status) or 'without a status'}" if issue["state"] == "OPEN" else
+                    "it is closed") + ", so it does not wait any longer"
+        # `--only` would take back the owner's stop. A run that he ended with `claude stop` has it once it is swept.
+        runs = [record for record in load_runs(n, strict=True) if record.get("ticket") == n and of_repo(record, repo)]
+        agents = Agents()
+        sweep([record for record in runs if not run_live(record, agents)], agents, True)
+        if n in held_tickets(runs):
+            return stopped_why(n)
+        done = subprocess.run([sys.executable, os.path.join(HERE, "harness-work"), "dispatch", "--only", str(n),
+                               "--json"], cwd=repo.main, env=child_env(), stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, errors="replace")
+    except (Problem, OSError) as err:
+        return str(err)
+    try:
+        found = json.loads(done.stdout)
+    except ValueError:      # it stopped before it had a result
+        found = {"launched": [], "skipped": [], "failed": []}
+    if any(record["ticket"] == n for record in found["launched"]):
+        set_start(entry["id"])
+        return None
+    return next((row.get("why") or row.get("error") for row in [*found["failed"], *found["skipped"]]
+                 if row["number"] == n), last_line(done.stderr) or f"harness-work dispatch: exit {done.returncode}")
 
 
 def launch_chat(task):

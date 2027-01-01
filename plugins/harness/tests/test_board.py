@@ -3021,6 +3021,47 @@ class PlanApply(BoardTest):
         r_after = json.loads(self.ok("ready", "--json").stdout)
         self.assertEqual([row["number"] for row in r_after], [81])
 
+    def test_plan_apply_from_another_session_stays_proposed(self):
+        """#942: code approves only what the chat of an owner's task plans. A session that no task names approves
+        nothing, nor does a terminal, which has no session id, while a task has no chat yet."""
+        manager = os.path.join(self.home, ".claude", "harness", "manager")
+        for task, state, bg_id in (("a", "started", "c0000001"), ("b", "waiting", None)):
+            write(os.path.join(manager, "tasks", f"{task}.json"), json.dumps({
+                "project": "proj", "path": self.repo, "kind": "code", "words": f"task {task}", "message": task,
+                "at": "2026-12-31T09:00:00Z", "state": state, "bg_id": bg_id, "plan": None, "result": None}))
+
+        def stored():
+            found = {}
+            for folder, _, names in os.walk(manager):
+                for name in names:
+                    if name.endswith(".json"):
+                        with open(os.path.join(folder, name), encoding="utf-8") as fh:
+                            found[name] = fh.read()
+            return found
+        before = stored()
+        for name, env in (("another session", {"CLAUDE_CODE_SESSION_ID": "c0000002-0000-4000-8000-000000000001"}),
+                          ("a terminal", {})):
+            with self.subTest(name):
+                plan = self.sample_plan(open_questions=[], tasks=[
+                    {"index": 1, "title": f"Planned in {name}", "body": TASK_BODY, "type": "task", "size": "S",
+                     "risk": "low", "flags": [], "blocked_by": []}])
+                self.scenario([
+                    REPO_VIEW,
+                    fakegh.list_entry([]),
+                    fakegh.issue_entry(90, issue(90, labels=("epic", "status:proposed")), sub_issues=[91]),
+                    fakegh.issue_entry(91, issue(91, labels=("task", "status:proposed", "size:S"))),
+                    {"match": ["issue", "create"], "responses": [
+                        {"stdout": "https://github.com/o/r/issues/90\n"},
+                        {"stdout": "https://github.com/o/r/issues/91\n"}]},
+                ])
+                out = json.loads(self.ok("plan", "apply", "--file", self.plan_file(plan), "--json", **env).stdout)
+                self.assertEqual((out["epic"]["number"], out["index_map"]), (90, {"1": 91}))
+                creates = [argv for argv in self.calls() if argv[:2] == ["issue", "create"]]
+                self.assertEqual([("status:proposed" in argv, "status:ready" in argv) for argv in creates],
+                                 [(True, False)] * 2)
+                self.assertEqual(label_edits(self.calls()), {}, "a ticket is relabeled")
+                self.assertEqual(stored(), before, "a task ended, or a ticket waits for a start")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,8 +4,8 @@ becomes a background chat in its project, or waits for a place on this machine.
     python3 -m unittest discover -s plugins/harness/tests -p test_manager_add.py
 
 The fixtures of the list and of a transcript are in manager_support.py. The commands run in the manager chat CHAT, whose
-session id is in `tool_env` and whose transcript `types` writes. `watched_claude` stands in front of work_support's fake
-`claude`. `starts` are the background sessions that it started, `tasks` the stored tasks.
+session id is in `tool_env` and whose transcript `types` writes. `starts` are the background sessions that the fake
+`claude` started, `tasks` the stored tasks.
 """
 
 from __future__ import annotations
@@ -22,71 +22,17 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from manager_support import (  # noqa: E402
-    NOW, ManagerTest, ago, ahead, answered, chat, sections, session_id, setUpModule, squeezed, strings,
-    tearDownModule, tool_result, typed)
-from work_support import AUTODISPATCH, BINS, executable, read_text, routed_bins, write  # noqa: E402
+    DARK, NOW, PLAN, SORT, TasksTest, ago, ahead, answered, chat, sections, session_id, setUpModule, squeezed,
+    strings, tearDownModule, tool_result, typed, watched_claude)
+from work_support import AUTODISPATCH, read_text, write  # noqa: E402
 
 __all__ = ["setUpModule", "tearDownModule"]
 
 CHAT = "e0000001"       # the manager chat's short id
-PLAN = "/harness:plan --no-interview "
-DARK, SORT = "add a dark mode", "sort the exports by date"
 BOTH = f"In alpha please {DARK} and {SORT}."
 UNCONFIRMED = "not confirmed, please type it again"
 OLDER = r"(?i)\bolder message\b"
 NO_PLACE = r"(?i)\b(places?|workers?|capacity|slots?|limit|full)\b"
-
-# In front of the routed fake `claude`. Each `agents` and `--bg` call adds one line to <FAKECLAUDE_LOG>.watched: whether
-# another process held the dispatch lock then ("held", "free", or "none" before the lock is there), and the files of the
-# stored tasks. The call that FAKECLAUDE_FAIL names fails. With FAKECLAUDE_TOGETHER=N, `agents` answers once N processes
-# have asked (or after five seconds), so that none of them has seen what another one starts. Every session that starts
-# has an id of its own: c0000001, c0000002, ...
-WATCHED_CLAUDE = """#!{python} -IS
-import fcntl, glob, json, os, sys, time
-argv, log, home = sys.argv[1:], os.environ["FAKECLAUDE_LOG"], os.path.join(os.environ["HOME"], ".claude", "harness")
-call = "agents" if argv[:1] == ["agents"] else "--bg" if "--bg" in argv else None
-if call:
-    lock = "none"
-    if os.path.exists(os.path.join(home, "dispatch.lock")):
-        with open(os.path.join(home, "dispatch.lock"), "a") as fh:
-            try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                lock = "free"
-            except BlockingIOError:
-                lock = "held"
-    tasks = {{}}
-    for path in glob.glob(os.path.join(home, "manager", "tasks", "*.json")):
-        with open(path, encoding="utf-8") as fh:
-            tasks[os.path.basename(path)] = fh.read()
-    with open(log + ".watched", "a", encoding="utf-8") as fh:
-        fh.write(json.dumps({{"call": call, "lock": lock, "tasks": tasks}}) + "\\n")
-    if os.environ.get("FAKECLAUDE_FAIL") == call:
-        sys.exit("Error: the supervisor is not reachable")
-together = int(os.environ.get("FAKECLAUDE_TOGETHER") or 0)
-if call == "agents" and together:
-    open(log + ".asked.%d" % os.getppid(), "a").close()
-    end = time.monotonic() + 5
-    while len(glob.glob(glob.escape(log) + ".asked.*")) < together and time.monotonic() < end:
-        time.sleep(0.01)
-if call == "--bg":
-    n = 1
-    while True:
-        try:
-            os.mkdir(log + ".session.%d" % n)
-            break
-        except FileExistsError:
-            n += 1
-    os.environ["FAKECLAUDE_BG_ID"] = "c%07d" % n
-os.execv({claude!r}, [{claude!r}] + argv)
-"""
-
-
-def watched_claude():
-    """The path of WATCHED_CLAUDE, made once per module beside setUpModule's bins."""
-    path = os.path.join(BINS["root"], "watchedbin", "claude")
-    if not os.path.exists(path):
-        executable(path, WATCHED_CLAUDE.format(python=sys.executable, claude=os.path.join(routed_bins(), "claude")))
-    return path
 
 
 def pasted(text, opened=1, closed=1):
@@ -94,13 +40,12 @@ def pasted(text, opened=1, closed=1):
     return f'<pasted_content id="{opened}">{text}</pasted_content id="{closed}">'
 
 
-class ManagerAdd(ManagerTest):
+class ManagerAdd(TasksTest):
     PROJECTS = {"alpha": None, "beta": {AUTODISPATCH: "1"}}
     machine_max = "99"      # a test of the limit sets its own
 
     def setUp(self):
         super().setUp()
-        self.claude = watched_claude()
         self.tool_env = {"CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "cli",
                          "CLAUDE_CODE_SESSION_ID": session_id(CHAT)}
         self.messages, self.ids = [], itertools.count(1)
@@ -132,35 +77,14 @@ class ManagerAdd(ManagerTest):
         return line
 
     # ----------------------------------------------------------- what it started and stored
-    def starts(self):
-        """The calls that started a background session, in order."""
-        return [call for call in self.claude_calls() if "--bg" in call["argv"]]
-
-    def started(self):
-        """(project, prompt) of each background session that was started, in order."""
-        return [(self.project_of(call["cwd"]), call["argv"][-1]) for call in self.starts()]
-
     def watched(self, call):
         """What WATCHED_CLAUDE noted at each `call`."""
         lines = [json.loads(line) for line in read_text(self.claude_log + ".watched").splitlines()]
         return [line for line in lines if line["call"] == call]
 
-    def task_path(self, name=""):
-        return os.path.join(self.state, "tasks", name)
-
-    def tasks(self):
-        names = sorted(os.listdir(self.task_path())) if os.path.isdir(self.task_path()) else []
-        return [self.read_json(self.task_path(name)) for name in names if name.endswith(".json")]
-
     def states(self):
         """{words: state} of the stored tasks."""
         return {task["words"]: task["state"] for task in self.tasks()}
-
-    def store(self, task, state, at, words=DARK, project="alpha", bg_id=None):
-        """The file of a code task, as `add` leaves it."""
-        write(self.task_path(f"{task}.json"), json.dumps({
-            "project": project, "path": os.path.realpath(self.projects[project]), "kind": "code", "words": words,
-            "message": f"m-{task}", "at": at, "state": state, "bg_id": bg_id, "plan": None, "result": None}))
 
     def only_row(self, data, section, words):
         """The one row of a `list --json` that has the words: it is in this section, for alpha."""

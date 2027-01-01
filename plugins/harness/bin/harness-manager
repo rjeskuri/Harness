@@ -14,7 +14,7 @@ Usage:
     harness-manager show <number>         # the full text behind a number of the list
     harness-manager watch <number>        # open a cmux split on a running or waiting worker
     harness-manager add --project <project> (--code | --task) --words "..."   # from the manager chat: store it, start it
-    harness-manager start                 # start the stored tasks that wait, the oldest first, while places are free
+    harness-manager start                 # start the tasks and tickets that wait, oldest first, while places are free
     harness-manager hold <project>        # by its name or path: one line in the list, nothing of it suggested
     harness-manager release <project>
 """
@@ -103,7 +103,7 @@ def main():
     kind.add_argument("--task", dest="kind", action="store_const", const="task", help="any other task: do it")
     add.add_argument("--words", required=True, help="the words as they stand in the newest message he typed")
     add.set_defaults(func=cmd_add)
-    start = sub.add_parser("start", help="start the stored tasks, the oldest first, while places are free")
+    start = sub.add_parser("start", help="start the tasks and tickets that wait, oldest first, while places are free")
     start.set_defaults(func=cmd_start)
     for name, func, text in (("hold", cmd_hold, "show a project as one line, with none of its tickets"),
                              ("release", cmd_release, "list a project's tickets again")):

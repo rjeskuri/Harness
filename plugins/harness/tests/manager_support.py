@@ -22,6 +22,9 @@ issues `closed` through REST alone. `tool_env` holds what the session that runs 
 The committed settings that say whether a project is private cannot be read after `damage_settings`, where git itself
 fails, or inside `git_fails`, where git gives no answer.
 
+The stored tasks (#917) are TasksTest's, with WATCHED_CLAUDE in front of the fake `claude`. Where one tool must read on
+GitHub what another one wrote (#942), `live_github` takes the place of `github`, and `statuses` reads it.
+
 The subscriptions (#915): HARNESS_MANAGER_USAGE=off starts no reading of them, so that no process outlives a test. Only
 test_manager_watch.py reads them, from fakes of its own.
 """
@@ -47,8 +50,8 @@ sys.path.insert(0, HERE)
 import fakegh  # noqa: E402
 from gitrepo_support import run_in_process  # noqa: E402
 from work_support import (  # noqa: E402
-    BINS, MARK, SH, ProjectsTest, after_turn, executable, limited_transcript, read_text, setUpModule, sha12,
-    tearDownModule, usage_limit_refusal, write)
+    BINS, MARK, SH, ProjectsTest, after_turn, executable, limited_transcript, read_text, routed_bins, setUpModule,
+    sha12, tearDownModule, usage_limit_refusal, write)
 
 __all__ = ["setUpModule", "tearDownModule"]
 
@@ -64,8 +67,54 @@ AT = "2026-12-30T08:00:00Z"     # when a question was asked or a ticket was park
 EVIDENCE = "FAIL: test_import (#99)\nnotice: we recommend that you upgrade pip.\nTimeoutError: 30 s"
 PR_FIELDS = {"number", "title", "isDraft", "labels", "headRefName", "author"}
 ISSUE_FIELDS = ("viewer", "number", "title", "url", "createdAt", "labels", "blockedBy", "subIssuesSummary", "comments")
-KINDS = ("question", "parked", "pr", "close", "run", "chat")
+KINDS = ("question", "parked", "pr", "close", "run", "chat", "plan")
 SECTIONS = ("Needs you", "Running", "Next", "Done")
+PLAN = "/harness:plan --no-interview "
+DARK, SORT = "add a dark mode", "sort the exports by date"      # the words of two tasks
+
+# In front of the routed fake `claude`. Each `agents` and `--bg` call adds one line to <FAKECLAUDE_LOG>.watched: whether
+# another process held the dispatch lock then ("held", "free", or "none" before the lock is there), and the files of the
+# stored tasks. The call that FAKECLAUDE_FAIL names fails. With FAKECLAUDE_TOGETHER=N, `agents` answers once N processes
+# have asked (or after five seconds), so that none of them has seen what another one starts. Every session that starts
+# has an id of its own: c0000001, c0000002, ...
+WATCHED_CLAUDE = """#!{python} -IS
+import fcntl, glob, json, os, sys, time
+argv, log, home = sys.argv[1:], os.environ["FAKECLAUDE_LOG"], os.path.join(os.environ["HOME"], ".claude", "harness")
+call = "agents" if argv[:1] == ["agents"] else "--bg" if "--bg" in argv else None
+if call:
+    lock = "none"
+    if os.path.exists(os.path.join(home, "dispatch.lock")):
+        with open(os.path.join(home, "dispatch.lock"), "a") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock = "free"
+            except BlockingIOError:
+                lock = "held"
+    tasks = {{}}
+    for path in glob.glob(os.path.join(home, "manager", "tasks", "*.json")):
+        with open(path, encoding="utf-8") as fh:
+            tasks[os.path.basename(path)] = fh.read()
+    with open(log + ".watched", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"call": call, "lock": lock, "tasks": tasks}}) + "\\n")
+    if os.environ.get("FAKECLAUDE_FAIL") == call:
+        sys.exit("Error: the supervisor is not reachable")
+together = int(os.environ.get("FAKECLAUDE_TOGETHER") or 0)
+if call == "agents" and together:
+    open(log + ".asked.%d" % os.getppid(), "a").close()
+    end = time.monotonic() + 5
+    while len(glob.glob(glob.escape(log) + ".asked.*")) < together and time.monotonic() < end:
+        time.sleep(0.01)
+if call == "--bg":
+    n = 1
+    while True:
+        try:
+            os.mkdir(log + ".session.%d" % n)
+            break
+        except FileExistsError:
+            n += 1
+    os.environ["FAKECLAUDE_BG_ID"] = "c%07d" % n
+os.execv({claude!r}, [{claude!r}] + argv)
+"""
 
 
 # --------------------------------------------------------------- what GitHub answers
@@ -223,6 +272,14 @@ def failing_claude():
     return path
 
 
+def watched_claude():
+    """The path of WATCHED_CLAUDE, made once per module beside setUpModule's bins."""
+    path = os.path.join(BINS["root"], "watchedbin", "claude")
+    if not os.path.exists(path):
+        executable(path, WATCHED_CLAUDE.format(python=sys.executable, claude=os.path.join(routed_bins(), "claude")))
+    return path
+
+
 # --------------------------------------------------------------- what the tool printed
 class Listing(dict):
     """A parsed `list --json`: a key that is not in it fails the test."""
@@ -352,6 +409,26 @@ class ManagerTest(ProjectsTest):
         self.board(name)
         path = self.scenario_of(name)
         write(path, json.dumps({"calls": calls + json.loads(read_text(path))["calls"]}))
+
+    def live_github(self, name, *issues, new=50):
+        """GitHub holds these open issues for project `name` from now on, and every write of a tool lasts (fakegh's
+        "live"), so that the next tool reads it. The next issue that is opened there is number `new`."""
+        calls = [{"match": ["repo", "view"], "stdout_json": {"nameWithOwner": f"o/{name}"}},
+                 {"match": ["pr", "list"], "stdout_json": []}, {"match": ["api", "user"], "stdout": OWNER + "\n"},
+                 fakegh.pulls_entry([])]
+        calls += [fakegh.issue_entry(
+            i["number"], title=i["title"], body=i["body"], state="OPEN", createdAt=i["createdAt"],
+            url=f"https://github.com/o/{name}/issues/{i['number']}", labels=i["labels"]["nodes"],
+            comments=i["comments"]["nodes"], blockedBy=[b["number"] for b in i["blockedBy"]["nodes"]], sub_issues=[])
+            for i in issues]
+        write(self.scenario_of(name), json.dumps(
+            {"live": new, "slug": f"o/{name}", "login": OWNER, "calls": [*calls, fakegh.WORLD]}))
+
+    def statuses(self, name):
+        """{number: status} of the issues that live_github has for project `name` now; `closed` without its label."""
+        return {n: "closed" if data["state"] == "CLOSED" else next(
+            label["name"][len("status:"):] for label in data["labels"] if label["name"].startswith("status:"))
+            for n, data in fakegh.live_issues(self.scenario_of(name)).items()}
 
     def frozen(self, name):
         """A copy of what GitHub holds for `name` now, for the `github` of `start`."""
@@ -561,3 +638,32 @@ class ManagerTest(ProjectsTest):
             self.assertNotIn("mutation", query)
             for part in ("$endCursor", "hasNextPage", *ISSUE_FIELDS):
                 self.assertIn(part, query)
+
+
+class TasksTest(ManagerTest):
+    """With the stored tasks of `harness-manager add` and a `claude` that gives every session an id of its own."""
+
+    def setUp(self):
+        super().setUp()
+        self.claude = watched_claude()
+
+    def starts(self):
+        """The calls that started a background session, in order."""
+        return [call for call in self.claude_calls() if "--bg" in call["argv"]]
+
+    def started(self):
+        """(project, prompt) of each background session that was started, in order."""
+        return [(self.project_of(call["cwd"]), call["argv"][-1]) for call in self.starts()]
+
+    def task_path(self, name=""):
+        return os.path.join(self.state, "tasks", name)
+
+    def tasks(self):
+        names = sorted(os.listdir(self.task_path())) if os.path.isdir(self.task_path()) else []
+        return [self.read_json(self.task_path(name)) for name in names if name.endswith(".json")]
+
+    def store(self, task, state, at, words=DARK, project="alpha", bg_id=None, kind="code"):
+        """The file of a task, as `add` leaves it."""
+        write(self.task_path(f"{task}.json"), json.dumps({
+            "project": project, "path": os.path.realpath(self.projects[project]), "kind": kind, "words": words,
+            "message": f"m-{task}", "at": at, "state": state, "bg_id": bg_id, "plan": None, "result": None}))
