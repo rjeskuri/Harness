@@ -78,7 +78,8 @@ PLANNER = "c0000071"            # the chat of a task that the manager started
 # another process held the dispatch lock then ("held", "free", or "none" before the lock is there), and the files of the
 # stored tasks. The call that FAKECLAUDE_FAIL names fails. With FAKECLAUDE_TOGETHER=N, `agents` answers once N processes
 # have asked (or after five seconds), so that none of them has seen what another one starts. Every session that starts
-# has an id of its own: c0000001, c0000002, ...
+# has an id of its own: c0000001, c0000002, ... With FAKECLAUDE_LIST_STARTED, `agents` lists each of them as working from
+# its start on, unless FAKECLAUDE_AGENTS says otherwise.
 WATCHED_CLAUDE = """#!{python} -IS
 import fcntl, glob, json, os, sys, time
 argv, log, home = sys.argv[1:], os.environ["FAKECLAUDE_LOG"], os.path.join(os.environ["HOME"], ".claude", "harness")
@@ -106,6 +107,13 @@ if call == "agents" and together:
     end = time.monotonic() + 5
     while len(glob.glob(glob.escape(log) + ".asked.*")) < together and time.monotonic() < end:
         time.sleep(0.01)
+if call == "agents" and os.environ.get("FAKECLAUDE_LIST_STARTED"):
+    rows = json.loads(os.environ.get("FAKECLAUDE_AGENTS") or "[]")
+    listed = [row.get("id") for row in rows]
+    started = ["c%07d" % int(path.rsplit(".", 1)[1]) for path in glob.glob(glob.escape(log) + ".session.*")]
+    rows += [{{"id": short, "sessionId": short + "-0000-4000-8000-000000000001", "cwd": home, "name": short,
+              "kind": "background", "state": "working"}} for short in sorted(started) if short not in listed]
+    os.environ["FAKECLAUDE_AGENTS"] = json.dumps(rows)
 if call == "--bg":
     n = 1
     while True:
@@ -667,6 +675,11 @@ class TasksTest(ManagerTest):
     def started(self):
         """(project, prompt) of each background session that was started, in order."""
         return [(self.project_of(call["cwd"]), call["argv"][-1]) for call in self.starts()]
+
+    def launched(self):
+        """What each session was started for, in order: a ticket as `alpha#51`, a code task as its words."""
+        found = [(project, prompt, re.match(r"/harness:work (\d+)", prompt)) for project, prompt in self.started()]
+        return [f"{project}#{work[1]}" if work else prompt.replace(PLAN, "") for project, prompt, work in found]
 
     def task_path(self, name=""):
         return os.path.join(self.state, "tasks", name)

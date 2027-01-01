@@ -30,6 +30,7 @@ from urllib.parse import quote
 
 from harness_lib import manager_state
 from harness_lib.fleet import WAITING_STATES
+from harness_lib.manager_chats import stored_queue
 from harness_lib.work_core import *
 from harness_lib.work_budgets import *
 from harness_lib.work_runs import *
@@ -82,7 +83,7 @@ def save_handoff(repo, parent, ticket, records, protect, env_limit, choice):
 
 
 def wake_handoffs():
-    if not next(waiting_handoffs(), None):
+    if stored_queue()["on"] or not next(waiting_handoffs(), None):
         return
     folder = Path(harness_home("dispatch"))
     try:
@@ -106,7 +107,9 @@ def wake_handoffs():
 
 
 def recheck_handoffs(pending, limit, *, all_projects=False, deadline=None):
-    if not pending:
+    """Try these saved starts again. None while the queue is on (#940): the watchdog starts the tickets then, in the
+    owner's order."""
+    if not pending or stored_queue()["on"]:
         return
     try:
         records = load_runs(strict=True)
@@ -842,10 +845,16 @@ def autodispatch_repo(project):
 
 
 def cmd_dispatch_all(args, *, save_run_fn=None):
-    """Sweep once, then dispatch opted-in projects in registry order, with a machine-scoped --max."""
+    """Sweep once, then dispatch opted-in projects in registry order, with a machine-scoped --max. While the queue is on
+    (#940) the watchdog is the one starter, and this does nothing."""
     if args.max < 1:
         raise Problem("--max must be at least 1")
     as_json = wants_json(args)
+    if stored_queue()["on"]:
+        why = "the queue is on, so harness-work watchdog starts the tickets, in your order; nothing started"
+        emit(as_json, {"all_projects": True, "venue": "bg", "max": args.max, "dry_run": args.dry_run, "live": None,
+                       "projects": [], "why": why}, f"All projects: {why}.")
+        return
     agents = Agents()
     records = load_runs(strict=True)
     sweep(records, agents, as_json, dry_run=args.dry_run)
@@ -980,6 +989,29 @@ def _watchdog_exhausted(repo, latest, count, dry_run):
     return {"repo": repo.name, "ticket": n, "runs": count, "last_run": latest["id"], "alerted": alerted}
 
 
+def alert_at_limit(repo, numbers, exhausted):
+    """Alert the owner of the tickets `numbers`, which a start left out at REDISPATCH_MAX, except those that the report
+    `exhausted` has already."""
+    for n in numbers:
+        if not any(e["repo"] == repo.name and e["ticket"] == n for e in exhausted):
+            ours = [r for r in load_runs(strict=True) if of_repo(r, repo)]
+            exhausted.append(_watchdog_exhausted(repo, latest_runs(ours)[n], counted_tries(ours)[n], False))
+
+
+def watchdog_dispatch(repo, driver, args, inactive, only=None, save_run_fn=None):
+    """Start a project's ready tickets, or the tickets `only`, as the watchdog does: on `driver`, or on the one that
+    _resolve_watchdog_venue takes instead. (The venue, dispatch_repo's result, whether a start failed.)"""
+    records = load_runs(strict=True)
+    venue, driver_from = _resolve_watchdog_venue(repo, driver, records, dry_run=False)
+    dispatch_budget(venue)
+    start = argparse.Namespace(only=only, after=None, venue=venue, api=False, max=args.max, all_projects=False,
+                               dry_run=False, json=True, skip_local=False, defer_after=False, handoff=None,
+                               handoff_deadline=None, driver_from=driver_from, sweep_ticket=None)
+    data, failed = dispatch_repo(repo, start, routing_of(repo), records, inactive, watchdog=True,
+                                 save_run_fn=save_run_fn)
+    return venue, data, failed
+
+
 def cmd_watchdog(args, *, save_run_fn=None):
     """Self-healing periodic watchdog across all drivers (Claude, Codex, Gemini):
     1. Sweep dead/orphaned/early runs and recover pending handoffs.
@@ -989,6 +1021,8 @@ def cmd_watchdog(args, *, save_run_fn=None):
     4. Alert once (macOS notification + board comment) when retries are exhausted or recovery is blocked.
     5. Dispatch ready tickets under the same limit in HARNESS_AUTODISPATCH=1 repos on their resolved driver.
     A ticket the owner stopped (owner_held, #842) gets none of 2 to 5, only a skip line, until he releases it.
+    While the queue is on (#940), one pass over the owner's order (manager_queue.py) takes the place of 5 and of the
+    pending handoffs, and a project on hold gets none of 2 to 5; a damaged holds.json ends the tick after the sweep.
     The last line carries the time and calls the queues healthy only when every project could be read (#855)."""
     if args.max < 1:
         raise Problem("--max must be at least 1")
@@ -1006,9 +1040,17 @@ def cmd_watchdog(args, *, save_run_fn=None):
             emit(as_json, report, f"Watchdog {at}: already running (locked).")
             return
 
+        queue_on, held = stored_queue()["on"], set()
+        if queue_on:        # imported here, since these modules import this one
+            from harness_lib import manager_queue, manager_tasks
+            manager_tasks.leave_caller()        # before the settings of any project are read
         agents = Agents()
         records = load_runs(strict=True)
         sweep(records, agents, as_json, dry_run=args.dry_run)
+        # Once, before the tick starts anything: Claude's answer does not list a run that started after it.
+        inactive = inactive_runs(records, agents)
+        if queue_on:
+            held = manager_queue.held_folders()
         if not args.dry_run:
             handoff_args = argparse.Namespace(max=args.max, all_projects=(args.repo is None))
             recover_handoffs(handoff_args, open_repo(args.repo) if args.repo else None)
@@ -1032,6 +1074,8 @@ def cmd_watchdog(args, *, save_run_fn=None):
             if repo is None:
                 continue
             tried.append((project.name, repo))
+            if manager_state.folder_of(project) in held or repo.main in held:
+                continue
             try:
                 if issues(repo).list(["incident"], "open"):
                     continue
@@ -1040,7 +1084,6 @@ def cmd_watchdog(args, *, save_run_fn=None):
                 continue
 
             snapshot = records if args.dry_run else load_runs(strict=True)
-            inactive = inactive_runs(snapshot, agents)
             mine = [r for r in snapshot if of_repo(r, repo)]
             live = live_runs(mine, agents)
 
@@ -1101,19 +1144,7 @@ def cmd_watchdog(args, *, save_run_fn=None):
                     continue
 
                 try:
-                    venue, driver_from = _resolve_watchdog_venue(repo, driver, snapshot, dry_run=False)
-                    dispatch_budget(venue)
-                    routing = routing_of(repo)
-                    retry_args = argparse.Namespace(
-                        only=[n], after=None, venue=venue, api=False, max=args.max, all_projects=False,
-                        dry_run=False, json=True, skip_local=False, defer_after=False, handoff=None,
-                        handoff_deadline=None, driver_from=driver_from, sweep_ticket=None,
-                    )
-                    fresh = load_runs(strict=True)
-                    data, failed_any = dispatch_repo(
-                        repo, retry_args, routing, fresh, inactive_runs(fresh, agents), watchdog=True,
-                        save_run_fn=save_run_fn,
-                    )
+                    venue, data, failed_any = watchdog_dispatch(repo, driver, args, inactive, [n], save_run_fn)
                     if data.get("launched"):
                         restarted.append({"repo": repo.name, "ticket": n, "driver": venue if venue in ("codex", "gemini") else "claude",
                                           "run": data["launched"][0]["id"]})
@@ -1127,36 +1158,33 @@ def cmd_watchdog(args, *, save_run_fn=None):
                     blocked.append({"repo": repo.name, "ticket": n, "why": why})
 
             # Opted-in autodispatch repos (any driver: claude, codex, or gemini) continue ready tickets too.
-            if setting_from(AUTODISPATCH, committed_env(repo.main)) == "1" and not args.dry_run:
+            if not queue_on and setting_from(AUTODISPATCH, committed_env(repo.main)) == "1" and not args.dry_run:
                 choice = drivers.resolve_driver(repo.main, owner=True)
                 if not choice["problem"]:
                     try:
-                        fresh = load_runs(strict=True)
-                        venue, driver_from = _resolve_watchdog_venue(repo, choice["driver"], fresh, dry_run=False)
-                        dispatch_budget(venue)
-                        auto_args = argparse.Namespace(
-                            only=None, after=None, venue=venue, api=False, max=args.max, all_projects=False,
-                            dry_run=False, json=True, skip_local=False, defer_after=False, handoff=None,
-                            handoff_deadline=None, driver_from=driver_from, sweep_ticket=None,
-                        )
-                        data, _ = dispatch_repo(
-                            repo, auto_args, routing_of(repo), fresh, inactive_runs(fresh, agents), watchdog=True,
-                            save_run_fn=save_run_fn,
-                        )
+                        venue, data, _ = watchdog_dispatch(repo, choice["driver"], args, inactive,
+                                                           save_run_fn=save_run_fn)
                         for n, why in ((s["number"], s["why"]) for s in data["skipped"]):
                             if why == stopped_why(n) and n not in told and not as_json:
                                 print(f"skip #{n}: {why}", flush=True)
-                        ours = [r for r in fresh if of_repo(r, repo)]
-                        for n in data["at_limit"]:      # those the loop above did not stop: a last run that ended `ok`
-                            if not any(e["repo"] == repo.name and e["ticket"] == n for e in exhausted):
-                                exhausted.append(_watchdog_exhausted(repo, latest_runs(ours)[n],
-                                                                     counted_tries(ours)[n], False))
+                        # Those the loop above did not stop: a last run that ended `ok`.
+                        alert_at_limit(repo, data["at_limit"], exhausted)
                         for launched_rec in data.get("launched") or []:
                             restarted.append({"repo": repo.name, "ticket": launched_rec["ticket"],
                                               "driver": venue if venue in ("codex", "gemini") else "claude",
                                               "run": launched_rec["id"]})
                     except Problem as err:
                         warn(f"watchdog: {repo.name}: {err}")
+
+        queue = None
+        if queue_on and (args.dry_run or args.repo):
+            why = "a dry run has no pass" if args.dry_run else "--repo is for one project, a pass is for all"
+            queue = {"started": [], "not_started": [], "why": why}
+        elif queue_on:
+            queue = manager_queue.run_pass(args, agents, inactive, exhausted, save_run_fn)
+            if not as_json:
+                for row in queue["not_started"]:
+                    print(f"queue: {row['line']} is not started: {row['why']}", flush=True)
 
         at = iso(now())
         unread = [name for name, repo in tried if repo is None or repo.main in unread_mains()]
@@ -1170,11 +1198,17 @@ def cmd_watchdog(args, *, save_run_fn=None):
             "unread": unread,
             "projects": len(tried),
         }
+        if queue:
+            report["queue"] = queue
         parts = []
         if rolled_back:
             parts.append(f"rolled back {len(rolled_back)}")
         if restarted:
             parts.append(f"{'would restart' if args.dry_run else 'restarted'} {len(restarted)}")
+        if queue and queue["started"]:
+            parts.append(f"the queue started {', '.join(queue['started'])}")
+        elif queue and queue["why"]:
+            parts.append(f"the queue started nothing ({queue['why']})")
         if exhausted:
             parts.append(f"exhausted {len(exhausted)}")
         if blocked:

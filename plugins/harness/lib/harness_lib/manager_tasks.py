@@ -54,7 +54,8 @@ EDGE = r"[^\w\s\0]*"
 UNDATED = dt.datetime.max.replace(tzinfo=dt.timezone.utc)   # a message of unknown age can be the newest
 NAME = 80                           # characters of a chat's name
 # The marks of the calling session, which would make the chat count as that tool's or that project's.
-MARKS = ("HARNESS_ACTIVE_CLI", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "HARNESS_SESSION_PROJECT")
+MARKS = ("HARNESS_ACTIVE_CLI", "CODEX_THREAD_ID", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID",
+         "HARNESS_SESSION_PROJECT")
 
 
 # --------------------------------------------------------------- the owner's words
@@ -186,8 +187,7 @@ def start_waiting():
             return mains[each["path"]]
         agents = Agents()           # before the runs are read, and Claude is asked after both
         inactive = inactive_runs(load_runs(strict=True), agents)
-        ended = {task["id"] for task in agents.tasks
-                 if task["state"] == "started" and chat_state(task, agents) == "ended"}
+        ended = ended_chats(agents)
         while True:
             task = admit(project_of, inactive, ended, why)
             if task is None:
@@ -204,8 +204,21 @@ def start_waiting():
     return started, why
 
 
-def admit(project_of, inactive, ended, why):
-    """The oldest task or ticket that waits and may have a free place. The task is `starting` from here on; the dispatch
+def ended_chats(agents):
+    """The ids of the started tasks whose chat has ended by Claude's list."""
+    return {task["id"] for task in agents.tasks if task["state"] == "started" and chat_state(task, agents) == "ended"}
+
+
+def start_task(task_id, project, agents, inactive):
+    """Start one waiting task of the registered `project`, for the pass of the queue (#940): None, or why it is not
+    started."""
+    why = {}
+    task = admit(lambda _: project, inactive, ended_chats(agents), why, only=task_id)
+    return launch_chat(task) if task else why.get(task_id, "it does not wait any more")
+
+
+def admit(project_of, inactive, ended, why, only=None):
+    """The oldest task or ticket, or the task `only`, that waits and may have a free place. The task is `starting` from here on; the dispatch
     of a ticket takes the place itself. None when none can start; `why` then has the reason of each. `ended`: the tasks
     whose chat has ended by Claude's list, which is written down for the time when Claude does not answer."""
     with dispatch_lock():
@@ -216,7 +229,7 @@ def admit(project_of, inactive, ended, why):
                 task = {**task, "state": "ended"}
             if task is not stored:
                 save_task(task)
-            if task.get("state", "waiting") != "waiting" or task["id"] in why:
+            if task.get("state", "waiting") != "waiting" or task["id"] in why or only not in (None, task["id"]):
                 continue
             try:
                 reason = "its project is on hold" if folder_of(project_of(task)) in on_hold else None
