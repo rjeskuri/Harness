@@ -167,7 +167,7 @@ def codex_bindings(role):
             for path in (folder / f"role-{role}.md", folder / "common.md") if path.exists()]
 
 
-class GeminiWriters(RoleFixture):
+class GeminiWriterFixture(RoleFixture):
     """A ticket worktree on t/12-role, a copied plugin whose harness-gemini check verifies an accept-edits writer
     tuple, and the synthetic agy on HARNESS_AGY and PATH."""
 
@@ -351,7 +351,8 @@ class GeminiWriters(RoleFixture):
         self.assertEqual(self.git(self.linked, "log", "-1", "--format=%s"), subject)
         self.assertEqual(self.changed(), set())
 
-    # ----------------------------------------------------------- tests
+
+class GeminiWriters(GeminiWriterFixture):
     def test_verified_gemini_tests_and_code_settle_externally(self):
         base = self.head()
         self.agy_state(edits={"tests/test_widget.py": FAILING}, reply="Add widget tests (#12)\n\nOne failing case.")
