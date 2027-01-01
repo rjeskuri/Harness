@@ -16,7 +16,7 @@ Merged on main and in effect on the owner's Mac.
 - **Guards**: no work on main, no source edit before a failing test, read-only roles stay read-only, backup before a destructive command, and one merge rule for `harness-pr land` and a plain merge.
 - **Three CLIs**: they share the owner rules. Claude runs the loop. Codex is verified as ticket writer and reviewer. Gemini has its guards, but supervised Gemini writer and reviewer runs are refused until it is verified again.
 - **Scheduled jobs**: the watchdog every 5 minutes, the digest at 08:30, and a nightly disk cleanup that also files this repository's dead-code ticket. The hourly dispatch job exists but is not installed.
-- **Bug list**: bugs are noted in one line, review findings by themselves. The digest job groups the lines and checks new or grown patterns against the code. A real one is proposed with the command that plans its fix.
+- **Bug list**: bugs are noted in one line, review findings by themselves. The digest job groups the lines and checks new or grown patterns against the code. A real one is proposed with the command that plans its fix. This repository's list was first grouped on 2027-01-01 (#873).
 - **Golden documents**: `harness-golden check` reports a missing page, dead links, gone paths and a set that fell behind the code.
 - **Manager**: one numbered list over all registered projects (needs you, running, next, done), a pane that keeps it open, a hold per project, and a chat that takes a new task in the owner's typed words.
 
@@ -24,7 +24,6 @@ Merged on main and in effect on the owner's Mac.
 
 - The manager does not answer a ticket or a waiting chat for the owner (#918, #920), approve a small plan by code (#942) or start approved work from one queue (#919, #940, #944). Epic #912.
 - The session brief that the start hook prints does not yet name this page (#954), no pull request is refused for leaving it behind (#959), and there is no nightly review (#962, #963, #965). Epic #947.
-- This repository's bug list has not been grouped yet: loading the bug trial's lines and proving a scheduled run are unfinished (#873).
 - The results of the look at risky changes that merged unreviewed (#834) include defects still open as proposed tickets.
 
 ## How the parts fit
