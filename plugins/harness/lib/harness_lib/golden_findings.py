@@ -2,11 +2,12 @@
 no longer agree, in `<git common dir>/harness-golden/findings.json`, one file for the main checkout and every linked
 worktree, never in git status. See docs/design.md (State).
 
-The file is {"findings": [...], "reviewed": {"sha", "at"}}, `reviewed` being the commit of the last review whose answer
-was good and the time that it was stored; keys this version does not know stay. A finding has `number`, `kind`, `title`,
-`change`, `private`, `proof` ([{"at": "<path>:<line>", "quote"}]), `sha`, the commit it was proven in, `state` (`open`,
-`closed`: it no longer holds, `dropped`: the owner ended it) and `why` it ended, null while it is open. An ended finding
-stays, so its number is never given again.
+The file is {"findings": [...], "reviewed": {"sha", "at"}, "last_run": {"at", "outcome", "reason"}}. `reviewed` is the
+commit of the last review whose answer was good and the time that it was stored, `last_run` how the last review ended,
+also one that stored no answer. Keys this version does not know stay. A finding has `number`, `kind`, `title`, `change`,
+`private`, `proof` ([{"at": "<path>:<line>", "quote"}]), `sha`, the commit it was proven in, `state` (`open`, `closed`:
+it no longer holds, `dropped`: the owner ended it) and `why` it ended, null while it is open. An ended finding stays, so
+its number is never given again.
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -103,6 +104,14 @@ def drop(path, number, why):
         finding.update(state="dropped", why=why)
         _write(path, data)
     return finding
+
+
+def note_run(path, outcome, reason=None):
+    """Write that a review ended now without an answer to store, and change nothing else."""
+    with bugs.lock(path):
+        data = _load(path)
+        data["last_run"] = {"at": bugs.now(), "outcome": outcome, "reason": reason}
+        _write(path, data)
 
 
 # --------------------------------------------------------------- an answer
@@ -235,5 +244,6 @@ def review(repo, text, sha=None):
                 stored.append(finding)
                 done["new"].append(finding)
         data["reviewed"] = {"sha": sha, "at": now}
+        data["last_run"] = {"at": now, "outcome": "reviewed", "reason": None}
         _write(path, data)
     return done

@@ -307,7 +307,19 @@ A commit that makes no document wrong can say so, and then does not count: a lin
 
 Once the page is on main, a ticket's pull request that changes source needs one of the two: a change to a golden document, or that line in one of its commits. Without either, `harness-pr open` refuses before it pushes, and `harness-pr ready` refuses to mark the pull request ready. The pull request shows under Documents which of the two it is. The tools do not judge the reason; the reviewer does. Commits outside tickets are never blocked.
 
-What `check` cannot see, such as a page that says 05:30 where the code says 06:00, is for a review to find. Its findings are kept in `.git/harness-golden/findings.json`, on this Mac only and never committed, one file for all worktrees. Nothing runs such a review by itself yet: `harness-golden review --answer <file>` takes an answer that somebody else's look gave, and stores a finding only when it quotes at least two places and every quote stands at its line in the code that was reviewed. It stores at most five new ones at a time and never one that it already has or that you dropped. A finding whose quotes are all gone is closed by itself. The commit then counts as reviewed, also when nothing was found.
+What `check` cannot see, such as a page that says 05:30 where the code says 06:00, is for a review to find. `harness-golden review` asks Claude once to compare the documents on the project's main branch with its code, and prints how many findings are new, closed and refused. Claude runs on your subscription and can only answer: it has no tools, and no file, branch, commit or ticket of the project changes. It is stopped after 900 seconds, or after `--timeout <seconds>`.
+
+A finding is stored only when it quotes at least two places and every quote stands at its line in the commit that was reviewed. At most five new ones are stored at a time, and never one that is already there or that you dropped. A finding whose quotes are all gone is closed by itself. The commit then counts as reviewed, also when nothing was found. The findings are kept in `.git/harness-golden/findings.json`, on this Mac only and never committed, one file for all worktrees.
+
+Nothing runs the review by itself yet. `harness-golden review --due` asks Claude only when there is something to do. Otherwise it says why not and exits 0:
+
+| It says | Meaning |
+|---|---|
+| unchanged | The main branch is still at the commit of the last review |
+| no page | The main branch has no `docs/golden.md` |
+| off | The project's committed `.claude/settings.json` has `"HARNESS_GOLDEN_REVIEW": "off"` under `env` |
+
+Without `--due` it asks Claude also when the project is unchanged or the setting is `off`. A review that fails, for example while the subscription is used up, says why and stores no finding, and the next one covers the same changes. The time, outcome and reason of the last run are in the findings file, under `last_run`. When somebody else's look gave an answer, `harness-golden review --answer <file>` stores it in the same way.
 
 `harness-golden review --print` shows exactly what such a review is sent, and starts no model: the task, the golden documents and `CLAUDE.md`, the committed `env` settings, the open tickets, the open and dropped findings, and the files that open findings name or that changed since the last review. All of it is from the main branch's last commit, which the prompt names; give that commit to `review --answer` with `--sha` when main may have moved on meanwhile. It is at most 600,000 bytes, so of a large document only the sections that matter go, and the end says how much was left out, with the first 20 paths. Files that are not committed, `.env` files, keys, `data/` and vendored folders, paths in `HARNESS_SENSITIVE_PATHS` and files with text that looks like a secret are never in it, golden documents included, nor are the values of settings whose name has `TOKEN`, `KEY`, `SECRET` or `PASSWORD`. When the settings that name the private paths cannot be read, it prints nothing but the reason.
 

@@ -1,4 +1,6 @@
-"""What the daily review of the golden documents is sent: the prompt of `harness-golden review --print` (#960).
+"""The daily review of the golden documents: the one tool-free Claude run behind `harness-golden review` (#962) and what
+it is sent, which `review --print` shows (#960). golden_findings.py checks and stores the answer, and nothing is locked
+while Claude works.
 
 All that the reviewer knows is this prompt, and all of it passes a filter: files and documents only through snapshot.py,
 every other text through prompt_text.py. It is read from one commit of the main branch. Of the working files only the
@@ -9,19 +11,22 @@ Standard library only; works with the python3 from Xcode's command line tools (3
 """
 from __future__ import annotations
 
+from contextlib import suppress
+from functools import cached_property
 import json
 import os
 import re
 import subprocess
 
-from harness_lib import bugs, golden, golden_findings as store, snapshot
+from harness_lib import bugs, claude_role, golden, golden_findings as store, snapshot
 from harness_lib.backups import SETTING, sensitive_patterns
-from harness_lib.claude_ask import stoppable
+from harness_lib.claude_ask import TIMEOUT, ask, stoppable
 from harness_lib.cli import Problem
 from harness_lib.issues import Issues, Rest
 from harness_lib.prompt_text import clean, file_of, numbered, place
-from harness_lib.settings import patterns
+from harness_lib.settings import patterns, setting_from
 from harness_lib.text import one_line
+from harness_lib.work_budgets import subscription_hold
 
 LIMIT = 600_000  # bytes of the whole prompt as it is printed
 WHOLE = 60_000  # bytes up to which a document is sent whole
@@ -31,6 +36,7 @@ MOST_PATHS = 20  # paths named of what is left out
 # the two lists of paths at the end, and the most of each of those lists.
 SETTINGS, TICKETS, FINDINGS, FILES, FRAME, NAMES = 30_000, 120_000, 60_000, 150_000, 20_000, 6_000
 RULES = "CLAUDE.md"
+SWITCH = "HARNESS_GOLDEN_REVIEW"  # the committed setting whose `off` ends the `--due` runs
 WITHHELD = re.compile("TOKEN|KEY|SECRET|PASSWORD", re.I)  # in the name of a setting
 HEADING = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
 INSTRUCTIONS = f"""You compare a software project with what its documents say about it. You have no tools: this message is all you get.
@@ -108,7 +114,14 @@ class _Project:
             self.env = snapshot.pinned_env(self.top, self.sha)
         except ValueError:
             raise Problem(f"cannot read the settings in .claude/settings.json of the commit {self.sha}") from None
-        self.private = _private(self.main, self.env)
+
+    @cached_property
+    def private(self):
+        """The patterns of the paths that are kept back. They are read only when something is to be sent."""
+        return _private(self.main, self.env)
+
+    def has_page(self):
+        return golden.ENTRY in golden.read_entries(self.top, self.sha)
 
     def clean(self, text):
         return clean(text, self.private)
@@ -298,3 +311,47 @@ def prompt(repo):
             return _prompt(_Project(repo))
         except Exception as err:
             raise Problem(bugs.reason(err)) from None
+
+
+# --------------------------------------------------------------- the run
+def _idle(project, reviewed):
+    """Why a `due` run has nothing to do, None when it has; `reviewed` is the commit of the last review."""
+    if (setting_from(SWITCH, project.env) or "").lower() == "off":
+        return "off"
+    if not project.has_page():
+        return "no page"
+    return "unchanged" if reviewed == project.sha else None
+
+
+def _run(repo, due, timeout):
+    """`run` without what it does on a failure."""
+    path = store.findings_path(repo)
+    reviewed = store.reviewed(path)      # before all else: without a file that can be read no model starts
+    project = _Project(repo)
+    idle = _idle(project, reviewed) if due else None
+    if idle:
+        store.note_run(path, idle)
+        return {"outcome": idle, "reason": None}
+    if not project.has_page():
+        raise Problem(f"no page: the main branch has no {golden.ENTRY}")
+    subscription_hold()
+    binary = claude_role.executable()
+    answer = ask(_prompt(project), binary, timeout)
+    return {"outcome": "reviewed", "reason": None, **store.review(project.top, answer, project.sha)}
+
+
+def run(repo, due=False, timeout=TIMEOUT):
+    """Have Claude review the project that holds the folder `repo`, with `due` only when there is something to do, and
+    store what its answer proves. Gives what `--json` prints: `outcome` and `reason`, for a review also what
+    `store.review` gives. A failure is an outcome too: the findings file says why, unless it cannot be read."""
+    with stoppable():
+        try:
+            return _run(repo, due, timeout)
+        except BaseException as err:      # whatever it is, a run that nobody watches has to leave its reason
+            stopped = not isinstance(err, Exception)
+            reason = "the run was told to stop" if stopped else bugs.reason(err)
+            with suppress(Exception):      # a reason that cannot be written is still told
+                store.note_run(store.findings_path(repo), "failed", reason)
+            if stopped:
+                raise
+    return {"outcome": "failed", "reason": reason}

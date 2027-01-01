@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """
-Tell whether a project's golden documents, docs/golden.md first, are there and keep up with its code, print what the
-daily review is sent, and keep what it found, in <git common dir>/harness-golden/findings.json. It sends nothing of a
-file that is not committed, fetches nothing and writes only that file. Contract: docs/contracts/bin-tools.md,
-harness-golden.
+Tell whether a project's golden documents, docs/golden.md first, are there and keep up with its code, let Claude review
+them against the code, and keep what it found, in <git common dir>/harness-golden/findings.json. It sends nothing of a
+file that is not committed, fetches nothing and writes only that file in the project. Contract:
+docs/contracts/bin-tools.md, harness-golden.
 
 Usage:
     harness-golden check [--repo PATH] [--json]       # one project, at HEAD
     harness-golden check --all-projects [--json]      # every registered project, at its main branch
+    harness-golden review [--due] [--timeout SECONDS] [--repo PATH] [--json]      # let Claude review the main branch;
+                                                      # --due: only when that is on, has the page and has changed
     harness-golden review --print [--repo PATH]       # the whole prompt of a review; starts no model
     harness-golden review --answer FILE [--sha SHA] [--repo PATH] [--json]      # store what a reviewer's answer proves
     harness-golden list [--all] [--repo PATH] [--json]      # the open findings; --all also those that have ended
@@ -16,6 +18,7 @@ Usage:
 """
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 
@@ -68,14 +71,36 @@ def row(finding):
     return f"{finding['number']}. {finding['title']} [{', '.join(marks)}]"
 
 
+def seconds(text):
+    """An argparse `type=`: a whole number of seconds, at least 1. The error does not repeat `text`, which may be
+    anything, a secret too."""
+    if not (text.isascii() and text.isdigit() and int(text)):
+        raise argparse.ArgumentTypeError("not a positive number of seconds")
+    return int(text)
+
+
 def cmd_review(args):
-    if args.print:
-        if args.sha or args.json:
-            raise Problem("review --print takes neither --sha nor --json")
+    asks = not args.print and args.answer is None
+    if not asks and (args.due or args.timeout is not None):
+        raise Problem("--due and --timeout are for a run of Claude, not for --print or --answer")
+    if args.print and (args.sha is not None or args.json):
+        raise Problem("review --print takes neither --sha nor --json")
+    if asks and args.sha is not None:
+        raise Problem("--sha is for --answer; a run of Claude reviews the main branch")
+    if args.answer is not None:
+        done = golden_findings.review(args.repo, read_answer(args.answer), args.sha)
+    else:
         from harness_lib import golden_review      # here, because its imports would slow the other commands down
-        print(golden_review.prompt(args.repo))
-        return
-    done = golden_findings.review(args.repo, read_answer(args.answer), args.sha)
+        if args.print:
+            print(golden_review.prompt(args.repo))
+            return
+        done = golden_review.run(args.repo, args.due, args.timeout or golden_review.TIMEOUT)
+        if done["outcome"] != "reviewed":
+            if done["outcome"] != "failed" or args.json:
+                emit(args.json, done, done["outcome"])
+            if done["outcome"] == "failed":
+                raise Problem(done["reason"])
+            return
     counts = [f"{len(done[key])} {key}" for key in ("new", "closed", "refused")]
     counts += [f"{done[key]} {words}" for key, words in (
         ("known", "already known"), ("left", f"left out, over the limit of {golden_findings.MOST}"),
@@ -117,12 +142,16 @@ def main():
     which.add_argument("--all-projects", action="store_true", help="every registered project, at its main branch")
     check.add_argument("--json", action="store_true", help="print JSON")
     check.set_defaults(func=cmd_check)
-    review = sub.add_parser("review", help="print what a reviewer is sent, or store what an answer found, as far as "
-                                           "its quotes prove it")
-    step = review.add_mutually_exclusive_group(required=True)
+    review = sub.add_parser("review", help="compare the documents with the code: ask Claude, print what it would get, "
+                                           "or store what an answer found, as far as its quotes prove it")
+    step = review.add_mutually_exclusive_group()
     step.add_argument("--print", action="store_true", help="print the whole prompt and start no model")
-    step.add_argument("--answer", metavar="FILE", help="the answer, as JSON")
-    review.add_argument("--sha", help="the commit that was reviewed (default: the project's main branch)")
+    step.add_argument("--answer", metavar="FILE", help="store this answer, a JSON file")
+    review.add_argument("--sha", help="with --answer: the commit that was reviewed (default: the project's main "
+                                      "branch)")
+    review.add_argument("--due", action="store_true", help="ask Claude only when the main branch has the page, has "
+                                                           "changed since the last review and does not turn it off")
+    review.add_argument("--timeout", metavar="SECONDS", type=seconds, help="stop Claude after this time (default: 900)")
     listing = sub.add_parser("list", help="print the open findings of the daily review")
     listing.add_argument("--all", action="store_true", help="also the closed and dropped ones")
     show = sub.add_parser("show", help="print one finding with its proof")
