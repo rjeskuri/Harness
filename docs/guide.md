@@ -273,13 +273,37 @@ The sandbox stays out of `projects.json`.
 | No notifications | `brew list terminal-notifier`; allow it under System Settings, Notifications; check that a Focus mode is not hiding banners |
 | Everything misbehaves | `"disableAllHooks": true` in the project's `.claude/settings.local.json` pauses its hooks. `claude doctor` checks the install |
 
+## The golden page
+
+`docs/golden.md` says what is true of the project now, for a reader who knows nothing else about it. It holds:
+
+- the goal;
+- what is live now;
+- how the parts fit together;
+- the decisions in force, each with its date;
+- dead ends: what was tried and given up, and why;
+- where everything else is.
+
+Headings are up to you; nothing checks them. When other documents must stay true as well, name them all in the project's committed `.claude/settings.json`: `"HARNESS_GOLDEN_DOCS": "docs/golden.md,docs/design.md"` under `env`. The entries are globs.
+
+`harness-golden check` tells whether the page is there and keeps up, and `harness-golden check --all-projects` does it for the main branch of every registered project. It counts only what is committed, and reports:
+
+| It says | What to do |
+|---|---|
+| no docs/golden.md | Write the page and commit it |
+| dead link | The link's target is not in the repository: correct the link or take it out |
+| gone path | A path in backticks was in the repository once and is not any more: name what replaced it |
+| stale | 10 or more source commits came after the last change to the documents: read them against the code and update what is wrong |
+
+A commit that makes no document wrong can say so, and then does not count: a line of its own in the message, `Docs: none, because <reason>`. Tests, exempt files and merges never count.
+
 ## Habits
 
 - Put work on the board before it starts. Anything bigger than a quick fix goes through `/harness:plan`.
 - Run unfamiliar or risky tickets with `/harness:work <n>` in a session you watch. Dispatch the rest.
 - Answer needs-input tickets and decide on parked ones the same day. Each waiting ticket holds a worktree.
 - Note a bug in one line when you see it and do not fix it on the spot, unless it is critical: it loses or exposes data, touches money or a live system, or blocks the work in hand. The cause of a whole pattern is then fixed once, after your yes. Name the kind of mistake first: `harness-bugs add "<text>" --at <path>:<line>`. The lines are in the project's `bugs.md`, inside `.git`, so they are never committed: `harness-bugs list` prints them and `harness-bugs path` says where the file is. You can also type `- <text>` under "Not grouped" there; the next `add`, `group` or `check` gives it an id and a date. Lines of the same kind stand together as a numbered pattern, with the one change that would remove the kind: `harness-bugs list` prints the largest pattern first, and `harness-bugs show <n>` prints one (`--public` leaves the private lines out, for a public board). `harness-bugs group` asks Claude, on your subscription, which open lines are the same kind, checks the answer and applies it. When nothing is new it asks nobody, and with `--due` it waits until two days after the last success. When it fails, the patterns stay as they were and a `Failed:` line at the top of the file says why. Private lines go to Claude too. `--fresh` starts the patterns again. To group without that run, `harness-bugs group --print` gives what is needed, and `harness-bugs group --answer <file>` checks a grouping and applies it, or changes nothing. `/harness:plan fix bug pattern <n>` plans one fix for the whole pattern. When the pattern needs it, an agent first checks it in the code: `harness-bugs check <n> --answer <file>` stores the result, takes out the lines that do not belong, for good, and notes the other places with the same mistake. A pattern that is only a topic keeps its lines but takes no new one, and no fix is planned for it. You can have this check done before you plan anything: `harness-bugs check <n>` asks Claude, on your subscription and without tools, and stores the answer the same way, and `harness-bugs check --due` does it for the two largest patterns that need it (`--max <k>` for another number). Claude gets the pattern's lines, private ones too, the titles of the open tickets, and committed files: those the lines name, then others in the same folders. It never gets a file that is not committed, `.env` files, keys, data folders, the paths in `HARNESS_SENSITIVE_PATHS` or a file with text that looks like a secret; `harness-bugs check <n> --print` shows all that it would get, without asking. When a check fails, it says why and stores no verdict, so the pattern still needs its check. Private lines never go into a ticket: you are told how many there are, and when all of them are private no ticket is made. After the fix, `harness-bugs fixed <n>` notes the day; `harness-bugs list` then says how many later bugs of that kind there were. The daily digest shows each project's three largest patterns with the change for each, never a topic, and a fixed one only when later bugs joined it. It also says when the last grouping is more than four days old, and why. Review findings need no `add`: the reviewer names each one's kind of mistake, which becomes a line marked `review`, and it goes away when you dismiss the finding. When a review warns that it could not write them, repair the file and run `harness-bugs sync`.
-- Where a project has `docs/golden.md`, sessions read it first, and a change that makes a golden document wrong changes it in the same pull request.
+- Where a project has `docs/golden.md`, sessions read it first, and a change that makes a golden document wrong changes it in the same pull request. [The golden page](#the-golden-page) says what belongs there.
 - One session per project. `/clear` between unrelated tasks, with `/harness:handoff` first when you stop mid-task.
 - Keep each project's `CLAUDE.md` under about 60 lines. `/harness:learn` turns a session's corrections into proposed chore tickets; promote the ones you agree with. It also reads the PR review findings, PR comments and parks since its last run, and `/harness:standup` reminds you after 7 days.
 - Never loosen a test to get a PR through. A wrong test goes back to the test-author with the reason.

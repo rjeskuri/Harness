@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""
+Tell whether a project's golden documents, docs/golden.md first, are there and keep up with its code. It reads
+committed files only, fetches nothing and writes nothing. Contract: docs/contracts/bin-tools.md, harness-golden.
+
+Usage:
+    harness-golden check [--repo PATH] [--json]       # one project, at HEAD
+    harness-golden check --all-projects [--json]      # every registered project, at its main branch
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+_LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+try:
+    from harness_lib import golden
+    from harness_lib.cli import Parser, emit, run_main
+    from harness_lib.registry import load_registry
+except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
+    sys.exit(f"harness-golden: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
+
+
+def render(entry):
+    """One project as text: its state, then a line for each finding."""
+    if "skipped" in entry:
+        return f"{entry['project']}: skipped, {entry['skipped']}"
+    behind = entry["commits_behind"]
+    state = ["ok" if entry["ok"] else "not ok"]
+    if entry["missing"]:
+        state.append(f"no {golden.ENTRY}")
+    if behind is not None:
+        state.append(f"{behind} source commit{'' if behind == 1 else 's'} behind")
+    if entry["stale"]:
+        state.append("stale")
+    lines = [f"{entry['project']}: {', '.join(state)} (at {entry['sha'][:10]})"]
+    for kind, key in (("dead link", "dead_links"), ("gone path", "gone_paths")):
+        lines += [f"  {found['at']}: {kind} {found['target']}" for found in entry[key]]
+    return "\n".join(lines)
+
+
+def cmd_check(args):
+    if args.all_projects:
+        data = golden.check_all(load_registry())
+        emit(args.json, data, "\n".join(map(render, data)) or "no registered projects")
+    else:
+        data = golden.check(args.repo)
+        emit(args.json, data, render(data))
+
+
+def main():
+    parser = Parser(prog="harness-golden", description="Are a project's golden documents there, and do they keep up "
+                                                       "with its code?")
+    sub = parser.add_subparsers(dest="command", required=True)
+    check = sub.add_parser("check", help="report a missing page, dead links, gone paths and how many source commits "
+                                         "the documents are behind")
+    which = check.add_mutually_exclusive_group()
+    which.add_argument("--repo", metavar="PATH", default=".", help="the project (default: the current directory)")
+    which.add_argument("--all-projects", action="store_true", help="every registered project, at its main branch")
+    check.add_argument("--json", action="store_true", help="print JSON")
+    check.set_defaults(func=cmd_check)
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    run_main("harness-golden", main)
