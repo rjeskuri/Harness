@@ -32,8 +32,8 @@ from harness_lib.issues import Issues, Rest
 from harness_lib.manager_chats import stored_queue
 from harness_lib.manager_runs import Machine, chat_plans, last_answer, ticket_record
 from harness_lib.merge_rule import main_env
-from harness_lib.owner_comments import (MARKER, NEEDS_INPUT, author_login, fetch, is_question, question_text,
-                                        replies_since)
+from harness_lib.owner_comments import (MARKER, NEEDS_INPUT, author_login, fetch, is_question, last_asked,
+                                        question_text, replies_since)
 from harness_lib.paths import canonical_path
 from harness_lib.pr_core import PARKED, TICKET_BRANCH
 from harness_lib.registry import load_registry
@@ -500,7 +500,7 @@ def _listing(evening=False, github=None):
     asking = threading.Thread(target=agents.get, args=(True,))      # Claude is asked beside GitHub
     asking.start()
     # The reading that the pane gives can be older than the line of a new ticket, so it closes none.
-    lines = [] if github else stored_queue()["lines"]
+    lines, queue_on = [] if github else stored_queue()["lines"], stored_queue()["on"]
     github, held = github or read_github(registry, tool), folders_on_hold()
     asking.join()
     machine = Machine(agents)
@@ -595,7 +595,8 @@ def _listing(evening=False, github=None):
                     **run_row(name, main, n, record, issues), "id": f"done:{name}#{n}", "ended_at": ended,
                     "result": clean(how) + (f", {board.state(n)}" if board else "")}))
         if board and not hold:
-            tries = counted_tries(machine.records.get(main, []))
+            asked = {n: last_asked(as_list(i["comments"]), board.login) for n, i in issues.items() if queue_on}
+            tries = counted_tries(machine.records.get(main, []), asked)
             forgotten += [{"project": name, "ticket": n, "tries_used": tries.get(n, 0) >= REDISPATCH_MAX}
                           for n, names in board.labels.items() if n not in shown and "epic" not in names
                           and names & STARTED]

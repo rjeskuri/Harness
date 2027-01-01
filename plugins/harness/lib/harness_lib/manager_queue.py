@@ -1,28 +1,53 @@
 """The pass of the queue (#940): while `harness-manager queue` is on, each tick of `harness-work watchdog` starts the
-lines of the owner's order, over all registered projects, until no worker's place is free.
+lines of the owner's order, over all registered projects, until no worker's place is free. `harness-manager start`, and
+with it every other start, makes the same pass at once (#944, start_pass).
 
 run_pass() takes the lines as Next shows them (manager.py), from the top. A ticket starts as the watchdog starts one
 (work_dispatch.py's watchdog_dispatch), a stored task as `harness-manager start` does (manager_tasks.py's start_task).
 Both look for a free place again under the dispatch lock. A line that cannot start now keeps its place, and the next one
-is tried. cmd_watchdog loads this module only while the queue is on. Contract: docs/contracts/bin-tools.md, watchdog.
+is tried. This module is loaded only while the queue is on. Contract: docs/contracts/bin-tools.md, watchdog.
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
 
 from __future__ import annotations
 
+import argparse
+
 from harness_lib import drivers, manager
 from harness_lib.cli import Problem
 from harness_lib.manager_state import folder_behind, folder_of, holds
-from harness_lib.manager_tasks import start_task
+from harness_lib.manager_tasks import leave_caller, start_task
 from harness_lib.registry import load_registry
 from harness_lib.repo import main_checkout
 from harness_lib.text import one_line
-from harness_lib.work_core import issues, warn
+from harness_lib.work_core import ALL_PROJECTS_MAX, issues, warn
 from harness_lib.work_dispatch import (_watchdog_repo as listed_repo, active_runs, alert_at_limit, capacity_hold,
-                                       dispatch_budget, machine_capacity, memory_pressure, pressure_hold,
-                                       watchdog_dispatch)
-from harness_lib.work_runs import load_runs
+                                       clear_mark, dispatch_budget, inactive_runs, machine_capacity, memory_pressure,
+                                       pass_asked, pressure_hold, watchdog_dispatch, watchdog_lease)
+from harness_lib.work_runs import Agents, load_runs, sweep
+
+
+def start_pass():
+    """The pass of `harness-manager start` (#944), and one more each time that somebody asked for it meanwhile: the
+    report of run_pass(), with what all of them started. While another process makes a pass, that one is asked for one
+    more, and `why` says so."""
+    report = {"started": [], "not_started": [], "why": None}
+    try:
+        leave_caller(of_any_project=True)
+        first = True
+        while first or pass_asked():
+            with watchdog_lease(mark=True) as mine:
+                if not mine:
+                    return {**report, "why": "a pass of the watchdog is running, and it makes one more before it ends"}
+                clear_mark()
+                agents, records = Agents(), load_runs(strict=True)
+                sweep(records, agents, True)
+                found = run_pass(argparse.Namespace(max=ALL_PROJECTS_MAX), agents, inactive_runs(records, agents), [])
+            report, first = {**found, "started": report["started"] + found["started"]}, False
+    except (Problem, OSError) as err:
+        report["why"] = one_line(err)
+    return report
 
 
 def held_folders():
