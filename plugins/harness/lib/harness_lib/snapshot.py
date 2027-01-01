@@ -9,7 +9,7 @@ Standard library only; works with the python3 from Xcode's command line tools (3
 """
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
@@ -126,18 +126,21 @@ def content_category(content):
     return "secret_content" if has_secret(text) else None
 
 
+def tree(repo, sha):
+    """(path, mode, type, object id, size) of each entry in `sha`'s whole tree, in tree order, as git prints them."""
+    for entry in git(repo, "ls-tree", "-rlz", sha).split(b"\0"):
+        if entry:
+            meta, raw = entry.split(b"\t", 1)
+            yield (os.fsdecode(raw), *(field.decode() for field in meta.split()))
+
+
 def collect(repo, sha, folder, patterns, wanted=None, unavailable=None):
     """Copy `sha`'s eligible blobs (only the paths in `wanted`, when given) into `folder` at their paths. Returns
     the supplied files in tree order, each {path, mode, oid, size, reason}, and the omitted (path, category)
     pairs. ValueError when the eligible blobs together exceed TREE_LIMIT. Discovery can collect unavailable blobs
     in a set instead of failing the snapshot."""
     files, omitted, total = [], [], 0
-    for entry in git(repo, "ls-tree", "-rlz", sha).split(b"\0"):
-        if not entry:
-            continue
-        meta, raw = entry.split(b"\t", 1)
-        mode, kind, oid, size = (field.decode() for field in meta.split())
-        name = os.fsdecode(raw)
+    for name, mode, kind, oid, size in tree(repo, sha):
         if wanted is not None and name not in wanted:
             continue
         category, why = classify(name, mode, kind, 0 if size == "BAD" and unavailable is not None else size, patterns)
@@ -170,6 +173,46 @@ def snapshot(repo, sha, folder, patterns, wanted=None):
     """`collect` as {path: mode} of the copied files and the number omitted."""
     files, omitted = collect(repo, sha, folder, patterns, wanted)
     return {f["path"]: f["mode"] for f in files}, len(omitted)
+
+
+def choose(repo, sha, patterns, limit, named=()):
+    """Files of `sha` for a prompt, whole ones of at most `limit` bytes together, each as `collect` lets it out:
+    ({path: text}, how many more did not fit, how many were kept back). First those in `named`, then the others in the
+    folders of the named ones, each time the last changed first; when that is no file at all, the last changed of the
+    whole project. The counts are of the same folders. A file that does not fit leaves its room to the next."""
+    sizes, kept = {}, set()
+    for name, mode, kind, _oid, size in tree(repo, sha):
+        # A prompt has the path too, so that must be harmless itself.
+        if name.isprintable() and not has_secret(name) and classify(name, mode, kind, size, patterns)[0] is None:
+            sizes[name] = int(size)
+        else:
+            kept.add(name)
+    folders = {os.path.dirname(name) for name in (*sizes, *kept) if name in named}
+    near = [name for name in sizes if os.path.dirname(name) in folders]
+    if near:
+        kept = {name for name in kept if os.path.dirname(name) in folders}
+    age = {}      # {path: how many paths were changed later}
+    for raw in git(repo, "log", "--format=", "--name-only", "--no-renames", "--no-show-signature", "-z", sha,
+                   "--").split(b"\0"):
+        age.setdefault(os.fsdecode(raw), len(age))
+    waiting = deque(sorted(near or sizes, key=lambda name: (name not in named, age.get(name, len(age)))))
+    chosen, room, unfit = {}, limit, 0
+    while waiting:
+        batch, left = [], room      # what fits even when `collect` lets all of it out
+        while waiting and sizes[waiting[0]] <= left:
+            batch.append(waiting.popleft())
+            left -= sizes[batch[-1]]
+        if not batch:
+            waiting.popleft()
+            unfit += 1
+            continue
+        with tempfile.TemporaryDirectory(prefix="harness-files-") as root:
+            files, omitted = collect(repo, sha, Path(root), patterns, set(batch))
+            texts = {row["path"]: (Path(root) / row["path"]).read_bytes().decode("utf-8") for row in files}
+        chosen.update((name, texts[name]) for name in batch if name in texts)
+        room -= sum(row["size"] for row in files)
+        kept.update(name for name, _category in omitted)
+    return chosen, unfit, len(kept)
 
 
 def inventory(revision, files, omitted):

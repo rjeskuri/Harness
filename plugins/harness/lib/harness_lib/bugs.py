@@ -119,6 +119,16 @@ def redact(text):
     return text
 
 
+def writable(text):
+    """`text` as it may be written or sent: on one line, without a secret-shaped value or a control character."""
+    return UNWRITABLE.sub("?", one_line(redact(text)))
+
+
+def reason(err):
+    """Why a run of Claude failed, for the exception `err`."""
+    return writable(str(err) if isinstance(err, Problem) else f"{type(err).__name__}: {err}")
+
+
 # --------------------------------------------------------------- one line
 def _opening(text):
     """Where the bracket opens that the last character of `text` closes; -1 when there is none."""
@@ -745,17 +755,43 @@ def _set_head(lines, pattern, keys):
     lines[start:end] = ["", *keys, ""]
 
 
-def check(path, number, text):
+def checkable(path, number):
+    """Pattern `number` as `show` gives it, for a look into the code; Problem when it has no line. Lines typed by hand
+    get their id first, because a result's `keep` names a line by it."""
+    pattern = show(path, number)
+    if not pattern["lines"]:
+        raise Problem(f"pattern {number} has no line to check")
+    if all(entry["id"] for entry in pattern["lines"]):
+        return pattern
+    with _lock(path):
+        lines, entries, _patterns = _load(path)
+        if _give_ids(lines, entries):
+            _write(path, lines)
+    return show(path, number)
+
+
+def _content(title, change, entries):
+    return title, change, [render(entry) for entry in entries]
+
+
+def check(path, number, text, asked=None, tickets=None):
     """Check the result in `text` of a look into the code and store it with pattern `number`, or change nothing
     (Problem). The lines that its `keep` does not name are open again and marked. When too few would stay, the pattern
-    is a topic; a topic keeps its lines and its change. {"number", "verdict", "why": what made it a topic though the
-    result says otherwise, or None, "stay", "back", "places": how many are stored, "left_out": how many do not exist,
-    "over_limit": how many exist beyond the first PLACES}."""
+    is a topic; a topic keeps its lines and its change. `asked` is what `checkable` gave before the look: when the
+    pattern is not the same any more, its number may be another one's, and the result is refused. Of the result's
+    tickets only those in `tickets` are stored, unless that is None. {"number", "verdict", "why": what made it a topic
+    though the result says otherwise, or None, "stay", "back", "places": how many are stored, "left_out": how many do
+    not exist, "over_limit": how many exist beyond the first PLACES}."""
     result = _result(text)
+    if tickets is not None:
+        result["tickets"] = [n for n in result["tickets"] if n in tickets]
     found = _existing(os.path.dirname(os.path.dirname(path)), result["places"])
     with _lock(path):
         lines, entries, patterns = _load(path)
         pattern = _numbered(patterns, number)
+        if asked and (_content(asked["title"], asked["change"], asked["lines"])
+                      != _content(pattern["title"], pattern["change"], [entries[i] for i in pattern["bugs"]])):
+            raise Problem(f"pattern {number} changed while Claude looked into the code, so nothing was stored")
         _give_ids(lines, entries)
         keep, bugs = result["keep"], {entries[i]["id"]: i for i in pattern["bugs"]}
         if not set(keep or ()) <= set(bugs):
