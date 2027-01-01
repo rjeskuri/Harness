@@ -1088,7 +1088,8 @@ def cmd_watchdog(args, *, save_run_fn=None):
     pending handoffs, and a project on hold gets none of 2 to 5; a damaged holds.json ends the tick after the sweep.
     Step 3 leaves ready tickets to the pass then, and counts tries as tries_to_limit does. When a start asked for one
     more pass during the tick, `harness-manager start` makes it after the lock is let go (#944).
-    Between 1 and 2 the places of hung runs and chats are freed then (manager_slots.py, #922).
+    Between 1 and 2 the places of hung runs and chats are freed then (manager_slots.py, #922), and after the pass one
+    notification tells what is new (manager_news.py, #941).
     The last line carries the time and calls the queues healthy only when every project could be read (#855)."""
     if args.max < 1:
         raise Problem("--max must be at least 1")
@@ -1105,7 +1106,7 @@ def cmd_watchdog(args, *, save_run_fn=None):
             clear_mark()                        # this tick's own pass is still to come
         queue_on, held = stored_queue()["on"], set()
         if queue_on:        # imported here, since these modules import this one
-            from harness_lib import manager_queue, manager_slots, manager_tasks
+            from harness_lib import manager_news, manager_queue, manager_slots, manager_tasks
             manager_tasks.leave_caller(of_any_project=True)     # before the settings of any project are read
         agents = Agents()
         records = load_runs(strict=True)
@@ -1252,10 +1253,14 @@ def cmd_watchdog(args, *, save_run_fn=None):
             why = "a dry run has no pass" if args.dry_run else "--repo is for one project, a pass is for all"
             queue = {"started": [], "not_started": [], "why": why}
         elif queue_on:
-            queue = manager_queue.run_pass(args, agents, inactive, exhausted, save_run_fn)
+            queue = manager_queue.run_pass(args, agents, inactive, exhausted, save_run_fn, reuse=True)
             if not as_json:
                 for row in queue["not_started"]:
                     print(f"queue: {row['line']} is not started: {row['why']}", flush=True)
+            try:
+                manager_news.tell(freed)
+            except Exception as err:        # the work of the tick is done, whatever becomes of its news
+                warn(f"watchdog: the news of this tick is not sent: {one_line(err)}")
 
         at = iso(now())
         unread = [name for name, repo in tried if repo is None or repo.main in unread_mains()]

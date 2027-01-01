@@ -12,7 +12,7 @@ damaged one counts as missing. tasks/<id>.json is one task; its fields are in do
 the tickets that wait for a start (#942), [{"ticket": "alpha#51", "at"}]. queue.json has the owner's order and the
 switch of the queue (#919), {"version": 1, "on", "lines": ["alpha#21", "task:<id>"]}; manager_chats.py reads it.
 last-pass.json has what the last pass of the queue did (#921, save_pass), silence.json how long each worker has written
-nothing (#922, manager_slots.py).
+nothing (#922, manager_slots.py), told.json what was there at the last tick (#941, manager_news.py).
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """

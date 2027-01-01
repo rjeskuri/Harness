@@ -140,7 +140,12 @@ def watch(evening):
             # The Mac's clock counts too: the other one stands still while the Mac sleeps.
             if reading is None and (key == "r" or github is None or time.monotonic() - since >= read_wait
                                     or manager.seconds_since(parse_iso(github["at"])) >= read_wait):
-                reading = read_beside(tool, done)
+                # A tick of the watchdog may have read GitHub meanwhile (#941).
+                saved = manager.saved_github(load_registry(), tool, read_wait) if github and key != "r" else None
+                if saved and saved["at"] > github["at"]:
+                    github, since = saved, time.monotonic()
+                else:
+                    reading = read_beside(tool, done)
             if github:
                 data = manager.listing(evening, github)
                 draw(manager.render(data, *size(), notes=filter(None, manager.clean_lines(said.getvalue()))))
