@@ -6,7 +6,8 @@ A comment is in harness_lib.issues.Issues.comments' shape, {"author": {"login"} 
 and a list of them is oldest first. `login` is the authenticated user's (the owner's; the harness posts under it),
 compared casefolded. A question is a timestamped comment whose body, after leading whitespace, starts
 `**Needs your input**`: the owner's own, or the deploy guard's (github-actions, as REST or GraphQL names it) when it
-also carries MARKER. The harness's own comments end with MARKER; older ones start with one of HARNESS_PREFIXES.
+also carries MARKER. The harness's own comments hold one of owner_words.MARKS; older ones start with one of
+HARNESS_PREFIXES.
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -18,6 +19,7 @@ import re
 from harness_lib.cli import Problem
 from harness_lib.gh import gh
 from harness_lib.issues import Issues, Rest
+from harness_lib.owner_words import MARKS
 from harness_lib.text import first_line, parse_iso
 
 NEEDS_INPUT = "**Needs your input**"
@@ -30,9 +32,9 @@ FENCE = re.compile(r"(`{3,})")
 
 
 def by_harness(body):
-    """Was this comment posted by the harness? The marker, or (older comments) a body the harness writes."""
+    """Was this comment posted by the harness? One of its marks, or (older comments) a body the harness writes."""
     body = body or ""
-    return MARKER in body or body.lstrip().startswith(HARNESS_PREFIXES)
+    return any(mark in body for mark in MARKS) or body.lstrip().startswith(HARNESS_PREFIXES)
 
 
 def author_login(c):

@@ -790,6 +790,8 @@ CONVERSATION = graphql(
               "createdAt": "2026-10-12T10:00:00Z", "url": "https://github.com/o/r/pull/34#r3"}],
     comments=[{"author": {"login": "rjeskuri"}, "body": f"Harness review: no findings. Checked: x\n\n{MARKER}",
                "createdAt": "2026-10-11T08:00:00Z", "url": "https://github.com/o/r/pull/34#c1"},
+              {"author": {"login": "rjeskuri"}, "body": "Fixed in abc1234.\n\n<!-- harness -->",
+               "createdAt": "2026-10-13T08:00:00Z", "url": "https://github.com/o/r/pull/34#c3"},
               {"author": {"login": "rjeskuri"}, "body": "Please also update the docs.",
                "createdAt": "2026-10-09T08:00:00Z", "url": "https://github.com/o/r/pull/34#c2"}])
 
