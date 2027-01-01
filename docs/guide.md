@@ -284,6 +284,8 @@ The sandbox stays out of `projects.json`.
 - dead ends: what was tried and given up, and why;
 - where everything else is.
 
+A scaffolded project starts with the page, one placeholder for each of these, and `/harness:new-project` fills them in from the interview.
+
 Headings are up to you; nothing checks them. When other documents must stay true as well, name them all in the project's committed `.claude/settings.json`: `"HARNESS_GOLDEN_DOCS": "docs/golden.md,docs/design.md"` under `env`. The entries are globs.
 
 `harness-golden check` tells whether the page is there and keeps up, and `harness-golden check --all-projects` does it for the main branch of every registered project. It counts only what is committed, and reports:
@@ -291,6 +293,7 @@ Headings are up to you; nothing checks them. When other documents must stay true
 | It says | What to do |
 |---|---|
 | no docs/golden.md | Write the page and commit it |
+| unfilled | A placeholder of the scaffold's page is still there: replace it with the answer and commit |
 | dead link | The link's target is not in the repository: correct the link or take it out |
 | gone path | A path in backticks was in the repository once and is not any more: name what replaced it |
 | stale | 10 or more source commits came after the last change to the documents: read them against the code and update what is wrong |

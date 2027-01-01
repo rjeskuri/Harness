@@ -36,7 +36,7 @@ def render(entry):
     if entry["stale"]:
         state.append("stale")
     lines = [f"{entry['project']}: {', '.join(state)} (at {entry['sha'][:10]})"]
-    for kind, key in (("dead link", "dead_links"), ("gone path", "gone_paths")):
+    for kind, key in (("dead link", "dead_links"), ("gone path", "gone_paths"), ("unfilled", "unfilled")):
         lines += [f"  {found['at']}: {kind} {found['target']}" for found in entry[key]]
     return "\n".join(lines)
 
@@ -54,8 +54,8 @@ def main():
     parser = Parser(prog="harness-golden", description="Are a project's golden documents there, and do they keep up "
                                                        "with its code?")
     sub = parser.add_subparsers(dest="command", required=True)
-    check = sub.add_parser("check", help="report a missing page, dead links, gone paths and how many source commits "
-                                         "the documents are behind")
+    check = sub.add_parser("check", help="report a missing or unfilled page, dead links, gone paths and how many "
+                                         "source commits the documents are behind")
     which = check.add_mutually_exclusive_group()
     which.add_argument("--repo", metavar="PATH", default=".", help="the project (default: the current directory)")
     which.add_argument("--all-projects", action="store_true", help="every registered project, at its main branch")
