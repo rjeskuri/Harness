@@ -15,7 +15,7 @@ The tool keeps its state (#924) in `ManagerTest.state`, in the test's own home, 
 What runs on this machine (#914): `run_of` and `ended_run` write the run records and `ticket_record` a ticket's record,
 all at times relative to NOW (`ago`, `ahead`). `sessions` sets what `claude agents` lists from now on, from `chat`,
 `by_hand` and `session_of` (the session of a run); `limited` writes the transcript of a session on a usage limit, and
-`transcript` any other (#926), from `answered`, `tool_result` and work_support's `prompted`.
+`transcript` any other (#926), from `answered`, `tool_result`, `typed` (#917) and work_support's `prompted`.
 
 What `show` reads (#926): `github` serves each open issue through REST too, as harness_lib.issues reads it, and the
 issues `closed` through REST alone. `tool_env` holds what the session that runs the tool adds to its environment.
@@ -203,6 +203,16 @@ def tool_result(when, size=20):
     """What a tool printed: `size` characters."""
     return {"type": "user", "isSidechain": False, "timestamp": moment(when), "message": {
         "role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "x" * size}]}}
+
+
+def typed(text, when, uuid, queued=False, kind="human"):
+    """A message that reached a session, in the form Claude Code writes while the session waits or, `queued`, while it
+    works. The owner typed it, unless `kind` says who else sent it (`peer`, `task-notification`)."""
+    entry = {"uuid": uuid, "timestamp": moment(when), "isSidechain": False}
+    if queued:
+        return {**entry, "type": "attachment", "attachment": {
+            "type": "queued_command", "prompt": text, "commandMode": "prompt", "origin": {"kind": kind}}}
+    return {**entry, "type": "user", "origin": {"kind": kind}, "message": {"role": "user", "content": text}}
 
 
 def failing_claude():

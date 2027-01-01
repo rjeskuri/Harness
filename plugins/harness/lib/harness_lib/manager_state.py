@@ -1,6 +1,6 @@
 """What harness-manager keeps in ~/.claude/harness/manager/ (#924): the number of each item, the projects on hold, and the
-last readings of GitHub and of the subscriptions (#915). Every write is made under the lock file numbers.lock and
-replaces the file in one step.
+last readings of GitHub and of the subscriptions (#915), and the owner's stored tasks (#917). Every write replaces the
+file in one step and is made under the lock file numbers.lock; the tasks are manager_tasks.py's to write.
 
 numbers.json, {"items": [{"number", "project", "item", "given_at", "gone_at"}]}: `project` is the folder's real path
 and `item` the id without the project's name, so a renamed project keeps its numbers. `gone_at` is null while the item
@@ -8,7 +8,7 @@ is there, then the time of the first call that did not find it; the entry stays 
 item gets the number. highest.json, {"highest"}: the highest number ever given. It is written before numbers.json, so
 that it tells which numbers may be taken when that file is damaged. holds.json, {"projects": [<real path>]}.
 github.json is written by manager.py (read_github) and usage.json by manager_usage.py. Both can be read again, so a
-damaged one counts as missing.
+damaged one counts as missing. tasks/<id>.json is one task; its fields are in docs/design.md (State).
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -25,15 +25,14 @@ import os
 from contextlib import contextmanager
 
 from harness_lib.cli import Problem, warn
-from harness_lib.text import harness_home, parse_iso, read_json
-from harness_lib.work_core import write_json
+from harness_lib.manager_chats import path_of, stored_tasks
+from harness_lib.text import parse_iso, read_json
+from harness_lib.work_core import iso, now, write_json
 
 KEEP = dt.timedelta(hours=24)
 CHATS = ("chat:", "done:chat:")     # how the item of a background chat starts
-
-
-def path_of(name):
-    return harness_home("manager", name)
+CONFIRM = dt.timedelta(minutes=5)       # a start that nothing has confirmed by then is over
+UNCONFIRMED = "not confirmed, please type it again"
 
 
 def folder_of(project):
@@ -155,6 +154,23 @@ def set_hold(project, on):
     with _lock():
         folders = holds() - {folder_of(project)} | ({folder_of(project)} if on else set())
         write_json(path_of("holds.json"), {"projects": sorted(folders)})
+
+
+def settled(task):
+    """The task, which has ended when it is `starting` and CONFIRM is over."""
+    if task["state"] != "starting":
+        return task
+    until = (parse_iso(task.get("started_at")) or parse_iso(task["at"])) + CONFIRM
+    return task if now() < until else {**task, "state": "ended", "result": UNCONFIRMED, "ended_at": iso(until)}
+
+
+def tasks(tell=False):
+    """The stored tasks as they are now: a start that nothing has confirmed has ended, whatever its file says."""
+    return [settled(task) for task in stored_tasks(tell)]
+
+
+def save_task(task):
+    write_json(os.path.join(path_of("tasks"), f"{task['id']}.json"), {k: v for k, v in task.items() if k != "id"})
 
 
 def _watch_lock_path(workspace: str) -> str:

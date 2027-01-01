@@ -1795,6 +1795,65 @@ class Proposed(BoardTest):
                 self.assertEqual(self.board("promote", str(number)).returncode, 0, self.calls())
                 self.assertIn(number, label_edits(self.calls()))
 
+    def test_a_manager_chat_approves_nothing_itself(self):
+        """#917: a chat that `harness-manager add` started, also once its task has ended, may not approve a ticket. The
+        owner's terminal and every other session may, and the chat may still set any other status. A create without
+        --proposed approves too, as it labels the ticket status:ready; with --proposed the chat may create."""
+        labels = {50: ["epic", "status:proposed"], 51: ["task", "status:proposed", "size:S"]}
+        promote, ready = ("promote", "50"), ("status", "51", "ready")
+
+        def world(state):
+            self.promote_world(50, labels[50], subs=[(51, labels[51], "OPEN")])
+            for task, bg_id in (("a", "c0000001"), ("b", None)):
+                write(os.path.join(self.home, ".claude", "harness", "manager", "tasks", f"{task}.json"), json.dumps({
+                    "project": "proj", "path": self.repo, "kind": "code", "words": "add a dark mode", "message": task,
+                    "at": "2026-12-31T09:00:00Z", "state": state if bg_id else "waiting", "bg_id": bg_id, "plan": None,
+                    "result": None}))
+            return {n: self.cache_for(n, labels[n]) for n in labels}
+
+        def session(short):
+            return {"CLAUDE_CODE_SESSION_ID": f"{short}-0000-4000-8000-000000000001"}
+
+        for state in ("started", "ended"):
+            for argv in (promote, ready):
+                with self.subTest(argv=argv, state=state):
+                    records = world(state)
+                    self.assertOneLineError(self.board(*argv, **session("c0000001")))
+                    self.assertEqual(label_edits(self.calls()), {}, "nothing is relabeled")
+                    self.assertEqual([a for a in self.calls() if a[:2] == ["issue", "comment"]], [])
+                    self.assertEqual({n: self.cache(n) for n in labels}, records)
+        for name, env in (("a terminal", {}), ("another session", session("c0000002"))):
+            for argv, edited in ((promote, {50, 51}), (ready, {51})):
+                with self.subTest(argv=argv, caller=name):
+                    records = world("started")
+                    self.ok(*argv, **env)
+                    edits = label_edits(self.calls())
+                    self.assertEqual(set(edits), edited)
+                    for n in edited:
+                        self.assertPromoted(n, labels[n], edits, records[n])
+        world("started")
+        self.ok("status", "51", "blocked", **session("c0000001"))
+        self.assertEqual(label_edits(self.calls()), {51: ({"status:blocked"}, {"status:proposed"})})
+
+        epic = ("epic", "create", "--title", "Dark mode", "--body-file", self.body)
+        task = ("task", "create", "--title", "Add the switch", "--body-file", self.body, "--parent", "50")
+        for argv in (epic, task):
+            for state in ("started", "ended"):
+                with self.subTest(argv=argv[:2], state=state):
+                    world(state)
+                    self.create_scenario(52)
+                    self.assertOneLineError(self.board(*argv, **session("c0000001")))
+                    self.assertEqual([a for a in self.calls() if a[:2] in (["issue", "create"], ["issue", "edit"])
+                                      or "POST" in a], [], "nothing is created, labeled or linked")
+            for name, env, flag, status in (("the chat", session("c0000001"), ("--proposed",), "status:proposed"),
+                                            ("a terminal", {}, (), "status:ready"),
+                                            ("another session", session("c0000002"), (), "status:ready")):
+                with self.subTest(argv=argv[:2] + flag, caller=name):
+                    world("started")
+                    self.create_scenario(52)
+                    self.ok(*argv, *flag, **env)
+                    self.assertEqual(label_values(self.created_labels()), [argv[0], status])
+
     # ------------------------------------------------------------------ show
     def test_show_reports_proposed(self):
         for number, labels, tier in ((12, ("task", "status:proposed", "size:M", "risk:low"), "opus"),

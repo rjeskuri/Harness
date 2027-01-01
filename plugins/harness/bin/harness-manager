@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
 One numbered list, over all registered projects, of what needs you, what runs, what is next and what is done, with what
-is left of the approved work and of the subscriptions. It only reads: GitHub, the run records and Claude's background
-sessions with their transcripts. An item keeps its number until it is gone. Contract: docs/contracts/bin-tools.md,
-harness-manager.
+is left of the approved work and of the subscriptions. The list only reads: GitHub, the run records, Claude's background
+sessions with their transcripts and the stored tasks. An item keeps its number until it is gone. `add` takes a new task
+in the owner's own typed words. Contract: docs/contracts/bin-tools.md, harness-manager.
 
 Usage:
     harness-manager [open]                # open the list in a cmux split beside the manager chat
@@ -13,6 +13,8 @@ Usage:
     harness-manager read-usage            # read what is left of the subscriptions; list starts it once an hour
     harness-manager show <number>         # the full text behind a number of the list
     harness-manager watch <number>        # open a cmux split on a running or waiting worker
+    harness-manager add --project <project> (--code | --task) --words "..."   # from the manager chat: store it, start it
+    harness-manager start                 # start the stored tasks that wait, the oldest first, while places are free
     harness-manager hold <project>        # by its name or path: one line in the list, nothing of it suggested
     harness-manager release <project>
 """
@@ -25,7 +27,7 @@ _LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__))
 if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
-    from harness_lib import manager, manager_pane, manager_state, manager_usage
+    from harness_lib import manager, manager_pane, manager_state, manager_tasks, manager_usage
     from harness_lib.cli import Parser, Problem, emit, issue_number, run_main
     from harness_lib.registry import find_project, load_registry
 except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
@@ -47,6 +49,14 @@ def cmd_show(args):
     print(text)
     if note:
         print(f"harness-manager: {note}", file=sys.stderr)
+
+
+def cmd_add(args):
+    print(manager_tasks.add(args.project, args.kind, args.words))
+
+
+def cmd_start(_args):
+    print(manager_tasks.start())
 
 
 def cmd_hold(args):
@@ -86,6 +96,15 @@ def main():
     watch = sub.add_parser("watch", help="open a cmux split on a running or waiting worker")
     watch.add_argument("number", type=issue_number, help="the number of a running or waiting worker")
     watch.set_defaults(func=cmd_watch)
+    add = sub.add_parser("add", help="store a task in the owner's own words and start a chat for it (manager chat only)")
+    add.add_argument("--project", required=True, help="its name in the registry, or its path")
+    kind = add.add_mutually_exclusive_group(required=True)
+    kind.add_argument("--code", dest="kind", action="store_const", const="code", help="a change of code: plan it")
+    kind.add_argument("--task", dest="kind", action="store_const", const="task", help="any other task: do it")
+    add.add_argument("--words", required=True, help="the words as they stand in the newest message he typed")
+    add.set_defaults(func=cmd_add)
+    start = sub.add_parser("start", help="start the stored tasks, the oldest first, while places are free")
+    start.set_defaults(func=cmd_start)
     for name, func, text in (("hold", cmd_hold, "show a project as one line, with none of its tickets"),
                              ("release", cmd_release, "list a project's tickets again")):
         command = sub.add_parser(name, help=text)
