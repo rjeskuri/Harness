@@ -24,7 +24,7 @@ fails, or inside `git_fails`, where git gives no answer.
 
 The stored tasks (#917) are TasksTest's, with WATCHED_CLAUDE in front of the fake `claude`. Where one tool must read on
 GitHub what another one wrote (#942), `live_github` takes the place of `github`, and `statuses` reads it.
-QueueTest adds the owner's order and the ticks of the watchdog (#940, #944).
+QueueTest adds the owner's order and the ticks of the watchdog (#940, #944), and a role that runs (`live_role`).
 
 The subscriptions (#915): HARNESS_MANAGER_USAGE=off starts no reading of them, so that no process outlives a test. Only
 test_manager_watch.py reads them, from fakes of its own.
@@ -41,6 +41,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import unicodedata
 from unittest import mock
 
@@ -752,6 +753,37 @@ class QueueTest(TasksTest):
 
     def dispatch_path(self, name):
         return os.path.join(self.home, ".claude", "harness", "dispatch", name)
+
+    def repo_path(self, name, *parts):
+        """A file in the harness's state of project `name`."""
+        key = sha12(os.path.realpath(self.projects[name]))
+        return os.path.join(self.home, ".claude", "harness", "repos", key, *parts)
+
+    def worker(self, **options):
+        """A process in a group of its own, as a run or a role has one, that works until the test ends or stops it.
+        `options` are Popen's."""
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"], start_new_session=True,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                **options)
+        threading.Thread(target=proc.wait, daemon=True).start()     # reaped at once, as launchd reaps a real one
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        return proc
+
+    def live_role(self, name, number, started=ago(minutes=10)):
+        """A role of project `name`'s ticket that still runs: (the path of its record, its process), which holds the
+        lease that every live role has."""
+        rid = f"20261231085000-{number}-coder-00112233aabbccdd"
+        folder = os.path.join(self.runs_dir(), rid)
+        with open(write(os.path.join(folder, "alive"), ""), "ab") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            proc = self.worker(pass_fds=(lease.fileno(),))
+        return write(self.repo_path(name, "roles", f"{rid}.json"), json.dumps(
+            {"id": rid, "ticket": number, "role": "coder", "stage": "code", "driver": "codex", "model": "m",
+             "effort": "high", "sandbox": "full", "head": None, "cwd": os.path.realpath(self.projects[name]),
+             "brief_sha256": "0" * 64, "log": write(os.path.join(folder, "events.jsonl"), ""),
+             "output": os.path.join(folder, "output.txt"), "started_at": started, "ended_at": None, "exit": None,
+             "outcome": None, "error": None, "pid": proc.pid})), proc
 
     def is_free(self, lock):
         """Whether no process holds this lock file of the dispatch folder."""
