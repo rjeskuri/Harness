@@ -27,6 +27,7 @@ import termios
 import time
 from urllib.parse import quote
 
+from harness_lib import manager_state
 from harness_lib.work_core import *
 from harness_lib.work_budgets import *
 
@@ -221,10 +222,10 @@ def claude_agents(include_done=False):
 
 
 class Agents:
-    """`claude agents --json` read at most once per variant."""
+    """`claude agents --json` read at most once per variant, and the manager's tasks (#917) as they were before that."""
 
     def __init__(self):
-        self.cache = {}
+        self.cache, self.tasks = {}, manager_state.tasks()
 
     def get(self, include_done=False):
         if include_done not in self.cache:
@@ -921,6 +922,18 @@ def mcp_argv(mcp, bg, rid):
     return argv + ["--mcp-config=" + path]
 
 
+def start_bg(name, prompt, cwd, env, model, effort=None, flags=()):
+    """Hand a new session to Claude's supervisor: the finished `claude --bg`, whose output names the session
+    (BG_ID_RE). OSError when it cannot run, SubprocessError when it gave no answer within LAUNCH_TIMEOUT."""
+    import harness_lib.cli as _cli
+    argv = [claude_exe(), "--bg", "-n", name, "--permission-mode", "auto", "--model", model]
+    argv += (["--effort", effort] if effort else []) + [*flags, prompt]
+    fast = _cli._INPROC_SUBPROCESS([str(a) for a in argv], cwd, None, env) if _cli._INPROC_SUBPROCESS else None
+    return fast if fast is not None else subprocess.run(
+        argv, cwd=cwd, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
+        timeout=LAUNCH_TIMEOUT, env=env)
+
+
 def launch(repo, ticket, record, effort=None, model=None, mcp=None, *, gemini_tuple=None):
     """Launch a reserved ticket. Use the launch time for pid identity after potentially slow worktree setup. A Claude
     launch (bg, headless) gets `model` and `mcp` (dispatch_mcp); an ops ticket keeps the account's MCP servers."""
@@ -959,25 +972,12 @@ def launch(repo, ticket, record, effort=None, model=None, mcp=None, *, gemini_tu
         record["pid"] = proc.pid
     else:
         name = f"{repo.name} #{n} {ticket.get('title') or ''}".strip()
-        argv = [claude_exe(), "--bg", "-n", name, "--permission-mode", "auto", "--model", model]
-        if effort:
-            argv += ["--effort", effort]
-        if ticket["type"] != "ops":         # an ops ticket needs the account's connectors
-            argv += mcp_argv(mcp, True, record["id"])
-        argv.append(prompt)
-        import harness_lib.cli as _cli
-        run_env = child_env(repo)
+        # an ops ticket needs the account's connectors
+        flags = [] if ticket["type"] == "ops" else mcp_argv(mcp, True, record["id"])
         try:
-            fast = (
-                _cli._INPROC_SUBPROCESS([str(a) for a in argv], cwd, None, run_env)
-                if _cli._INPROC_SUBPROCESS else None
-            )
-            done = fast if fast is not None else subprocess.run(
-                argv, cwd=cwd, capture_output=True, text=True, errors="replace",
-                stdin=subprocess.DEVNULL, timeout=LAUNCH_TIMEOUT, env=run_env,
-            )
+            done = start_bg(name, prompt, cwd, child_env(repo), model, effort, flags)
         except (OSError, subprocess.SubprocessError) as err:
-            return failed(record, f"cannot launch {argv[0]} --bg: {err}")
+            return failed(record, f"cannot launch {claude_exe()} --bg: {err}")
         try:
             with open(log, "a", encoding="utf-8") as out:
                 out.write(done.stdout + done.stderr)

@@ -1,6 +1,6 @@
 """What harness-manager keeps in ~/.claude/harness/manager/ (#924): the number of each item, the projects on hold, and the
-last readings of GitHub and of the subscriptions (#915). Every write is made under the lock file numbers.lock and
-replaces the file in one step.
+last readings of GitHub and of the subscriptions (#915), and the owner's stored tasks (#917). Every write replaces the
+file in one step and is made under the lock file numbers.lock; the tasks are manager_tasks.py's to write.
 
 numbers.json, {"items": [{"number", "project", "item", "given_at", "gone_at"}]}: `project` is the folder's real path
 and `item` the id without the project's name, so a renamed project keeps its numbers. `gone_at` is null while the item
@@ -8,7 +8,7 @@ is there, then the time of the first call that did not find it; the entry stays 
 item gets the number. highest.json, {"highest"}: the highest number ever given. It is written before numbers.json, so
 that it tells which numbers may be taken when that file is damaged. holds.json, {"projects": [<real path>]}.
 github.json is written by manager.py (read_github) and usage.json by manager_usage.py. Both can be read again, so a
-damaged one counts as missing.
+damaged one counts as missing. tasks/<id>.json is one task; its fields are in docs/design.md (State).
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -26,10 +26,13 @@ from contextlib import contextmanager
 
 from harness_lib.cli import Problem, warn
 from harness_lib.text import harness_home, parse_iso, read_json
-from harness_lib.work_core import write_json
+from harness_lib.work_core import iso, now, write_json
 
 KEEP = dt.timedelta(hours=24)
 CHATS = ("chat:", "done:chat:")     # how the item of a background chat starts
+TASK_STATES = ("waiting", "starting", "started", "ended")
+CONFIRM = dt.timedelta(minutes=5)       # a start that nothing has confirmed by then is over
+UNCONFIRMED = "not confirmed, please type it again"
 
 
 def path_of(name):
@@ -155,6 +158,46 @@ def set_hold(project, on):
     with _lock():
         folders = holds() - {folder_of(project)} | ({folder_of(project)} if on else set())
         write_json(path_of("holds.json"), {"projects": sorted(folders)})
+
+
+def _whole_task(task):
+    return (isinstance(task, dict) and task.get("state") in TASK_STATES and task.get("kind") in ("code", "task")
+            and all(isinstance(task.get(key), str) for key in ("project", "path", "words"))
+            and isinstance(task.get("bg_id") or "", str) and parse_iso(task.get("at")) is not None)
+
+
+def stored_tasks(tell=False):
+    """The tasks (#917) as their files have them, the oldest first, each with its `id`. A damaged file counts as no
+    task; with `tell` a warning names it."""
+    folder, found = path_of("tasks"), []
+    try:
+        names = [name for name in os.listdir(folder) if name.endswith(".json") and not name.startswith(".")]
+    except OSError:
+        return []
+    for name in names:
+        task = read_json(os.path.join(folder, name))
+        if _whole_task(task):
+            found.append({"bg_id": None, **task, "id": name[:-len(".json")]})
+        elif tell:
+            warn("harness-manager", f"{os.path.join(folder, name)} is damaged and counts as no task; remove it")
+    return sorted(found, key=lambda task: (parse_iso(task["at"]), task["id"]))
+
+
+def settled(task):
+    """The task, which has ended when it is `starting` and CONFIRM is over."""
+    if task["state"] != "starting":
+        return task
+    until = (parse_iso(task.get("started_at")) or parse_iso(task["at"])) + CONFIRM
+    return task if now() < until else {**task, "state": "ended", "result": UNCONFIRMED, "ended_at": iso(until)}
+
+
+def tasks(tell=False):
+    """The stored tasks as they are now: a start that nothing has confirmed has ended, whatever its file says."""
+    return [settled(task) for task in stored_tasks(tell)]
+
+
+def save_task(task):
+    write_json(os.path.join(path_of("tasks"), f"{task['id']}.json"), {k: v for k, v in task.items() if k != "id"})
 
 
 def _watch_lock_path(workspace: str) -> str:
