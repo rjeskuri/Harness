@@ -425,8 +425,8 @@ What is in `Needs you`, by `kind`:
 | `parked` | a `status:blocked` ticket | approve every open follow-up that is `status:proposed`, else try again | `harness-board promote M` for each, joined with ` && `, else `harness-board status N ready` |
 | `pr` | an open pull request, no draft, with the label `manual-land`, itself or on the ticket of its branch `t/<N>-<slug>` | land it | `/harness:land P`, in a Claude chat opened in the project's folder |
 | `close` | an open epic with sub-issues, all closed, or an `ops` ticket in `status:in-review` | close it | `harness-board epic-check N`, or `harness-board close N` |
-| `run` | a live ticket run whose session waits: `blocked`, `waiting`, `idle` or `needs-input` in `claude agents`, and not on a usage limit | open it | `claude attach <session>` |
-| `chat` | a background Claude chat that is no ticket run and waits in one of these states (#926) | open it | `claude attach <session>` |
+| `run` | a live ticket run whose session waits: `blocked`, `waiting`, `idle` or `needs-input` in `claude agents`, and not on a usage limit | open it | `harness-manager watch <number>` |
+| `chat` | a background Claude chat that is no ticket run and waits in one of these states (#926) | open it | `harness-manager watch <number>` |
 
 - A ticket has at most one item, the first of: its question or parking, its pull request, its close, its waiting run. A ticket with an item is in no other section, also while its session still works.
 - Every `harness-board` command has `--repo <path>`, quoted for the shell when the path needs it. The tool runs none of them.
@@ -470,6 +470,28 @@ The pane (#915; `harness_lib/manager_pane.py`), `list --watch`:
 - It has at most the lines and columns of the terminal. `Needs you` comes first, with its first item always there, and the footer is always at the end. When not everything fits, the blank lines and the empty sections go, a section ends with `N more`, or is one line such as `Next: 14 more`, and a line that is too long ends with `…`. In a pane too small for that the last sections are missing.
 - In a terminal it uses the second screen and reads single keys; the modes, the cursor and the screen are as before after every exit, an error or a signal included. Warnings are lines below the list. When standard output is no terminal, the draws are printed one after the other without control codes, and `LINES` and `COLUMNS` give the size; without them there is no limit.
 - `HARNESS_MANAGER_WAITS="<seconds between draws>,<seconds between GitHub readings>"` replaces the waits, `5,300`. They are real time; the ages come from the tool's clock (`HARNESS_NOW`).
+- While running inside cmux (`CMUX_WORKSPACE_ID` non-empty), `list --watch` holds a shared `flock` lock file in `~/.claude/harness/manager/` keyed by workspace ID so `harness-manager open` knows a list pane is already running there; the OS releases the lock automatically on exit or `SIGKILL`.
+
+`harness-manager` and `harness-manager open` (#916; `harness_lib/manager_pane.py`) start the manager chat beside the list:
+
+- Inside a Claude session (`CLAUDECODE` set), refused with one line on stderr and exit 1 without calling `cmux` or `claude`.
+- Resolves `HARNESS_CLAUDE` when set, else `claude` on `PATH` (missing executable: one line on stderr, exit 1).
+- Inside cmux (`CMUX_WORKSPACE_ID` non-empty, ignoring whitespace), unless `list --watch` already holds the workspace lock, opens one right split without taking focus (`cmux new-split right --workspace <id> --focus false [--surface <id>] --command "<full path to harness-manager> list --watch"`, timeout 15 s, full path shell-quoted).
+- Outside cmux, or if `cmux` is missing or fails, prints one line telling the owner to run `harness-manager list --watch` in another terminal and still starts the chat.
+- Replaces its own process (`os.execv`) with `<claude> --agent harness:manager` in the current working directory.
+
+`harness-manager watch <number>` (#916; `harness_lib/manager_pane.py`) opens a right cmux split on the running or waiting worker behind `<number>`:
+
+- Looks up `<number>` via `listing()`, preserving private-project exclusion for Codex and Gemini.
+- Works for running workers (`Running`) and waiting runs or chats (`Needs you`). Any other item (`Next`, `Proposals`, `Done`, questions, parked, closes, manual-land PRs), unknown number, or non-Claude run without a readable log file is refused with one line on stderr and exit 1.
+- For a Claude background run or chat, runs `<native claude> attach <session>`, resolving native Claude via `claude_role.executable()` (skipping `cmux-cli-shims`; missing native executable is one line, exit 1). For a Codex, Gemini or headless run, runs `tail -n 100 -f <log>`. Paths and IDs are shell-quoted.
+- Opens `cmux new-split right --workspace <id> [--surface <id>] --command <cmd>` (omitting `--surface` when `CMUX_SURFACE_ID` is unset). Outside cmux, or if `cmux` is missing or fails, exits 1 and prints one line containing the command to type instead.
+
+Permissions and guards (#916):
+
+- `harness-manager list` and `harness-manager show` run without asking in every session under Claude, Codex and Gemini (`DEFAULT_ALLOW` in `perms_sync.py`, retiring bare `harness-manager`, plus `readonly_allow.py` which also allows them outside a git repository).
+- In the manager chat (`agent_type` `harness:manager` or `manager` with no `agent_id`), `readonly_bash.py` and `readonly_allow.py` share one strict quote-aware parser (`shellwalk.parse_plain_manager_command`): only one plain `harness-manager` command (any words) or reading `harness-board` (`show`, `ready`, `board`, `answers`) is allowed at a time, with no chains, pipes, subshells, brace groups, redirections, substitutions, assignments or wrappers, and no unescaped `$` outside single quotes that zsh may expand, such as `$500` or `${HOME}` (single-quoted shell punctuation, backticks and `$`, double-quoted escaped backticks and `$`, and a `$` with no name after it, as in `5$`, stay allowed); everything the guard lets through runs without asking (except bare `harness-manager`, which gets no allow decision anywhere), also outside a git repository.
+- In every other session (Claude main, subagents including a `manager` subagent, Codex and Gemini), `readonly_bash.py` parses commands through `shellwalk` and denies every `harness-manager` subcommand other than `list`, `show`, `open` and `watch` (including future subcommands), also when `python3` or a package tool's `run` starts the tool, naming the manager chat and the owner's own terminal. A `manager` subagent also stays restricted to one plain allowed command. The owner's terminal is unaffected.
 
 `harness-manager show <number>` (#926) makes the list again, so its numbers are those of `list` at that moment, and prints a line with the number, project, ticket and title, an empty line and the full text. No model is called. The text is, read through REST for a ticket:
 

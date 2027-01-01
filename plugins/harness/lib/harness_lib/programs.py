@@ -60,8 +60,13 @@ WRAPPER_VALUES = {
         "--with --with-requirements --with-editable --python -p --extra --group --only-group --project "
         "--directory --env-file --index --default-index --index-url --extra-index-url --find-links -f "
         "--cache-dir --config-file --color --exclude-newer --python-preference --link-mode --resolution "
-        "--prerelease --index-strategy --keyring-provider --package".split()
+        "--prerelease --index-strategy --keyring-provider --package --no-extra --no-group -w -i -P -C "
+        "--no-editable-package --python-platform --upgrade-package --upgrade-group --prerelease-package "
+        "--fork-strategy --exclude-newer-package --no-sources-package --reinstall-package --config-setting "
+        "--config-settings-package --no-build-isolation-package --no-build-package --no-binary-package "
+        "--refresh-package --allow-insecure-host".split()
     ),
+    "conda": {"-n", "--name", "-p", "--prefix", "--cwd"},
     "uvx": set("--with --python -p --from --index --default-index --cache-dir --config-file --color".split()),
     "poetry": {"-C", "--directory", "-P", "--project"},
     "npx": set("-p --package -c --call --shell --loglevel --workspace -w --userconfig --prefix --registry --cache".split()),

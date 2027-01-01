@@ -604,6 +604,7 @@ class TestPromptLog(unittest.TestCase):
                 "gcloud storage ls -lh gs://my-bucket/",
                 "gcloud storage buckets list --format=json",
                 "harness-manager list --json",
+                "harness-manager show 3",
                 "make lint check --strict",
                 "python3 -c 'import json; print(1)'",
                 'python3 -c "import json; print(1)"',
@@ -625,8 +626,14 @@ class TestPromptLog(unittest.TestCase):
                     self.assertTrue(prompt_log.is_ask_first(ask_first_cmd), ask_first_cmd)
                     self.assertFalse(prompt_log.is_auto_allowed(ask_first_cmd), ask_first_cmd)
 
+            self.assertEqual(prompt_log.analyze_command("harness-manager hold beta")[0], "harness-manager hold")
+            self.assertEqual(prompt_log.analyze_command("harness-manager list --json")[0], "harness-manager list")
+
             for prompted_cmd in (
                 "make lint",
+                "harness-manager",
+                "harness-manager hold beta",
+                "harness-manager release beta",
                 "gcloud compute instances start vm-1 --zone us-central1-a",
                 "gcloud projects create new-proj",
                 "gh run view 123 --log-failed | tail -n 60",

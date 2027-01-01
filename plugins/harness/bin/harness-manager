@@ -6,11 +6,13 @@ sessions with their transcripts. An item keeps its number until it is gone. Cont
 harness-manager.
 
 Usage:
+    harness-manager [open]                # open the list in a cmux split beside the manager chat
     harness-manager list [--json]
     harness-manager list --watch          # keep it on the screen: `r` reads GitHub again, `q` or Ctrl-C ends it
     harness-manager list --evening        # with up to ten small proposals, as from 18:00 on; also with the other two
     harness-manager read-usage            # read what is left of the subscriptions; list starts it once an hour
     harness-manager show <number>         # the full text behind a number of the list
+    harness-manager watch <number>        # open a cmux split on a running or waiting worker
     harness-manager hold <project>        # by its name or path: one line in the list, nothing of it suggested
     harness-manager release <project>
 """
@@ -59,10 +61,20 @@ def cmd_release(args):
     print(f"{project.name} is not on hold: the list shows its tickets")
 
 
+def cmd_open(_args):
+    manager_pane.open_chat(os.path.realpath(__file__))
+
+
+def cmd_watch(args):
+    manager_pane.watch_worker(args.number)
+
+
 def main():
     parser = Parser(prog="harness-manager", description="One numbered list of what needs you, what runs, what is next "
                                                         "and what is done, over all registered projects.")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=False)
+    opened = sub.add_parser("open", help="open the list beside the manager chat (default when no subcommand is given)")
+    opened.set_defaults(func=cmd_open)
     listing = sub.add_parser("list", help="print the list")
     listing.add_argument("--json", action="store_true", help="print JSON")
     listing.add_argument("--watch", action="store_true", help="keep the list on the screen: r reads GitHub, q ends it")
@@ -71,6 +83,9 @@ def main():
     show = sub.add_parser("show", help="print the full text behind a number of the list")
     show.add_argument("number", type=issue_number, help="the number of an item")
     show.set_defaults(func=cmd_show)
+    watch = sub.add_parser("watch", help="open a cmux split on a running or waiting worker")
+    watch.add_argument("number", type=issue_number, help="the number of a running or waiting worker")
+    watch.set_defaults(func=cmd_watch)
     for name, func, text in (("hold", cmd_hold, "show a project as one line, with none of its tickets"),
                              ("release", cmd_release, "list a project's tickets again")):
         command = sub.add_parser(name, help=text)
@@ -79,7 +94,10 @@ def main():
     usage = sub.add_parser("read-usage", help="read what is left of the subscriptions; list does it once an hour")
     usage.set_defaults(func=lambda args: manager_usage.read())
     args = parser.parse_args()
-    args.func(args)
+    if args.command is None:
+        cmd_open(args)
+    else:
+        args.func(args)
 
 
 if __name__ == "__main__":

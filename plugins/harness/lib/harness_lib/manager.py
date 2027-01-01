@@ -41,7 +41,7 @@ from harness_lib.reviews import shortened
 from harness_lib.text import as_list, first_line, one_line, parse_iso
 from harness_lib.work_core import ANSI_RE, MANUAL_LAND, REDISPATCH_MAX, iso, now
 from harness_lib.work_dispatch import _watchdog_repo as registered_repo
-from harness_lib.work_runs import Agents, counted_tries, epoch_time, is_codex, is_gemini
+from harness_lib.work_runs import Agents, counted_tries, epoch_time, is_bg, is_codex, is_gemini
 
 BUDGET = 10         # seconds for one project's git and gh calls
 SHOWN = 10          # rows of Next and of Done in the text; the JSON has all
@@ -412,7 +412,7 @@ def waiting_run(row, session, board):
             "url": clean(issue["url"]) if issue else None,
             "what": "its session waits for you" + (f" ({reason})" if reason else "")
                     + (", but the ticket is closed" if board and not issue else ""),
-            "suggestion": "yes: open it", "command": f"claude attach {clean(session['id'])}", "follow_ups": [],
+            "suggestion": "yes: open it", "command": None, "follow_ups": [],
             "yes": "opens the session, which says what it waits for", "frees": board.frees(n) if board else 0}
 
 
@@ -430,7 +430,7 @@ def waiting_chat(row, session):
         what = "it stopped at a usage limit, which has reset"
     item = {"id": row["id"] + (f":{at:%Y-%m-%dT%H:%M:%S.%fZ}" if at else ""), "kind": "chat",
             "project": row["project"], "ticket": None, "pr": None, "title": row["title"], "url": None, "what": what,
-            "suggestion": "yes: open it", "command": f"claude attach {clean(session['id'])}", "follow_ups": [],
+            "suggestion": "yes: open it", "command": None, "follow_ups": [],
             "yes": "opens the chat, where you answer it", "frees": 0}
     return (0, at or parse_iso(row["started_at"]) or UNDATED), item
 
@@ -442,9 +442,8 @@ def ended_chat(row, session, end):
     return {**row, "id": f"done:{row['id']}", "ended_at": iso(end), "result": next(lines, clean(session["state"]))}
 
 
-def listing(evening=False, github=None):
-    """What `harness-manager list --json` prints. The proposals are in it from EVENING on, or with `evening`. The pane
-    gives the reading `github` that it has; else GitHub is read."""
+def _listing(evening=False, github=None):
+    """Build the list data and a `{number: target}` map for watchable workers (running or waiting runs and chats)."""
     at, registry, agents, tool = now(), None if github else load_registry(), Agents(), asking_tool()
     evening = evening or at.astimezone().hour >= EVENING
     manager_usage.start()
@@ -460,15 +459,24 @@ def listing(evening=False, github=None):
     projects, waiting, forgotten, on_hold, unread, left_out = [], [], [], [], [], []
     # Each row as (what it is sorted by, its folder, itself).
     needs, running, tickets, offers, done = [], [], [], [], []
+    watch_by_obj = {}   # id(row) -> ("attach", session_id) | ("tail", log_path)
     kept = set()        # the folders whose items keep their numbers although they are not listed
     proposed, startable = set(), 0      # the items of all proposed tickets; how many approved ones can start or follow
+
+    def run_watch_target(record):
+        if is_bg(record) and record.get("bg_id"):
+            return ("attach", clean(record["bg_id"]))
+        return ("tail", record.get("log"))
 
     def add_chats(name, folder, found):
         """List the chats of a project, or those in no project."""
         for session, _ in found["works"]:
-            running.append(((0, True), folder, chat_row(name, session, machine.resets.get(session["id"]))))
+            row = chat_row(name, session, machine.resets.get(session["id"]))
+            watch_by_obj[id(row)] = ("attach", clean(session["id"]))
+            running.append(((0, True), folder, row))
         for session, _ in found["waits"]:
             order, item = waiting_chat(chat_row(name, session, None), session)
+            watch_by_obj[id(item)] = ("attach", clean(session["id"]))
             needs.append((order, folder, item))
         for session, end in found["ended"]:
             done.append((-end.timestamp(), folder, ended_chat(chat_row(name, session, None), session, end)))
@@ -505,9 +513,11 @@ def listing(evening=False, github=None):
             session = machine.session(record)
             row = {**run_row(name, main, n, record, issues), "resets_at": machine.resets.get(session.get("id"))}
             if not machine.waits(record):
+                watch_by_obj[id(row)] = run_watch_target(record)
                 running.append(((TOOLS.index(row["tool"]), False), folder, row))
             elif not hold:
                 item = waiting_run(row, session, board)
+                watch_by_obj[id(item)] = run_watch_target(record)
                 needs.append(((-item["frees"], parse_iso(row["started_at"]) or UNDATED), folder, item))
         if not hold:
             add_chats(name, folder, chats[main])
@@ -544,16 +554,51 @@ def listing(evening=False, github=None):
     numbers = iter(manager_state.number([(folder, item["id"].replace(f":{item['project']}#", "#", 1))
                                          for part in parts for _, folder, item in part], kept, iso(at),
                                         keep_chats=not machine.read, unlisted=proposed))
-    needs, running, tickets, offers, done = [[{"number": next(numbers), **item} for _, _, item in part]
-                                             for part in parts]
+    numbered_parts, watch_targets = [], {}
+    for part in parts:
+        rows = []
+        for _, _, item in part:
+            num = next(numbers)
+            row = {"number": num, **item}
+            if id(item) in watch_by_obj:
+                watch_targets[num] = watch_by_obj[id(item)]
+            rows.append(row)
+        numbered_parts.append(rows)
+    needs, running, tickets, offers, done = numbered_parts
+    for item in needs:
+        if item["kind"] in ("run", "chat"):
+            item["command"] = f"harness-manager watch {item['number']}"
     hours = machine.ticket_hours()
     footer = {"hours": None if hours is None else round(startable * hours, 1), "workers": machine.workers(),
               "usage": manager_usage.left(at)}
-    return {"at": iso(at), "github_at": github["at"], "projects": projects, "needs_you": needs, "running": running,
+    data = {"at": iso(at), "github_at": github["at"], "projects": projects, "needs_you": needs, "running": running,
             "next": tickets, "proposals": offers, "done": done, "forgotten": forgotten,
             "waiting": {"count": len(waiting), "for": list(dict.fromkeys(name for names in waiting for name in names))},
             "on_hold": on_hold, "unread": unread, "left_out": left_out, "sessions_read": machine.read,
             "footer": footer}
+    return data, watch_targets
+
+
+def listing(evening=False, github=None):
+    """What `harness-manager list --json` prints. The proposals are in it from EVENING on, or with `evening`. The pane
+    gives the reading `github` that it has; else GitHub is read."""
+    return _listing(evening=evening, github=github)[0]
+
+
+def watch_target(number):
+    """Resolve the watchable worker target behind `number` via `listing()`, preserving privacy filtering.
+    Returns `("attach", session_id)` or `("tail", log_path)`; raises `Problem` for any non-watchable or unknown item."""
+    data, targets = _listing()
+    note = left_out_line(data)
+    if number in targets:
+        return targets[number]
+    row = next((row for key in ("needs_you", "running", "next", "proposals", "done") for row in data[key]
+                if row["number"] == number), None)
+    if row is not None:
+        raise Problem(f"item {number} ({row['kind']}) is not a running or waiting worker")
+    unread = ", ".join(row["project"] for row in data["unread"])
+    raise Problem(". ".join(filter(None, (f"no item of the list has the number {number}",
+                                          unread and f"Not read: {unread}", note))))
 
 
 def age(stamp, at):

@@ -117,7 +117,7 @@ class ManagerRunning(ManagerTest):
                 item = data["needs_you"][0]
                 self.assertHas(item, kind="run", project="alpha", ticket=21, pr=None, title=title, frees=1)
                 self.assertIn("open", item["suggestion"])
-                self.assertIn(run["bg_id"], item["command"])
+                self.assertEqual(item["command"], f"harness-manager watch {item['number']}")
                 self.assertEmpty(data, "running", "next", "done", "forgotten")
         self.assertPrinted(data, self.ok("list"))
 

@@ -15,20 +15,24 @@ import contextlib
 import io
 import os
 import select
+import shlex
+import shutil
 import signal
+import subprocess
 import sys
 import termios
 import threading
 import time
 import tty
 
-from harness_lib import manager
+from harness_lib import claude_role, manager, manager_state
 from harness_lib.cli import Problem
 from harness_lib.registry import load_registry
 from harness_lib.text import parse_iso
 
 WAITS = "5,300"     # seconds between two draws, and between two readings of GitHub
 ENDS = (signal.SIGHUP, signal.SIGQUIT, signal.SIGTERM)
+CMUX_TIMEOUT = 15
 
 
 def waits():
@@ -122,8 +126,9 @@ def watch(evening):
     """Draw the list until `q` or Ctrl-C."""
     (draw_wait, read_wait), tool, (woken, done) = waits(), manager.asking_tool(), os.pipe()
     reading, key, inputs, said = None, None, [0, woken], io.StringIO()
+    workspace = (os.environ.get("CMUX_WORKSPACE_ID") or "").strip()
     # A warning would move the list on the screen, so it becomes a line of it.
-    with contextlib.suppress(KeyboardInterrupt), contextlib.redirect_stderr(said), terminal():
+    with manager_state.watch_lock(workspace), contextlib.suppress(KeyboardInterrupt), contextlib.redirect_stderr(said), terminal():
         github, since = manager.saved_github(load_registry(), tool, read_wait), time.monotonic()
         if github is None:
             draw("Reading GitHub")
@@ -142,3 +147,81 @@ def watch(evening):
                 said.seek(0)
                 said.truncate()
             key = next_key(inputs, draw_wait)
+
+
+def _open_split(workspace: str, surface: str, command: str, *, focus: bool | None = None) -> None:
+    """Open a cmux split to the right running `command` in `workspace` (optionally from `surface`)."""
+    argv = ["cmux", "new-split", "right", "--workspace", workspace]
+    if focus is not None:
+        argv += ["--focus", "true" if focus else "false"]
+    if surface:
+        argv += ["--surface", surface]
+    argv += ["--command", command]
+    subprocess.run(argv, check=True, timeout=CMUX_TIMEOUT, capture_output=True)
+
+
+def _resolve_open_claude() -> str:
+    """Resolve `HARNESS_CLAUDE` when set, else `claude` on PATH."""
+    override = os.environ.get("HARNESS_CLAUDE")
+    if override is not None:
+        found = shutil.which(override)
+        if found:
+            return found
+        raise Problem(f"HARNESS_CLAUDE executable not found: {override!r}")
+    found = shutil.which("claude")
+    if found:
+        return found
+    raise Problem("claude executable not found on PATH; install Claude Code or set HARNESS_CLAUDE")
+
+
+def open_chat(manager_bin: str) -> None:
+    """Open `list --watch` in a right cmux split (if not already running in this workspace), then exec
+    `claude --agent harness:manager` in the current pane."""
+    if os.environ.get("CLAUDECODE"):
+        raise Problem("harness-manager open must be run from your own terminal, not inside a Claude session")
+    claude_bin = _resolve_open_claude()
+    workspace = (os.environ.get("CMUX_WORKSPACE_ID") or "").strip()
+    surface = (os.environ.get("CMUX_SURFACE_ID") or "").strip()
+    if not workspace:
+        print("Open the list in another terminal with: harness-manager list --watch", file=sys.stderr, flush=True)
+    elif not manager_state.watch_running(workspace):
+        split_cmd = f"{shlex.quote(os.path.realpath(manager_bin))} list --watch"
+        try:
+            _open_split(workspace, surface, split_cmd, focus=False)
+        except (OSError, subprocess.SubprocessError):
+            print(
+                "Could not open a cmux split; open the list in another terminal with: harness-manager list --watch",
+                file=sys.stderr,
+                flush=True,
+            )
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        os.execv(claude_bin, [claude_bin, "--agent", "harness:manager"])
+    except OSError as exc:
+        raise Problem(f"cannot start {claude_bin}: {exc.strerror or exc}") from None
+
+
+def watch_worker(number: int) -> None:
+    """Open a cmux split on the running or waiting worker behind `number`."""
+    mode, value = manager.watch_target(number)
+    if mode == "attach":
+        claude_bin = claude_role.executable()
+        cmd = f"{shlex.quote(claude_bin)} attach {shlex.quote(value)}"
+    else:
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or not os.path.isfile(value)
+            or not os.access(value, os.R_OK)
+        ):
+            raise Problem(f"item {number} has no readable log file")
+        cmd = f"tail -n 100 -f {shlex.quote(value)}"
+    workspace = (os.environ.get("CMUX_WORKSPACE_ID") or "").strip()
+    surface = (os.environ.get("CMUX_SURFACE_ID") or "").strip()
+    if not workspace:
+        raise Problem(f"outside cmux; run: {cmd}")
+    try:
+        _open_split(workspace, surface, cmd)
+    except (OSError, subprocess.SubprocessError):
+        raise Problem(f"could not open a cmux split; run: {cmd}") from None

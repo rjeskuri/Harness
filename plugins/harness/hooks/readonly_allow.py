@@ -67,6 +67,7 @@ try:
     from harness_lib.prompt_log import remember_last_command
     from harness_lib.repo import main_checkout, worktree_entries
     from harness_lib.settings import claude_project_dir, glob_match, setting, settings_env
+    from harness_lib.shellwalk import is_manager_chat, parse_plain_manager_command
 
     if _HERE not in sys.path:
         sys.path.insert(0, _HERE)
@@ -383,6 +384,8 @@ def part_reads(part, name, args, here, need) -> bool:
     need.extend(("read", w, here, True) for w in part.inputs)
     if name in HARNESS_TOOLS or name in SHELL_OWN:
         return True
+    if name == "harness-manager":
+        return bool(args) and args[0] in ("list", "show")
     if name in ("echo", "printf"):
         return not any(EXPANSION.search(a) for a in args)
     if name == "cd":
@@ -507,21 +510,34 @@ class Places:
 
 def decide(data, command) -> bool:
     cwd = hook_cwd(data)
-    if "((" in command or SUBSTITUTION.search(command) or BARE_REDIRECT.search(command) or not os.path.isdir(cwd):
+    if not os.path.isdir(cwd):
+        return False
+    if is_manager_chat(data):
+        words, why = parse_plain_manager_command(command)
+        if why is not None or not words:
+            return False
+        if words[0] == "harness-manager" and len(words) < 2:
+            return False  # bare `harness-manager` (open) gets no allow decision anywhere
+        main = main_checkout(claude_project_dir() or cwd, timeout=2 * GIT_TIMEOUT)
+        switch = setting("HARNESS_READONLY_ALLOW", settings_env(main) if main is not None else {})
+        return not (switch is not None and switch.lower() == "off")
+    if "((" in command or SUBSTITUTION.search(command) or BARE_REDIRECT.search(command):
         return False  # an arithmetic command or expansion, or a substitution, runs what the walker cannot place
-    state, need, parts = {"cwd": cwd}, [], 0
+    state, need, parts, all_manager_read = {"cwd": cwd}, [], 0, True
     for part, name, args in guard.walk(state, command):
         parts += 1
         if not part_reads(part, name, args, state["cwd"], need):
             return False
+        if name != "harness-manager":
+            all_manager_read = False
     if not parts:
         return False
     main = main_checkout(claude_project_dir() or cwd, timeout=2 * GIT_TIMEOUT)
-    if main is None:
-        return False
-    switch = setting("HARNESS_READONLY_ALLOW", settings_env(main))
+    switch = setting("HARNESS_READONLY_ALLOW", settings_env(main) if main is not None else {})
     if switch is not None and switch.lower() == "off":
         return False
+    if main is None:
+        return all_manager_read and not need
     places = Places(main)
     return all(places.check(item) for item in need)
 

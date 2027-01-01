@@ -897,7 +897,8 @@ class OneToolEntriesTest(PermsHome):
             "gcloud billing projects describe",
             "gcloud storage ls",
             "gcloud storage buckets list",
-            "harness-manager",
+            "harness-manager list",
+            "harness-manager show",
         )
         self.ok("sync")
         for rule in new_defaults:
@@ -911,6 +912,55 @@ class OneToolEntriesTest(PermsHome):
         self.ok("sync")
         self.assertEqual(self.places("gcloud storage ls", "ask"), EVERYWHERE)
         self.assertEqual(self.places("gcloud storage ls", "allow"), set())
+
+    def test_the_reading_manager_commands_are_shared(self):
+        self.ok("sync")
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        manager_rules = [r for r in manifest["allow"] if r == "harness-manager" or r.startswith("harness-manager ")]
+        self.assertEqual(sorted(manager_rules), ["harness-manager list", "harness-manager show"])
+        self.assertEqual(self.places("harness-manager list"), EVERYWHERE)
+        self.assertEqual(self.places("harness-manager show"), EVERYWHERE)
+        for forbidden in (
+            "harness-manager",
+            "harness-manager open",
+            "harness-manager watch",
+            "harness-manager hold",
+            "harness-manager release",
+        ):
+            with self.subTest(not_shared=forbidden):
+                self.assertEqual(self.places(forbidden), set())
+
+        # Verify each CLI's synced file formats only `list` and `show`, never bare `harness-manager`.
+        claude_allow = self.entries("claude", "allow")
+        self.assertIn("Bash(harness-manager list *)", claude_allow)
+        self.assertIn("Bash(harness-manager show *)", claude_allow)
+        self.assertNotIn("Bash(harness-manager:*)", claude_allow)
+        self.assertNotIn("Bash(harness-manager *)", claude_allow)
+
+        codex_lines = self.codex_rules.read_text(encoding="utf-8").splitlines()
+        self.assertIn('prefix_rule(pattern=["harness-manager", "list"], decision="allow")', codex_lines)
+        self.assertIn('prefix_rule(pattern=["harness-manager", "show"], decision="allow")', codex_lines)
+        self.assertNotIn('prefix_rule(pattern=["harness-manager"], decision="allow")', codex_lines)
+
+        gemini_allow = self.entries("gemini", "allow")
+        self.assertIn("command(harness-manager list)", gemini_allow)
+        self.assertIn("command(harness-manager show)", gemini_allow)
+        self.assertNotIn("command(harness-manager)", gemini_allow)
+
+        # A pre-existing bare `harness-manager` allow from an older sync is retired across all targets.
+        shared = json.loads(self.manifest.read_text(encoding="utf-8"))
+        claude_data = json.loads(self.claude_settings.read_text(encoding="utf-8"))
+        gemini_data = json.loads(self.gemini_settings.read_text(encoding="utf-8"))
+        shared["allow"] = sorted([*shared["allow"], "harness-manager"])
+        claude_data["permissions"]["allow"].append("Bash(harness-manager:*)")
+        gemini_data["permissions"]["allow"].append("command(harness-manager)")
+        self.write_json(self.manifest, shared)
+        self.write_json(self.claude_settings, claude_data)
+        self.write_json(self.gemini_settings, gemini_data)
+        self.ok("sync")
+        self.assertEqual(self.places("harness-manager"), set())
+        self.assertEqual(self.places("harness-manager list"), EVERYWHERE)
+        self.assertEqual(self.places("harness-manager show"), EVERYWHERE)
 
 
 if __name__ == "__main__":

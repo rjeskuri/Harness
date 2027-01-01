@@ -442,13 +442,18 @@ class ReadonlyAllowTests(GuardTestCase):
     # ---- running the hook
 
     def run_allow(self, command: str, cwd: str = "main", mode: str = "default", env: dict | None = None,
-                  project: str | None = "main", script: Path | None = None):
+                  project: str | None = "main", script: Path | None = None,
+                  agent_type: str | None = None, agent_id: str | None = None):
         """The hook on a Bash `command` whose event cwd is `cwd`, run in this process; CLAUDE_PROJECT_DIR is the
         place `project` names (None: unset)."""
         script = script or HOOK
         self.assertTrue(script.is_file(), f"{script} does not exist")
         data = self.payload("Bash", {"command": command}, self.places[cwd])
         data["permission_mode"] = mode
+        if agent_type is not None:
+            data["agent_type"] = agent_type
+        if agent_id is not None:
+            data["agent_id"] = agent_id
         extra = {} if project is None else {"CLAUDE_PROJECT_DIR": str(self.places[project])}
         extra.update(env or {})
         with mock.patch.object(tempfile, "tempdir", None):
@@ -626,6 +631,114 @@ class ReadonlyAllowTests(GuardTestCase):
         )
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         self.assertEqual(json.loads(r.stdout), ALLOW)
+
+    def test_who_runs_the_manager_without_asking(self):
+        bare = self.tmp / f"bare-mgr-{self.tok}"
+        bare.mkdir()
+        self.places["bare"] = bare
+
+        # 1) `harness-manager list`, `list --json` and `show 3` are allowed in every session.
+        reading_cmds = (
+            "harness-manager list",
+            "harness-manager list --json",
+            "harness-manager show 3",
+        )
+        sessions = (
+            ("main", None, None),
+            ("coder subagent", "harness:coder", "agent-1"),
+            ("reviewer subagent", "harness:reviewer", "agent-1"),
+            ("manager chat", "harness:manager", None),
+            ("manager subagent", "harness:manager", "agent-1"),
+            ("codex main", None, "codex-main"),
+            ("gemini main", None, "gemini-main"),
+        )
+        for label, agent_type, agent_id in sessions:
+            for cmd in reading_cmds:
+                with self.subTest(reading=cmd, session=label):
+                    r = self.run_allow(cmd, "main", agent_type=agent_type, agent_id=agent_id)
+                    self.assert_allow(r, f"{cmd} in {label}")
+
+        # 2) In the manager chat (agent_type=harness:manager, no agent_id), every command its guard lets through
+        #    runs without asking, also when cwd is no git repository and when single-quoted words hold a backtick.
+        manager_allowed = (
+            "harness-manager list",
+            "harness-manager list --json",
+            "harness-manager show 3",
+            "harness-manager hold beta",
+            "harness-manager release beta",
+            "harness-manager watch 2",
+            "harness-manager add --project alpha --code --words 'fix `foo` in parser'",
+            "harness-manager add --words 'raise $500, ${HOME}, $? and $(id) as typed'",
+            r'harness-manager add --words "raise \$500, \${HOME}, \$? and \$(id) as typed"',
+            'harness-manager add --words "costs 5$ now, at most 7$"',
+            "harness-board show 12 --markdown --repo /tmp/alpha",
+            "harness-board ready --repo /tmp/alpha",
+            "harness-board board --repo /tmp/alpha",
+            "harness-board answers 12 --repo /tmp/alpha",
+        )
+        for cwd, project in (("main", "main"), ("bare", None)):
+            for cmd in manager_allowed:
+                with self.subTest(manager_allowed=cmd, cwd=cwd):
+                    r = self.run_allow(cmd, cwd, project=project, agent_type="harness:manager")
+                    self.assert_allow(r, f"{cmd} in manager chat ({cwd})")
+
+        # 3) Non-reading harness-manager commands get NO allow outside the manager chat (including in a subagent).
+        other_manager_cmds = (
+            "harness-manager hold beta",
+            "harness-manager release beta",
+            'harness-manager add --project alpha --code --words "x"',
+            "harness-manager watch 2",
+            "harness-manager open",
+            "harness-manager start",
+        )
+        for label, agent_type, agent_id in sessions:
+            if agent_type == "harness:manager" and agent_id is None:
+                continue
+            for cmd in other_manager_cmds:
+                with self.subTest(no_allow=cmd, session=label):
+                    r = self.run_allow(cmd, "main", agent_type=agent_type, agent_id=agent_id)
+                    self.assert_no_decision(r, f"{cmd} in {label}")
+
+        # 4) Bare `harness-manager` gets no decision everywhere; disallowed shapes get no decision in manager chat too.
+        for label, agent_type, agent_id in sessions:
+            with self.subTest(bare_manager=label):
+                r = self.run_allow("harness-manager", "main", agent_type=agent_type, agent_id=agent_id)
+                self.assert_no_decision(r, f"bare harness-manager in {label}")
+        with self.subTest(bare_manager="manager chat outside git repo"):
+            r = self.run_allow("harness-manager", "bare", project=None, agent_type="harness:manager")
+            self.assert_no_decision(r, "bare harness-manager in bare folder")
+
+        for cmd in (
+            "harness-manager list; rm x",
+            "harness-manager list | head -5",
+            "harness-manager list > /tmp/x",
+            "X=1 harness-manager list",
+            'harness-manager add --words "fix `id`"',
+            'harness-manager show "$(id)"',
+            "harness-board promote 12",
+            'harness-manager list "$(< .env)"',
+            # zsh expands these $: the first two run a hidden command, the others change his words
+            """harness-manager show "${x:-"'`echo PWNED >&2`'"}\"""",
+            r'harness-manager show "${(e):-\$(echo PWNED >&2)}"',
+            'harness-manager add --words "raise the limit to $500 per run"',
+            'harness-manager add --words "raise it to $HOME"',
+            'harness-manager add --words "was it $? then"',
+            "harness-manager add --words $HOME",
+            "harness-manager add --words $$",
+        ):
+            with self.subTest(manager_no_decision=cmd):
+                r = self.run_allow(cmd, "bare", project=None, agent_type="harness:manager")
+                self.assert_no_decision(r, f"{cmd} in manager chat")
+
+        # 5) Plan mode and HARNESS_READONLY_ALLOW=off still give no decision in manager chat.
+        with self.subTest("plan mode in manager chat"):
+            r = self.run_allow("harness-manager hold beta", "bare", mode="plan", project=None,
+                               agent_type="harness:manager")
+            self.assert_no_decision(r, "plan mode")
+        with self.subTest("HARNESS_READONLY_ALLOW=off in manager chat"):
+            r = self.run_allow("harness-manager hold beta", "bare", project=None,
+                               env={"HARNESS_READONLY_ALLOW": "off"}, agent_type="harness:manager")
+            self.assert_no_decision(r, "HARNESS_READONLY_ALLOW=off")
 
 
 if __name__ == "__main__":

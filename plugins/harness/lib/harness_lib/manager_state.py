@@ -15,8 +15,11 @@ Standard library only; works with the python3 from Xcode's command line tools (3
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import errno
 import fcntl
+import hashlib
 import itertools
 import os
 from contextlib import contextmanager
@@ -152,3 +155,60 @@ def set_hold(project, on):
     with _lock():
         folders = holds() - {folder_of(project)} | ({folder_of(project)} if on else set())
         write_json(path_of("holds.json"), {"projects": sorted(folders)})
+
+
+def _watch_lock_path(workspace: str) -> str:
+    key = hashlib.sha1(workspace.encode("utf-8")).hexdigest()[:16]
+    return path_of(f"watch-{key}.lock")
+
+
+@contextmanager
+def watch_lock(workspace: str):
+    """Hold a shared flock for `list --watch` in cmux `workspace` until exit (auto-released on SIGKILL)."""
+    workspace = (workspace or "").strip()
+    if not workspace:
+        yield
+        return
+    path = _watch_lock_path(workspace)
+    fh = None
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fh = open(path, "a", encoding="utf-8")
+        with contextlib.suppress(OSError):
+            fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        if fh is not None:
+            with contextlib.suppress(OSError):
+                fh.close()
+            fh = None
+    try:
+        yield
+    finally:
+        if fh is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fh, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                fh.close()
+
+
+def watch_running(workspace: str) -> bool:
+    """True when a `list --watch` process currently holds the workspace lock."""
+    workspace = (workspace or "").strip()
+    if not workspace:
+        return False
+    path = _watch_lock_path(workspace)
+    if not os.path.exists(path):
+        return False
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            except OSError as err:
+                return err.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
+            with contextlib.suppress(OSError):
+                fcntl.flock(fh, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
