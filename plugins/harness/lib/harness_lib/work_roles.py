@@ -27,6 +27,7 @@ import termios
 import time
 from urllib.parse import quote
 
+from harness_lib.golden import needs_no_docs
 from harness_lib.work_core import *
 from harness_lib.work_budgets import *
 from harness_lib.work_runs import *
@@ -271,6 +272,19 @@ def writer_boundary(record):
     return "Gemini" if mode and mode != gemini_role.MODE and record.get("sandbox") == mode else None
 
 
+def commit_message(record, provider, report):
+    """The message for the harness's commit of a writer's work: the first line of its `report`, a coder's lines that
+    say why no golden document has to change (#956), and its role. Nothing else of the report."""
+    parts = [first_line(report) or f"{provider} {record['role']} changes"]
+    if record["role"] == "coder":
+        # needs_no_docs also accepts a squash merge's list item; a report's line has to begin with the words.
+        docs = [line.rstrip() for line in report.splitlines() if line.startswith("Docs:") and needs_no_docs(line)]
+        if docs:
+            parts.append("\n".join(docs))
+    parts.append(f"Role: {record['role']} ({provider} {record['model']})")
+    return "\n\n".join(parts) + "\n"
+
+
 def writer_commit(repo, record):
     """For an ok sandboxed test-author or coder run not yet settled, the fields that settle it: its worktree's
     changes committed on its ticket branch from outside the sandbox (`commit`: the new HEAD, or None for no
@@ -296,13 +310,12 @@ def writer_commit(repo, record):
         if not paths:
             return {"commit": None}
         with open(record["output"], encoding="utf-8", errors="replace") as fh:
-            subject = first_line(fh.read()) or f"{provider} {record['role']} changes"
+            message = commit_message(record, provider, fh.read())
         with git_index_transaction(record["git_dir"]) as staged:
             host_git(record, "--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul",
                      input="\0".join(paths), index=staged)
             commit_attempted = True
-            host_git(record, "commit", "--no-verify", "-q", "-F", "-", index=staged,
-                     input=f"{subject}\n\nRole: {record['role']} ({provider} {record['model']})\n")
+            host_git(record, "commit", "--no-verify", "-q", "-F", "-", index=staged, input=message)
         return {"commit": host_git(record, "rev-parse", "HEAD").strip()}
     except (Problem, OSError) as err:
         commit = None

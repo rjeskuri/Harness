@@ -20,6 +20,7 @@ A problem a normal user, or the ticket's own workflow, will plausibly hit, with 
 - A definition-of-done item that is missing or only partly done, unless the owner's answers on the ticket say otherwise.
 - A test that cannot fail or does not test what it claims: asserts on mocks, expected values copied from the implementation, swallowed exceptions, inputs too narrow for the claim, so a plausible wrong implementation of the changed behavior still passes; or an edge case the ticket names that has no test.
 - A test module the ticket adds or changes that takes more than 180 s to run alone: a medium finding naming the module and its time (`harness-red run` prints `elapsed:`; to check one module, run it alone).
+- In a project with `docs/golden.md`: a golden document (that page, or a file that `HARNESS_GOLDEN_DOCS` in `.claude/settings.json` names) that the change makes wrong, or a `Docs: none, because <reason>` line in the branch's commit messages (`git -C <worktree> log origin/main..HEAD`) whose reason is not true. Either is a medium finding at the changed source line, and its body names both places: that line, and the sentence of the document or the commit with the reason. A true reason is no finding.
 - A change outside the ticket's scope, or a secret, credential or personal data in the diff.
 
 ## What does not

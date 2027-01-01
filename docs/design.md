@@ -139,7 +139,7 @@ Verified 2026-10-13 from the Claude Code docs, the gh source at v2.99.0 and the 
 Detailed specifications are split into modular contract documents under `docs/contracts/`:
 
 - [Settings](contracts/settings.md): per-project and environment configuration (`HARNESS_*`, routing, sensitivity, budgets).
-- [Agents and Skills](contracts/skills-and-agents.md): role agents (`planner`, `test-author`, `test-breaker`, `coder`, `reviewer`, `researcher`) and `/harness:*` skills.
+- [Agents and Skills](contracts/skills-and-agents.md): role agents (`planner`, `test-author`, `test-breaker`, `coder`, `reviewer`, `researcher`) and `/harness:*` skills. In a project with `docs/golden.md` (#956), the `coder` changes each golden document its change to source makes wrong, or gives the line `Docs: none, because <reason>` in a commit message (a Codex or Gemini coder in its final message, from which the harness copies it); the `reviewer` makes a document left wrong, or a reason that is not true, a medium finding that names both places.
 - [CLI Tools (`bin/`)](contracts/bin-tools.md): `harness-board`, `harness-work`, `harness-pr`, `harness-red`, `harness-gpt`, `harness-codex`, `harness-gemini`, `harness-scaffold`, `harness-standup`, `harness-digest`, `harness-worklog`, `harness-compute`, `harness-projects`, `harness-runner`, `harness-agents`, `harness-bugs`, `harness-golden`, `harness-manager`.
 - [Templates, Install, Tests and Operations](contracts/templates-and-ops.md): templates, `user/CLAUDE.md`, `scripts/install.sh`, test suite, canary, mutation runner, and daily use.
 - [OpenAI Consultations](contracts/openai-consultations.md): `harness-gpt`, paired Sol checks, blind council, and bundle contracts.

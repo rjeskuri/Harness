@@ -3,18 +3,24 @@
 The fake Codex writes EDITS (path -> text) in the role's cwd and FINAL as its final message. A test-author's commit
 holds test files only, a coder's no test file that differs from the red record; a cross-role edit commits nothing,
 gives outcome `error` naming the paths and leaves the worktree as the role left it. The breaker never commits.
+Of a coder's report, Codex's or Gemini's, the commit message keeps the `Docs: none, because <reason>` lines (#956).
 """
 import json
 from pathlib import Path
 import subprocess
 import sys
 
+from test_work_gemini_writers import GeminiWriterFixture
 from work_roles_support import PLUGIN, WriterFixture
 from work_support import setUpModule, tearDownModule, write
 
 FAILING = ("import unittest\n\n\nclass WidgetTest(unittest.TestCase):\n"
            "    def test_size(self):\n        self.assertEqual(len('widget'), 3)\n")
 SOURCE = "def size():\n    return 3\n"
+LOG_ONLY = "Docs: none, because only a log text changed"
+NO_PAGE = "Docs: none, because no page names the helper"
+# The start of a coder's final message; its report also writes about the line, without beginning one.
+REPORT = "Reword the size log\n\nThe tests pass.\nI chose Docs: none, because the page is still true.\n"
 
 
 class WriterCommits(WriterFixture):
@@ -92,6 +98,33 @@ class WriterCommits(WriterFixture):
             with self.subTest(files=sorted(edits)):
                 self.finish_ok("coder", edits, final)
 
+    def message_lines(self):
+        """The commit message of HEAD, line by line, without its empty lines."""
+        return [line for line in self.git(self.linked, "log", "-1", "--format=%B").splitlines() if line.strip()]
+
+    def test_the_docs_line_reaches_the_commit(self):
+        self.red_tests()
+        for path, docs in (("widget.py", [LOG_ONLY]), ("helpers.py", [LOG_ONLY, NO_PAGE])):
+            with self.subTest(docs=docs):
+                final = REPORT + "\n" + "\nThe helper moved too.\n".join(docs) + "\n\nNothing is left to do.\n"
+                self.finish_ok("coder", {path: SOURCE}, final, "--model", "gpt-6.2-sol-mini")
+                self.assertEqual(self.message_lines(),
+                                 ["Reword the size log", *docs, "Role: coder (Codex gpt-6.2-sol-mini)"])
+
+    def test_a_docs_line_without_a_reason_is_left_out(self):
+        self.red_tests()
+        bare = "Docs: none, because"
+        for role, path, docs, kept in (
+            ("coder", "widget.py", [bare], []),
+            ("coder", "helpers.py", [bare + "  ", LOG_ONLY, bare], [LOG_ONLY]),
+            ("test-author", "tests/test_more.py", [LOG_ONLY], []),
+        ):
+            with self.subTest(role=role, docs=docs):
+                final = REPORT + "\n" + "\n".join(docs) + "\nNothing is left to do.\n"
+                self.finish_ok(role, {path: "VALUE = 3\n"}, final, "--model", "gpt-6.2-sol-mini")
+                self.assertEqual(self.message_lines(),
+                                 ["Reword the size log", *kept, f"Role: {role} (Codex gpt-6.2-sol-mini)"])
+
     def test_project_test_patterns_decide_what_a_test_is(self):
         write(str(Path(self.repo) / ".claude/settings.json"), json.dumps({"env": {"HARNESS_TEST_PATTERNS": "checks/**"}}))
         self.git(self.repo, "add", "-f", ".claude/settings.json")
@@ -133,3 +166,18 @@ class WriterCommits(WriterFixture):
         self.assertEqual((self.head(), self.head(str(scratch))), before)
         self.assertEqual(self.changed(), set())
         self.assertEqual(self.changed(str(scratch)), set(edits))
+
+
+class GeminiWriterCommits(GeminiWriterFixture):
+    def test_the_docs_line_reaches_the_commit(self):
+        write(str(Path(self.linked) / "tests/test_widget.py"), FAILING)
+        self.git(self.linked, "add", "-A")
+        self.git(self.linked, "commit", "-qm", "Add widget tests")
+        self.prove_red()
+        before = self.head()
+        self.agy_state(edits={"widget.py": SOURCE}, reply=f"{REPORT}\n{LOG_ONLY}\n\nNothing is left to do.\n")
+        record = self.wait(self.started(self.start("coder")))
+        self.assert_settled(record, "coder", before, {"widget.py"}, "Reword the size log")
+        message = self.git(self.linked, "log", "-1", "--format=%B")
+        self.assertEqual([line for line in message.splitlines() if line.strip()],
+                         ["Reword the size log", LOG_ONLY, f"Role: coder (Gemini {record['model']})"])
