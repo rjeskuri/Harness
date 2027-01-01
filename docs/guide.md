@@ -286,6 +286,8 @@ The sandbox stays out of `projects.json`.
 - dead ends: what was tried and given up, and why;
 - where everything else is.
 
+Every session of Claude, Codex and agy is pointed to the page when it starts: one line says to read `docs/golden.md` first. The line also comes in a ticket worktree, in a subfolder, and in a project whose own SessionStart hook replaces the session brief. It goes by the files of the checkout the session is in; without the page there is no line.
+
 A scaffolded project starts with the page, one placeholder for each of these, and `/harness:new-project` fills them in from the interview.
 
 Headings are up to you; nothing checks them. When other documents must stay true as well, name them all in the project's committed `.claude/settings.json`: `"HARNESS_GOLDEN_DOCS": "docs/golden.md,docs/design.md"` under `env`. The entries are globs.

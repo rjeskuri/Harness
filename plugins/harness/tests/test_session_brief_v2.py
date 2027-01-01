@@ -1,6 +1,6 @@
 """Tests for the v2 additions to session_brief.py: the ticket lines on a t/<N>-... branch
-(from the ticket cache and red record only), the board line from gh, the budget line, and
-the backup sweep at SessionStart (ticket #329).
+(from the ticket cache and red record only), the board line from gh, the budget line, the
+line that points to docs/golden.md (#954), and the backup sweep at SessionStart (ticket #329).
 
 The hook runs as a subprocess, fed SessionStart JSON, under a temporary HOME, in
 temporary git repos made with `git init -b main`. gh is fakegh.py copied onto a private
@@ -18,6 +18,9 @@ the hook's stdout there is what it is with nothing to sweep. A git whose update-
 the ref's lock file, removes it only on a TERM it traps (as real git does: never on KILL),
 and waits on a child that ignores TERM stands in for a deletion cut off by the deadline:
 git gets to clean up its lock, and neither it nor its child outlives the hook.
+The golden line is the line that holds `docs/golden.md`; its wording is not pinned. Each of
+its tests runs the hook first as a process, its further rows in this process, and a git and
+model CLIs that log their calls show that the line costs none.
 
 Run: python3 -m unittest discover -s plugins/harness/tests -p "test_session_brief_v2.py" -v
 """
@@ -38,7 +41,9 @@ import time
 import unittest
 from pathlib import Path
 
-TESTS = Path(__file__).resolve().parent
+from gitrepo_support import run_in_process
+
+TESTS =Path(__file__).resolve().parent
 HOOK = TESTS.parent / "hooks" / "session_brief.py"
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 GIT_IDENTITY = {
@@ -120,7 +125,19 @@ if [ "$sub" = "update-ref" ]; then
 fi
 exec "@GIT@" "$@"
 """
+# Logs its name and arguments to $CALL_LOG; as `git` it then is the real git.
+LOGGING_CLI = """#!/bin/sh
+name=${0##*/}
+echo "$name $*" >> "$CALL_LOG"
+if [ "$name" = git ]; then exec "@GIT@" "$@"; fi
+"""
+MODEL_CLIS = ("claude", "codex", "agy")
 PS = shutil.which("ps", path=SYSTEM_PATH) or "/bin/ps"
+
+PAGE = "docs/golden.md"
+PAGE_WORD = "Zanzibar"  # on each line of the page, and nowhere else
+PAGE_TEXT = f"# {PAGE_WORD} ledger\n\nRead first: {PAGE_WORD} ships on Fridays.\n"
+OWN_HOOK = {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "true"}]}]}}
 
 _SHARED: dict = {}
 
@@ -147,6 +164,11 @@ def setUpModule() -> None:
         git = base / folder / "git"
         git.write_text(source.replace("@GIT@", REAL_GIT))
         git.chmod(0o755)
+    (base / "bin-log").mkdir()
+    for name in ("git", *MODEL_CLIS):
+        cli = base / "bin-log" / name
+        cli.write_text(LOGGING_CLI.replace("@GIT@", REAL_GIT))
+        cli.chmod(0o755)
 
 
 def tearDownModule() -> None:
@@ -274,6 +296,49 @@ class BriefV2Tests(unittest.TestCase):
         out = json.loads(r.stdout)["hookSpecificOutput"]
         self.assertEqual(out["hookEventName"], "SessionStart")
         return out["additionalContext"].splitlines()
+
+    _ran_the_hook = False  # each test is a new instance
+
+    def reply(self, cwd: Path, env: dict | None = None) -> dict | None:
+        """The one JSON object the hook prints for a new session in `cwd`, None when it prints
+        nothing; exit 0 and no stderr either way. The test's first run is a process of its own,
+        every later one runs in this process."""
+        payload = json.dumps(
+            {
+                "session_id": "sess-1",
+                "transcript_path": "/dev/null",
+                "cwd": str(cwd),
+                "hook_event_name": "SessionStart",
+                "source": "startup",
+            }
+        )
+        run_env = dict(self.env, **(env or {}))
+        if self._ran_the_hook:
+            r = run_in_process(HOOK, stdin=payload, cwd=self.tmp, env=run_env)
+        else:
+            self._ran_the_hook = True
+            r = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=payload,
+                capture_output=True,
+                text=True,
+                env=run_env,
+                cwd=str(self.tmp),
+                timeout=60,
+            )
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        return json.loads(r.stdout) if r.stdout else None
+
+    def golden_split(
+        self, cwd: Path, env: dict | None = None
+    ) -> tuple[list[str], list[str]]:
+        """(the context's lines that name the golden page, its other lines) of a new session in
+        `cwd`; ([], []) when the hook prints nothing. No text of the page is ever in them."""
+        reply = self.reply(cwd, env) or {"hookSpecificOutput": {"additionalContext": ""}}
+        context = reply["hookSpecificOutput"]["additionalContext"]
+        self.assertNotIn(PAGE_WORD, context, "the brief holds text of the page")
+        lines = context.splitlines()
+        return [ln for ln in lines if PAGE in ln], [ln for ln in lines if PAGE not in ln]
 
     # ---- ticket lines
 
@@ -417,7 +482,8 @@ class BriefV2Tests(unittest.TestCase):
 
     # ---- the cap
 
-    def test_a_full_brief_stays_within_forty_lines(self):
+    def full_worktree(self) -> Path:
+        """A ticket worktree with every source of the brief: 36 lines, and one more per budget."""
         wt = self.tmp / "wt"
         self.git(self.repo, "worktree", "add", "-q", "-b", BRANCH, str(wt))
         self.ticket()
@@ -431,6 +497,10 @@ class BriefV2Tests(unittest.TestCase):
         self.write(wt / "docs/plans/feature_list.json", json.dumps(features))
         today = dt.date.today().isoformat()
         self.write(wt / "worklog/worklog.csv", f"date,hours\n{today},1.5\n")
+        return wt
+
+    def test_a_full_brief_stays_within_forty_lines(self):
+        wt = self.full_worktree()
         self.budgets(
             {
                 "api": {"exhausted_until": "2999-01-01T00:00:00Z", "reason": "credits"},
@@ -459,6 +529,147 @@ class BriefV2Tests(unittest.TestCase):
         self.assertEqual(len(lines), 40)
         self.assertTrue(lines[0].startswith("## Session brief: wt on t/12-fix-login"))
         self.assertEqual(lines[1], "Ticket #12: Fix login (in-progress, tier opus)")
+
+    # ---- the golden page (#954)
+
+    def test_the_golden_page_is_named_once(self):
+        self.git(self.repo, "remote", "add", "origin", "https://github.com/o/r.git")
+        wt = self.tmp / "wt"
+        self.git(self.repo, "worktree", "add", "-q", "-b", BRANCH, str(wt))
+        self.ticket()
+        without = {}
+        for checkout in (self.repo, wt):
+            (checkout / "src/deep").mkdir(parents=True)
+            named, without[checkout] = self.golden_split(checkout)
+            self.assertEqual(named, [], "no page, yet the brief names it")
+            self.assertGreater(len(without[checkout]), 1)
+        # Each checkout by its own files: the page in the main one alone, then in the worktree too.
+        for checkout in (self.repo, wt):
+            self.assertEqual(self.golden_split(checkout)[0], [], "another checkout's page is named")
+            self.write(checkout / PAGE, PAGE_TEXT)
+            for cwd in (checkout, checkout / "src/deep"):
+                with self.subTest(cwd=str(cwd.relative_to(self.tmp))):
+                    named, others = self.golden_split(cwd)
+                    self.assertEqual(len(named), 1, named)
+                    self.assertRegex(named[0], r"(?i)\bread\b")
+                    self.assertRegex(named[0], r"(?i)\bfirst\b")
+                    self.assertRegex(others[0], r"^## Session brief: ")
+                    self.assertEqual(others[1:], without[checkout][1:])
+
+    def test_a_project_with_its_own_hook_gets_only_the_golden_line(self):
+        self.write(self.repo / ".claude/settings.json", json.dumps(OWN_HOOK))
+        self.git(self.repo, "add", ".claude/settings.json")
+        self.git(self.repo, "commit", "-q", "-m", "Own SessionStart hook")
+        wt = self.tmp / "wt"
+        self.git(self.repo, "worktree", "add", "-q", "-b", BRANCH, str(wt))
+        self.ticket()
+        self.assertIsNone(self.reply(self.repo))
+        for checkout in (self.repo, wt):
+            self.write(checkout / PAGE, PAGE_TEXT)
+            (checkout / "src").mkdir()
+        for cwd in (self.repo, self.repo / "src", wt, wt / "src"):
+            with self.subTest(cwd=str(cwd.relative_to(self.tmp))):
+                reply = self.reply(cwd)
+                self.assertIsNotNone(reply, "the hook printed nothing")
+                context = reply["hookSpecificOutput"].pop("additionalContext")
+                # The title is the project's own hook's to give, as is the rest of the brief.
+                self.assertEqual(reply, {"hookSpecificOutput": {"hookEventName": "SessionStart"}})
+                self.assertEqual(len(context.splitlines()), 1, context)
+                self.assertIn(PAGE, context)
+                self.assertNotIn(PAGE_WORD, context)
+        # Beside the notice of keys another project's session left: both, in one answer.
+        strays = {
+            "CLAUDE_PROJECT_DIR": str(self.repo),
+            "HARNESS_SESSION_PROJECT": str(self.make_repo("other")),
+            "HARNESS_STRAY": "1",
+        }
+        named, others = self.golden_split(self.repo, strays)
+        self.assertEqual(len(named), 1, named)
+        self.assertIn("HARNESS_STRAY", "\n".join(others))
+
+    def test_a_full_brief_keeps_the_golden_line(self):
+        wt = self.full_worktree()
+        for budgets in (4, 40):  # 40 lines without the page, so it is one too many; far more
+            with self.subTest(budgets=budgets):
+                (wt / PAGE).unlink(missing_ok=True)
+                self.budgets(
+                    {
+                        f"b{n}": {"exhausted_until": "2999-01-01T00:00:00Z", "reason": "x"}
+                        for n in range(budgets)
+                    }
+                )
+                named, without = self.golden_split(wt)
+                self.assertEqual((named, len(without)), ([], 40))
+                self.write(wt / PAGE, PAGE_TEXT)
+                named, others = self.golden_split(wt)
+                self.assertEqual(len(named), 1, named)
+                self.assertRegex(others[0], r"^## Session brief: wt on t/12-fix-login")
+                self.assertEqual(others[1:], without[1:39])  # the cap holds: the last line gives way
+
+    def test_a_golden_page_that_cannot_be_read_costs_the_brief_nothing(self):
+        self.budgets({"api": {"exhausted_until": "2999-01-01T00:00:00Z", "reason": "credits"}})
+        docs, page = self.repo / "docs", self.repo / PAGE
+        own = self.repo / ".claude/settings.json"
+
+        def locked_page():
+            self.write(page, PAGE_TEXT).chmod(0)
+
+        def dangling_link():
+            docs.mkdir()
+            page.symlink_to(self.tmp / "gone.md")
+
+        def folder():
+            page.mkdir(parents=True)
+
+        def locked_docs():
+            self.write(page, PAGE_TEXT)
+            docs.chmod(0)
+
+        # (how the page is, how many lines may name it): a page that exists is named, a link to
+        # nothing is no page; the ticket does not settle the other two.
+        rows = ((locked_page, (1,)), (dangling_link, (0,)), (folder, (0, 1)), (locked_docs, (0, 1)))
+        for make, allowed in rows:
+            with self.subTest(page=make.__name__):
+                make()
+                try:
+                    named, others = self.golden_split(self.repo)
+                    self.assertIn(len(named), allowed, named)
+                    self.assertRegex(others[0], r"^## Session brief: proj on main, ")
+                    self.assertEqual(
+                        others[1:], ["Budget: api exhausted until 2999-01-01T00:00:00Z (credits)"]
+                    )
+                    self.write(own, json.dumps(OWN_HOOK))
+                    named, others = self.golden_split(self.repo)
+                    self.assertIn(len(named), allowed, named)
+                    self.assertEqual(others, [])
+                finally:
+                    docs.chmod(0o700)
+                    shutil.rmtree(docs)
+                    own.unlink(missing_ok=True)
+
+    def test_the_golden_line_makes_no_further_call(self):
+        self.git(self.repo, "remote", "add", "origin", "https://github.com/o/r.git")
+        log = self.tmp / "calls.log"
+        bins = [str(_SHARED["base"] / folder) for folder in ("bin-log", "bin-fake")]
+        env = {"PATH": ":".join([*bins, SYSTEM_PATH]), "CALL_LOG": str(log)}
+
+        def start() -> tuple[int, list[str], list[list[str]]]:
+            """(lines that name the page, git and model calls, gh calls) of one session start."""
+            for path in (log, self.log):
+                path.unlink(missing_ok=True)
+            named, _ = self.golden_split(self.repo, env)
+            return len(named), sorted(log.read_text().splitlines()), sorted(self.gh_calls())
+
+        for own in (False, True):
+            with self.subTest(own_hook=own):
+                (self.repo / PAGE).unlink(missing_ok=True)
+                if own:
+                    self.write(self.repo / ".claude/settings.json", json.dumps(OWN_HOOK))
+                named, calls, gh_calls = start()
+                self.assertEqual((named, len(gh_calls)), (0, 0 if own else 2))
+                self.assertTrue(calls, "the logging git was not used")
+                self.write(self.repo / PAGE, PAGE_TEXT)
+                self.assertEqual(start(), (1, calls, gh_calls))
 
     # ---- the backup sweep (#329)
 

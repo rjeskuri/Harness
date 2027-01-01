@@ -10,7 +10,7 @@ stdout, exit 0) otherwise. It never answers deny or ask, so a deny from another 
   tail (not -f or -F), sort (not -o), uniq (at most one operand) and sed -n whose only script is <n>p, <n>,<m>p or
   <n>,$p; git status, log, diff, show, rev-parse, rev-list, merge-base, ls-files, ls-tree, blame, grep, stash list,
   worktree list and a branch listing, with no -c, --git-dir, --work-tree or assignment in front and no --output,
-  -o or --ext-diff; the ten harness bin tools.
+  -o or --ext-diff; the harness bin tools.
 - The whole command: output redirections only to /dev/null or a descriptor; no heredoc, sh -c, eval, xargs or
   assignment prefix; no $ or backtick in a reader's or git's operands (a harness tool's "$PWD" is fine).
 - A reader's file operand and a git pathspec resolve inside the session's project (the main checkout of
@@ -126,7 +126,7 @@ ALLOWED = (
     ("git branch --list 't/*'", "main"),
     ("git -C {side} log --oneline -3", "main"),
     ("git status --short", "side"),
-    # the ten harness tools
+    # the harness tools
     ("harness-board show 392 --markdown", "main"),
     ("harness-bugs list", "main"),
     ("harness-bugs add 'the parser drops a line {tok}'", "wt"),
@@ -500,6 +500,10 @@ class ReadonlyAllowTests(GuardTestCase):
 
     def test_no_decision_for_writes_unknowns_and_redirects(self):
         self.check(NO_DECISION, allow=False)
+
+    def test_harness_golden_is_allowed(self):
+        self.check([("harness-golden check --json", "main"), ("harness-golden check | head -5", "wt")], allow=True)
+        self.check([("harness-golden check > out.txt", "main"), ("harness-golden-x check", "wt")], allow=False)
 
     def test_no_decision_for_secret_sensitive_or_outside_paths(self):
         self.check(SECRET_SENSITIVE_OUTSIDE, allow=False)
