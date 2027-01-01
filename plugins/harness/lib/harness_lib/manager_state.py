@@ -113,13 +113,15 @@ def _load(at):
 def number(items, kept, at, keep_chats=False, unlisted=()):
     """The numbers of `items` ((project folder, item) pairs), in their order, at the UTC stamp `at`: an item keeps the
     one it has, a new item gets the lowest free one. An item that is not among them is gone, unless its folder is in
-    `kept` (a project on hold, or one that was not read), or `keep_chats` and it is a chat (Claude did not answer), or
-    it is one of `unlisted`, the pairs that are there but not in the list."""
+    `kept` (a project on hold, or one that was not read), or its folder and kind are, as (folder, "finding") when only
+    the file of the findings was not read (#966), or `keep_chats` and it is a chat (Claude did not answer), or it is one
+    of `unlisted`, the pairs that are there but not in the list."""
     with _lock():
         entries, highest = _load(at)
         there = {*items, *unlisted}
         for entry in entries:
-            unseen = entry["project"] in kept or (keep_chats and entry["item"].startswith(CHATS))
+            unseen = (entry["project"] in kept or (entry["project"], entry["item"].split(":")[0]) in kept
+                      or (keep_chats and entry["item"].startswith(CHATS)))
             if (entry["project"], entry["item"]) in there:
                 entry["gone_at"] = None
             elif entry["gone_at"] is None and not unseen:

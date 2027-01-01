@@ -72,7 +72,7 @@ AT = "2026-12-30T08:00:00Z"     # when a question was asked or a ticket was park
 EVIDENCE = "FAIL: test_import (#99)\nnotice: we recommend that you upgrade pip.\nTimeoutError: 30 s"
 PR_FIELDS = {"number", "title", "isDraft", "labels", "headRefName", "author"}
 ISSUE_FIELDS = ("viewer", "number", "title", "url", "createdAt", "labels", "blockedBy", "subIssuesSummary", "comments")
-KINDS = ("question", "parked", "pr", "close", "run", "chat", "plan")
+KINDS = ("question", "parked", "pr", "close", "run", "chat", "plan", "finding", "pattern", "golden")
 SECTIONS = ("Needs you", "Running", "Next", "Done")
 PLAN = "/harness:plan --no-interview "
 DARK, SORT = "add a dark mode", "sort the exports by date"      # the words of two tasks
@@ -401,8 +401,10 @@ def blocks(text):
 
 
 class ManagerTest(ProjectsTest):
-    """`alpha` and `beta`, registered in this order, with nothing open on GitHub until a test says what is."""
+    """`alpha` and `beta`, registered in this order, with nothing open on GitHub until a test says what is. Each has a
+    good golden page, because the list says when it is missing (#966)."""
     PROJECTS = {"alpha": None, "beta": None}
+    GOLDEN_PAGE = "# Golden\n\nThe project is its [readme](../README.md).\n"
     maxDiff = None
 
     def setUp(self):
@@ -639,7 +641,7 @@ class ManagerTest(ProjectsTest):
             for part in (item["kind"], " ".join(item["title"].split())):
                 self.assertIn(part, lines[0])
             names = [f"{item['project']}#{n}" for n in (item["ticket"], item["pr"]) if n]
-            if item["kind"] == "chat":
+            if item["kind"] in ("chat", "finding", "pattern", "golden"):        # these have no ticket
                 names = [item["project"] or "no project"]
             self.assertTrue(any(name in lines[0] for name in names), f"none of {names} in {lines[0]}")
             if item["command"]:

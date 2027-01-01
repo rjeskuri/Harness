@@ -409,7 +409,7 @@ def bug_lines(found):
         # The change stands there whole, because the owner decides on it.
         change = f". Change: {p['change']}" if p["change"] and not p["planned"] else ""
         lines.append(f"- {p['count']} times: {p['title']} ({', '.join(marks)}){change}")
-        if not p["planned"] and not p["needs_check"]:
+        if bugs.is_proposal(p):
             lines.append(f"  - plan one fix with `/harness:plan fix bug pattern {p['number']}`")
     if found["more"]:
         lines.append(f"- {bugs.counted(found['more'], 'more pattern')}")

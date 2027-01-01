@@ -2,9 +2,10 @@
 over all registered projects; and the full text behind one of its numbers, `harness-manager show` (#926).
 
 Two gh calls for each project (CALLS), all projects side by side, each within BUDGET seconds. Board sorts one
-project's answers; manager_runs.py knows the runs and the chats on this Mac. listing() puts the projects together and
-numbers the items (manager_state.py), which is what `--json` prints; render() makes the text of it. show() lists again
-and reads the text of the one item. GitHub is only read. What read_github() read is saved for the pane (#915,
+project's answers; manager_runs.py knows the runs and the chats on this Mac, manager_golden.py the findings, the bug
+patterns and the golden pages (#966). listing() puts the projects together and numbers the items (manager_state.py),
+which is what `--json` prints; render() makes the text of it. show() lists again and reads the text of the one item.
+GitHub is only read. What read_github() read is saved for the pane (#915,
 manager_pane.py); the footer's subscriptions are manager_usage.py's. Contract: docs/contracts/bin-tools.md,
 harness-manager.
 
@@ -22,7 +23,7 @@ import threading
 import time
 import unicodedata
 
-from harness_lib import manager_state, manager_usage
+from harness_lib import manager_golden, manager_state, manager_usage
 from harness_lib.autoland import git_call
 from harness_lib.bugs import UNWRITABLE, counted
 from harness_lib.cli import Problem, warn
@@ -502,18 +503,22 @@ def _listing(evening=False, github=None):
     # The reading that the pane gives can be older than the line of a new ticket, so it closes none.
     lines, queue_on = [] if github else stored_queue()["lines"], stored_queue()["on"]
     github, held = github or read_github(registry, tool), folders_on_hold()
-    asking.join()
-    machine = Machine(agents)
     boards = [(manager_state.folder_of(row[0]), *row) for row in github["rows"] if row[1] is not None or row[2]]
     mains = [board.main if isinstance(board, Board) else canonical_path(folder) for folder, _, board, _, _ in boards]
+    files = manager_golden.read([None if board is PRIVATE or folder in held else (project, main)
+                                 for (folder, project, board, _, _), main in zip(boards, mains)])
+    asking.join()
+    machine = Machine(agents)
     chats, stored = machine.chats(mains), manager_state.tasks(tell=True)
 
     projects, waiting, forgotten, on_hold, unread, left_out, approved = [], [], [], [], [], [], []
     # Each row as (what it is sorted by, its folder, itself).
     needs, running, tickets, offers, done = [], [], [], [], []
     watch_by_obj = {}   # id(row) -> ("attach", session_id) | ("tail", log_path)
-    kept = set()        # the folders whose items keep their numbers although they are not listed
-    proposed, startable = set(), 0      # the items of all proposed tickets; how many approved ones can start or follow
+    kept = set()        # the folders, or (folder, kind), whose items keep their numbers although they are not listed
+    unlisted = set()    # the items that are there but not in the list: proposed tickets, and those that `more` counts
+    more, unread_files = [], []
+    startable = 0       # how many approved tickets can start or follow
 
     def run_watch_target(record):
         if is_bg(record) and record.get("bg_id"):
@@ -533,7 +538,25 @@ def _listing(evening=False, github=None):
         for session, end in found["ended"]:
             done.append((-end.timestamp(), folder, ended_chat(chat_row(name, session, None), session, end)))
 
-    for (folder, project, board, why, read_at), main in zip(boards, mains):
+    def add_files(name, folder, board, why, found):
+        """List what manager_golden.read found in a project, after all other items."""
+        for kind, items in found.items():
+            if isinstance(items, str):
+                kept.add((folder, kind) if kind else folder)
+                if not why or kind in ("finding", "pattern"):       # else git failed, as the project's own line says
+                    unread_files.append({"project": name, "kind": kind, "why": clean(items)})
+                continue
+            # Without a board nobody knows whether the page has a ticket.
+            if kind == "golden" and (not board or manager_golden.has_ticket(board.issues.values())):
+                continue
+            needs.extend(((1,), folder, {**item, "title": clean(item["title"]), "what": clean(item["what"])})
+                         for item in items[:manager_golden.MOST])
+            rest = items[manager_golden.MOST:]
+            unlisted.update((folder, manager_golden.state_id(item)) for item in rest)
+            if rest:
+                more.append({"project": name, "kind": kind, "count": len(rest)})
+
+    for (folder, project, board, why, read_at), main, found in zip(boards, mains, files):
         if board is PRIVATE:
             kept.add(folder)
             left_out.append({"project": project.name, "tool": tool})
@@ -557,7 +580,7 @@ def _listing(evening=False, github=None):
             approved += [f"{name}#{n}" for n in sorted(board.next.union(board.blocked))]
             waiting += [[f"{name}#{n}" for n in numbers] for numbers in board.waiting]
             startable += len(board.with_freed(board.next - set(live)) - set(live))
-            proposed |= {(folder, f"proposal#{n}") for n, names in board.labels.items() if "status:proposed" in names}
+            unlisted |= {(folder, f"proposal#{n}") for n, names in board.labels.items() if "status:proposed" in names}
             offers += [(-(parse_iso(issues[item["ticket"]]["createdAt"]) or UNDATED).timestamp(), folder, item)
                        for item in board.proposals() if evening]
 
@@ -587,6 +610,7 @@ def _listing(evening=False, github=None):
                 needs.append(((-item["frees"], parse_iso(row["started_at"]) or UNDATED), folder, item))
         if not hold:
             add_chats(name, folder, chats[main])
+        add_files(name, folder, board, why, found)
         shown |= set(live)
         for n, (record, ended, how) in machine.ended(main, live).items():
             if n not in shown:
@@ -621,9 +645,10 @@ def _listing(evening=False, github=None):
     place = place_in(queue["lines"])
     parts[2].sort(key=lambda row: place(row[2]))
     # The state knows an item by its folder and its id without the project's name.
-    numbers = iter(manager_state.number([(folder, item["id"].replace(f":{item['project']}#", "#", 1))
+    numbers = iter(manager_state.number([(folder, manager_golden.state_id(item) if item["kind"] in manager_golden.KINDS
+                                          else item["id"].replace(f":{item['project']}#", "#", 1))
                                          for part in parts for _, folder, item in part], kept, iso(at),
-                                        keep_chats=not machine.read, unlisted=proposed))
+                                        keep_chats=not machine.read, unlisted=unlisted))
     numbered_parts, watch_targets = [], {}
     for part in parts:
         rows = []
@@ -645,11 +670,12 @@ def _listing(evening=False, github=None):
     hours = machine.ticket_hours()
     footer = {"hours": None if hours is None else round(startable * hours, 1), "workers": machine.workers(),
               "usage": manager_usage.left(at)}
-    data = {"at": iso(at), "github_at": github["at"], "projects": projects, "needs_you": needs, "running": running,
-            "next": tickets, "queue_on": queue["on"], "proposals": offers, "done": done, "forgotten": forgotten,
+    data = {"at": iso(at), "github_at": github["at"], "projects": projects, "needs_you": needs, "more": more,
+            "running": running, "next": tickets, "queue_on": queue["on"], "proposals": offers, "done": done,
+            "forgotten": forgotten,
             "waiting": {"count": len(waiting), "for": list(dict.fromkeys(name for names in waiting for name in names))},
-            "on_hold": on_hold, "unread": unread, "left_out": left_out, "sessions_read": machine.read,
-            "footer": footer}
+            "on_hold": on_hold, "unread": unread, "unread_files": unread_files, "left_out": left_out,
+            "sessions_read": machine.read, "footer": footer}
     return data, watch_targets, approved
 
 
@@ -661,7 +687,7 @@ def listing(evening=False, github=None):
 
 def not_found(data, said):
     """The Problem `said` about an item that the list does not have, with what was not read or is left out."""
-    unread = ", ".join(row["project"] for row in data["unread"])
+    unread = ", ".join(dict.fromkeys(row["project"] for row in data["unread"] + data["unread_files"]))
     return Problem(". ".join(filter(None, (said, unread and f"Not read: {unread}", left_out_line(data)))))
 
 
@@ -817,10 +843,12 @@ def render(data, room=None, columns=None, notes=()):
         else:
             advice = f"Suggested: {item['suggestion'].replace('yes: ', 'yes, ', 1)} ({item['command']})"
         outcome = f"A yes {item['yes']}." if item["yes"] else f"Your answer lets #{item['ticket']} go on."
+        # A yes to a finding, a pattern or a page starts nothing yet, so the command is all there is to say.
+        last = [] if item["kind"] in manager_golden.KINDS else [f"    {outcome} Frees {item['frees']}."]
         n = item["pr"] or item["ticket"]
         where = f"{item['project']} #{n}" if n else item["project"] or "no project"
         needs.append([f"{item['number']:>2}  {item['kind']}  {where}  {item['title']}: "
-                      f"{shortened(item['what'], WIDTH)}", f"    {advice}", f"    {outcome} Frees {item['frees']}."])
+                      f"{shortened(item['what'], WIDTH)}", f"    {advice}", *last])
     running = []
     for tool in TOOLS:
         rows = [[running_line(row, at)] for row in data["running"] if row["tool"] == tool]
@@ -843,6 +871,9 @@ def render(data, room=None, columns=None, notes=()):
         [line_of(row, shortened(row["result"], WIDTH), f"{age(row['ended_at'], at)} ago")] for row in data["done"]],
         SHOWN))
     waiting, rest = data["waiting"], []
+    for row in data["more"]:
+        word, command = manager_golden.COUNTED[row["kind"]]
+        rest.append(f"Needs you too: {row['project']}, {counted(row['count'], word)} (`{command}` in the project)")
     if waiting["count"]:
         rest.append(f"Waiting: {counted(waiting['count'], 'ticket')}, for {', '.join(waiting['for'])}")
     if data["forgotten"]:
@@ -861,6 +892,8 @@ def render(data, room=None, columns=None, notes=()):
     unread = [f"Not read: {row['project']}{' (on hold)' if row['project'] in held else ''}{also(row)}"
               + (f", so its items are {age(row['at'], at)} old" if "at" in row else "") + f": {row['why']}"
               for row in data["unread"]]
+    unread += [f"Not read: {row['project']}, {manager_golden.FILES[row['kind']]}: {row['why']}"
+               for row in data["unread_files"]]
     if not data["sessions_read"]:
         unread.append("Not read: Claude's sessions, so no chat is listed, and a run counts as running until its record "
                       "is closed")
@@ -878,7 +911,9 @@ def full_text(row, path, chat):
     """The whole text behind a row of the list, whose project is in the folder `path`. For a question, a parking and an
     `ops` ticket that is the owner's newest such comment, for any other ticket, or without that comment, its body. A
     pull request without a ticket has its own body, a stored task its words, a plan the last answer of its `chat`, or
-    its body without one."""
+    its body without one. The text of a finding, a pattern and a golden page comes from manager_golden.py."""
+    if row["kind"] in manager_golden.KINDS:
+        return manager_golden.text(row, path)
     if row["kind"] == "task":
         return row["title"]
     if row["kind"] == "chat":
