@@ -40,7 +40,8 @@ request REST routes are answered from the scenario's world:
 - "live": N makes the writes last (#942), for a test in which one tool reads what another one wrote. `gh issue create`
   opens issue N, then N + 1, ...; what it, `gh issue edit --add-blocked-by` and the REST writes change (labels,
   comments, state, sub-issues, blockers) is saved in the scenario's {"issue": ...} entries, which live_issues(path)
-  reads back. `gh api graphql` answers with the open ones, in the shape harness-manager asks for.
+  reads back. `gh api graphql` answers with the open ones, in the shape harness-manager asks for; the body of an issue
+  is in it only when the query asks for it (#921).
 - as_rest(calls, pulls=False) moves a list of gh-command fixtures (`issue view|list|edit|comment|close`, with
   `pulls` also `pr list`) to these entries, the data as it was, and adds {"world": true}.
 Routes: a path (leading "/" or not) under repos/{owner}/{repo}/ or repos/<owner>/<name>/, the query string or -f/-F
@@ -142,7 +143,7 @@ def answer_for(argv, stdin, *, env=None, cwd=None):
         return pick(call, index, state, state_path)
     world, live = World(scenario), "live" in scenario
     if live and argv[:2] == ["api", "graphql"]:
-        return {"stdout_json": [world.graph()]}
+        return {"stdout_json": [world.graph(graph_fields(argv))]}
     if live and argv[:1] == ["issue"]:
         return live_write(scenario_path, argv, stdin, run_env, cwd)
     if world.active:
@@ -157,6 +158,21 @@ def answer_for(argv, stdin, *, env=None, cwd=None):
 
 
 # --------------------------------------------------------------- "live": writes that last
+def graph_fields(argv):
+    """The fields that the GraphQL query in `argv` asks for of each issue itself, not of its comments or labels."""
+    query = next((arg[len("query="):] for arg in argv if arg.startswith("query=")), "")
+    fields, above, last = set(), [], None
+    for token in re.findall(r"[{}]|\w+", re.sub(r"\([^)]*\)", "", query)):
+        if token == "{":
+            above.append(last)
+        elif token == "}":
+            above.pop()
+        elif above[-2:] == ["issues", "nodes"]:
+            fields.add(token)
+        last = token
+    return fields
+
+
 def issue_data(scenario):
     """{number: data} of the scenario's {"issue": N, "data": ...} entries."""
     return {int(c["issue"]): c["data"] for c in scenario["calls"] if str(c.get("issue", "")).isdigit()}
@@ -740,8 +756,9 @@ class World:
         return None
 
     # ---------------------------------------------------- shapes
-    def graph(self):
-        """A page with the open issues, in the shape of harness-manager's GraphQL query."""
+    def graph(self, fields):
+        """A page with the open issues, in the shape of harness-manager's GraphQL query; with the body of each when it
+        is one of the `fields` that the query asks for (graph_fields)."""
         nodes = []
         for issue in self.issues.values():
             rest = self.rest_issue(issue, None)
@@ -753,7 +770,8 @@ class World:
                 "createdAt": issue.get("createdAt"), "labels": {"nodes": [{"name": x["name"]} for x in rest["labels"]]},
                 "blockedBy": {"nodes": [{"number": b["number"], "state": str(b.get("state") or "OPEN").upper()}
                                         for b in blockers]},
-                "subIssuesSummary": rest["sub_issues_summary"], "comments": {"nodes": issue.get("comments") or []}})
+                "subIssuesSummary": rest["sub_issues_summary"], "comments": {"nodes": issue.get("comments") or []},
+                **({"body": issue.get("body") or ""} if "body" in fields else {})})
         return {"data": {"viewer": {"login": self.login}, "repository": {"issues": {
             "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}}
 

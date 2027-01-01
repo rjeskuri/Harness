@@ -761,7 +761,8 @@ class WorkTest(unittest.TestCase):
         if not os.path.isdir(folder):
             return []
         return [self.read_json(os.path.join(folder, n)) for n in sorted(os.listdir(folder))
-                if n.endswith(".json") and not n.endswith(".mcp.json")]       # #603: a launch's MCP config file
+                if n.endswith(".json") and not n.startswith(".")              # a record's temporary file, mid-write
+                and not n.endswith(".mcp.json")]                              # #603: a launch's MCP config file
 
     def budgets_path(self):
         return os.path.join(self.home, ".claude", "harness", "budgets.json")

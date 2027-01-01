@@ -11,6 +11,7 @@ github.json is written by manager.py (read_github) and usage.json by manager_usa
 damaged one counts as missing. tasks/<id>.json is one task; its fields are in docs/design.md (State). starts.json has
 the tickets that wait for a start (#942), [{"ticket": "alpha#51", "at"}]. queue.json has the owner's order and the
 switch of the queue (#919), {"version": 1, "on", "lines": ["alpha#21", "task:<id>"]}; manager_chats.py reads it.
+last-pass.json has what the last pass of the queue did (#921, save_pass).
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -35,6 +36,7 @@ from harness_lib.work_core import iso, now, write_json
 KEEP = dt.timedelta(hours=24)
 CHATS = ("chat:", "done:chat:")     # how the item of a background chat starts
 CONFIRM = dt.timedelta(minutes=5)       # a start that nothing has confirmed by then is over
+REASONS = dt.timedelta(minutes=15)      # an older pass does not say why a line waits now
 UNCONFIRMED = "not confirmed, please type it again"
 TICKET = re.compile(r"(.+)#([1-9]\d*)")     # a ticket in starts.json and queue.json: its project's name, its number
 
@@ -228,6 +230,26 @@ def set_start(ticket, at=None):
     with _lock():
         kept = [{"ticket": each["id"], "at": each["at"]} for each in starts() if each["id"] != ticket]
         write_json(path_of("starts.json"), kept + ([{"ticket": ticket, "at": at}] if at else []))
+
+
+def save_pass(report, unread):
+    """Keep what manager_queue.run_pass reports: {"at", "started": [line], "held": [{"line", "why"}], "unread": {<name
+    of a project that could not be read>: why}, "why"}, the last being what ended the pass before its last line."""
+    update("last-pass.json", lambda _: {"at": iso(now()), "started": report["started"], "held": report["not_started"],
+                                        "unread": unread, "why": report["why"]})
+
+
+def pass_reasons(at):
+    """Why the last pass left lines out: ({line: why, None for one that it started}, {project that it could not read:
+    why}, why it came to none of the others or None). Nothing of a pass older than REASONS, or of a damaged file."""
+    last = read_json(path_of("last-pass.json"))
+    try:
+        if at - parse_iso(last["at"]) <= REASONS:
+            held = {row["line"]: row["why"] for row in last["held"]}
+            return {**dict.fromkeys(last["started"]), **held}, dict(last["unread"]), last["why"]
+    except (KeyError, TypeError, ValueError):
+        pass
+    return {}, {}, None
 
 
 def _watch_lock_path(workspace: str) -> str:
