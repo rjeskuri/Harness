@@ -926,6 +926,22 @@ def record_findings(args, repo=None, fallback=None, fallback_pr=None):
     return 0
 
 
+def branch_documents(repo, number):
+    """documents_text of the branch checked out in `repo`, from what it changed since it left main; None when main has
+    no golden page. Problem when the branch leaves the golden documents behind."""
+    env = golden_env(repo)
+    if env is None:
+        return None
+    base = merge_base(repo.root)
+    paths = nul_fields(git_ok(repo.root, "diff", "--name-only", "--no-renames", "-z", base, "HEAD"))
+    messages = nul_fields(git_ok(repo.root, "log", "-z", "--no-show-signature", "--encoding=UTF-8", "--format=%B",
+                                 f"{base}..HEAD"))
+    try:
+        return documents_text(paths, messages, env)
+    except Problem as err:
+        raise Problem(f"{err}; then harness-pr open {number}") from None
+
+
 def cmd_open(args):
     repo = open_repo(args.worktree)
     number = args.number
@@ -947,6 +963,7 @@ def cmd_open(args):
         raise Problem(f"notes file {args.notes} has {named}, which would end the Notes section early; "
                       "use `###` or put it in a code fence")
     findings = load_findings(args.review) if args.review else None
+    documents = branch_documents(repo, number)
     ticket = show_ticket(repo, number)
     red = red_record(repo)
     title = f"{ticket.get('title') or f'Ticket {number}'} (#{number})"
@@ -962,10 +979,10 @@ def cmd_open(args):
         review = None if args.review else kept.get("review") or None
         if not args.notes:
             notes = kept.get("notes") or None
-        body = pr_body(number, ticket, red, verify_text, findings, notes, review)
+        body = pr_body(number, ticket, red, verify_text, findings, notes, review, documents)
         gh(["pr", "edit", str(pr), "--body-file", "-"], repo.root, stdin=body)
     else:
-        body = pr_body(number, ticket, red, verify_text, findings, notes)
+        body = pr_body(number, ticket, red, verify_text, findings, notes, documents=documents)
         out = gh(["pr", "create", "--draft", "--base", "main", "--head", branch, "--title", title, "--body-file", "-"],
                  repo.root, stdin=body)
         pr, url = created_pr(out)
