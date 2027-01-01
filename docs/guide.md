@@ -112,6 +112,7 @@ The PR body is laid out the same way every time:
 | Definition of done | The ticket's checklist |
 | Tests | The tests added, then the red run: its kind, exit code and the tail of the failing output |
 | Verify | Empty unless a log was attached with `harness-pr open --verify-log`; CI runs the whole suite on the pull request |
+| Documents | Only when main has `docs/golden.md`: the golden documents that changed, or each reason why none did |
 | Review | Finding counts by severity and the high findings |
 | Risks | Filled for `risk:high` tickets |
 
@@ -303,6 +304,8 @@ Headings are up to you; nothing checks them. When other documents must stay true
 | stale | 10 or more source commits came after the last change to the documents: read them against the code and update what is wrong |
 
 A commit that makes no document wrong can say so, and then does not count: a line of its own in the message, `Docs: none, because <reason>`. Tests, exempt files and merges never count.
+
+Once the page is on main, a ticket's pull request that changes source needs one of the two: a change to a golden document, or that line in one of its commits. Without either, `harness-pr open` refuses before it pushes, and `harness-pr ready` refuses to mark the pull request ready. The pull request shows under Documents which of the two it is. The tools do not judge the reason; the reviewer does. Commits outside tickets are never blocked.
 
 ## Habits
 

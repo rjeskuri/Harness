@@ -14,14 +14,16 @@ import tempfile
 import time
 import uuid
 
-from harness_lib import owner_words
+from harness_lib import autoland, golden, owner_words
 from harness_lib.merge_rule import owner_waits, path_facts
 from harness_lib.pr_core import *
 from harness_lib.pr_core import _host_fn
+from harness_lib.snapshot import pinned_env
 
 CHECK_WORDS = {"success": "green", "failure": "red", "pending": "pending", "none": "none"}
 JOB_URL = re.compile(r"/actions/runs/\d+/job/(\d+)")
 NOT_STARTED = "The job was not started because"    # how GitHub's annotation on a job it never started begins (#844)
+SOURCE_SHOWN = 5             # source files named when a pull request leaves the golden documents behind
 
 def check_entries(rollup):
     """The lib's check_entries (so checks, land and the gate agree) over the rollup read through as_list."""
@@ -292,6 +294,62 @@ def label_owner_path(repo, number, tickets):
     return True
 
 
+def golden_env(repo):
+    """main's committed settings (`env`), at origin/main, else main, when the golden page is there and so the rule of
+    documents_text applies (#959); None when it is not."""
+    for ref in golden.MAIN_REFS[:2]:                   # without its last, HEAD
+        sha = git(repo.root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").stdout.strip()
+        if not sha:
+            continue
+        if golden.ENTRY not in tree_entries(repo.root, sha, [golden.ENTRY]):
+            return None
+        try:
+            return pinned_env(repo.root, sha)
+        except (OSError, ValueError, subprocess.SubprocessError) as err:
+            raise Problem(f"cannot read main's .claude/settings.json, which names the golden documents: {err}") \
+                from None
+    return None
+
+
+def documents_text(paths, messages, env):
+    """What `## Documents` says of a pull request that changes `paths` (a rename's old and new one) in commits with
+    these `messages`: the golden documents it changes, else each reason its commits give for none. Problem when it
+    changes source and has neither. `env` is golden_env's."""
+    changed = sorted({path for path in paths if golden.is_document(path, env)})
+    if changed:
+        return "\n".join(f"- `{path}`" for path in changed)
+    reasons = dict.fromkeys(reason for message in messages for reason in golden.no_docs_reasons(message))
+    if reasons:
+        return "\n".join(f"Docs: none, because {reason}" for reason in reasons)
+    source = sorted({path for path in paths if golden.is_source(path, env)})
+    if not source:
+        return "No source changed, and no golden document."
+    more = f" and {len(source) - SOURCE_SHOWN} more" if len(source) > SOURCE_SHOWN else ""
+    raise Problem(f"source changed ({', '.join(source[:SOURCE_SHOWN])}{more}) but no golden document ("
+                  f"{', '.join(dict.fromkeys(golden.document_globs(env)))}), and no commit says why not; commit a "
+                  "change to each document this makes wrong, or a commit (an empty one will do) with this line in its "
+                  "message: `Docs: none, because <reason>`")
+
+
+def check_documents(repo, number):
+    """documents_text's rule on PR `number`, from the files and commits GitHub lists for it: Problem when the PR
+    breaks it or cannot be checked."""
+    try:
+        env = golden_env(repo)
+        if env is None:
+            return
+        slug = repo.slug()
+        paths = autoland._files(repo.main, slug, number, [])[0]
+        commits = api_list(repo, f"repos/{slug}/pulls/{number}/commits?per_page=100")
+    except Problem as err:
+        raise Problem(f"cannot check the golden documents of PR #{number}: {err}") from None
+    messages = [(c.get("commit") or {}).get("message") or "" for c in as_list(commits)]
+    try:
+        documents_text(paths, messages, env)
+    except Problem as err:
+        raise Problem(f"PR #{number}: {err}; push it, then harness-pr ready {number}") from None
+
+
 def cmd_ready(args):
     repo_arg = getattr(args, "repo", None)
     repo = open_repo(repo_arg) if repo_arg else open_repo()
@@ -311,6 +369,7 @@ def cmd_ready(args):
     if gap:                                   # the configured independent review (#658): nothing readied
         again = "" if gap[0] == NO_INDEPENDENT else f"; review the head again, then harness-pr ready {number}"
         raise Problem(f"PR #{number}: {gap[1]}{again}")
+    check_documents(repo, number)
     gh(["pr", "ready", str(number)], repo.root)
     view = pr_view(repo, number, "url,title,closingIssuesReferences,labels")
     url, title = view.get("url") or "", view.get("title") or ""

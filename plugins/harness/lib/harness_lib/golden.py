@@ -27,7 +27,7 @@ STALE = 10  # source commits since the last change to the set
 MAIN_REFS = ("refs/remotes/origin/main", "refs/heads/main", "HEAD")
 SYMLINK, SUBMODULE = "120000", "160000"
 # A reason needs a word. A squash merge writes each commit's first line as a list item.
-NO_DOCS = re.compile(r"^(?:\* )?Docs: none, because[ \t][^\n]*\w", re.M)
+NO_DOCS = re.compile(r"^(?:\* )?Docs: none, because[ \t]([^\n]*\w[^\n]*)", re.M)
 
 FENCE = re.compile(r"[\s>]*(?:(?:[-*+]|\d+[.)])\s+)?(`{3,}(?=[^`]*$)|~{3,})")
 # A code span ends at a run of as many backticks and never crosses a blank line.
@@ -65,6 +65,11 @@ def is_source(path, env):
 def needs_no_docs(message):
     """Does a commit message (or a pull request's text) have a line `Docs: none, because <reason>`?"""
     return bool(NO_DOCS.search(message))
+
+
+def no_docs_reasons(message):
+    """The reason in each such line of `message`, in order."""
+    return [reason.strip() for reason in NO_DOCS.findall(message)]
 
 
 class Commit(NamedTuple):

@@ -78,9 +78,9 @@ def render(template, values):
     return PLACEHOLDER.sub(lambda m: values.get(m.group(1), m.group(0)), template)
 
 
-def pr_body(number, ticket, red, verify_text, findings, notes=None, review=None):
+def pr_body(number, ticket, red, verify_text, findings, notes=None, review=None, documents=None):
     """The PR body from the template; `review`, when given, is an open PR's Review section text, kept in place of
-    the summary of `findings`."""
+    the summary of `findings`; `documents`, when given, is the Documents section's text."""
     sections = ticket.get("sections") if isinstance(ticket.get("sections"), dict) else {}
     dod = [str(x).strip() for x in sections.get("definition_of_done") or [] if str(x).strip()]
     tests = [str(x).strip() for x in sections.get("tests") or [] if str(x).strip()]
@@ -97,6 +97,7 @@ def pr_body(number, ticket, red, verify_text, findings, notes=None, review=None)
         else fence_safe(tail(red.get("tail"), RED_TAIL_LINES)) if red else "No red run recorded on this branch.",
         "verify_tail": fence_safe(tail(verify_text, VERIFY_TAIL_LINES)) if verify_text is not None
         else "No verify log attached.",
+        "documents_section": f"## Documents\n{documents}\n\n" if documents else "",
         "review_summary": review if review is not None else review_summary(findings),
         "risks": HIGH_RISK if risky else NO_RISK,
     }
