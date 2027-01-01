@@ -9,7 +9,10 @@ What each file takes from the lib (the names it uses today, by their lib names):
 - harness-standup: Problem, Parser, run_main; home, session_folder (today `encode`), same_path,
   age_text (today `age`), first_line, parse_iso_seconds (today `parse_iso`: epoch seconds, naive
   means local time; NOT the lib's datetime `parse_iso`), read_json.
-- harness-digest: the same but session_folder, plus harness_home.
+- harness-digest: the same but session_folder and home, plus harness_home.
+- harness_lib/launch_agents.py: home and Problem, for the LaunchAgent code that was harness-digest's until
+  #963 (harness-golden shares it now); its launchctl is work_ops.py's, which names a result by the lib's
+  first_line too.
 - harness-worklog: Parser and run_main, and session_folder (today `encode_path`, byte-for-byte the
   lib's body: the definition of done allows no copy); it gains `from __future__ import annotations`.
 - session_brief.py: read_json and one_line. Only it runs on without the lib (test_harness_lib.py),
@@ -76,16 +79,18 @@ TAKES = {
     },
     "harness-digest": {
         "Problem": "cli", "Parser": "cli", "run_main": "cli",
-        "home": "text", "harness_home": "text", "same_path": "text", "age_text": "text",
+        "harness_home": "text", "same_path": "text", "age_text": "text",
         "first_line": "text", "parse_iso_seconds": "text", "read_json": "text",
     },
+    "launch_agents.py": {"Problem": "cli", "home": "text"},     # the digest's LaunchAgent code, moved by #963
     "harness-worklog": {"Parser": "cli", "run_main": "cli", "session_folder": "text"},
     "session_brief.py": {"read_json": "text", "one_line": "text"},
     "tests_first.py": {"read_json": "text"},
 }
 TOOLS = ("harness-standup", "harness-digest", "harness-worklog")
 HOOK_FILES = ("session_brief.py", "tests_first.py")
-FILES = TOOLS + HOOK_FILES
+LIB_FILES = ("launch_agents.py",)
+FILES = TOOLS + HOOK_FILES + LIB_FILES
 # Only session_brief may keep a lib-less fallback, and only inside the except branch of its
 # harness_lib import (the brief must still reach the session without the lib).
 FALLBACK_ALLOWED = ("session_brief.py",)
@@ -98,6 +103,8 @@ HOOK_OWN = {"read_text", "harness_home"}
 
 
 def path_of(name: str) -> Path:
+    if name in LIB_FILES:
+        return LIB / "harness_lib" / name
     return (BIN / name) if name in TOOLS else (HOOKS / name)
 
 
@@ -115,6 +122,8 @@ def load_hook(name: str) -> types.ModuleType:
 
 
 def load(name: str):
+    if name in LIB_FILES:
+        return thc.lib_module(name[:-len(".py")])
     return thc.load_tool(BIN / name) if name in TOOLS else load_hook(name)
 
 
@@ -537,6 +546,11 @@ class FilesRunTheLib(unittest.TestCase):
         # up there. These modules are shared by every load, so a spy on them is undone (see spy()).
         cls.registry = thc.lib_module("registry")
         cls.ghlib = thc.lib_module("gh")
+        # #963 moved the digest's LaunchAgent code to launch_agents.py, which binds the lib's home itself and takes
+        # launchctl from work_ops.py. That one's first_line is work_core.py's wrapper, which looks the lib's up in
+        # text.py at every call, so its spy goes on text.py. Every load shares these modules as well.
+        cls.agents = thc.lib_module("launch_agents")
+        cls.work_ops = thc.lib_module("work_ops")
 
     def setUp(self) -> None:
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="harness-adopt-run-"))
@@ -838,10 +852,10 @@ class FilesRunTheLib(unittest.TestCase):
 
     def test_digest_finds_its_files_under_home_through_the_lib(self):
         digest = thc.load_tool(BIN / "harness-digest")
-        self.spy(digest, "home")
+        self.spy(self.agents, "home")
         self.spy(digest, "harness_home")
-        self.assertEqual(digest.plist_path(), os.path.join(self.home, "Library", "LaunchAgents",
-                                                           "com.ryaneskuri.harness-digest.plist"))
+        self.assertEqual(self.agents.plist_path(self.agents.DIGEST_LABEL),
+                         os.path.join(self.home, "Library", "LaunchAgents", "com.ryaneskuri.harness-digest.plist"))
         self.assertGreaterEqual(len(self.given("home")), 1)
         # The registry is read by registry.py (#91), which finds it through its binding of the lib's
         # harness_home; digest's own harness_home serves its other files (budgets, runs, the digest folder).
@@ -854,8 +868,8 @@ class FilesRunTheLib(unittest.TestCase):
         self.assertGreaterEqual(len(self.given("harness_home")), 1)
 
     def test_digest_names_launchctl_failures_by_their_first_line_through_the_lib(self):
-        digest = thc.load_tool(BIN / "harness-digest")
-        self.spy(digest, "first_line")
+        self.assertIs(self.agents.launchctl, self.work_ops.launchctl)
+        self.spy(self.text, "first_line")
         cases = [
             ("printf '\\n  Boot-out failed: 3: No such process  \\nmore\\n' >&2; exit 3\n",
              (3, "Boot-out failed: 3: No such process")),
@@ -869,7 +883,7 @@ class FilesRunTheLib(unittest.TestCase):
             with self.subTest(want=want):
                 exe = self.fake_exe(f"launchctl{i}", script)
                 with mock.patch.dict(os.environ, {"HARNESS_LAUNCHCTL": exe}):
-                    self.assertEqual(digest.launchctl(["bootout", "gui/1/x"]), want)
+                    self.assertEqual(self.agents.launchctl(["bootout", "gui/1/x"]), want)
         self.assertGreaterEqual(len(self.given("first_line")), len(cases))
 
     def test_digest_matches_a_runs_repo_through_the_lib_same_path(self):
@@ -1138,10 +1152,10 @@ class FilesRunTheLib(unittest.TestCase):
     def test_marked_digest_finds_its_files_where_the_lib_home_and_harness_home_point(self):
         alt = os.path.join(self.tmp, "spyhome")
         digest = thc.load_tool(BIN / "harness-digest")
-        self.spy(digest, "home", mark=rooted(alt))
+        self.spy(self.agents, "home", mark=rooted(alt))
         self.spy(digest, "harness_home", mark=rooted(alt, ".claude", "harness"))
-        self.assertEqual(digest.plist_path(), os.path.join(alt, "Library", "LaunchAgents",
-                                                           "com.ryaneskuri.harness-digest.plist"))
+        self.assertEqual(self.agents.plist_path(self.agents.DIGEST_LABEL),
+                         os.path.join(alt, "Library", "LaunchAgents", "com.ryaneskuri.harness-digest.plist"))
         # The registry's place is registry.py's answer (#91), through its binding of the lib's harness_home.
         self.spy(self.registry, "harness_home", mark=rooted(alt, ".claude", "harness"))
         self.put(os.path.join(".claude", "harness", "projects.json"),
@@ -1162,11 +1176,30 @@ class FilesRunTheLib(unittest.TestCase):
         ]
         for i, (script, want) in enumerate(cases):
             with self.subTest(want=want):
-                digest = thc.load_tool(BIN / "harness-digest")
-                self.spy(digest, "first_line", mark=tagged("FL"))
+                restore = self.spy(self.text, "first_line", mark=tagged("FL"))
                 exe = self.fake_exe(f"launchctlm{i}", script)
-                with mock.patch.dict(os.environ, {"HARNESS_LAUNCHCTL": exe}):
-                    self.assertEqual(digest.launchctl(["bootout", "gui/1/x"]), want)
+                try:
+                    with mock.patch.dict(os.environ, {"HARNESS_LAUNCHCTL": exe}):
+                        self.assertEqual(self.agents.launchctl(["bootout", "gui/1/x"]), want)
+                finally:
+                    restore()
+
+    def test_marked_digest_removes_its_agent_where_the_shared_code_finds_it(self):
+        """The digest's own command runs that shared code: with the lib's answers marked there, it removes the
+        marked plist, leaves the one in HOME, and prints launchctl's marked line."""
+        alt = os.path.join(self.tmp, "spyhome")
+        name = os.path.join("Library", "LaunchAgents", "com.ryaneskuri.harness-digest.plist")
+        real, marked = self.put(name, "real"), self.put(os.path.join(alt, name), "marked")
+        digest = thc.load_tool(BIN / "harness-digest")
+        self.spy(self.agents, "home", mark=rooted(alt))
+        self.spy(self.text, "first_line", mark=tagged("FL"))
+        exe = self.fake_exe("launchctlu", "printf 'Boot-out failed: 3: No such process\\nmore\\n' >&2; exit 3\n")
+        with mock.patch.dict(os.environ, {"HARNESS_LAUNCHCTL": exe}), \
+                mock.patch.object(sys, "argv", ["harness-digest", "--uninstall-launchd"]):
+            _, out, _ = thc.capture(digest.main)
+        self.assertEqual(out, "harness-digest: it was not loaded (FL<Boot-out failed: 3: No such process>); "
+                              f"removed {marked}\n")
+        self.assertEqual((os.path.exists(real), os.path.exists(marked)), (True, False))
 
     def test_marked_digest_matches_a_runs_repo_by_the_lib_same_path(self):
         a = os.path.join(self.tmp, "proj-a")
@@ -1316,7 +1349,7 @@ class SessionBriefWithoutTheLib(unittest.TestCase):
 
 
 class FilesAdoptTheLib(unittest.TestCase):
-    """The five files' source: no copy of a cli.py/text.py helper under any name or disguise (the allowed
+    """The files' source: no copy of a cli.py/text.py helper under any name or disguise (the allowed
     session_brief fallback aside), every name they take imported from the right lib module and used from code
     that runs, bound to the lib's object, the run_main tail, and worklog's __future__ import."""
 
@@ -1448,7 +1481,10 @@ class FilesAdoptTheLib(unittest.TestCase):
                                     self.fail(f"{name}:{s.lineno} code after {type(s).__name__}")
             defined = {n.name for n in ast.walk(thc.pruned(tree)) if isinstance(n, thc.DEFS)
                        and not n.name.startswith("__")}
-            unused = sorted(defined - thc.referenced_names(tree))
+            used = thc.referenced_names(tree)
+            if name in LIB_FILES:       # its callers: the digest, and scripts/install.sh for refresh_agents
+                used |= thc.referenced_names(tree_of("harness-digest")) | {"refresh_agents"}
+            unused = sorted(defined - used)
             with self.subTest(file=name, rule="referenced"):
                 self.assertEqual(unused, [], f"{name} defines {unused} and nothing that runs references them")
 
