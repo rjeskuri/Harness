@@ -25,6 +25,7 @@ fails, or inside `git_fails`, where git gives no answer.
 The stored tasks (#917) are TasksTest's, with WATCHED_CLAUDE in front of the fake `claude`. Where one tool must read on
 GitHub what another one wrote (#942), `live_github` takes the place of `github`, and `statuses` reads it.
 QueueTest adds the owner's order and the ticks of the watchdog (#940, #944), and a role that runs (`live_role`).
+SlotsTest adds how long a worker has written nothing (#922), and the `notifications` that a fake terminal-notifier got.
 
 The subscriptions (#915): HARNESS_MANAGER_USAGE=off starts no reading of them, so that no process outlives a test. Only
 test_manager_watch.py reads them, from fakes of its own.
@@ -51,6 +52,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fakegh  # noqa: E402
 from gitrepo_support import run_in_process  # noqa: E402
+from test_work_watchdog import FAKE_NOTIFY  # noqa: E402
 from work_support import (  # noqa: E402
     BINS, MARK, SH, ProjectsTest, after_turn, executable, limited_transcript, read_text, routed_bins, setUpModule,
     sha12, tearDownModule, usage_limit_refusal, write)
@@ -805,3 +807,89 @@ class QueueTest(TasksTest):
         p = self.harness_work("watchdog", *flags, now=now, cwd=cwd)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         return p
+
+
+# --------------------------------------------------------------- workers that hang
+OLD = ago(hours=3)              # when a hung worker wrote last
+
+# In front of WATCHED_CLAUDE. Each `stop` adds a line to <FAKECLAUDE_LOG>.stops: the session, and the run records as
+# they were on disk then. With FAKECLAUDE_STOP_KILLS the watchdog dies there instead, and the session is not stopped.
+STOPPED_CLAUDE = """#!{python} -IS
+import glob, json, os, signal, sys
+argv = sys.argv[1:]
+if argv[:1] == ["stop"]:
+    if os.environ.get("FAKECLAUDE_STOP_KILLS"):
+        os.kill(os.getppid(), signal.SIGKILL)
+        sys.exit(1)
+    records = {{}}
+    for path in glob.glob(os.path.join(os.environ["HOME"], ".claude", "harness", "runs", "*.json")):
+        with open(path, encoding="utf-8") as fh:
+            records[os.path.basename(path)[:-len(".json")]] = json.load(fh)
+    with open(os.environ["FAKECLAUDE_LOG"] + ".stops", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps([argv[-1], records]) + "\\n")
+os.execv({claude!r}, [{claude!r}] + argv)
+"""
+# ps, as the harness asks how long a process has run: longer than any run here, since HARNESS_NOW is not the real time.
+OLD_PROCESSES = f"""#!{SH}
+state=$(/bin/ps -o stat= -p "$4") || exit 1
+echo "$state 10-00:00:00"
+"""
+
+
+def slots_bin():
+    """The folder of SlotsTest's fakes, made once per module beside setUpModule's bins."""
+    folder = os.path.join(BINS["root"], "slotsbin")
+    if not os.path.isdir(folder):
+        executable(os.path.join(folder, "claude"),
+                   STOPPED_CLAUDE.format(python=sys.executable, claude=watched_claude()))
+        executable(os.path.join(folder, "terminal-notifier"), FAKE_NOTIFY)
+        executable(os.path.join(folder, "ps"), OLD_PROCESSES)
+    return folder
+
+
+def written(path, when, text=None):
+    """The file, last written at the stamp `when`."""
+    if text is not None:
+        write(path, text)
+    os.utime(path, (epoch(when),) * 2)
+    return path
+
+
+class SlotsTest(QueueTest):
+    """With workers that can hang, and the notifications that were sent."""
+
+    def setUp(self):
+        super().setUp()
+        self.claude = os.path.join(slots_bin(), "claude")
+        self.notify_log = os.path.join(self.tmp, "notify.log")
+        self.tool_env.update(NOTIFY_LOG=self.notify_log,
+                             PATH=os.pathsep.join([slots_bin(), self.env()["PATH"]]))
+
+    def transcript_path(self, short):
+        return os.path.join(self.home, ".claude", "projects", "-tmp-alpha", session_id(short) + ".jsonl")
+
+    def wrote(self, short, when, text="Reading the importer."):
+        """The session `short` said this at `when`, and has written nothing since."""
+        self.transcript(short, *answered("m1", when, text))
+        return written(self.transcript_path(short), when)
+
+    def session_run(self, ticket, when=OLD, text="Reading the importer."):
+        """A run of alpha's ticket in a background session that wrote last at `when`."""
+        run = self.run_of("alpha", ticket, ago(hours=5))
+        self.wrote(run["bg_id"], when, text)
+        return run
+
+    def silence(self, *keys, since=OLD, minutes=115, at=ago(minutes=4)):
+        """silence.json: these runs and chats wrote last at `since`, and at the last tick, at `at`, had been silent for
+        so many minutes."""
+        write(os.path.join(self.state, "silence.json"), json.dumps({"runs": {
+            key: {"written_at": since, "silent": minutes * 60, "at": at} for key in keys}}))
+
+    def record(self, run):
+        return self.read_json(os.path.join(self.runs_dir(), run["id"] + ".json"))
+
+    def notifications(self):
+        """The text of each notification."""
+        if not os.path.exists(self.notify_log):
+            return []
+        return [" ".join(json.loads(line)) for line in read_text(self.notify_log).splitlines()]

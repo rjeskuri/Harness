@@ -11,9 +11,12 @@ Standard library only; works with the python3 from Xcode's command line tools (3
 
 from __future__ import annotations
 
+import contextlib
+import os
+
 from harness_lib import manager
 from harness_lib.cli import Problem
-from harness_lib.manager_chats import stored_queue, stored_tasks
+from harness_lib.manager_chats import path_of, stored_queue, stored_tasks
 from harness_lib.manager_state import TICKET, change_queue, forget, remove_task
 from harness_lib.work_core import dispatch_lock
 
@@ -94,6 +97,11 @@ def drop_task(name):
 
 def queue(state):
     """`harness-manager queue`: switch the queue `on` or `off`, or without `state` only say which it is."""
-    now = change_queue(lambda queue: {**queue, "on": state == "on"}) if state else stored_queue(tell=True)
+    def switch(queue):
+        if not (queue["on"] and state == "on"):     # the next tick is the first one, which tells no news (#941)
+            with contextlib.suppress(OSError):
+                os.remove(path_of("told.json"))
+        return {**queue, "on": state == "on"}
+    now = change_queue(switch) if state else stored_queue(tell=True)
     return ("the queue is on: each tick of `harness-work watchdog` starts what is next, in your order, while a worker's "
             "place is free" if now["on"] else "the queue is off")
