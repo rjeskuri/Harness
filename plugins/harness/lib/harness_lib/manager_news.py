@@ -3,9 +3,10 @@ under Needs you and Done since the last tick, and of the runs that it ended for 
 
 tell() lists again, over the last saved reading of GitHub however old that is, so it reads nothing there. told.json
 keeps what was there at the last tick, {"items": [<item id>], "runs": [<id of a run that hung>], "read": [<name of a
-project with a reading of GitHub>]}: an item that is gone and comes back is new again. Without the file, which `queue
-on` and `queue off` remove (manager_order.py), a tick remembers what is there and sends nothing. This module is loaded
-only while the queue is on. Contract: docs/contracts/bin-tools.md, watchdog.
+project with a reading of GitHub>]}: an item that is gone and comes back is new again. A run that ended after the last
+reading of its project waits for a newer one (unsure_runs). Without the file, which `queue on` and `queue off` remove
+(manager_order.py), a tick remembers what is there and sends nothing. This module is loaded only while the queue is on.
+Contract: docs/contracts/bin-tools.md, watchdog.
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -22,6 +23,7 @@ from harness_lib.notify import notify
 from harness_lib.paths import canonical_path
 from harness_lib.registry import load_registry
 from harness_lib.reviews import shortened
+from harness_lib.text import parse_iso
 from harness_lib.work_core import REASON_MAX, iso, now
 from harness_lib.work_runs import latest_runs, load_runs
 
@@ -66,6 +68,14 @@ def hung_runs(freed, rows):
     return found
 
 
+def unsure_runs(done, rows):
+    """The ids of the runs under `done` that had not ended yet when their project was last read, by the `rows` of the
+    reading: one can have asked a question, or its ticket can be parked, which only a newer reading shows."""
+    read_at = {project.name: parse_iso(at) for project, _, _, at in rows}
+    return {item["id"] for item in done if item["kind"] == "run"        # a chat and a task have no ticket
+            and not (read_at.get(item["project"]) and parse_iso(item["ended_at"]) < read_at[item["project"]])}
+
+
 def message(hung, needs, done):
     """The text for these names, `hung` being whole sentences: the first NAMED of all, then how many more there are."""
     parts, room = [], NAMED
@@ -89,17 +99,20 @@ def tell(freed):
         if not stored_queue()["on"] or (first and not sure):
             return None
         items, runs, read = (set() if first else set(map(str, told[key])) for key in KEYS)
+        # Neither told nor remembered yet; what is remembered already stays so, and the first tick remembers all.
+        later = set() if first else unsure_runs(data["done"], github["rows"]) - items
 
         def new(section):
             return [name_of(item) for item in data[section]
-                    if sure and item["id"] not in items and item["kind"] not in ANNOUNCED and name_of(item) not in hung
+                    if sure and item["id"] not in items | later
+                    and item["kind"] not in ANNOUNCED and name_of(item) not in hung
                     and (item["kind"] not in FROM_GITHUB or item["project"] in read)]
         if not first:
             ended = [shortened(f"{name} {row['why']} and was ended"
                                + (f". It asked: {row['asked']}" if row["asked"] else ""), REASON_MAX)
                      for name, row in hung.items() if row["run"] not in runs]
             news.extend((ended, new("needs_you"), new("done")))
-        there = {item["id"] for item in data["needs_you"] + data["done"]} if sure else items
+        there = {item["id"] for item in data["needs_you"] + data["done"]} - later if sure else items
         # A hung run can come under Done later, once Claude lists its session as stopped: that is no second news.
         there |= {f"done:{name}" for name, row in hung.items() if not row["again"]}
         if sure:

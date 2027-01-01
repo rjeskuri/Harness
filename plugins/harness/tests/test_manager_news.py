@@ -228,6 +228,52 @@ class ManagerNews(SlotsTest):
         self.assertEqual((len(found), set(found) & {LOGS, EXPORTS, CELLS, "beta#9"}), (3, set()), told)
         self.assertRegex(told[0], r"\b2 more\b")
 
+    def test_a_run_that_ended_after_the_reading_waits(self):
+        """A reading from before the run ended cannot say whether its ticket waits for the owner. Each row: what GitHub
+        has since then, the minute of the next tick, and why that tick has no newer reading of alpha."""
+        for name, after, minute, full, broken in (
+                ("a question, the reading is used again", [asking(21)], 4.9, False, False),
+                ("a parked ticket, the reading is used again", [parked(21)], 4.9, False, False),
+                ("a question, both places are taken", [asking(21)], 10, True, False),
+                ("a closed ticket, the reading is used again", [], 4.9, False, False),
+                ("a closed ticket, alpha could not be read", [], 6, False, True)):
+            with self.subTest(name):
+                self.setUp()
+                self.live_github("alpha", task(21, "in-progress"))
+                self.live_github("beta", *(task(n, "in-progress") for n in (41, 42) if full))
+                self.placed()
+                run = self.session_run(21, when=ago(minutes=1))
+                others = [self.session_of(self.run_of("beta", 41, ago(hours=1)))] if full else []
+                self.chats(self.session_of(run), *others, LOGS="working")
+                self.ok("list")
+                self.assertEqual((self.told(0), self.readings()), ([], [1, 1]))
+
+                self.run_of("alpha", 21, run["started_at"], ended_at=ahead(minutes=3), outcome="ok")
+                if full:
+                    others.append(self.session_of(self.run_of("beta", 42, ahead(minutes=3))))
+                self.live_github("alpha", *after)
+                if broken:
+                    write(self.scenario_of("alpha"), json.dumps({"calls": [], "default": BROKEN}))
+                # Other news does not wait with it.
+                self.chats(*others, LOGS="working" if after else "blocked")
+                told = self.told(minute)
+                if after:
+                    self.assertEqual(told, [])
+                else:
+                    self.assertTold(told, LOGS, without=("alpha#21",))
+                if not broken:
+                    self.assertEqual(self.readings(), [1, 1])
+
+                self.live_github("alpha", *after)
+                if full:
+                    self.ok("list", now=ahead(minutes=minute + 5))
+                told = self.told(minute + 6)
+                if after:
+                    self.assertEqual(told, [])
+                else:
+                    self.assertTold(told, "alpha#21", without=(LOGS,))
+                    self.assertEqual(self.told(minute + 12), [])
+
     def test_the_pane_and_the_tick_share_a_reading(self):
         self.placed()
         self.tick()
