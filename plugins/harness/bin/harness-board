@@ -65,7 +65,7 @@ try:
     from harness_lib.gh import describe, gh as lib_gh, gh_json as lib_gh_json
     from harness_lib.issues import Issues, Rest
     from harness_lib.manager_chats import own_session_ids, stored_queue, stored_tasks
-    from harness_lib.owner_comments import BOT_LOGINS, MARKER, NEEDS_INPUT, question_times, replies_since
+    from harness_lib.owner_comments import BOT_LOGINS, MARKER, NEEDS_INPUT, PARKED, question_times, replies_since
     from harness_lib.providers import BUDGETS, stage_preview, stage_provider
     from harness_lib.reviews import text_sha256
     from harness_lib.routing import (codex_code_route, codex_review_route,
@@ -120,7 +120,6 @@ OPS_SECTIONS = [("Request", "request"), ("Change", "change"), ("Source of truth"
                 ("Apply", "apply"), ("Verify", "verify"), ("Rollback", "rollback"), ("Context", "context")]
 ISSUE_FIELDS = "number,title,url,body,labels,state,parent,blockedBy,comments"
 PRESERVED = (("branch", None), ("worktree", None), ("started_at", None), ("attempts", []))
-PARKED = "**Parked**"           # the first line of the comment `park` posts
 RESOLUTION = "**Resolution**"   # the comment `harness-pr land` posts on a ticket it lands
 EPIC_DONE = "All tasks landed."
 CONTEXT_LINES = 120     # the most lines `show --markdown` prints

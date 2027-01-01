@@ -17,7 +17,7 @@ Usage:
     harness-manager start                 # start the tasks and tickets that wait, oldest first, while places are free
     harness-manager move <item> first|last|before <item>|after <item>         # one order of all projects, as in Next
     harness-manager drop <item>           # forget the place of a ticket, or remove a stored task
-    harness-manager queue [on|off]        # while it is on, the watchdog starts what is next, in that order
+    harness-manager queue [on|off]        # while it is on, the watchdog and `start` start what is next, in that order
     harness-manager hold <project>        # by its name or path: one line in the list, nothing of it suggested
     harness-manager release <project>
 
@@ -120,7 +120,8 @@ def main():
     kind.add_argument("--task", dest="kind", action="store_const", const="task", help="any other task: do it")
     add.add_argument("--words", required=True, help="the words as they stand in the newest message he typed")
     add.set_defaults(func=cmd_add)
-    start = sub.add_parser("start", help="start the tasks and tickets that wait, oldest first, while places are free")
+    start = sub.add_parser("start", help="start the tasks and tickets that wait, oldest first, while places are free; "
+                                         "while the queue is on, what is next in its order")
     start.set_defaults(func=cmd_start)
     move = sub.add_parser("move", help="put a ticket or a stored task at its place in the order of all projects")
     move.add_argument("item", help="a number of the list, or a ticket as alpha#21")

@@ -24,6 +24,7 @@ fails, or inside `git_fails`, where git gives no answer.
 
 The stored tasks (#917) are TasksTest's, with WATCHED_CLAUDE in front of the fake `claude`. Where one tool must read on
 GitHub what another one wrote (#942), `live_github` takes the place of `github`, and `statuses` reads it.
+QueueTest adds the owner's order and the ticks of the watchdog (#940, #944).
 
 The subscriptions (#915): HARNESS_MANAGER_USAGE=off starts no reading of them, so that no process outlives a test. Only
 test_manager_watch.py reads them, from fakes of its own.
@@ -79,7 +80,8 @@ PLANNER = "c0000071"            # the chat of a task that the manager started
 # stored tasks. The call that FAKECLAUDE_FAIL names fails. With FAKECLAUDE_TOGETHER=N, `agents` answers once N processes
 # have asked (or after five seconds), so that none of them has seen what another one starts. Every session that starts
 # has an id of its own: c0000001, c0000002, ... With FAKECLAUDE_LIST_STARTED, `agents` lists each of them as working from
-# its start on, unless FAKECLAUDE_AGENTS says otherwise.
+# its start on, unless FAKECLAUDE_AGENTS says otherwise. With FAKECLAUDE_GATE, no session starts before that file is there
+# (or twenty seconds are over); <FAKECLAUDE_GATE>.reached says that one waits.
 WATCHED_CLAUDE = """#!{python} -IS
 import fcntl, glob, json, os, sys, time
 argv, log, home = sys.argv[1:], os.environ["FAKECLAUDE_LOG"], os.path.join(os.environ["HOME"], ".claude", "harness")
@@ -101,6 +103,12 @@ if call:
         fh.write(json.dumps({{"call": call, "lock": lock, "tasks": tasks}}) + "\\n")
     if os.environ.get("FAKECLAUDE_FAIL") == call:
         sys.exit("Error: the supervisor is not reachable")
+gate = os.environ.get("FAKECLAUDE_GATE")
+if call == "--bg" and gate:
+    open(gate + ".reached", "a").close()
+    end = time.monotonic() + 20
+    while not os.path.exists(gate) and time.monotonic() < end:
+        time.sleep(0.01)
 together = int(os.environ.get("FAKECLAUDE_TOGETHER") or 0)
 if call == "agents" and together:
     open(log + ".asked.%d" % os.getppid(), "a").close()
@@ -721,3 +729,47 @@ class TasksTest(ManagerTest):
         if not code:
             self.assertEqual(json.loads(p.stdout)["epic"]["title"], spec["epic"]["title"])
         return p.stdout + p.stderr
+
+
+class QueueTest(TasksTest):
+    """With the owner's order (`placed`) and the ticks of the watchdog (`tick`), on a machine with two places. GitHub is
+    live_github's for every project."""
+    machine_max = "2"
+
+    def setUp(self):
+        super().setUp()
+        self.tool_env = {"FAKECLAUDE_LIST_STARTED": "1"}        # what a tick starts works from then on
+        self.queue_path = os.path.join(self.state, "queue.json")
+        for name in self.PROJECTS:
+            self.live_github(name)
+
+    def placed(self, *lines, on=True):
+        """The owner's order, with the queue on."""
+        write(self.queue_path, json.dumps({"version": 1, "on": on, "lines": list(lines)}))
+
+    def lines(self):
+        return self.read_json(self.queue_path)["lines"]
+
+    def dispatch_path(self, name):
+        return os.path.join(self.home, ".claude", "harness", "dispatch", name)
+
+    def is_free(self, lock):
+        """Whether no process holds this lock file of the dispatch folder."""
+        path = self.dispatch_path(lock)
+        if not os.path.exists(path):
+            return True
+        with open(path, "a", encoding="utf-8") as lease:
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+        return True
+
+    def harness_work(self, *args, now=NOW, cwd=None):
+        """harness-work in the environment of the manager's tests, from a folder in no repository."""
+        return self.work(*args, cwd=cwd or self.elsewhere, env=self.at(now))
+
+    def tick(self, *flags, now=NOW, cwd=None):
+        p = self.harness_work("watchdog", *flags, now=now, cwd=cwd)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return p
