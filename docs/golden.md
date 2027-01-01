@@ -23,7 +23,7 @@ Merged on main and in effect on the owner's Mac.
 ## Not live yet
 
 - The manager does not answer a ticket or a waiting chat for the owner (#918, #920), approve a small plan by code (#942) or start approved work from one queue (#919, #940, #944). Epic #912.
-- No session is told at its start to read this page (#954), no pull request is refused for leaving it behind (#959), and there is no nightly review (#962, #963, #965). Epic #947.
+- The session brief that the start hook prints does not yet name this page (#954), no pull request is refused for leaving it behind (#959), and there is no nightly review (#962, #963, #965). Epic #947.
 - This repository's bug list has not been grouped yet: loading the bug trial's lines and proving a scheduled run are unfinished (#873).
 - The results of the look at risky changes that merged unreviewed (#834) include defects still open as proposed tickets.
 
@@ -52,9 +52,9 @@ Sessions load the plugin from the main checkout, so a landing there is a deploym
 
 | Date | Decision | Source |
 |---|---|---|
-| 2026-10-13 | Work is tracked in GitHub issues, epics with task sub-issues, not in local files | [design.md](design.md), Interview decisions |
+| 2026-10-13 | Work is tracked in GitHub issues, epics with task sub-issues, not in local files | [Interview decisions](contracts/templates-and-ops.md#interview-decisions-2026-10-13) |
 | 2026-10-13 | A test must be shown failing before source changes, and a hook enforces it | [design.md](design.md), Principles |
-| 2026-10-13 | One branch and worktree per ticket, never work on main; the block is local because the GitHub plan protects no private branch | [design.md](design.md), Principles |
+| 2026-10-13 | One branch and worktree per ticket, never work on main; the block is local because it must also hold in private projects, where GitHub Free protects no branch | [design.md](design.md), Principles |
 | 2026-10-13 | Python standard library only, 3.9 or newer | [design.md](design.md), Principles |
 | 2026-10-13 | The harness adds to a project's own setup and replaces none of it | [design.md](design.md), Principles |
 | 2026-10-13 | Hooks enforce and prompts advise; a hook that fails lets the call through, a guard denies only when sure | [design.md](design.md), Principles |
