@@ -115,13 +115,13 @@ class GoldenTest(unittest.TestCase):
         copy_repo(Path(_ROOT["template"]), Path(repo))
         return repo
 
-    def run_tool(self, *args, cwd=None, **extra):
+    def run_tool(self, *args, cwd=None, timeout=60, **extra):
         cwd, env = cwd or self.repo, environment(self.home, **extra)
         if self.started:
             return run_in_process(TOOL, args, cwd=cwd, env=env)
         self.started = True
         return subprocess.run([sys.executable, TOOL, *args], cwd=cwd, env=env, capture_output=True, text=True,
-                              encoding="utf-8", stdin=subprocess.DEVNULL, timeout=60)
+                              encoding="utf-8", stdin=subprocess.DEVNULL, timeout=timeout)
 
     def ok(self, *args, **kw):
         p = self.run_tool(*args, **kw)
