@@ -11,7 +11,10 @@ Usage:
     harness-bugs group [--fresh] [--due] [--timeout SECONDS] [--repo PATH] [--json]      # let Claude group the lines
     harness-bugs group --print [--fresh] [--repo PATH]         # what a grouper gets, as JSON
     harness-bugs group --answer FILE [--fresh] [--repo PATH] [--json]      # check a grouper's answer and apply it
-    harness-bugs check N --answer FILE [--repo PATH] [--json]      # store what a look into the code found
+    harness-bugs check N [--timeout SECONDS] [--repo PATH] [--json]      # let Claude look a pattern up in the code
+    harness-bugs check --due [--max K] [--timeout SECONDS] [--repo PATH] [--json]      # those that need it
+    harness-bugs check N --print [--repo PATH]                 # what Claude would get
+    harness-bugs check N --answer FILE [--repo PATH] [--json]      # store what somebody else's look found
     harness-bugs fixed N [--repo PATH] [--json]   # note that the pattern was fixed today
     harness-bugs path [--repo PATH]               # where the file is, or would be
     harness-bugs sync [--ticket N] [--repo PATH] [--json]      # the reviews' lines, from the recorded rounds
@@ -48,11 +51,13 @@ def cmd_add(args, path):
     emit(args.json, {"result": result, "path": path, **entry}, text)
 
 
-def seconds(text):
-    """An argparse `type=`: a time limit in whole seconds, at least 1."""
-    if not (text.isascii() and text.isdigit() and int(text)):
-        raise argparse.ArgumentTypeError(f"not a number of seconds: {text!r}")
-    return int(text)
+def number_of(what):
+    """An argparse `type=`: a whole number of `what`, at least 1."""
+    def parse(text):
+        if not (text.isascii() and text.isdigit() and int(text)):
+            raise argparse.ArgumentTypeError(f"not a number of {what}: {text!r}")
+        return int(text)
+    return parse
 
 
 def size(pattern):
@@ -123,7 +128,36 @@ def cmd_group(args, path):
 
 
 def cmd_check(args, path):
-    done = bugs.check(path, args.number, bugs.read_answer(args.answer))
+    asks = not args.request and args.answer is None
+    if args.due and (args.number is not None or not asks):
+        raise cli.Problem("--due chooses the patterns and asks Claude; it takes no number, --print or --answer")
+    if not args.due and (args.number is None or args.max is not None):
+        raise cli.Problem("check takes the number of a pattern, or --due, which alone takes --max")
+    if args.timeout is not None and not asks:
+        raise cli.Problem("--timeout is for a run of Claude, not for --print or --answer")
+    if args.request and args.json:
+        raise cli.Problem("--print gives the text that Claude would get, which is not JSON")
+    if args.answer is not None:
+        done = bugs.check(path, args.number, bugs.read_answer(args.answer))
+        emit(args.json, done, checked(done))
+        return
+    from harness_lib import bugs_ask      # here, because its imports would slow every `add` down
+    if args.request:
+        print(bugs_ask.prompt(path, args.number))
+        return
+    numbers = bugs_ask.waiting(path)[:args.max or bugs_ask.MOST] if args.due else [args.number]
+    done = bugs_ask.run(path, numbers, args.timeout or bugs_ask.TIMEOUT)
+    if args.due and (args.json or done["checked"] or not numbers):
+        emit(args.json, done, "\n".join(map(checked, done["checked"])) or "nothing to check")
+    elif done["checked"]:
+        emit(args.json, done["checked"][0], checked(done["checked"][0]))
+    if done["failed"]:
+        raise cli.Problem("; ".join((f"pattern {failure['number']}: " if args.due else "") + failure["reason"]
+                                    for failure in done["failed"]))
+
+
+def checked(done):
+    """One line about a check that was stored."""
     text = (f"pattern {done['number']}: {done['verdict']}" + (f" ({done['why']})" if done["why"] else "")
             + f", {bugs.counted(done['stay'], 'line')} {'stays' if done['stay'] == 1 else 'stay'}")
     if done["back"]:
@@ -134,7 +168,7 @@ def cmd_check(args, path):
         text += f", {bugs.counted(done['left_out'], 'place')} left out"
     if done["over_limit"]:
         text += f", {done['over_limit']} more than the limit of {bugs.PLACES}"
-    emit(args.json, done, text)
+    return text
 
 
 def cmd_fixed(args, path):
@@ -171,12 +205,19 @@ def main():
     way.add_argument("--answer", metavar="FILE", help="check a grouper's answer and apply it")
     group.add_argument("--fresh", action="store_true", help="offer every line again and replace all patterns")
     group.add_argument("--due", action="store_true", help="do nothing until two days after the last success")
-    group.add_argument("--timeout", metavar="SECONDS", type=seconds, help="stop Claude after this time (default: 900)")
-    check = sub.add_parser("check", help="store what a look into the code found about a pattern")
-    check.add_argument("--answer", metavar="FILE", required=True, help="the result, as JSON")
+    check = sub.add_parser("check", help="look a pattern up in the code: ask Claude, print what it would get, or store "
+                                         "the result of another look")
+    way = check.add_mutually_exclusive_group()
+    way.add_argument("--print", dest="request", action="store_true", help="print what Claude would get")
+    way.add_argument("--answer", metavar="FILE", help="store this result, a JSON file")
+    check.add_argument("--due", action="store_true", help="check the patterns that need it, the largest first")
+    check.add_argument("--max", metavar="K", type=number_of("patterns"), help="at most so many with --due (default: 2)")
+    for p in (group, check):
+        p.add_argument("--timeout", metavar="SECONDS", type=number_of("seconds"),
+                       help="stop Claude after this time (default: 900)")
     fixed = sub.add_parser("fixed", help="note that a pattern was fixed today; a later line means it came back")
     for p in (show, check, fixed):
-        p.add_argument("number", metavar="N", type=int, help="the pattern's number")
+        p.add_argument("number", metavar="N", type=int, nargs="?" if p is check else None, help="the pattern's number")
     where = sub.add_parser("path", help="print the file's absolute path, whether or not it exists")
     sync = sub.add_parser("sync", help="bring the reviews' lines in step with the recorded review rounds")
     sync.add_argument("--ticket", metavar="N", type=issue_number, help="only this ticket (default: every ticket)")
