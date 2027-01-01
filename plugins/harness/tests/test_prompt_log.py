@@ -1039,6 +1039,11 @@ class TestPromptLog(unittest.TestCase):
             report = prompt_log.build_report(days=7, include_transcripts=True, path=log_file)
         self.assertNotIn("unknown", report["by_repo"], report)
         self.assertEqual(report["by_repo"], {"HorseTrackBetting": 2, "OkinawaDream": 1}, report)
+        # `--repo` counts the inherited event too, as the whole report does.
+        for name, count in report["by_repo"].items():
+            with self.subTest(repo=name), mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=fresh_events):
+                only = prompt_log.build_report(days=7, repo=name.lower(), include_transcripts=True, path=log_file)
+                self.assertEqual(only["by_repo"], {name: count}, only)
 
     def test_expired_hook_does_not_suppress_current_transcript(self):
         import datetime as dt

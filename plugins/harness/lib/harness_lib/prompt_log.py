@@ -1096,10 +1096,28 @@ def scan_transcripts(
     return found
 
 
+def _with_session_repos(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`events`, those without a repository given the first one known for their session."""
+
+    def session(ev: dict[str, Any]) -> tuple[str, str]:
+        return str(ev.get("cli") or "").lower(), str(ev.get("session_id") or "")
+
+    known: dict[tuple[str, str], str] = {}
+    for ev in events:
+        name = str(ev.get("repo") or "unknown")
+        if name != "unknown" and session(ev)[1]:
+            known.setdefault(session(ev), name)
+    return [
+        {**ev, "repo": known[session(ev)]}
+        if str(ev.get("repo") or "unknown") == "unknown" and session(ev) in known
+        else ev
+        for ev in events
+    ]
+
+
 def load_events(
     *,
     days: int = 7,
-    repo: str | None = None,
     cli: str | None = None,
     include_transcripts: bool = False,
     path: str | os.PathLike[str] | None = None,
@@ -1160,8 +1178,6 @@ def load_events(
     for ev in events:
         when = parse_iso(ev.get("ts"))
         if when is not None and when < cutoff:
-            continue
-        if repo and str(ev.get("repo") or "").lower() != repo.lower():
             continue
         if cli and str(ev.get("cli") or "").lower() != cli.lower():
             continue
@@ -1244,29 +1260,16 @@ def build_report(
     path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Rank the recent events where a person was asked, and total the guard refusals."""
-    events = load_events(days=days, repo=repo, cli=cli, include_transcripts=include_transcripts, path=path)
+    events = _with_session_repos(load_events(days=days, cli=cli, include_transcripts=include_transcripts, path=path))
+    if repo:
+        events = [ev for ev in events if str(ev.get("repo") or "").lower() == repo.lower()]
     asked = [ev for ev in events if not _is_guard_refusal(ev)]
-    session_repos: dict[tuple[str, str], str] = {}
-    for ev in events:
-        ev_cli = str(ev.get("cli") or "").lower()
-        sess = str(ev.get("session_id") or "")
-        ev_repo = str(ev.get("repo") or "")
-        if sess and ev_repo and ev_repo != "unknown" and (ev_cli, sess) not in session_repos:
-            session_repos[(ev_cli, sess)] = ev_repo
-    resolved_asked: list[dict[str, Any]] = []
-    for ev in asked:
-        ev_cli = str(ev.get("cli") or "").lower()
-        sess = str(ev.get("session_id") or "")
-        raw_repo = str(ev.get("repo") or "unknown")
-        if raw_repo in ("", "unknown") and (ev_cli, sess) in session_repos:
-            ev = {**ev, "repo": session_repos[(ev_cli, sess)]}
-        resolved_asked.append(ev)
-    repo_canon = _canonical_repo_map(resolved_asked, use_registry=(path is None))
+    repo_canon = _canonical_repo_map(asked, use_registry=(path is None))
     by_cli: dict[str, int] = {}
     by_repo: dict[str, int] = {}
     buckets: dict[tuple[str, str, str, str], dict[str, Any]] = {}
 
-    for ev in resolved_asked:
+    for ev in asked:
         ev_cli = str(ev.get("cli") or "unknown")
         raw_repo = str(ev.get("repo") or "unknown")
         ev_repo = repo_canon.get(raw_repo.lower(), raw_repo)
