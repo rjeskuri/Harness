@@ -315,9 +315,9 @@ class Patterns(BugsTest):
         data = json.loads(self.ok("list", "--json"))
         self.assertCountEqual(data["patterns"], [
             {"number": 1, "title": TITLE, "change": CHANGE, "count": 3, "tickets": 2, "private": 1,
-             **UNCHECKED},
+             **UNCHECKED, "planned": None},
             {"number": 2, "title": NEW_TITLE, "change": NEW_CHANGE, "count": 4, "tickets": 3, "private": 0,
-             **UNCHECKED}])
+             **UNCHECKED, "planned": None}])
         self.assertEqual({row["id"]: row["pattern"] for row in data["lines"]},
                          {bug(n): 1 if n < 4 else 2 if n < 8 else None for n in LINE})
 
@@ -333,7 +333,7 @@ class Patterns(BugsTest):
         self.assertNotIn(PRIVATE_TEXT, shown)
 
         entry = {"number": 1, "title": TITLE, "change": CHANGE, "count": 3, "tickets": 2, "private": 1, **UNCHECKED,
-                 "places": [], "covered_by": []}
+                 "planned": None, "places": [], "covered_by": []}
         data = json.loads(self.ok("show", "1", "--json"))
         self.assertCountEqual([row["text"] for row in data.pop("lines")], [TEXT[1], TEXT[2], TEXT[3]])
         self.assertEqual(data, entry)

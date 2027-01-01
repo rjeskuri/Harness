@@ -12,6 +12,7 @@ allowed-tools:
   - Bash(harness-gpt followup *)
   - Bash(harness-bugs show *)
   - Bash(harness-bugs check *)
+  - Bash(harness-bugs planned *)
 ---
 # Plan
 
@@ -34,7 +35,7 @@ You orchestrate; `harness:planner` (Opus, xhigh), the one canonical planner, dec
 ## A bug pattern
 For the request `fix bug pattern <n>`. The text of a line marked `private` never reaches a ticket, the planner or an adviser.
 
-- **Look**: run `harness-bugs show <n>`; when it fails, report its message and stop. Its last line gives the number of private lines and the state. `not checked yet` or `needs a new check`: check it. `only a topic`: an earlier check already said so, go to **Topic**. Anything else: go to **Plan one fix**.
+- **Look**: run `harness-bugs show <n>`; when it fails, report its message and stop. Its last line gives the number of private lines and the state. `planned in #<m>`, whatever else it says: a fix is planned already, so tell the owner in which ticket and end the turn, unless the owner asked to plan it again. `not checked yet` or `needs a new check`: check it. `only a topic`: an earlier check already said so, go to **Topic**. Anything else: go to **Plan one fix**.
 - **Check** it in the code with one `harness:researcher` agent, which is read-only, in the main checkout. It runs `harness-bugs show <n>` itself and looks nothing up on the web, because lines can be private. Give it these questions and the answer format:
   - For each line, read the original. For a line marked `review`, that is the finding in `~/.claude/harness/repos/<key>/reviews/<ticket>/rounds.json` whose ticket and body give the line's id (the first 8 hex digits of the SHA-256 of the ticket number, a newline and the body; look under every `<key>`, since the project's folder may have moved), or else the harness review on the ticket's pull request. For any other line, it is the ticket, or without one the place the line names. Would the pattern's one change really have prevented it? Take out a line that does not belong, with the reason.
   - What is the smallest single change that stops the whole kind? It goes on the board, so it repeats nothing from a private line.
@@ -44,6 +45,7 @@ For the request `fix bug pattern <n>`. The text of a line marked `private` never
 - **Record** it: write only the JSON to a file in the scratchpad and run `harness-bugs check <n> --answer <file>`. A refused answer stores nothing: have the agent correct what the message names and run it again. The verdict that `check` prints counts, since it makes a topic of a pattern that keeps too few lines.
 - **Topic**: tell the owner that pattern `<n>` is only a topic, with the reason (the agent's, the one `check` prints, or the earlier check), and end the turn. Plan nothing.
 - **Plan one fix**: run `harness-bugs show <n> --public`. When it answers `pattern <n> is private`, tell the owner so and how many private lines there are, create no ticket and end the turn. Otherwise follow the steps above without steps 2 and 3, also when a council is named: the check has already named the change, and nothing from `bugs.md` is sent to an adviser. Step 1 reads the code that this output points to. In step 4 the planner gets, from `bugs.md`, only this output, no place it holds back, and is told not to run `harness-bugs` itself. It plans one fix for the whole pattern, whose ticket's outline says: find every other place with this pattern, fix the cause once, add the check that stops it from coming back, and, when the ticket's own tests pass, run `harness-bugs fixed <n>` (in the last ticket, if the size cap splits the fix).
+- **Note the plan** right after step 5 has created the tickets: run `harness-bugs planned <n> --ticket <m>`, `<m>` being the epic's number, or the ticket's when there is no epic. The digest then names that ticket and stops proposing the pattern.
 - In step 6, also tell the owner how many private lines the pattern has, never their text.
 
 If `harness-board` reports no remote or no `gh` login, stop and suggest `/harness:new-project`.
