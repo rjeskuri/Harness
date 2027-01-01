@@ -15,7 +15,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import sys
 import unittest
 
@@ -24,64 +23,22 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from manager_support import (  # noqa: E402
-    DARK, NOW, PLAN, SORT, TasksTest, ago, answered, chat, numbered, proposed, ready, sections, session_id,
-    setUpModule, task, tearDownModule)
-from gitrepo_support import run_in_process  # noqa: E402
+    DARK, NOW, PLAN, PLANNER, SORT, TasksTest, ago, answered, chat, numbered, plan, proposed, ready, sections,
+    session_id, setUpModule, task, tearDownModule)
 from work_support import wait_for, write  # noqa: E402
 
 __all__ = ["setUpModule", "tearDownModule"]
 
-BOARD = os.path.join(os.path.dirname(HERE), "bin", "harness-board")
-PLANNER, OTHER = "c0000071", "c0000072"     # the chats of two tasks that the manager started
-BODY = "## Request\nDo it.\n"
-
-
-def plan(count, *questions, title="Dark mode"):
-    """What the planner hands to `plan apply`: an epic with `count` tickets. The first of them waits for the second, so
-    it is opened last and cannot start first."""
-    return {"epic": {"title": title, "body": "## Goal\nEasy on the eyes.\n", "size": "M", "risk": "low"},
-            "tasks": [{"index": i, "title": f"{title}, part {i}", "body": BODY, "type": "task", "size": "S",
-                       "risk": "low", "flags": [], "blocked_by": [2] if i == 1 < count else []}
-                      for i in range(1, count + 1)],
-            "open_questions": list(questions)}
+OTHER = "c0000072"      # the chat of a second task that the manager started
 
 
 class ManagerPlans(TasksTest):
     machine_max = "2"
-    board_ran = False
 
     def setUp(self):
         super().setUp()
         self.live_github("alpha", new=50)
         self.live_github("beta", new=60)
-
-    # ----------------------------------------------------------- the chat of a task, and its plan
-    def planning(self, kind="code"):
-        """The task DARK, whose chat PLANNER works in alpha."""
-        self.store("a", "started", ago(minutes=40), bg_id=PLANNER, kind=kind)
-        self.sessions(chat(PLANNER, "working", self.projects["alpha"]))
-
-    def run_board(self, *args, project="alpha", **session):
-        """harness-board in the project's main checkout; without `session`, the environment of a session, it is run
-        from the owner's terminal."""
-        cwd, env = self.projects[project], {**self.at(NOW), **session}
-        if self.board_ran:
-            return run_in_process(BOARD, args, cwd=cwd, env=env)
-        self.board_ran = True
-        return subprocess.run([sys.executable, BOARD, *args], cwd=cwd, env=env, capture_output=True, text=True,
-                              encoding="utf-8", stdin=subprocess.DEVNULL, timeout=60)
-
-    def apply(self, spec, short=PLANNER, project="alpha", code=0):
-        """`plan apply --json`, as the plan skill calls it, in the background session `short`; what it printed."""
-        path = write(os.path.join(self.tmp, "plan.json"), json.dumps(spec))
-        p = self.run_board("plan", "apply", "--file", path, "--json", project=project, CLAUDECODE="1",
-                           CLAUDE_CODE_SESSION_ID=session_id(short),
-                           CLAUDE_JOB_DIR=os.path.join(self.home, ".claude", "jobs", short))
-        self.assertNotIn("Traceback", p.stderr)
-        self.assertEqual(p.returncode, code, p.stdout + p.stderr)
-        if not code:
-            self.assertEqual(json.loads(p.stdout)["epic"]["title"], spec["epic"]["title"])
-        return p.stdout + p.stderr
 
     # ----------------------------------------------------------- what waits, and what was started
     def waiting(self):

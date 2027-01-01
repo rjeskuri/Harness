@@ -64,7 +64,7 @@ try:
     from harness_lib.repo import RepoError, repo_facts
     from harness_lib.gh import describe, gh as lib_gh, gh_json as lib_gh_json
     from harness_lib.issues import Issues, Rest
-    from harness_lib.manager_chats import own_session_ids, stored_tasks
+    from harness_lib.manager_chats import own_session_ids, stored_queue, stored_tasks
     from harness_lib.owner_comments import BOT_LOGINS, MARKER, NEEDS_INPUT, question_times, replies_since
     from harness_lib.providers import BUDGETS, stage_preview, stage_provider
     from harness_lib.reviews import text_sha256
@@ -865,13 +865,32 @@ def _append_plan_marker(body, plan_id, tag):
 
 
 def manager_plans():
-    """harness_lib's manager_plans.py, loaded only in a chat that the manager started: the modules it brings would more
-    than double what every other command loads."""
+    """harness_lib's manager_plans.py, loaded only in a chat that the manager started, or when a task has a line in the
+    owner's order: the modules it brings would more than double what every other command loads."""
     try:
         from harness_lib import manager_plans as found
     except Exception as exc:
         raise Problem(f"cannot load harness_lib from {_LIB}: {exc}") from None
     return found
+
+
+def high_first(rows):
+    """The numbers of `rows` ({number: issue}) in their order, those with `priority:high` first."""
+    return sorted(rows, key=lambda n: "priority:high" not in label_names(rows[n].get("labels")))
+
+
+def place_plan(repo, epic, rows):
+    """The open tickets `rows` ({number: issue}) of an epic that the owner has approved take the line of the task that
+    the epic is the plan of (#919). When that fails, they are approved all the same."""
+    lines = stored_queue()["lines"]
+    placed = {task["bg_id"]: task["id"] for task in stored_tasks() if task["bg_id"] and f"task:{task['id']}" in lines}
+    if not placed:
+        return
+    try:
+        manager_plans().place_plan(repo.main, epic, high_first(rows), placed)
+    except Problem as err:
+        warn("harness-board", f"#{epic} is approved, but its tickets do not have the line of their task in the order "
+                              f"of harness-manager: {err}")
 
 
 def settle_plan(repo, plans, chat, spec, epic, numbers, created):
@@ -898,7 +917,8 @@ def settle_plan(repo, plans, chat, spec, epic, numbers, created):
     can_start = [t for t in spec["topo"] if numbers[t["index"]] in still_open
                  and still_open.isdisjoint(numbers[b] for b in t["blocked_by"])]
     can_start.sort(key=lambda t: "priority:high" not in t["flags"])
-    return plans.approve(chat, numbers[can_start[0]["index"]] if can_start else None)
+    return plans.approve(chat, high_first({n: rows[n] for n in tickets if n in still_open}),
+                         numbers[can_start[0]["index"]] if can_start else None)
 
 
 def cmd_plan_apply(repo, args):
@@ -1159,7 +1179,8 @@ def cmd_status(repo, args):
 
 
 def cmd_promote(repo, args):
-    """A proposed ticket to ready through set_status: an epic's open proposed sub-issues first, then the epic."""
+    """A proposed ticket to ready through set_status: an epic's open proposed sub-issues first, then the epic. The
+    epic's open tickets then take the line of its task, if it has one (place_plan)."""
     owner_approves(["status:ready"])
     n = args.number
     data = issues(repo).view(n, "labels,state")
@@ -1171,11 +1192,11 @@ def cmd_promote(repo, args):
         status = next((s for s in STATUSES if "status:" + s in names), None)
         raise Problem(f"#{n} is {'status:' + status if status else 'without a status label'}, not status:proposed; "
                       "nothing promoted")
-    tasks = []
+    rows = {}       # the epic's open tickets
     if "epic" in names:
-        tasks = sorted(int(s["number"]) for s in issues(repo).sub_issues(n)
-                       if s.get("number") and str(s.get("state", "")).upper() != "CLOSED"
-                       and "status:proposed" in label_names(s.get("labels")))
+        rows = {int(s["number"]): s for s in issues(repo).sub_issues(n)
+                if s.get("number") and str(s.get("state", "")).upper() != "CLOSED"}
+    tasks = sorted(number for number, s in rows.items() if "status:proposed" in label_names(s.get("labels")))
     done = []
     for number in tasks + [n]:
         try:
@@ -1184,6 +1205,8 @@ def cmd_promote(repo, args):
             so_far = f" (promoted so far: {', '.join(f'#{x}' for x in done)})" if done else ""
             raise Problem(f"#{number} was not promoted: {err}{so_far}; run promote {n} again") from None
         done.append(number)
+    if rows:
+        place_plan(repo, n, rows)
     k = len(tasks)
     text = f"promoted #{n} and {k} task{'' if k == 1 else 's'}" if "epic" in names else f"promoted #{n}"
     emit(args.json, {"number": n, "tasks": tasks}, text)

@@ -1,6 +1,7 @@
 """Which chats harness-manager started (#917), and which session this process runs in: the stored tasks as their files
-have them, and the session's own ids. manager_state.py says what the tasks are now and manager_tasks.py writes them;
-the fields of a task are in docs/design.md (State).
+have them, and the session's own ids; and the owner's order with the switch of the queue (#919). manager_state.py says
+what the tasks are now and writes the order, manager_tasks.py writes the tasks; the fields of both are in
+docs/design.md (State).
 
 harness-board loads this module for every command, so it takes nothing from work_core.py, which would more than double
 what the board loads. It reads and never writes. Standard library only; works with the python3 from Xcode's command
@@ -43,6 +44,27 @@ def stored_tasks(tell=False):
         elif tell:
             warn("harness-manager", f"{os.path.join(folder, name)} is damaged and counts as no task; remove it")
     return sorted(found, key=lambda task: (parse_iso(task["at"]), task["id"]))
+
+
+def whole_queue(data):
+    """The queue that `data`, the content of queue.json, holds: {"version", "on", "lines"}, each line once. Damaged
+    content is no order, and a queue that is off."""
+    whole = (isinstance(data, dict) and isinstance(data.get("on"), bool) and isinstance(data.get("lines"), list)
+             and all(isinstance(line, str) for line in data["lines"]))
+    return {"version": 1, "on": whole and data["on"], "lines": list(dict.fromkeys(data["lines"])) if whole else []}
+
+
+def stored_queue(tell=False):
+    """The owner's order (#919), a ticket as `alpha#21` and a stored task as `task:<id>`, and whether the queue is on. A
+    damaged file counts as missing; with `tell` a warning names it."""
+    path = path_of("queue.json")
+    data = read_json(path)
+    queue = whole_queue(data)
+    if tell and os.path.lexists(path) and not (isinstance(data, dict) and data.get("on") is queue["on"]
+                                               and isinstance(data.get("lines"), list)):
+        warn("harness-manager", f"{path} is damaged, so your order is lost and the queue is off; the next `move` or "
+                                "`queue` writes it anew")
+    return queue
 
 
 def own_session_ids():

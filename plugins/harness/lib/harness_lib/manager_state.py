@@ -9,7 +9,8 @@ item gets the number. highest.json, {"highest"}: the highest number ever given. 
 that it tells which numbers may be taken when that file is damaged. holds.json, {"projects": [<real path>]}.
 github.json is written by manager.py (read_github) and usage.json by manager_usage.py. Both can be read again, so a
 damaged one counts as missing. tasks/<id>.json is one task; its fields are in docs/design.md (State). starts.json has
-the tickets that wait for a start (#942), [{"ticket": "alpha#51", "at"}].
+the tickets that wait for a start (#942), [{"ticket": "alpha#51", "at"}]. queue.json has the owner's order and the
+switch of the queue (#919), {"version": 1, "on", "lines": ["alpha#21", "task:<id>"]}; manager_chats.py reads it.
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -27,7 +28,7 @@ import re
 from contextlib import contextmanager
 
 from harness_lib.cli import Problem, warn
-from harness_lib.manager_chats import path_of, stored_tasks
+from harness_lib.manager_chats import path_of, stored_queue, stored_tasks, whole_queue
 from harness_lib.text import as_list, parse_iso, read_json
 from harness_lib.work_core import iso, now, write_json
 
@@ -35,7 +36,7 @@ KEEP = dt.timedelta(hours=24)
 CHATS = ("chat:", "done:chat:")     # how the item of a background chat starts
 CONFIRM = dt.timedelta(minutes=5)       # a start that nothing has confirmed by then is over
 UNCONFIRMED = "not confirmed, please type it again"
-TICKET = re.compile(r"(.+)#([1-9]\d*)")     # a ticket in starts.json: the name of its project and its number
+TICKET = re.compile(r"(.+)#([1-9]\d*)")     # a ticket in starts.json and queue.json: its project's name, its number
 
 
 def folder_of(project):
@@ -174,6 +175,37 @@ def tasks(tell=False):
 
 def save_task(task):
     write_json(os.path.join(path_of("tasks"), f"{task['id']}.json"), {k: v for k, v in task.items() if k != "id"})
+
+
+def remove_task(task):
+    try:
+        os.remove(os.path.join(path_of("tasks"), f"{task['id']}.json"))
+    except OSError as err:
+        raise Problem(f"cannot remove the task: {err.strerror or err}") from None
+
+
+def change_queue(change):
+    """Write what `change` makes of the queue (manager_chats.stored_queue) and return it, as update() does."""
+    return update("queue.json", lambda data: change(whole_queue(data)))
+
+
+def forget(lines):
+    """Take these lines out of the owner's order; the queue as it is then."""
+    if not lines:
+        return stored_queue(tell=True)
+    return change_queue(lambda queue: {**queue, "lines": [line for line in queue["lines"] if line not in lines]})
+
+
+def take_line(task_id, tickets):
+    """Put the tickets (`alpha#51`) of a task's plan where the task stands in the owner's order, if it has a line. A
+    ticket that he has placed already stays where it is."""
+    def change(queue):
+        line, lines = f"task:{task_id}", queue["lines"]
+        if line not in lines:
+            return None
+        at = lines.index(line)
+        return {**queue, "lines": [*lines[:at], *(t for t in tickets if t not in lines), *lines[at + 1:]]}
+    change_queue(change)
 
 
 def starts(tell=False):
