@@ -177,42 +177,70 @@ def snapshot(repo, sha, folder, patterns, wanted=None):
     return {f["path"]: f["mode"] for f in files}, len(omitted)
 
 
-def choose(repo, sha, patterns, limit, named=()):
-    """Files of `sha` for a prompt, whole ones of at most `limit` bytes together, each as `collect` lets it out:
-    ({path: text}, how many more did not fit, how many were kept back). First those in `named`, then the others in the
-    folders of the named ones, each time the last changed first; when that is no file at all, the last changed of the
-    whole project. The counts are of the same folders. A file that does not fit leaves its room to the next."""
-    sizes, kept = {}, set()
-    for name, mode, kind, _oid, size in tree(repo, sha):
-        # A prompt has the path too, so that must be harmless itself.
-        if name.isprintable() and not has_secret(name) and classify(name, mode, kind, size, patterns)[0] is None:
-            sizes[name] = int(size)
-        else:
-            kept.add(name)
-    folders = {os.path.dirname(name) for name in (*sizes, *kept) if name in named}
-    near = [name for name in sizes if os.path.dirname(name) in folders]
-    if near:
-        kept = {name for name in kept if os.path.dirname(name) in folders}
-    age = {}      # {path: how many paths were changed later}
+def harmless(name):
+    """Whether the path `name` may itself stand in a prompt."""
+    return name.isprintable() and not has_secret(name)
+
+
+def texts(repo, sha, patterns, wanted):
+    """`collect` of the paths in `wanted`, as ({path: text}, the omitted pairs)."""
+    with tempfile.TemporaryDirectory(prefix="harness-files-") as root:
+        files, omitted = collect(repo, sha, Path(root), patterns, set(wanted))
+        return {row["path"]: (Path(root) / row["path"]).read_bytes().decode("utf-8") for row in files}, omitted
+
+
+def ages(repo, sha):
+    """{path: how many paths were changed later} for every path in the history of `sha`."""
+    age = {}
     for raw in git(repo, "log", "--format=", "--name-only", "--no-renames", "--no-show-signature", "-z", sha,
                    "--").split(b"\0"):
         age.setdefault(os.fsdecode(raw), len(age))
-    waiting = deque(sorted(near or sizes, key=lambda name: (name not in named, age.get(name, len(age)))))
-    chosen, room, unfit = {}, limit, 0
+    return age
+
+
+def choose(repo, sha, patterns, limit, named=(), order=None, cost=None):
+    """Files of `sha` for a prompt, whole ones of at most `limit` bytes together, each as `collect` lets it out:
+    ({path: text}, the paths of those that did not fit, how many were kept back). First those in `named`, then the
+    others in the folders of the named ones, each time the last changed first; when that is no file at all, the last
+    changed of the whole project. With `order`, a list of paths, those files and no others, in that order. What did not
+    fit and what was kept back is of the same files. `cost(path, text)` is what a file takes of the limit, by default
+    its size. A file that does not fit leaves its room to the next."""
+    sizes, kept = {}, set()
+    for name, mode, kind, _oid, size in tree(repo, sha):
+        if harmless(name) and classify(name, mode, kind, size, patterns)[0] is None:
+            sizes[name] = int(size)
+        else:
+            kept.add(name)
+    if order is None:
+        folders = {os.path.dirname(name) for name in (*sizes, *kept) if name in named}
+        near = [name for name in sizes if os.path.dirname(name) in folders]
+        if near:
+            kept = {name for name in kept if os.path.dirname(name) in folders}
+        age = ages(repo, sha)
+        order = sorted(near or sizes, key=lambda name: (name not in named, age.get(name, len(age))))
+    else:
+        kept.intersection_update(order)
+    waiting = deque(name for name in order if name in sizes)
+    if cost:      # known before a file is read: its size and what an empty one takes
+        sizes = {name: sizes[name] + cost(name, "") for name in waiting}
+    chosen, room, unfit = {}, limit, []
     while waiting:
         batch, left = [], room      # what fits even when `collect` lets all of it out
         while waiting and sizes[waiting[0]] <= left:
             batch.append(waiting.popleft())
             left -= sizes[batch[-1]]
         if not batch:
-            waiting.popleft()
-            unfit += 1
+            unfit.append(waiting.popleft())
             continue
-        with tempfile.TemporaryDirectory(prefix="harness-files-") as root:
-            files, omitted = collect(repo, sha, Path(root), patterns, set(batch))
-            texts = {row["path"]: (Path(root) / row["path"]).read_bytes().decode("utf-8") for row in files}
-        chosen.update((name, texts[name]) for name in batch if name in texts)
-        room -= sum(row["size"] for row in files)
+        found, omitted = texts(repo, sha, patterns, batch)
+        for name in batch:
+            if name in found:
+                size = cost(name, found[name]) if cost else sizes[name]
+                if size > room:
+                    unfit.append(name)
+                else:
+                    chosen[name] = found[name]
+                    room -= size
         kept.update(name for name, _category in omitted)
     return chosen, unfit, len(kept)
 
