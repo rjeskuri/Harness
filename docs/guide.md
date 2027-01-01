@@ -15,6 +15,7 @@ The harness turns each project's GitHub issues into the context for every sessio
 | The digest | A launchd job that runs `harness-digest --scheduled` daily at 08:30 | One notification with PRs to review, tickets that need input and stale work (and the number of parked tickets), across every project; the digest itself lists the parked tickets and each project's three largest bug patterns. The notification also says in how many projects the bugs have not been grouped for more than four days. When most projects could not be read, it tries again for about 21 minutes, then the notification says how many it could not read. After the digest the job has Claude group each project's new bug lines, every two days, and check new and grown patterns in the code, at most two in a project and six in one run; when either fails, one more notification says in how many projects. A pattern that is real is then a proposal in the next morning's digest |
 | Hourly dispatch (opt-in) | A launchd job you install yourself, `harness-work dispatch --install-launchd` | Every hour, the ready tickets of the projects you opted in start in the background, up to 8 live runs across all projects (Hourly dispatch, below) |
 | Nightly disk cleanup | One launchd job per repository at 03:30, `harness-deadcode daily --install-launchd --repo <path>` (add `--disk-only` outside Harness). Like every harness job it runs the released tool, `~/.claude/harness/active-plugin/bin/harness-deadcode`, and `sh scripts/install.sh` repairs an installed job that runs another file. After a project moved, the installer names its old job: install it again from the new folder and remove the old one | Removes ended sessions' venvs and caches, unused /tmp venvs older than 3 days and closed tickets' clean worktrees, and logs what it reclaimed to `~/.claude/harness/deadcode/launchd.log`; in Harness it then files the dead-code ticket |
+| Nightly golden review (opt-in) | A launchd job you install yourself, `harness-golden review --install-launchd`, daily at 05:30 | Claude compares the documents with the code in the projects whose main branch changed, at most five projects and one hour a night, and stores what it can prove (The golden page, below) |
 | The Harness repo, `~/Projects/Harness` | The source of all of the above, under git | Edit a skill, an agent or a hook there, run `/reload-plugins`, and every project picks it up |
 
 Each project keeps its own `CLAUDE.md`, hooks, rules and skills. The harness adds the board, the guards and the loop beside them, in every project including jotform-glow-sync.
@@ -311,7 +312,7 @@ What `check` cannot see, such as a page that says 05:30 where the code says 06:0
 
 A finding is stored only when it quotes at least two places and every quote stands at its line in the commit that was reviewed. At most five new ones are stored at a time, and never one that is already there or that you dropped. A finding whose quotes are all gone is closed by itself. The commit then counts as reviewed, also when nothing was found. The findings are kept in `.git/harness-golden/findings.json`, on this Mac only and never committed, one file for all worktrees.
 
-Nothing runs the review by itself yet. `harness-golden review --due` asks Claude only when there is something to do. Otherwise it says why not and exits 0:
+`harness-golden review --due` asks Claude only when there is something to do. Otherwise it says why not and exits 0:
 
 | It says | Meaning |
 |---|---|
@@ -320,6 +321,14 @@ Nothing runs the review by itself yet. `harness-golden review --due` asks Claude
 | off | The project's committed `.claude/settings.json` has `"HARNESS_GOLDEN_REVIEW": "off"` under `env` |
 
 Without `--due` it asks Claude also when the project is unchanged or the setting is `off`. A review that fails, for example while the subscription is used up, says why and stores no finding, and the next one covers the same changes. The time, outcome and reason of the last run are in the findings file, under `last_run`. When somebody else's look gave an answer, `harness-golden review --answer <file>` stores it in the same way.
+
+**Every night, for all projects.** The review runs by itself only once you install its job: `harness-golden review --install-launchd` runs `harness-golden review --all-projects` every day at 05:30, or when the Mac wakes after that, and `--uninstall-launchd` removes it. The install script never adds the job; it only repairs an installed one. You can also type `harness-golden review --all-projects` at any time.
+
+- It does in each registered project what `review --due` does, one after the other, the one reviewed longest ago first.
+- It asks Claude about at most five projects (`--max`) and takes at most an hour (`--budget`, in seconds). It also stops asking when your subscription is used up. What had to wait says `left for the next night` and comes first then.
+- Each project gets one line, such as `harness-golden: review of HKTrack: unchanged`, in `~/.claude/harness/golden/launchd.log` when the job ran it. A folder that is gone or has no git says `skipped`.
+- A project that fails does not stop the others. You get one notification for the whole night, with the number of projects that failed, and none when nothing failed.
+- Only one such pass runs at a time; a second one says so and ends.
 
 `harness-golden review --print` shows exactly what such a review is sent, and starts no model: the task, the golden documents and `CLAUDE.md`, the committed `env` settings, the open tickets, the open and dropped findings, and the files that open findings name or that changed since the last review. All of it is from the main branch's last commit, which the prompt names; give that commit to `review --answer` with `--sha` when main may have moved on meanwhile. It is at most 600,000 bytes, so of a large document only the sections that matter go, and the end says how much was left out, with the first 20 paths. Files that are not committed, `.env` files, keys, `data/` and vendored folders, paths in `HARNESS_SENSITIVE_PATHS` and files with text that looks like a secret are never in it, golden documents included, nor are the values of settings whose name has `TOKEN`, `KEY`, `SECRET` or `PASSWORD`. When the settings that name the private paths cannot be read, it prints nothing but the reason.
 

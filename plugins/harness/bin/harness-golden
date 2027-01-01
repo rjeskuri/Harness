@@ -10,6 +10,10 @@ Usage:
     harness-golden check --all-projects [--json]      # every registered project, at its main branch
     harness-golden review [--due] [--timeout SECONDS] [--repo PATH] [--json]      # let Claude review the main branch;
                                                       # --due: only when that is on, has the page and has changed
+    harness-golden review --all-projects [--max K] [--budget S] [--timeout SECONDS]      # the registered projects that
+                                                      # are due, the one reviewed longest ago first; at most K and S
+    harness-golden review --install-launchd           # run that daily at 05:30 (a LaunchAgent)
+    harness-golden review --uninstall-launchd
     harness-golden review --print [--repo PATH]       # the whole prompt of a review; starts no model
     harness-golden review --answer FILE [--sha SHA] [--repo PATH] [--json]      # store what a reviewer's answer proves
     harness-golden list [--all] [--repo PATH] [--json]      # the open findings; --all also those that have ended
@@ -29,7 +33,9 @@ try:
     from harness_lib import golden, golden_findings
     from harness_lib.bugs import read_answer
     from harness_lib.cli import Parser, Problem, emit, run_main
+    from harness_lib.notify import notify
     from harness_lib.registry import load_registry
+    from harness_lib.text import harness_home, one_line
 except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
     sys.exit(f"harness-golden: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
 
@@ -71,41 +77,92 @@ def row(finding):
     return f"{finding['number']}. {finding['title']} [{', '.join(marks)}]"
 
 
-def seconds(text):
-    """An argparse `type=`: a whole number of seconds, at least 1. The error does not repeat `text`, which may be
-    anything, a secret too."""
+def positive(text):
+    """An argparse `type=`: a whole number, at least 1. The error does not repeat `text`, which may be anything, a
+    secret too."""
     if not (text.isascii() and text.isdigit() and int(text)):
-        raise argparse.ArgumentTypeError("not a positive number of seconds")
+        raise argparse.ArgumentTypeError("not a positive whole number")
     return int(text)
 
 
+# The options that each way of `review` takes; None is a run of Claude for one project.
+OPTIONS = ("sha", "due", "timeout", "max", "budget", "repo", "json")
+WAYS = {None: ("due", "timeout", "repo", "json"), "print": ("repo",), "answer": ("sha", "repo", "json"),
+        "all-projects": ("due", "timeout", "max", "budget"), "install-launchd": (), "uninstall-launchd": ()}
+
+
+def way_of(args):
+    """Which of WAYS the arguments of `review` ask for; Problem for an option that it does not take."""
+    def given(option):
+        return getattr(args, option.replace("-", "_")) not in (None, False)
+    way = next((name for name in WAYS if name and given(name)), None)
+    for option in OPTIONS:
+        if given(option) and option not in WAYS[way]:
+            only = next(name for name in WAYS if option in WAYS[name])
+            raise Problem(f"review --{way} does not take --{option}" if way else f"--{option} goes only with --{only}")
+    return way
+
+
+def summary(done):
+    """What a review did, in one line."""
+    counts = [f"{len(done[key])} {key}" for key in ("new", "closed", "refused")]
+    counts += [f"{done[key]} {words}" for key, words in (
+        ("known", "already known"), ("left", f"left out, over the limit of {golden_findings.MOST}"),
+        ("unknown", "named by a number that no finding has")) if done[key]]
+    return f"{', '.join(counts)} (at {done['sha'][:10]})"
+
+
+def review_all(args):
+    """The nightly pass over the registered projects, one line for each; one notification when any failed."""
+    from harness_lib import golden_review      # here, because its imports would slow the other commands down
+
+    def tell(project, done):
+        more = summary(done) if done["outcome"] == "reviewed" else done["reason"]
+        said = f"{done['outcome']}: {more}" if more else done["outcome"]
+        print(one_line(f"harness-golden: review of {project.name}: {said}"), flush=True)
+
+    projects = load_registry()
+    failed = golden_review.run_all(projects, tell, args.max or golden_review.TURNS,
+                                   args.budget or golden_review.BUDGET, args.timeout or golden_review.TIMEOUT)
+    if failed is None:
+        print("harness-golden: another pass over all projects is running, so this one does nothing")
+    elif not projects:
+        print("no registered projects")
+    if failed:
+        news = f"review failed in {failed} of {len(projects)} projects"
+        notify(f"Harness golden documents: {news}", "harness-golden")      # in the digest's group it would be replaced
+        raise Problem(news)
+
+
 def cmd_review(args):
-    asks = not args.print and args.answer is None
-    if not asks and (args.due or args.timeout is not None):
-        raise Problem("--due and --timeout are for a run of Claude, not for --print or --answer")
-    if args.print and (args.sha is not None or args.json):
-        raise Problem("review --print takes neither --sha nor --json")
-    if asks and args.sha is not None:
-        raise Problem("--sha is for --answer; a run of Claude reviews the main branch")
-    if args.answer is not None:
-        done = golden_findings.review(args.repo, read_answer(args.answer), args.sha)
+    way = way_of(args)
+    if way == "all-projects":
+        review_all(args)
+        return
+    if way in ("install-launchd", "uninstall-launchd"):
+        from harness_lib import launch_agents as agents      # here, as golden_review below
+        if way == "install-launchd":
+            agents.install_daily(agents.GOLDEN_LABEL, ["review", "--all-projects"], 5, 30,
+                                 harness_home("golden", "launchd.log"))
+        else:
+            agents.uninstall(agents.GOLDEN_LABEL)
+        return
+    repo = "." if args.repo is None else args.repo
+    if way == "answer":
+        done = golden_findings.review(repo, read_answer(args.answer), args.sha)
     else:
         from harness_lib import golden_review      # here, because its imports would slow the other commands down
-        if args.print:
-            print(golden_review.prompt(args.repo))
+        if way == "print":
+            print(golden_review.prompt(repo))
             return
-        done = golden_review.run(args.repo, args.due, args.timeout or golden_review.TIMEOUT)
+        done = golden_review.run(repo, args.due, args.timeout or golden_review.TIMEOUT)
         if done["outcome"] != "reviewed":
             if done["outcome"] != "failed" or args.json:
                 emit(args.json, done, done["outcome"])
             if done["outcome"] == "failed":
                 raise Problem(done["reason"])
             return
-    counts = [f"{len(done[key])} {key}" for key in ("new", "closed", "refused")]
-    counts += [f"{done[key]} {words}" for key, words in (
-        ("known", "already known"), ("left", f"left out, over the limit of {golden_findings.MOST}"),
-        ("unknown", "named by a number that no finding has")) if done[key]]
-    lines = [f"{', '.join(counts)} (at {done['sha'][:10]})"]
+    lines = [summary(done)]
     lines += [f"  new: {row(finding)}" for finding in done["new"]]
     lines += [f"  closed: {row(finding)}: {finding['why']}" for finding in done["closed"]]
     lines += [f"  refused: {item['title']}: {item['why']}" for item in done["refused"]]
@@ -147,11 +204,21 @@ def main():
     step = review.add_mutually_exclusive_group()
     step.add_argument("--print", action="store_true", help="print the whole prompt and start no model")
     step.add_argument("--answer", metavar="FILE", help="store this answer, a JSON file")
+    step.add_argument("--all-projects", action="store_true", help="one registered project after the other, as with "
+                                                                  "--due, the one reviewed longest ago first")
+    step.add_argument("--install-launchd", action="store_true",
+                      help="run --all-projects daily at 05:30 (a LaunchAgent)")
+    step.add_argument("--uninstall-launchd", action="store_true", help="remove the LaunchAgent")
     review.add_argument("--sha", help="with --answer: the commit that was reviewed (default: the project's main "
                                       "branch)")
     review.add_argument("--due", action="store_true", help="ask Claude only when the main branch has the page, has "
                                                            "changed since the last review and does not turn it off")
-    review.add_argument("--timeout", metavar="SECONDS", type=seconds, help="stop Claude after this time (default: 900)")
+    review.add_argument("--timeout", metavar="SECONDS", type=positive,
+                        help="stop Claude after this time in a project (default: 900)")
+    review.add_argument("--max", metavar="K", type=positive,
+                        help="with --all-projects: ask Claude about at most K projects (default: 5)")
+    review.add_argument("--budget", metavar="S", type=positive,
+                        help="with --all-projects: end after S seconds (default: 3600)")
     listing = sub.add_parser("list", help="print the open findings of the daily review")
     listing.add_argument("--all", action="store_true", help="also the closed and dropped ones")
     show = sub.add_parser("show", help="print one finding with its proof")
@@ -165,6 +232,7 @@ def main():
         command.add_argument("--repo", metavar="PATH", default=".", help="the project (default: the current directory)")
         command.add_argument("--json", action="store_true", help="print JSON")
         command.set_defaults(func=func)
+    review.set_defaults(repo=None)      # so that it is known whether it was given
     args = parser.parse_args()
     args.func(args)
 

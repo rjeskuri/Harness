@@ -30,6 +30,7 @@ TITLE_LIMIT, CHANGE_LIMIT, QUOTE_LIMIT, WHY_LIMIT = 120, 600, 200, 200  # charac
 MOST = 5  # new findings stored from one answer
 PLACE = re.compile(r"(.+):([0-9]{1,9})")
 GONE = "none of its quotes is in its file any more"
+LEFT = "left for the next night"  # the outcome of a project that was due and had no turn in a pass over all projects
 
 
 # --------------------------------------------------------------- the file
@@ -85,6 +86,13 @@ def reviewed(path):
     last = _load(path).get("reviewed")
     sha = last.get("sha") if isinstance(last, dict) else None
     return sha if isinstance(sha, str) and SHA_RE.fullmatch(sha) else None
+
+
+def waiting(path):
+    """The place of the file's project in a pass over all projects, the lowest first: one that the last pass left over,
+    then one that was never reviewed, then the one reviewed longest ago."""
+    last, done = (found if isinstance(found, dict) else {} for found in map(_load(path).get, ("last_run", "reviewed")))
+    return last.get("outcome") != LEFT, str(done.get("at") or "")
 
 
 def show(path, number, public=False):
