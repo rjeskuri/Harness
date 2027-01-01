@@ -1100,6 +1100,7 @@ class TestPromptLog(unittest.TestCase):
         logs = self.home / ".gemini" / "antigravity-cli" / "log"
         logs.mkdir(parents=True)
         asked, quiet, unlogged = "aaaaaaaa-1111", "bbbbbbbb-2222", "cccccccc-3333"
+        both, one, late = "dddddddd-4444", "eeeeeeee-5555", "ffffffff-6666"
 
         def at(minutes):
             return start + dt.timedelta(minutes=minutes)
@@ -1118,6 +1119,13 @@ class TestPromptLog(unittest.TestCase):
             answer(50, asked, "mcp(playwright/browser_click)"),
             line(51, 'tool_confirmation_manager.go:301] Surfacing tool confirmation: "McpTool" at step 9'),
             answer(52, asked, "", step=9),
+            # Two requests sent together, both answered.
+            answer(61, both, ""), answer(62, both, ""),
+            # Two sent together, one answered: the log names its command.
+            answer(63, one, "command(rsync first)"),
+            # An answer to a command that left no request, long after one that agy settled.
+            line(80, 'tool_confirmation_manager.go:301] Surfacing tool confirmation: "Bash" at step 11'),
+            answer(81, late, "", step=11),
             line(90, "quota_manager.go:90] the last line"),
         ]) + "\n", encoding="utf-8")
 
@@ -1136,7 +1144,13 @@ class TestPromptLog(unittest.TestCase):
         request(20, unlogged, "rsync five host:/srv")   # no log names this session: still counted
         request(170, asked, "rsync six host:/srv")      # after the log ended: still counted
 
-        want = ["rsync five host:/srv", "rsync six host:/srv", "rsync two host:/srv"]
+        request(60, both, "rsync eight host:/srv")
+        request(60, both, "rsync nine host:/srv")
+        request(60, one, "rsync first host:/srv")
+        request(60, one, "rsync second host:/srv")
+        request(30, late, "rsync ten host:/srv")
+
+        want = [f"rsync {name} host:/srv" for name in ("eight", "first", "five", "nine", "six", "two")]
         transcript = {
             "ts": at(12).astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "cli": "gemini", "repo": "blog",
             "session_id": quiet, "source": "transcript", "tool": "run_command", "prefix": "rsync", "shape_flags": [],
@@ -1148,7 +1162,7 @@ class TestPromptLog(unittest.TestCase):
                         mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=[transcript]):
                     events = prompt_log.load_events(days=7, include_transcripts=scan, path=log_file)
                     self.assertEqual(sorted(e["redacted_command"] for e in events), want)
-            self.assertEqual(prompt_log.digest_summary(days=7)["total"], 3)
+            self.assertEqual(prompt_log.digest_summary(days=7)["total"], len(want))
 
     def test_multiline_quoted_mail_filename_and_readonly_gcloud(self):
         from harness_lib import prompt_log
