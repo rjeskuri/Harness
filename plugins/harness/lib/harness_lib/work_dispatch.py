@@ -384,7 +384,7 @@ def chat_state(task, agents):
 
 def inactive_runs(records, agents):
     """The runs, and the manager's tasks (#917), that take no place, each as it was before Claude was asked."""
-    return {**{r["id"]: r for r in records if not r.get("ended_at") and not run_live(r, agents)},
+    return {**{r["id"]: r for r in records if not closed(r) and not run_live(r, agents)},
             **{t["id"]: t for t in agents.tasks if chat_state(t, agents) != "working"}}
 
 
@@ -394,7 +394,7 @@ def active_runs(records, inactive):
     def started_since(task):
         before = inactive.get(task["id"])
         return before is None or any(before.get(key) != task.get(key) for key in ("bg_id", "started_at"))
-    return {**{r["id"]: r for r in records if not r.get("ended_at") and inactive.get(r["id"]) != r},
+    return {**{r["id"]: r for r in records if not closed(r) and inactive.get(r["id"]) != r},
             **{t["id"]: t for t in manager_state.tasks()
                if (t["bg_id"] or t["state"] == "starting") and not t.get("plan") and started_since(t)}}
 
@@ -942,7 +942,7 @@ def _alert_once(key, title, message, *, repo=None, ticket=None, comment_body=Non
         return False
     if dry_run:
         return True
-    send_notification(title, message)
+    send_notification(message, key, title)
     if repo is not None and ticket is not None and comment_body:
         try:
             board(repo, "comment", ticket, "--body", comment_body)
@@ -1088,6 +1088,7 @@ def cmd_watchdog(args, *, save_run_fn=None):
     pending handoffs, and a project on hold gets none of 2 to 5; a damaged holds.json ends the tick after the sweep.
     Step 3 leaves ready tickets to the pass then, and counts tries as tries_to_limit does. When a start asked for one
     more pass during the tick, `harness-manager start` makes it after the lock is let go (#944).
+    Between 1 and 2 the places of hung runs and chats are freed then (manager_slots.py, #922).
     The last line carries the time and calls the queues healthy only when every project could be read (#855)."""
     if args.max < 1:
         raise Problem("--max must be at least 1")
@@ -1104,15 +1105,18 @@ def cmd_watchdog(args, *, save_run_fn=None):
             clear_mark()                        # this tick's own pass is still to come
         queue_on, held = stored_queue()["on"], set()
         if queue_on:        # imported here, since these modules import this one
-            from harness_lib import manager_queue, manager_tasks
+            from harness_lib import manager_queue, manager_slots, manager_tasks
             manager_tasks.leave_caller(of_any_project=True)     # before the settings of any project are read
         agents = Agents()
         records = load_runs(strict=True)
         sweep(records, agents, as_json, dry_run=args.dry_run)
-        # Once, before the tick starts anything: Claude's answer does not list a run that started after it.
-        inactive = inactive_runs(records, agents)
+        freed = []
         if queue_on:
             held = manager_queue.held_folders()
+            if not args.dry_run and not args.repo:      # the places are the machine's, so --repo frees none
+                freed = manager_slots.free_places(records, agents)
+        # Once, before the tick starts anything: Claude's answer does not list a run that started after it.
+        inactive = inactive_runs(records, agents)
         if not args.dry_run:
             handoff_args = argparse.Namespace(max=args.max, all_projects=(args.repo is None))
             recover_handoffs(handoff_args, open_repo(args.repo) if args.repo else None)
@@ -1266,8 +1270,12 @@ def cmd_watchdog(args, *, save_run_fn=None):
             "projects": len(tried),
         }
         if queue:
-            report["queue"] = queue
+            report.update(queue=queue, freed=freed)
         parts = []
+        for stopped, what in ((True, "freed the place of"), (False, "could not stop")):
+            lines = [row["line"] for row in freed if row["stopped"] is stopped]
+            if lines:
+                parts.append(f"{what} {', '.join(lines)}")
         if rolled_back:
             parts.append(f"rolled back {len(rolled_back)}")
         if restarted:
@@ -1464,9 +1472,9 @@ def cmd_stop(repo, args):
             for record in marked:
                 if not owner_held(record):
                     save_stop(record, {"at": iso(now())})
-        for record in live.values():
-            end_run(record)
         try:
+            for record in live.values():
+                end_run(record)
             role_ids = stop_ticket_roles(repo, n)
         except Problem as err:
             raise Problem(f"{err}; #{n} was not marked as stopped, run harness-work stop {n} again") from None
@@ -1505,7 +1513,7 @@ def cmd_runs(args):
     shown = []
     for record in records:
         ended = parse_iso(record.get("ended_at"))
-        if args.all or not record.get("ended_at") or (ended is not None and ended >= cutoff):
+        if args.all or not closed(record) or (ended is not None and ended >= cutoff):
             row = dict(record, state=run_state(record, agents))
             if record.get("id") in capped:
                 row["capped"] = True

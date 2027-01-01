@@ -85,10 +85,14 @@ def runs_lock():
 
 def save_run(record):
     """Write a run record. Only save_stop changes the owner's stop (#842): the one on disk replaces the one in
-    `record`, which may have been read before the stop, and so does the outcome `stopped` the run ended with."""
+    `record`, which may have been read before the stop, and so does the outcome `stopped` the run ended with. So does
+    the end that the watchdog gave a hung run (`freed`, #922): its session is `stopped` too, but not by the owner."""
     with runs_lock():
         saved = read_json(run_path(record))
-        stop = saved.get("owner_stop") if isinstance(saved, dict) else None
+        saved = saved if isinstance(saved, dict) else {}
+        if saved.get("freed") and not record.get("freed"):
+            record.update({key: saved.get(key) for key in ("ended_at", "outcome", "error", "freed")})
+        stop = saved.get("owner_stop")
         record.pop("owner_stop", None)
         if stop:
             record["owner_stop"] = stop
@@ -234,6 +238,11 @@ class Agents:
             self.cache[include_done] = claude_agents(include_done)
         return self.cache[include_done]
 
+    def drop(self, bg_id):
+        """Forget a session that was stopped after Claude was asked."""
+        for listing in self.cache.values():
+            (listing or {}).pop(bg_id, None)
+
 
 def is_bg(record):
     return record.get("venue") == "bg" or bool(record.get("bg_id"))
@@ -265,11 +274,22 @@ def pid_unknown(record):
     return bool(local_launch and not has_pid and record.get("worktree"))
 
 
+def stop_open(record):
+    """Whether the watchdog has closed this hung run (#922) and its worker must still be stopped."""
+    freed = record.get("freed")
+    return bool(freed) and not freed.get("stopped_at")
+
+
+def closed(record):
+    """Whether a run is over by its record: it has ended, and no stop is still open."""
+    return bool(record.get("ended_at")) and not stop_open(record)
+
+
 def run_live(record, agents):
     """Whether a run record still holds its ticket, whatever its driver: reserved, in the cloud,
     a bg session `claude agents` lists live (or cannot list), a Codex run whose pid cannot be checked (pid_unknown),
-    else its pid alive."""
-    if record.get("ended_at"):
+    else its pid alive. A run that has ended does so too while its stop is open (stop_open) and its worker is there."""
+    if closed(record):
         return False
     if reserved(record) or is_cloud(record) or pid_unknown(record):
         return True
@@ -338,6 +358,12 @@ def usage_limit_refusal(lines):
     return None
 
 
+def session_refusal(bg_id):
+    """The usage-limit refusal that the transcript of bg session `bg_id` ends on, else None."""
+    path = session_transcript(bg_id)
+    return usage_limit_refusal(tail_lines(path)) if path else None
+
+
 def epoch_time(value):
     """A datetime from Unix seconds (a number, never a bool), or None."""
     if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
@@ -376,8 +402,7 @@ def note_usage_limit(record):
     already running later is kept. The record keeps the refusal as `usage_limit` {"at", "until"} (budgets.json's
     entry is overwritten by `budget reset`), so after a reset only a new refusal marks it again. True when the record
     changed."""
-    path = session_transcript(str(record.get("bg_id") or ""))
-    entry = usage_limit_refusal(tail_lines(path)) if path else None
+    entry = session_refusal(str(record.get("bg_id") or ""))
     if entry is None:
         return False
     until = refusal_reset(entry)
@@ -815,6 +840,8 @@ def stop_session(record, as_json):
 
 
 def run_state(record, agents):
+    if stop_open(record):
+        return f"ended {record.get('outcome')}, not stopped yet"
     if record.get("ended_at"):
         if record.get("outcome") == "early":           # wins over an exit code: the 0 of a done bg run says less
             if record.get("ready_pr"):
@@ -1209,8 +1236,8 @@ def stop_launched(record):
 
 
 def end_run(record):
-    """End a live run for the owner (#842): `claude stop`, or SIGTERM and a wait until its process group is gone, so
-    that it starts nothing more. A Problem when it did not end."""
+    """End a live run for the owner (#842), or a hung one (#922): `claude stop`, or SIGTERM and a wait until its process
+    group is gone, so that it starts nothing more. A Problem when it did not end."""
     what = stop_launched(record)
     if what.startswith("stopped pid"):
         pid, deadline = record["pid"], clock().monotonic() + STOP_GRACE
@@ -1220,7 +1247,7 @@ def end_run(record):
                 break
             clock().sleep(0.05)
     if what.startswith("could not"):
-        raise Problem(f"run {record['id']} of #{record['ticket']}: {what}; the ticket was not marked as stopped")
+        raise Problem(f"run {record['id']} of #{record['ticket']}: {what}")
 
 
 def confirm_started(repo, pending):
