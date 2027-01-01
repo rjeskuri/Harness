@@ -507,6 +507,19 @@ class TestPromptLog(unittest.TestCase):
         self.assertEqual({c["prefix"]: c["count"] for c in report["clusters"]},
                          {"harness-bugs add": 2, "harness-bugs list": 1})
 
+    def test_harness_golden_is_counted_by_subcommand(self):
+        from harness_lib import prompt_log
+
+        log_file = self.home / ".claude" / "harness" / "prompts" / "events.jsonl"
+        for command in ("harness-golden check --json", "harness-golden check --all-projects", "harness-golden --help"):
+            prompt_log.record_prompt(
+                "claude", repo="shop", cwd=str(self.repo), session_id="s", source="notification",
+                command=command, reason="Claude needs your permission to use Bash", path=log_file,
+            )
+        report = json.loads(self.perms_report()[1])
+        self.assertEqual({c["prefix"]: c["count"] for c in report["clusters"]},
+                         {"harness-golden check": 2, "harness-golden": 1})
+
     def test_abs_bin_path_is_not_auto_allowed_and_gcloud_mutations_are_ask_first(self):
         from harness_lib import prompt_log
 
