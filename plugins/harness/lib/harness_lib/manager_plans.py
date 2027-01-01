@@ -3,12 +3,13 @@ task, and code approves a small plan, since the owner typed the task himself.
 
 end_task() decides once for a task, under the dispatch lock, and writes the decision into the task's `plan`: {"id" (the
 plan's), "project", "epic", "approved", "why" (why not), "first" (the ticket that starts, `alpha#51`)}. harness-board
-then approves the tickets on GitHub, and approve() writes that down, lets the first one wait for a start and runs
-`harness-manager start`. A plan that is neither approved nor has a `why` was cut off in between: the same plan, applied
-again, goes on there. Whatever is not certain is a `why`, and the plan waits for the owner.
+then approves the tickets on GitHub, and approve() writes that down, gives them the task's line in the owner's order
+(#919), lets the first one wait for a start and runs `harness-manager start`. A plan that is neither approved nor has a
+`why` was cut off in between: the same plan, applied again, goes on there. Whatever is not certain is a `why`, and the
+plan waits for the owner; place_plan() gives its tickets the line when he approves it with `harness-board promote`.
 
-harness-board loads this module only in such a chat, since it brings work_core.py with it. Contract:
-docs/contracts/bin-tools.md, harness-manager.
+harness-board loads this module only in such a chat, or when a task has a line, since it brings work_core.py with it.
+Contract: docs/contracts/bin-tools.md, harness-manager.
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -23,7 +24,8 @@ import sys
 from harness_lib.bugs import counted
 from harness_lib.cli import Problem
 from harness_lib.manager_chats import own_session_ids, stored_tasks
-from harness_lib.manager_state import folder_of, holds, save_task, set_start
+from harness_lib.manager_runs import chat_plans
+from harness_lib.manager_state import folder_of, holds, save_task, set_start, take_line
 from harness_lib.registry import find_project, load_registry
 from harness_lib.repo import main_checkout
 from harness_lib.work_core import HERE, dispatch_lock, iso, now
@@ -36,6 +38,12 @@ def task_of(chat):
     if task is None:
         raise Problem(f"the stored task of this chat ({chat}) is gone or damaged")
     return task
+
+
+def registered(main):
+    """(the projects registered for the main checkout `main`, its name: that of the first, else its folder's)."""
+    projects = [project for project in load_registry() if main_checkout(project.path) == main]
+    return projects, projects[0].name if projects else os.path.basename(main)
 
 
 def refusal(task, main, spec, projects):
@@ -66,9 +74,8 @@ def end_task(chat, main, spec, epic, doubt):
     """End the task of `chat` with its plan `spec` (harness-board's validate_plan), whole on GitHub under `epic`. The
     decision, as the task's `plan` has it: code approves when it has no `why`. `doubt`: what speaks against that on
     GitHub, else None. Only the first plan of a task counts, and its decision stays."""
-    projects = [project for project in load_registry() if main_checkout(project.path) == main]
-    plan = {"id": spec["plan_id"], "project": projects[0].name if projects else os.path.basename(main), "epic": epic,
-            "approved": False, "why": None, "first": None}
+    projects, name = registered(main)
+    plan = {"id": spec["plan_id"], "project": name, "epic": epic, "approved": False, "why": None, "first": None}
     with dispatch_lock():
         task = task_of(chat)
         held = task.get("plan")
@@ -84,8 +91,8 @@ def end_task(chat, main, spec, epic, doubt):
     return plan
 
 
-def approve(chat, ticket):
-    """Write down that the tickets of the task's plan are approved, and start what can start, in a process of its own.
+def approve(chat, tickets, ticket):
+    """Write down that the `tickets` of the task's plan are approved, and start what can start, in a process of its own.
     `ticket`: the first that can start, else None. The decision, as the task's `plan` has it."""
     with dispatch_lock():
         task = task_of(chat)
@@ -93,6 +100,7 @@ def approve(chat, ticket):
         if plan["approved"]:        # by another call in the meantime
             return plan
         plan = {**plan, "approved": True, "why": None, "first": f"{plan['project']}#{ticket}" if ticket else None}
+        take_line(task["id"], [f"{plan['project']}#{n}" for n in tickets])
         if ticket:
             set_start(plan["first"], iso(now()))
         save_task({**task, "plan": plan, "result": f"plan {plan['project']}#{plan['epic']}, approved by code"
@@ -104,6 +112,14 @@ def approve(chat, ticket):
                          env={"HARNESS_SESSION_PROJECT": task["path"], **os.environ}, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return plan
+
+
+def place_plan(main, epic, tickets, placed):
+    """The owner has approved the plan `epic` of the main checkout `main`: its `tickets` take the task's line when one
+    of the chats `placed` ({chat: the id of its task}) made it."""
+    made = chat_plans(main, placed).get(epic)
+    if made:
+        take_line(placed[made[0]], [f"{registered(main)[1]}#{n}" for n in tickets])
 
 
 def note(plan):

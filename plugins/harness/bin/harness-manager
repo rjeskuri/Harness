@@ -15,8 +15,13 @@ Usage:
     harness-manager watch <number>        # open a cmux split on a running or waiting worker
     harness-manager add --project <project> (--code | --task) --words "..."   # from the manager chat: store it, start it
     harness-manager start                 # start the tasks and tickets that wait, oldest first, while places are free
+    harness-manager move <item> first|last|before <item>|after <item>         # one order of all projects, as in Next
+    harness-manager drop <item>           # forget the place of a ticket, or remove a stored task
+    harness-manager queue [on|off]        # the switch of the queue; nothing reads it before #940
     harness-manager hold <project>        # by its name or path: one line in the list, nothing of it suggested
     harness-manager release <project>
+
+An <item> is a number of the list, or a ticket as alpha#21.
 """
 from __future__ import annotations
 
@@ -27,7 +32,7 @@ _LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__))
 if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
-    from harness_lib import manager, manager_pane, manager_state, manager_tasks, manager_usage
+    from harness_lib import manager, manager_order, manager_pane, manager_state, manager_tasks, manager_usage
     from harness_lib.cli import Parser, Problem, emit, issue_number, run_main
     from harness_lib.registry import find_project, load_registry
 except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
@@ -57,6 +62,18 @@ def cmd_add(args):
 
 def cmd_start(_args):
     print(manager_tasks.start())
+
+
+def cmd_move(args):
+    print(manager_order.move(args.item, args.where, args.other))
+
+
+def cmd_drop(args):
+    print(manager_order.drop(args.item))
+
+
+def cmd_queue(args):
+    print(manager_order.queue(args.state))
 
 
 def cmd_hold(args):
@@ -105,6 +122,17 @@ def main():
     add.set_defaults(func=cmd_add)
     start = sub.add_parser("start", help="start the tasks and tickets that wait, oldest first, while places are free")
     start.set_defaults(func=cmd_start)
+    move = sub.add_parser("move", help="put a ticket or a stored task at its place in the order of all projects")
+    move.add_argument("item", help="a number of the list, or a ticket as alpha#21")
+    move.add_argument("where", choices=("first", "last", "before", "after"))
+    move.add_argument("other", nargs="?", help="the item that it stands before or after")
+    move.set_defaults(func=cmd_move)
+    drop = sub.add_parser("drop", help="forget the place of a ticket, or remove a stored task")
+    drop.add_argument("item", help="a number of the list, or a ticket as alpha#21")
+    drop.set_defaults(func=cmd_drop)
+    queue = sub.add_parser("queue", help="switch the queue on or off, or print which it is")
+    queue.add_argument("state", nargs="?", choices=("on", "off"))
+    queue.set_defaults(func=cmd_queue)
     for name, func, text in (("hold", cmd_hold, "show a project as one line, with none of its tickets"),
                              ("release", cmd_release, "list a project's tickets again")):
         command = sub.add_parser(name, help=text)
