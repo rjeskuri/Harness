@@ -56,6 +56,7 @@ from work_support import (  # noqa: E402
 __all__ = ["setUpModule", "tearDownModule"]
 
 MANAGER = os.path.join(os.path.dirname(HERE), "bin", "harness-manager")
+BOARD = os.path.join(os.path.dirname(HERE), "bin", "harness-board")
 NOW = "2026-12-31T09:00:00Z"
 ZONE = "America/New_York"       # where this Mac is in the tests: in winter five hours behind UTC
 OWNER = "owner"                 # viewer.login: the account gh is logged in with
@@ -71,6 +72,7 @@ KINDS = ("question", "parked", "pr", "close", "run", "chat", "plan")
 SECTIONS = ("Needs you", "Running", "Next", "Done")
 PLAN = "/harness:plan --no-interview "
 DARK, SORT = "add a dark mode", "sort the exports by date"      # the words of two tasks
+PLANNER = "c0000071"            # the chat of a task that the manager started
 
 # In front of the routed fake `claude`. Each `agents` and `--bg` call adds one line to <FAKECLAUDE_LOG>.watched: whether
 # another process held the dispatch lock then ("held", "free", or "none" before the lock is there), and the files of the
@@ -199,6 +201,16 @@ def page(issues, cursor=None):
     """One page of the first call; `cursor` is where the next one starts, None on the last page."""
     return {"data": {"viewer": {"login": OWNER}, "repository": {"issues": {
         "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor}, "nodes": list(issues)}}}}
+
+
+def plan(count, *questions, title="Dark mode"):
+    """What the planner hands to `plan apply`: an epic with `count` tickets. The first of them waits for the second, so
+    it is opened last and cannot start first."""
+    return {"epic": {"title": title, "body": "## Goal\nEasy on the eyes.\n", "size": "M", "risk": "low"},
+            "tasks": [{"index": i, "title": f"{title}, part {i}", "body": "## Request\nDo it.\n", "type": "task",
+                       "size": "S", "risk": "low", "flags": [], "blocked_by": [2] if i == 1 < count else []}
+                      for i in range(1, count + 1)],
+            "open_questions": list(questions)}
 
 
 # --------------------------------------------------------------- what runs on this machine
@@ -642,6 +654,7 @@ class ManagerTest(ProjectsTest):
 
 class TasksTest(ManagerTest):
     """With the stored tasks of `harness-manager add` and a `claude` that gives every session an id of its own."""
+    board_ran = False
 
     def setUp(self):
         super().setUp()
@@ -667,3 +680,31 @@ class TasksTest(ManagerTest):
         write(self.task_path(f"{task}.json"), json.dumps({
             "project": project, "path": os.path.realpath(self.projects[project]), "kind": kind, "words": words,
             "message": f"m-{task}", "at": at, "state": state, "bg_id": bg_id, "plan": None, "result": None}))
+
+    # ----------------------------------------------------------- the chat of a task, and its plan (#942)
+    def planning(self, kind="code"):
+        """The task DARK, whose chat PLANNER works in alpha."""
+        self.store("a", "started", ago(minutes=40), bg_id=PLANNER, kind=kind)
+        self.sessions(chat(PLANNER, "working", self.projects["alpha"]))
+
+    def run_board(self, *args, project="alpha", **session):
+        """harness-board in the project's main checkout; without `session`, the environment of a session, it is run
+        from the owner's terminal."""
+        cwd, env = self.projects[project], {**self.at(NOW), **session}
+        if self.board_ran:
+            return run_in_process(BOARD, args, cwd=cwd, env=env)
+        self.board_ran = True
+        return subprocess.run([sys.executable, BOARD, *args], cwd=cwd, env=env, capture_output=True, text=True,
+                              encoding="utf-8", stdin=subprocess.DEVNULL, timeout=60)
+
+    def apply(self, spec, short=PLANNER, project="alpha", code=0):
+        """`plan apply --json`, as the plan skill calls it, in the background session `short`; what it printed."""
+        path = write(os.path.join(self.tmp, "plan.json"), json.dumps(spec))
+        p = self.run_board("plan", "apply", "--file", path, "--json", project=project, CLAUDECODE="1",
+                           CLAUDE_CODE_SESSION_ID=session_id(short),
+                           CLAUDE_JOB_DIR=os.path.join(self.home, ".claude", "jobs", short))
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+        if not code:
+            self.assertEqual(json.loads(p.stdout)["epic"]["title"], spec["epic"]["title"])
+        return p.stdout + p.stderr

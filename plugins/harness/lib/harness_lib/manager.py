@@ -29,6 +29,7 @@ from harness_lib.cli import Problem, warn
 from harness_lib.drivers import DATA_OPT_INS, PROVIDER_NAMES, active_cli, data_refusal
 from harness_lib.gh import GhBatch, gh_binary, gh_exe
 from harness_lib.issues import Issues, Rest
+from harness_lib.manager_chats import stored_queue
 from harness_lib.manager_runs import Machine, chat_plans, last_answer, ticket_record
 from harness_lib.merge_rule import main_env
 from harness_lib.owner_comments import (MARKER, NEEDS_INPUT, author_login, fetch, is_question, question_text,
@@ -465,13 +466,41 @@ def ended_task(name, task):
             "resets_at": None, "ended_at": task["ended_at"], "result": clean(task["result"])}
 
 
+def order_name(row):
+    """What the owner's order (#919) calls a row of Next: `alpha#21`, or `task:<id>`."""
+    return f"{row['project']}#{row['ticket']}" if row["ticket"] else row["id"]
+
+
+def place_in(lines):
+    """The sort key that puts the rows of Next in the owner's order: one without a line comes after all `lines`."""
+    places = {line: place for place, line in enumerate(lines)}
+    return lambda row: places.get(order_name(row), len(places))
+
+
+def closed_lines(lines, rows):
+    """Those of `lines` whose ticket is closed, by the `rows` of a reading (read_github) that began after they were
+    there. Nobody knows it of a project without a board."""
+    boards, closed = {}, []
+    for project, board, *_ in rows:
+        boards.setdefault(project.name, []).append(board)
+    for line in lines:
+        name = manager_state.TICKET.fullmatch(line)
+        found = boards.get(name[1]) if name else None
+        if found and all(isinstance(board, Board) and board.state(int(name[2])) == "closed" for board in found):
+            closed.append(line)
+    return closed
+
+
 def _listing(evening=False, github=None):
-    """Build the list data and a `{number: target}` map for watchable workers (running or waiting runs and chats)."""
+    """Build the list data, a `{number: target}` map for watchable workers (running or waiting runs and chats) and the
+    names (`alpha#21`) of the approved tickets, also of those that wait for another ticket."""
     at, registry, agents, tool = now(), None if github else load_registry(), Agents(), asking_tool()
     evening = evening or at.astimezone().hour >= EVENING
     manager_usage.start()
     asking = threading.Thread(target=agents.get, args=(True,))      # Claude is asked beside GitHub
     asking.start()
+    # The reading that the pane gives can be older than the line of a new ticket, so it closes none.
+    lines = [] if github else stored_queue()["lines"]
     github, held = github or read_github(registry, tool), folders_on_hold()
     asking.join()
     machine = Machine(agents)
@@ -479,7 +508,7 @@ def _listing(evening=False, github=None):
     mains = [board.main if isinstance(board, Board) else canonical_path(folder) for folder, _, board, _, _ in boards]
     chats, stored = machine.chats(mains), manager_state.tasks(tell=True)
 
-    projects, waiting, forgotten, on_hold, unread, left_out = [], [], [], [], [], []
+    projects, waiting, forgotten, on_hold, unread, left_out, approved = [], [], [], [], [], [], []
     # Each row as (what it is sorted by, its folder, itself).
     needs, running, tickets, offers, done = [], [], [], [], []
     watch_by_obj = {}   # id(row) -> ("attach", session_id) | ("tail", log_path)
@@ -525,6 +554,7 @@ def _listing(evening=False, github=None):
             tickets += [((1, "priority:high" not in board.labels[n]), folder,
                          {"id": f"ticket:{name}#{n}", "kind": "ticket", "project": name, "ticket": n,
                           "title": clean(issues[n]["title"])}) for n in sorted(board.next - set(live))]
+            approved += [f"{name}#{n}" for n in sorted(board.next.union(board.blocked))]
             waiting += [[f"{name}#{n}" for n in numbers] for numbers in board.waiting]
             startable += len(board.with_freed(board.next - set(live)) - set(live))
             proposed |= {(folder, f"proposal#{n}") for n, names in board.labels.items() if "status:proposed" in names}
@@ -586,6 +616,9 @@ def _listing(evening=False, github=None):
     # Each sort keeps the order of the projects, and in a project that of the numbers, for equal items.
     parts = [sorted(part, key=lambda row: row[0]) for part in (needs, running, tickets, offers, done)]
     parts[3] = parts[3][:SHOWN]
+    queue = manager_state.forget(closed_lines(lines, github["rows"]))
+    place = place_in(queue["lines"])
+    parts[2].sort(key=lambda row: place(row[2]))
     # The state knows an item by its folder and its id without the project's name.
     numbers = iter(manager_state.number([(folder, item["id"].replace(f":{item['project']}#", "#", 1))
                                          for part in parts for _, folder, item in part], kept, iso(at),
@@ -608,11 +641,11 @@ def _listing(evening=False, github=None):
     footer = {"hours": None if hours is None else round(startable * hours, 1), "workers": machine.workers(),
               "usage": manager_usage.left(at)}
     data = {"at": iso(at), "github_at": github["at"], "projects": projects, "needs_you": needs, "running": running,
-            "next": tickets, "proposals": offers, "done": done, "forgotten": forgotten,
+            "next": tickets, "queue_on": queue["on"], "proposals": offers, "done": done, "forgotten": forgotten,
             "waiting": {"count": len(waiting), "for": list(dict.fromkeys(name for names in waiting for name in names))},
             "on_hold": on_hold, "unread": unread, "left_out": left_out, "sessions_read": machine.read,
             "footer": footer}
-    return data, watch_targets
+    return data, watch_targets, approved
 
 
 def listing(evening=False, github=None):
@@ -621,20 +654,28 @@ def listing(evening=False, github=None):
     return _listing(evening=evening, github=github)[0]
 
 
+def not_found(data, said):
+    """The Problem `said` about an item that the list does not have, with what was not read or is left out."""
+    unread = ", ".join(row["project"] for row in data["unread"])
+    return Problem(". ".join(filter(None, (said, unread and f"Not read: {unread}", left_out_line(data)))))
+
+
+def row_of(data, number):
+    """The row with this number; Problem without one."""
+    row = next((row for key in ("needs_you", "running", "next", "proposals", "done") for row in data[key]
+                if row["number"] == number), None)
+    if row is None:
+        raise not_found(data, f"no item of the list has the number {number}")
+    return row
+
+
 def watch_target(number):
     """Resolve the watchable worker target behind `number` via `listing()`, preserving privacy filtering.
     Returns `("attach", session_id)` or `("tail", log_path)`; raises `Problem` for any non-watchable or unknown item."""
-    data, targets = _listing()
-    note = left_out_line(data)
+    data, targets, _ = _listing()
     if number in targets:
         return targets[number]
-    row = next((row for key in ("needs_you", "running", "next", "proposals", "done") for row in data[key]
-                if row["number"] == number), None)
-    if row is not None:
-        raise Problem(f"item {number} ({row['kind']}) is not a running or waiting worker")
-    unread = ", ".join(row["project"] for row in data["unread"])
-    raise Problem(". ".join(filter(None, (f"no item of the list has the number {number}",
-                                          unread and f"Not read: {unread}", note))))
+    raise Problem(f"item {number} ({row_of(data, number)['kind']}) is not a running or waiting worker")
 
 
 def age(stamp, at):
@@ -782,7 +823,7 @@ def render(data, room=None, columns=None, notes=()):
             rows[0].insert(0, f"  {tool.capitalize()}")
         running += rows
     parts = [("Needs you", needs, None), ("Running", running, None),
-             ("Next", [[line_of(row)] for row in data["next"]], SHOWN)]
+             (f"Next, queue {'on' if data['queue_on'] else 'off'}", [[line_of(row)] for row in data["next"]], SHOWN)]
     offers = []
     for row in data["proposals"]:
         line = line_of(row, row["command"])
@@ -855,15 +896,9 @@ def full_text(row, path, chat):
 
 def show(number):
     """What `harness-manager show` prints: (the text behind the number, the line about what was left out or "")."""
-    data, targets = _listing()
-    note = left_out_line(data)
-    row = next((row for key in ("needs_you", "running", "next", "proposals", "done") for row in data[key]
-                if row["number"] == number), None)
-    if row is None:
-        unread = ", ".join(row["project"] for row in data["unread"])
-        raise Problem(". ".join(filter(None, (f"no item of the list has the number {number}",
-                                              unread and f"Not read: {unread}", note))))
+    data, targets, _ = _listing()
+    row = row_of(data, number)
     # Two projects can have one name, so the folder is the one that the number belongs to.
     _, chat = targets.get(number, (None, None))
     text = "\n".join(clean_lines(full_text(row, manager_state.folder_behind(number), chat))).strip("\n")
-    return f"{line_of(row).strip()}\n\n{text or 'It has no text.'}", note
+    return f"{line_of(row).strip()}\n\n{text or 'It has no text.'}", left_out_line(data)
