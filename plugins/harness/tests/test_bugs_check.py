@@ -1,4 +1,5 @@
-"""Tests for the checked result beside a pattern (ticket #869): `harness-bugs check` and `fixed`.
+"""Tests for the checked result beside a pattern (ticket #869): `harness-bugs check` and `fixed`, and `planned` (#958)
+with what harness-digest says of it.
 
     python3 -m unittest discover -s plugins/harness/tests -p test_bugs_check.py
 
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import unittest
 
@@ -23,7 +25,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from bugs_support import (CHANGE, DAY, INTRO, NEW, NEW_CHANGE, NEW_TITLE, NEXT_DAY, ONE, OPEN,  # noqa: E402,F401
                           UNCHECKED, BugsTest, bug, reply, setUpModule, tearDownModule)
+from gitrepo_support import GIT, run_in_process  # noqa: E402
 
+DIGEST = os.path.join(os.path.dirname(HERE), "bin", "harness-digest")
 NOW = "2026-12-29T08:50:00Z"
 WHY = "The loop ends on an error and sends no message."
 CHECKED_CHANGE = "Every scheduled job reports its own failure."
@@ -96,6 +100,39 @@ class Check(BugsTest):
 
     def places(self, *args):
         return json.loads(self.ok("show", "1", "--json", *args))["places"]
+
+    def joined(self, *numbers):
+        """These open lines join pattern 1."""
+        self.group(reply([(n, 1) for n in numbers], []))
+
+    def digest(self):
+        """What harness-digest prints with this repository registered and nothing waiting on GitHub."""
+        tools, gh = os.path.join(self.tmp, "tools"), os.path.join(self.tmp, "gh")
+        if not os.path.exists(gh):
+            self.git(self.repo, "remote", "add", "origin", "https://github.com/o/r.git")
+            os.makedirs(tools)
+            os.symlink(GIT, os.path.join(tools, "git"))      # the only program it finds, so it cannot notify
+            with open(gh, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\necho '[]'\n")
+            os.chmod(gh, 0o755)
+            state = os.path.join(self.home, ".claude", "harness")
+            os.makedirs(state)
+            with open(os.path.join(state, "projects.json"), "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "projects": [{"path": self.repo, "name": "repo", "billable": False,
+                                                       "client": "", "notes": ""}]}, fh)
+        p = run_in_process(DIGEST, cwd=self.tmp, env={**self.env(), "PATH": tools, "HARNESS_GH": gh,
+                                                      "HARNESS_DIGEST_WAITS": "0"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("### Bug patterns\n", p.stdout)
+        return p.stdout
+
+    def assertPlanned(self, ticket):
+        """The digest names the ticket and proposes nothing, or without a ticket it proposes the pattern."""
+        shown = self.digest()
+        self.assertEqual((re.findall(r"planned in #(\d+)", shown), re.findall(r"/harness:plan [^`]*", shown)),
+                         ([str(ticket)], []) if ticket else ([], ["/harness:plan fix bug pattern 1"]), shown)
+        self.assertEqual(self.pattern().get("planned", "no key"), ticket)
+        self.assertEqual(json.loads(self.ok("show", "1", "--json")).get("planned", "no key"), ticket)
 
     # ------------------------------------------------------------ what a check does
     def test_a_partly_real_pattern_keeps_its_core(self):
@@ -341,6 +378,60 @@ class Check(BugsTest):
         # A line typed by hand under the pattern has no date yet; the list can still be read.
         self.write(self.read().decode("utf-8").replace(LAST, f"{LAST}\n- A flag is read twice."))
         self.assertEqual(self.pattern()["count"], 9)
+
+    # ------------------------------------------------------------ a planned fix (#958)
+    def test_a_planned_pattern_is_not_proposed(self):
+        """Until it has grown by half, 6 lines for a check of 4, and that is checked as real again."""
+        self.start(one(noted(5), noted(6)))
+        self.check(REAL)
+        self.assertPlanned(None)
+        self.ok("planned", "1", "--ticket", "44")
+        self.assertPlanned(44)
+        self.check(REAL, now=NEXT_DAY)      # by hand, nothing has grown
+        self.assertPlanned(44)
+        self.joined(5, 6)
+        self.assertTrue(self.pattern()["needs_check"])
+        self.assertPlanned(44)
+        self.check(REAL, now=NEXT_DAY)
+        self.assertPlanned(None)
+        self.assertNotIn("Planned:", self.read().decode("utf-8"))
+
+    def test_a_check_that_was_due_before_the_plan_keeps_it(self):
+        """The plan was made for the pattern as it was then, so only growth after it asks again."""
+        for case, lines, top, later in (
+                ("never checked", [*CORE, LAST], [], (5, 6)),
+                ("grown since its check", [*CORE, LAST, noted(8), noted(9)], ["Checked: 2026-12-20 real 4"],
+                 (5, 6, 7))):
+            with self.subTest(case):
+                self.start(one(noted(5), noted(6), noted(7), lines=lines, top=top))
+                self.assertTrue(self.pattern()["needs_check"])
+                self.ok("planned", "1", "--ticket", "44")
+                self.check(REAL)
+                self.assertPlanned(44)
+                self.joined(*later)
+                self.check(REAL, now=NEXT_DAY)
+                self.assertPlanned(None)
+
+    def test_planned_keeps_the_last_ticket(self):
+        """One line of the tool's own; what the owner wrote under the same key stays and plans nothing."""
+        own = "Planned: when there is time"
+        self.start(one(noted(5), top=[own]))
+        self.check(REAL)
+        self.assertIsNone(self.pattern().get("planned", "no key"))
+        self.ok("planned", "1", "--ticket", "43", "--repo", self.repo, cwd=self.tmp)
+        self.joined(5)
+        self.assertIsInstance(json.loads(self.ok("planned", "1", "--ticket", "44", "--json", now=NEXT_DAY)), dict)
+        self.assertEqual(self.pattern().get("planned", "no key"), 44)
+        top, lines = self.parts()[1][ONE]
+        self.assertCountEqual(top, [f"Change: {CHECKED_CHANGE}", "Checked: 2026-12-29 real 4", own,
+                                    "Planned: 2026-12-30 #44 5"])
+        self.assertEqual(lines, [*CORE, LAST, noted(5)])
+
+        before = self.read()
+        for name, args in (("no such pattern", ("9", "--ticket", "45")), ("no ticket", ("1",))):
+            with self.subTest(name):
+                self.assertNotIn("invalid choice", self.refused("planned", *args))
+                self.assertEqual(self.read(), before)
 
     def test_fresh_drops_checks_marks_and_fixes(self):
         self.start(one(*(noted(n) for n in (5, 6, 7))))

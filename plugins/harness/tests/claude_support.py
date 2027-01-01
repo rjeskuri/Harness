@@ -1,5 +1,6 @@
 """The scripted native `claude` of the subscription print sessions (harness_lib/claude_role.py), for the bundle roles
-(test_work_roles_claude.py, gpt_support.py) and `harness-bugs group` (test_bugs_group.py).
+(test_work_roles_claude.py, gpt_support.py), `harness-bugs group` (test_bugs_group.py), `harness-bugs check`
+(test_bugs_ask.py) and both after the scheduled digest (test_digest.py).
 
 `install` writes the executable into a folder, `provide` says in that folder's native.json what it does, and
 `invocations` reads native.calls, one row for each call or frame it got.
@@ -179,8 +180,10 @@ else:
     # The query turn's own init: the verified one with a fresh uuid and written_at, or changed by `reinit`.
     emit({**init, "uuid": "550e8400-e29b-41d4-a716-446655440103", "written_at": "2026-12-08T09:15:02.207Z",
           **fixture["reinit"]})
-payload = any(mark in prompt or any(mark in arg for arg in args) for mark in fixture["payload"])
-reply = fixture["reply"] if payload else "Ready."
+marks = fixture["payload"]
+found = next((mark for mark in marks if mark in prompt or any(mark in arg for arg in args)), None)
+payload = found is not None
+reply = (marks[found] if isinstance(marks, dict) else fixture["reply"]) if payload else "Ready."
 mode = fixture["mode"] if payload else "ok"
 if payload and fixture.get("during"):
     # What happens elsewhere while Claude works: a command that has to end before the answer comes.
@@ -229,8 +232,8 @@ def install(root):
 def provide(root, payload, *, mode="ok", unsafe=None, reply="", model=MODEL, effort=None, session_id=SESSION,
             stock=True, version=VERSION, account=ACCOUNT, reinit=None, rewrite=None, during=None):
     """What the executable in `root` does from now on; its calls so far are forgotten. A prompt with one of the
-    `payload` texts gets `reply` in this `mode`, any other gets "Ready."; `during` ({"args", "env"}) is a command it
-    runs before that reply."""
+    `payload` texts gets `reply` in this `mode`, any other gets "Ready."; a `payload` {text: reply} gives the reply of
+    its first text that the prompt has. `during` ({"args", "env"}) is a command it runs before that reply."""
     Path(root, "native.json").write_text(json.dumps(dict(
         mode=mode, unsafe=unsafe, reply=reply, model=model, effort=effort, session_id=session_id, stock=stock,
         version=version, account=account, reinit=reinit or {}, rewrite=rewrite, during=during,

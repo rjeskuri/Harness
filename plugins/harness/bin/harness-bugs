@@ -15,6 +15,7 @@ Usage:
     harness-bugs check --due [--max K] [--timeout SECONDS] [--repo PATH] [--json]      # those that need it
     harness-bugs check N --print [--repo PATH]                 # what Claude would get
     harness-bugs check N --answer FILE [--repo PATH] [--json]      # store what somebody else's look found
+    harness-bugs planned N --ticket M [--repo PATH] [--json]      # note the ticket that the pattern's fix is planned in
     harness-bugs fixed N [--repo PATH] [--json]   # note that the pattern was fixed today
     harness-bugs path [--repo PATH]               # where the file is, or would be
     harness-bugs sync [--ticket N] [--repo PATH] [--json]      # the reviews' lines, from the recorded rounds
@@ -69,6 +70,8 @@ def size(pattern):
         state = "only a topic"
     else:
         state = "checked as real" + (", needs a new check" if pattern["needs_check"] else "")
+    if pattern["planned"]:
+        state += f", planned in #{pattern['planned']}"
     if since is not None:
         state += f", {bugs.counted(since, 'line')} since it was fixed" if since else ", fixed"
     return (f"{bugs.counted(pattern['count'], 'line')}, {bugs.counted(pattern['tickets'], 'ticket')}, "
@@ -171,6 +174,12 @@ def checked(done):
     return text
 
 
+def cmd_planned(args, path):
+    done = bugs.planned(path, args.number, args.ticket)
+    emit(args.json, done, f"pattern {done['number']}: planned in #{done['ticket']} on {done['date']}, "
+                          f"{bugs.counted(done['count'], 'line')}")
+
+
 def cmd_fixed(args, path):
     done = bugs.fixed(path, args.number)
     emit(args.json, done, f"pattern {done['number']}: fixed on {done['date']}, {bugs.counted(done['count'], 'line')}")
@@ -215,17 +224,20 @@ def main():
     for p in (group, check):
         p.add_argument("--timeout", metavar="SECONDS", type=number_of("seconds"),
                        help="stop Claude after this time (default: 900)")
+    planned = sub.add_parser("planned", help="note the ticket that a pattern's fix is planned in, so that the "
+                                             "digest stops proposing one")
+    planned.add_argument("--ticket", metavar="M", type=issue_number, required=True, help="the epic, else the ticket")
     fixed = sub.add_parser("fixed", help="note that a pattern was fixed today; a later line means it came back")
-    for p in (show, check, fixed):
+    for p in (show, check, planned, fixed):
         p.add_argument("number", metavar="N", type=int, nargs="?" if p is check else None, help="the pattern's number")
     where = sub.add_parser("path", help="print the file's absolute path, whether or not it exists")
     sync = sub.add_parser("sync", help="bring the reviews' lines in step with the recorded review rounds")
     sync.add_argument("--ticket", metavar="N", type=issue_number, help="only this ticket (default: every ticket)")
     for p, fn in ((add, cmd_add), (listing, cmd_list), (show, cmd_show), (group, cmd_group), (check, cmd_check),
-                  (fixed, cmd_fixed), (where, cmd_path), (sync, cmd_sync)):
+                  (planned, cmd_planned), (fixed, cmd_fixed), (where, cmd_path), (sync, cmd_sync)):
         p.add_argument("--repo", metavar="PATH", default=".", help="the project (default: the current directory)")
         p.set_defaults(func=fn)
-    for p in (add, listing, show, group, check, fixed, sync):
+    for p in (add, listing, show, group, check, planned, fixed, sync):
         p.add_argument("--json", action="store_true", help="print JSON")
     args = parser.parse_args()
     args.func(args, bugs.bugs_path(args.repo))
