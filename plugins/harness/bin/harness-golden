@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """
-Tell whether a project's golden documents, docs/golden.md first, are there and keep up with its code. It reads
-committed files only, fetches nothing and writes nothing. Contract: docs/contracts/bin-tools.md, harness-golden.
+Tell whether a project's golden documents, docs/golden.md first, are there and keep up with its code, and keep what the
+daily review found, in <git common dir>/harness-golden/findings.json. It reads committed files only, fetches nothing
+and writes only that file. Contract: docs/contracts/bin-tools.md, harness-golden.
 
 Usage:
     harness-golden check [--repo PATH] [--json]       # one project, at HEAD
     harness-golden check --all-projects [--json]      # every registered project, at its main branch
+    harness-golden review --answer FILE [--sha SHA] [--repo PATH] [--json]      # store what a reviewer's answer proves
+    harness-golden list [--all] [--repo PATH] [--json]      # the open findings; --all also those that have ended
+    harness-golden show N [--public] [--repo PATH] [--json]      # one finding; --public refuses a private one
+    harness-golden drop N --why TEXT [--repo PATH] [--json]      # end one for good
 """
 from __future__ import annotations
 
@@ -16,7 +21,8 @@ _LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__))
 if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
-    from harness_lib import golden
+    from harness_lib import golden, golden_findings
+    from harness_lib.bugs import read_answer
     from harness_lib.cli import Parser, emit, run_main
     from harness_lib.registry import load_registry
 except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
@@ -50,9 +56,51 @@ def cmd_check(args):
         emit(args.json, data, render(data))
 
 
+def row(finding):
+    """One finding of the daily review on one line: its number, its title and what it is."""
+    marks = [finding["kind"]]
+    if finding["state"] != "open":
+        marks.append(finding["state"])
+    if finding["private"]:
+        marks.append("private")
+    return f"{finding['number']}. {finding['title']} [{', '.join(marks)}]"
+
+
+def cmd_review(args):
+    done = golden_findings.review(args.repo, read_answer(args.answer), args.sha)
+    counts = [f"{len(done[key])} {key}" for key in ("new", "closed", "refused")]
+    counts += [f"{done[key]} {words}" for key, words in (
+        ("known", "already known"), ("left", f"left out, over the limit of {golden_findings.MOST}"),
+        ("unknown", "named by a number that no finding has")) if done[key]]
+    lines = [f"{', '.join(counts)} (at {done['sha'][:10]})"]
+    lines += [f"  new: {row(finding)}" for finding in done["new"]]
+    lines += [f"  closed: {row(finding)}: {finding['why']}" for finding in done["closed"]]
+    lines += [f"  refused: {item['title']}: {item['why']}" for item in done["refused"]]
+    emit(args.json, done, "\n".join(lines))
+
+
+def cmd_list(args):
+    found = golden_findings.listed(golden_findings.findings_path(args.repo), args.all)
+    emit(args.json, {"findings": found}, "\n".join(map(row, found)) or f"no {'' if args.all else 'open '}findings")
+
+
+def cmd_show(args):
+    finding = golden_findings.show(golden_findings.findings_path(args.repo), args.number, args.public)
+    lines = [row(finding), f"Change: {finding['change']}", f"Proof (at {finding['sha'][:10]}):"]
+    lines += [f"  {place['at']}: {place['quote']}" for place in finding["proof"]]
+    if finding["why"]:
+        lines.append(f"Why it ended: {finding['why']}")
+    emit(args.json, finding, "\n".join(lines))
+
+
+def cmd_drop(args):
+    finding = golden_findings.drop(golden_findings.findings_path(args.repo), args.number, args.why)
+    emit(args.json, finding, f"dropped {row(finding)}")
+
+
 def main():
-    parser = Parser(prog="harness-golden", description="Are a project's golden documents there, and do they keep up "
-                                                       "with its code?")
+    parser = Parser(prog="harness-golden", description="Are a project's golden documents there, do they keep up with "
+                                                       "its code, and what did the daily review find?")
     sub = parser.add_subparsers(dest="command", required=True)
     check = sub.add_parser("check", help="report a missing or unfilled page, dead links, gone paths and how many "
                                          "source commits the documents are behind")
@@ -61,6 +109,22 @@ def main():
     which.add_argument("--all-projects", action="store_true", help="every registered project, at its main branch")
     check.add_argument("--json", action="store_true", help="print JSON")
     check.set_defaults(func=cmd_check)
+    review = sub.add_parser("review", help="store what a reviewer's answer found, as far as its quotes prove it")
+    review.add_argument("--answer", metavar="FILE", required=True, help="the answer, as JSON")
+    review.add_argument("--sha", help="the commit that was reviewed (default: the project's main branch)")
+    listing = sub.add_parser("list", help="print the open findings of the daily review")
+    listing.add_argument("--all", action="store_true", help="also the closed and dropped ones")
+    show = sub.add_parser("show", help="print one finding with its proof")
+    show.add_argument("--public", action="store_true", help="refuse a private finding, for a public board")
+    drop = sub.add_parser("drop", help="end a finding for good: a later review does not store it again")
+    drop.add_argument("--why", metavar="TEXT", required=True,
+                      help=f"the reason, at most {golden_findings.WHY_LIMIT} characters")
+    for command in (show, drop):
+        command.add_argument("number", metavar="N", type=int, help="the finding's number")
+    for command, func in ((review, cmd_review), (listing, cmd_list), (show, cmd_show), (drop, cmd_drop)):
+        command.add_argument("--repo", metavar="PATH", default=".", help="the project (default: the current directory)")
+        command.add_argument("--json", action="store_true", help="print JSON")
+        command.set_defaults(func=func)
     args = parser.parse_args()
     args.func(args)
 

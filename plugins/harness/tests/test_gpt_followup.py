@@ -131,7 +131,8 @@ class Followup(CouncilFixture):
         path = self.root / ("agy-state.json" if member == "gemini" else "provider.json")
         state = json.loads(path.read_text())
         state["reply"] = text
-        write(str(path), json.dumps(state))
+        # Replaced whole: the pane may still be running this CLI, which reads the file as it starts.
+        os.replace(write(f"{path}.new", json.dumps(state)), path)
 
     def splits(self):
         return [argv for argv in self.cmux_calls() if argv[:1] == ["new-split"]]

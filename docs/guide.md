@@ -307,6 +307,12 @@ A commit that makes no document wrong can say so, and then does not count: a lin
 
 Once the page is on main, a ticket's pull request that changes source needs one of the two: a change to a golden document, or that line in one of its commits. Without either, `harness-pr open` refuses before it pushes, and `harness-pr ready` refuses to mark the pull request ready. The pull request shows under Documents which of the two it is. The tools do not judge the reason; the reviewer does. Commits outside tickets are never blocked.
 
+What `check` cannot see, such as a page that says 05:30 where the code says 06:00, is for a review to find. Its findings are kept in `.git/harness-golden/findings.json`, on this Mac only and never committed, one file for all worktrees. Nothing runs such a review by itself yet: `harness-golden review --answer <file>` takes an answer that somebody else's look gave, and stores a finding only when it quotes at least two places and every quote stands at its line in the code that was reviewed. It stores at most five new ones at a time and never one that it already has or that you dropped. A finding whose quotes are all gone is closed by itself.
+
+- `harness-golden list` prints the open findings, `--all` also those that have ended.
+- `harness-golden show <n>` prints one with its places and the change that would remove it. `--public` refuses a private one, for a public board.
+- `harness-golden drop <n> --why "<text>"` ends one that is meant to be so; it does not come back.
+
 ## Habits
 
 - Put work on the board before it starts. Anything bigger than a quick fix goes through `/harness:plan`.
