@@ -1,30 +1,18 @@
 """`harness-bugs group` (#868): Claude says which open lines of the bug list are the same kind, bugs.py checks it.
 
-One tool-free Claude run on the subscription (claude_role.py), in a process of its own whose whole group ends at the
-time limit. The list is not locked meanwhile. Contract: docs/contracts/bin-tools.md, harness-bugs.
+One tool-free Claude run (claude_ask.py); the list is not locked meanwhile. Contract: docs/contracts/bin-tools.md,
+harness-bugs.
 """
 from __future__ import annotations
 
 import datetime as dt
 import json
-import os
-from pathlib import Path
-import signal
-import subprocess
-import sys
-import tempfile
-
-if __name__ == "__main__":  # `_ask` starts this file in isolated Python.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from harness_lib import bugs, claude_role
+from harness_lib.claude_ask import TIMEOUT, ask
 from harness_lib.cli import Problem
-from harness_lib.routing import DEFAULT_EFFORT
-from harness_lib.text import one_line
 from harness_lib.work_budgets import subscription_hold
-from harness_lib.work_core import DEFAULT_TIER
 
-TIMEOUT = 900  # seconds
 NEWEST = 400  # lines in one run; 333 took about 49,000 tokens in and 12,000 out
 DUE_DAYS = 2  # calendar days from a success to the next run
 INSTRUCTIONS = f"""You sort the bug lines of a software project by the kind of mistake behind them.
@@ -46,42 +34,6 @@ Answer with one JSON object of this form and nothing else:
 - `new` has every new pattern once, each with a key of its own; without any it is []. The title names the kind of mistake in at most {bugs.TITLE_LIMIT} characters, the change has at most {bugs.CHANGE_LIMIT}. Neither may hold a password, key or token.
 
 """
-
-
-def _stopped(number, _frame):
-    sys.exit(128 + number)
-
-
-def _ask(prompt, binary, timeout):
-    """Claude's answer to `prompt`; Problem when there is none, or none within `timeout` seconds. Claude ends with this
-    call, also when this process is told to stop."""
-    with tempfile.TemporaryDirectory(prefix="harness-bugs-") as root:
-        cwd = Path(root).resolve() / "session"
-        cwd.mkdir(mode=0o700)
-        record = json.dumps(dict(cwd=str(cwd), model=DEFAULT_TIER, effort=DEFAULT_EFFORT))
-        before = {sig: signal.signal(sig, _stopped) for sig in (signal.SIGTERM, signal.SIGHUP)}
-        try:
-            proc = subprocess.Popen([sys.executable, "-I", "-X", "utf8", __file__, record, binary],
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    encoding="utf-8", start_new_session=True)
-            try:
-                out, _ = proc.communicate(prompt, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                raise Problem(f"timed out after {timeout} s") from None
-            finally:
-                if proc.poll() is None:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.wait()
-        finally:
-            for sig, handler in before.items():
-                signal.signal(sig, handler)
-    try:
-        result = json.loads(out)
-    except ValueError:
-        raise Problem("the Claude run ended without a result") from None
-    if result["outcome"] != "ok":
-        raise Problem(result["error"])
-    return result["answer"]
 
 
 def _newest(path, lines):
@@ -112,8 +64,7 @@ def _group(path, fresh, due, timeout):
     if unsent > 0:
         request["lines"] = _newest(path, request["lines"])
         note = f"only the {NEWEST} newest lines were sent; {bugs.counted(unsent, 'older line')} left out"
-    answer = _ask(INSTRUCTIONS + json.dumps(request, ensure_ascii=False), binary, timeout)
-    answer = answer[answer.find("{"):answer.rfind("}") + 1]      # without a code fence or a sentence around it
+    answer = ask(INSTRUCTIONS + json.dumps(request, ensure_ascii=False), binary, timeout)
     done = bugs.group(path, answer, fresh, {line["id"] for line in request["lines"]})
     return _outcome("grouped", **done), note
 
@@ -124,14 +75,9 @@ def run(path, *, fresh=False, due=False, timeout=TIMEOUT):
     try:
         return _group(path, fresh, due, timeout)
     except Exception as err:      # whatever it is, a run that nobody watches has to leave its reason
-        reason = str(err) if isinstance(err, Problem) else f"{type(err).__name__}: {err}"
-    reason = bugs.UNWRITABLE.sub("?", one_line(bugs.redact(reason)))
+        reason = bugs.reason(err)
     try:
         still_open = bugs.note_failure(path, reason)
     except (Problem, OSError):
         still_open = None
     return _outcome("failed", open=still_open, reason=reason), ""
-
-
-if __name__ == "__main__":
-    sys.exit(claude_role.run(json.loads(sys.argv[1]), sys.argv[2]))
