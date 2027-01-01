@@ -668,6 +668,9 @@ class ReadonlyAllowTests(GuardTestCase):
             "harness-manager release beta",
             "harness-manager watch 2",
             "harness-manager add --project alpha --code --words 'fix `foo` in parser'",
+            "harness-manager add --words 'raise $500, ${HOME}, $? and $(id) as typed'",
+            r'harness-manager add --words "raise \$500, \${HOME}, \$? and \$(id) as typed"',
+            'harness-manager add --words "costs 5$ now, at most 7$"',
             "harness-board show 12 --markdown --repo /tmp/alpha",
             "harness-board ready --repo /tmp/alpha",
             "harness-board board --repo /tmp/alpha",
@@ -714,6 +717,14 @@ class ReadonlyAllowTests(GuardTestCase):
             'harness-manager show "$(id)"',
             "harness-board promote 12",
             'harness-manager list "$(< .env)"',
+            # zsh expands these $: the first two run a hidden command, the others change his words
+            """harness-manager show "${x:-"'`echo PWNED >&2`'"}\"""",
+            r'harness-manager show "${(e):-\$(echo PWNED >&2)}"',
+            'harness-manager add --words "raise the limit to $500 per run"',
+            'harness-manager add --words "raise it to $HOME"',
+            'harness-manager add --words "was it $? then"',
+            "harness-manager add --words $HOME",
+            "harness-manager add --words $$",
         ):
             with self.subTest(manager_no_decision=cmd):
                 r = self.run_allow(cmd, "bare", project=None, agent_type="harness:manager")
