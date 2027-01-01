@@ -395,7 +395,7 @@ TO_GROUP_IDS = ("4d5e6f01", "4d5e6f02", "4d5e6f03")
 TO_GROUP_LINES = [f"- A missing report counts as a pass, case {n}. [{id_} @1@ #{101 + n % 2} at bin/gate:{n + 1}]"
                   for n, id_ in enumerate(TO_GROUP_IDS)]
 TO_GROUP = bugs_md(grouped=None, still_open=TO_GROUP_LINES)
-SHORT = 2                   # seconds for one project's grouping in the test of a hanging one; one takes about 0.3
+SHORT = 2                   # seconds a grouping gets in the test of a hanging one, counted from when it hangs
 
 # The check after it (#958). Every repository's README.md holds the text README, and only the prompt of a check has a
 # project's files. CHECKED is Claude's answer to one.
@@ -1437,7 +1437,19 @@ class Digest(unittest.TestCase):
         hung = os.path.join(self.tmp, "hung")
         env = self.grouping("alpha", "beta", alpha=TO_GROUP, beta=TO_GROUP, during=[HANG, hung])
         self.assertEqual(getattr(load_tool(), "GROUP_BUDGET", "no limit"), 1200)
-        out, err = self.scheduled_here(env, GROUP_BUDGET=SHORT)
+        communicate = subprocess.Popen.communicate
+
+        def from_the_hang(proc, input=None, timeout=None):
+            """On a slow machine a healthy start takes longer than SHORT, so only the hang is held to it: the time of
+            the first project runs from when Claude hangs, and the project after it has a minute."""
+            if timeout == SHORT and os.path.exists(hung):
+                timeout = 60
+            elif timeout == SHORT:
+                wait_for(lambda: os.path.exists(hung) or proc.poll() is not None, timeout=60)
+            return communicate(proc, input, timeout)
+
+        with mock.patch.object(subprocess.Popen, "communicate", from_the_hang):
+            out, err = self.scheduled_here(env, GROUP_BUDGET=SHORT)
         self.assertTrue(os.path.exists(hung), "Claude never got the first project's lines")
         # Claude runs in a session of its own under harness-bugs: killing only harness-bugs' group leaves it running.
         self.assertTrue(wait_for(lambda: not self.leftovers(), timeout=3), f"still running: {self.leftovers()}")
