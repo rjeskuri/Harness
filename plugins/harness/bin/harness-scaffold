@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Sets a project up for the harness: CLAUDE.md, .claude/settings.json, scripts/verify.sh, CI and deploy
-workflows with scripts/smoke.sh and scripts/deploy_guard.py, the PR and issue templates, a pre-commit
-hook, .gitignore and .worktreeinclude, plus a skeleton for the stack. Then commits it (a repo with no
+Sets a project up for the harness: CLAUDE.md, .claude/settings.json, scripts/verify.sh, docs/golden.md, CI
+and deploy workflows with scripts/smoke.sh and scripts/deploy_guard.py, the PR and issue templates, a
+pre-commit hook, .gitignore and .worktreeinclude, plus a skeleton for the stack. Then commits it (a repo with no
 commits) or lands it through a ticket and a pull request (a repo that already has commits), and
 optionally creates the GitHub repository and registers the project.
 
@@ -469,6 +469,7 @@ def plan(root, stack, values, ci, verify=None, layout=()):
         ("CLAUDE.md", render_text(read_template("CLAUDE.md", stack), values), 0o644),
         (".claude/settings.json", settings_json(values, stack, verify), 0o644),
         ("scripts/verify.sh", verify_script(values, stack, verify), 0o755),
+        ("docs/golden.md", render_text(read_template("golden.md", stack), values), 0o644),
     ]
     if ci:
         files += [(".github/workflows/ci.yml", render_text(read_template("ci.yml", stack), values), 0o644),

@@ -30,10 +30,13 @@ import unittest
 sys.dont_write_bytecode = True
 
 from gitrepo_support import GIT, run_in_process  # noqa: E402  (GIT: the git binary itself, not macOS's xcrun shim)
+from golden_support import COMMENT, PARTS, PLACEHOLDER as ANGLED, placeholders  # noqa: E402
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 PLUGIN = os.path.dirname(TESTS)
 SCAFFOLD = os.path.join(PLUGIN, "bin", "harness-scaffold")
+GOLDEN = os.path.join(PLUGIN, "bin", "harness-golden")
+GOLDEN_PAGE = "docs/golden.md"
 TEMPLATES = os.path.join(PLUGIN, "templates")
 FAKEGH = os.path.join(TESTS, "fakegh.py")
 GIT_BIN = os.path.dirname(GIT)   # on the tool's PATH as a folder: a symlink to Apple's git loses its exec path
@@ -45,7 +48,8 @@ PLACEHOLDER = re.compile(r"(?<!\$)\{\{(name|pkg|stack|verify_cmd|test_cmd|tests_
 COMMON_FILES = ["CLAUDE.md", ".claude/settings.json", "scripts/verify.sh", ".github/workflows/ci.yml",
                 ".github/workflows/deploy.yml", ".github/pull_request_template.md",
                 ".github/ISSUE_TEMPLATE/task.md", ".github/ISSUE_TEMPLATE/epic.md", ".githooks/lib.sh",
-                ".githooks/pre-commit", ".githooks/pre-merge-commit", ".githooks/pre-push", ".gitignore", ".worktreeinclude", "scripts/smoke.sh", "scripts/deploy_guard.py"]
+                ".githooks/pre-commit", ".githooks/pre-merge-commit", ".githooks/pre-push", ".gitignore", ".worktreeinclude", "scripts/smoke.sh", "scripts/deploy_guard.py",
+                GOLDEN_PAGE]
 
 # The allow entries every render starts with (ticket #137): the twelve git, gh and verify entries, then one
 # narrow rule per harness tool in this order. The old wildcard spelling may be dropped by auto mode.
@@ -376,6 +380,39 @@ class Render(ScaffoldTest):
         self.assertNotIn("setup-node", ci)
         for rel in ("scripts/verify.sh", ".githooks/pre-commit"):
             self.assertEqual(subprocess.run(["sh", "-n", os.path.join(root, rel)]).returncode, 0, rel)
+
+    def test_a_new_project_has_a_golden_page(self):
+        for stack, extra in (("python", ()), ("node", ()), ("none", ("--no-ci",))):
+            with self.subTest(stack=stack):
+                root = os.path.join(self.tmp, f"golden-{stack}")
+                p = self.ok("init", root, "--name", "golden", "--stack", stack, *extra)
+                self.assertIn(f"created {GOLDEN_PAGE}", self.lines(p))
+                page = self.read(root, GOLDEN_PAGE)
+                self.assertNotRegex(page, r"\{\{|\}\}")
+                # Claude does not see the comments of CLAUDE.md, so a name in one points nowhere.
+                self.assertIn(GOLDEN_PAGE, COMMENT.sub("", self.read(root, "CLAUDE.md")))
+                # Six parts, each a `## ` section with one placeholder of its own, and none above them.
+                parts = re.split(r"(?m)^## ", COMMENT.sub("", page))
+                self.assertEqual([len(ANGLED.findall(part)) for part in parts], [0] + [1] * PARTS, page)
+                found = placeholders(page)
+                self.assertEqual(len({text for _, text in found}), PARTS, found)
+                # The page as committed is one that the check calls not filled in, and nothing else is wrong.
+                checked = run_in_process(GOLDEN, ("check", "--repo", root, "--json"), cwd=self.tmp, env=self.env())
+                self.assertEqual(checked.returncode, 0, checked.stderr)
+                data = json.loads(checked.stdout)
+                self.assertCountEqual([entry["at"] for entry in data.get("unfilled", [])],
+                                      [f"{GOLDEN_PAGE}:{line}" for line, _ in found])
+                self.assertEqual({key: data[key] for key in ("missing", "dead_links", "gone_paths", "ok")},
+                                 {"missing": False, "dead_links": [], "gone_paths": [], "ok": False})
+
+    def test_an_existing_golden_page_is_kept(self):
+        root = self.mk("own-golden")
+        own = "# What is true now\n\nThe parser is live since 2027-01-01.\n"
+        self.write(os.path.join(root, GOLDEN_PAGE), own)
+        p = self.ok("init", root, "--name", "own-golden", "--stack", "none")
+        self.assertIn(f"kept {GOLDEN_PAGE}", self.lines(p))
+        self.assertIn("created CLAUDE.md", self.lines(p))
+        self.assertEqual(self.read(root, GOLDEN_PAGE), own)
 
     def test_ci_writes_smoke_and_deploy_guard_executable(self):
         guard = self.read(TEMPLATES, "deploy_guard.py")
