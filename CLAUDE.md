@@ -11,6 +11,7 @@ Ryan's Claude Code harness: one plugin (agents, skills, hooks, command-line tool
 - Line data for the dead-code scanner: `python3 scripts/collect_lines.py suite` (or `loop-smoke <sandbox>`, which lands a PR there)
 
 ## Where things live
+- `docs/golden.md`: what is true of the project now (live parts, decisions, dead ends). Read it first; a change that makes it wrong updates it in the same pull request.
 - `plugins/harness/tests/`: the suite; `fakegh.py` is the scripted fake `gh` every tool test uses, and fake executables are written once per module.
 - `plugins/harness/{agents,skills,hooks,bin,templates}/`: the plugin. `docs/design.md` is the contract; `docs/research/` holds the verified platform facts.
 - `user/` and `scripts/install.sh`: the personal CLAUDE.md and settings snippet, and how they are installed.
