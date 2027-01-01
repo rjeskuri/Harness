@@ -274,6 +274,17 @@ def resolve(repo, refs):
     raise Problem(f"no commit to read in {repo}")
 
 
+def toplevel(path):
+    """The top folder of the working tree that holds the folder `path`."""
+    path = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isdir(path):
+        raise Problem(f"not a directory: {path}")
+    try:
+        return os.fsdecode(git(path, "rev-parse", "--show-toplevel")).rstrip("\n")
+    except subprocess.CalledProcessError:
+        raise Problem(f"not a git repository: {path}") from None
+
+
 def project_name(top):
     """The name of the main checkout's folder, for a linked worktree too."""
     common = common_dir(top)
@@ -283,13 +294,7 @@ def project_name(top):
 def check(path, *, project=None, refs=("HEAD",)):
     """What `harness-golden check --json` prints of the project that holds the folder `path`, read at the first of
     `refs` that exists; `project` is its name (default: project_name). Problem when it cannot tell."""
-    path = os.path.abspath(os.path.expanduser(path))
-    if not os.path.isdir(path):
-        raise Problem(f"not a directory: {path}")
-    try:
-        top = os.fsdecode(git(path, "rev-parse", "--show-toplevel")).rstrip("\n")
-    except subprocess.CalledProcessError:
-        raise Problem(f"not a git repository: {path}") from None
+    top = toplevel(path)
     try:
         sha = resolve(top, refs)
         env = pinned_env(top, sha)

@@ -15,111 +15,24 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import unittest
-from pathlib import Path
 
 sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from gitrepo_support import GIT, copy_repo, make_template, run_in_process  # noqa: E402
-from golden_support import PARTS, TEMPLATE, placeholders  # noqa: E402
+from golden_support import (ENTRY, PAGE, PARTS, TEMPLATE, TOOL, GoldenTest, commit, environment,  # noqa: E402,F401
+                            git, placeholders, setUpModule, tearDownModule, write)
 
-TOOL = os.path.join(os.path.dirname(HERE), "bin", "harness-golden")
-PATH = os.pathsep.join([os.path.dirname(GIT), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
-DATE = "2027-01-01T08:00:00Z"
 KEYS = {"project", "path", "sha", "docs", "missing", "dead_links", "gone_paths", "commits_behind", "stale", "unfilled",
         "ok"}
-ENTRY = "docs/golden.md"
 SETTINGS = ".claude/settings.json"
-PAGE = "# Golden\n\nThe parts are in [design](design.md), the program is `src/app.py`.\n"
-_ROOT = {}
 
 
-def environment(home, **extra):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "HARNESS_", "GIT_"))}
-    env.update(HOME=home, PATH=PATH, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
-               GIT_CEILING_DIRECTORIES=os.path.dirname(home),
-               GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@test.invalid", GIT_AUTHOR_DATE=DATE,
-               GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@test.invalid", GIT_COMMITTER_DATE=DATE)
-    env.update(extra)
-    return env
-
-
-def git(repo, *args):
-    p = subprocess.run([GIT, "-C", repo, *args], env=environment(_ROOT["home"]), capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL, timeout=60)
-    if p.returncode:
-        raise RuntimeError(f"git {' '.join(args)}: {p.stderr}")
-    return p.stdout.strip()
-
-
-def write(repo, path, text):
-    full = os.path.join(repo, path)
-    os.makedirs(os.path.dirname(full), exist_ok=True)
-    with open(full, "w", encoding="utf-8") as fh:
-        fh.write(text)
-
-
-def commit(repo, message, files):
-    """Commit `files`, {path: its new text, or None to delete it}; the new commit's sha."""
-    for path, text in files.items():
-        if text is None:
-            os.unlink(os.path.join(repo, path))
-        else:
-            write(repo, path, text)
-    git(repo, "add", "-A", "--", *files)
-    git(repo, "commit", "-q", "-m", message)
-    return git(repo, "rev-parse", "HEAD")
-
-
-def setUpModule():
-    root = _ROOT["path"] = os.path.realpath(tempfile.mkdtemp(prefix="harness-golden-module-"))
-    _ROOT["home"] = os.path.join(root, "home")
-    os.makedirs(_ROOT["home"])
-    template = _ROOT["template"] = os.path.join(root, "template")
-    make_template(Path(template), environment(_ROOT["home"]))
-    commit(template, "Add the program", {
-        "src/app.py": "print('hello')\n", "src/old.py": "print('old')\n", "tests/test_app.py": "# a test\n",
-        "docs/design.md": "# Design\n\n## Part\n"})
-    git(template, "branch", "before")
-    commit(template, "Add the golden page", {ENTRY: PAGE})
-
-
-def tearDownModule():
-    shutil.rmtree(_ROOT["path"], True)
-
-
-class Golden(unittest.TestCase):
-    maxDiff = None
-
+class Golden(GoldenTest):
     def setUp(self):
-        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="harness-golden-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.home = os.path.join(self.tmp, "home")
-        os.makedirs(self.home)
-        self.repo = self.copy("repo")
-        self.started = False
+        super().setUp()
         self.changes = 0
-
-    def copy(self, name):
-        repo = os.path.join(self.tmp, name)
-        copy_repo(Path(_ROOT["template"]), Path(repo))
-        return repo
-
-    def run_tool(self, *args, cwd=None, **extra):
-        cwd, env = cwd or self.repo, environment(self.home, **extra)
-        if self.started:
-            return run_in_process(TOOL, args, cwd=cwd, env=env)
-        self.started = True
-        return subprocess.run([sys.executable, TOOL, *args], cwd=cwd, env=env, capture_output=True, text=True,
-                              encoding="utf-8", stdin=subprocess.DEVNULL, timeout=60)
-
-    def ok(self, *args, **kw):
-        p = self.run_tool(*args, **kw)
-        self.assertEqual(p.returncode, 0, f"{args}: {p.stderr}")
-        return p.stdout
 
     def check(self, *args, **kw):
         """`check --json` of one project, which must exit 0; its object, once it has every key."""
