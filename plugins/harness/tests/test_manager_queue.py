@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 import time
 import unittest
@@ -46,22 +45,6 @@ class ManagerQueue(QueueTest):
     def saved_starts_are_over(self):
         """Wait for the process that tries the saved starts again, when a tick has started one."""
         wait_for(lambda: self.is_free("handoffs.lock"), timeout=30)
-
-    def live_role(self, name, number):
-        """A role of project `name`'s ticket that still runs, while the ticket has no run."""
-        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"], start_new_session=True,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(proc.wait)
-        self.addCleanup(proc.kill)
-        main = os.path.realpath(self.projects[name])
-        rid = f"20261231085000-{number}-coder-00112233aabbccdd"
-        folder = os.path.join(self.runs_dir(), rid)
-        write(os.path.join(self.home, ".claude", "harness", "repos", sha12(main), "roles", f"{rid}.json"), json.dumps(
-            {"id": rid, "ticket": number, "role": "coder", "stage": "code", "driver": "codex", "model": "m",
-             "effort": "high", "sandbox": "full", "head": None, "cwd": main, "brief_sha256": "0" * 64,
-             "log": write(os.path.join(folder, "events.jsonl"), ""), "output": os.path.join(folder, "output.txt"),
-             "started_at": ago(minutes=10), "ended_at": None, "exit": None, "outcome": None, "error": None,
-             "pid": proc.pid}))
 
     def landed(self, name, number):
         """Project `name`'s ticket is closed and its run has ended."""

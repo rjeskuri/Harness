@@ -21,7 +21,7 @@ from harness_lib.text import as_list, harness_home, parse_iso, read_json
 from harness_lib.work_core import ENDED_STATES, RECENT, USAGE_LIMIT_ERROR, iso, now
 from harness_lib.work_dispatch import active_runs, inactive_runs, machine_capacity
 from harness_lib.work_runs import (is_bg, latest_runs, load_runs, mtime_iso, refusal_reset, run_live,
-                                   session_transcript, tail_lines, usage_limit_refusal)
+                                   session_refusal, session_transcript)
 
 BLOCK = 64 * 1024       # bytes of a transcript read at once
 NEWEST, FEWEST = 20, 3  # runs that say how long a ticket takes: the newest so many, and never fewer than three
@@ -47,8 +47,7 @@ def chat_plans(main, chats):
 
 def limit_reset(short):
     """When the usage limit that the session's transcript ends on resets; None without one, or once it has reset."""
-    path = session_transcript(short)
-    refusal = usage_limit_refusal(tail_lines(path)) if path else None
+    refusal = session_refusal(short)
     until = refusal_reset(refusal) if refusal else None
     return iso(until) if until and until > now() else None
 

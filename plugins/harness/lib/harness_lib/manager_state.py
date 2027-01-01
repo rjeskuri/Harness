@@ -11,7 +11,8 @@ github.json is written by manager.py (read_github) and usage.json by manager_usa
 damaged one counts as missing. tasks/<id>.json is one task; its fields are in docs/design.md (State). starts.json has
 the tickets that wait for a start (#942), [{"ticket": "alpha#51", "at"}]. queue.json has the owner's order and the
 switch of the queue (#919), {"version": 1, "on", "lines": ["alpha#21", "task:<id>"]}; manager_chats.py reads it.
-last-pass.json has what the last pass of the queue did (#921, save_pass).
+last-pass.json has what the last pass of the queue did (#921, save_pass), silence.json how long each worker has written
+nothing (#922, manager_slots.py).
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
