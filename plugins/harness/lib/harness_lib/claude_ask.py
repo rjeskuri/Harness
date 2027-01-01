@@ -1,7 +1,8 @@
-"""One question that Claude can only answer: the run behind `harness-bugs group` and `harness-bugs check` (#868, #950).
+"""One question that Claude can only answer: the run behind `harness-bugs group`, `harness-bugs check` and
+`harness-golden review` (#868, #950, #962).
 
 A tool-free print session on the subscription (claude_role.py), in a process of its own whose whole group ends at the
-time limit. Contract: docs/contracts/bin-tools.md, harness-bugs.
+time limit. Contract: docs/contracts/bin-tools.md, harness-bugs and harness-golden.
 """
 from __future__ import annotations
 
