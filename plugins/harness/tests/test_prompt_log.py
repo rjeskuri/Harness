@@ -1091,6 +1091,65 @@ class TestPromptLog(unittest.TestCase):
         self.assertEqual(len(merged), 1, merged)
         self.assertEqual(merged[0]["source"], "transcript")
 
+    def test_agys_own_log_decides_which_sandbox_requests_reached_a_person(self):
+        import datetime as dt
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        start = dt.datetime.now().astimezone().replace(microsecond=0) - dt.timedelta(hours=3)
+        logs = self.home / ".gemini" / "antigravity-cli" / "log"
+        logs.mkdir(parents=True)
+        asked, quiet, unlogged = "aaaaaaaa-1111", "bbbbbbbb-2222", "cccccccc-3333"
+
+        def at(minutes):
+            return start + dt.timedelta(minutes=minutes)
+
+        def line(minutes, text):
+            return f"I{at(minutes):%m%d %H:%M:%S}.000001     297 {text}"
+
+        def answer(minutes, session, grant, step=7):
+            return line(minutes, "input_loop.go:1493] Responding to tool confirmation: "
+                        f"convID={session}, stepIdx={step}, approved=true, sandboxOverride=false, "
+                        f"scope=PERMISSION_SCOPE_UNSPECIFIED, persistGrants=[{grant}], denyGrants=[]")
+
+        (logs / f"cli-{start:%Y%m%d_%H%M%S}.log").write_text("\n".join([
+            line(0, f"server.go:1] opened {asked}"), line(1, f"server.go:1] opened {quiet}"),
+            answer(33, asked, "command(zsh -c '"), "echo a line of the command itself",
+            answer(50, asked, "mcp(playwright/browser_click)"),
+            line(51, 'tool_confirmation_manager.go:301] Surfacing tool confirmation: "McpTool" at step 9'),
+            answer(52, asked, "", step=9),
+            line(90, "quota_manager.go:90] the last line"),
+        ]) + "\n", encoding="utf-8")
+
+        log_file = self.home / ".claude" / "harness" / "prompts" / "events.jsonl"
+
+        def request(minutes, session, command):
+            prompt_log.record_prompt(
+                "gemini", repo="blog", session_id=session, source="sandbox_bypass", tool="run_command",
+                command=command, reason="BypassSandbox approval requested", path=log_file,
+                ts=at(minutes).astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+        request(10, asked, "rsync one host:/srv")       # agy's Auto mode let it through
+        request(30, asked, "rsync two host:/srv")       # answered at 33
+        request(40, asked, "rsync three host:/srv")     # let through too: both later answers were for another tool
+        request(20, quiet, "rsync four host:/srv")      # its session is in the log, nobody was asked
+        request(20, unlogged, "rsync five host:/srv")   # no log names this session: still counted
+        request(170, asked, "rsync six host:/srv")      # after the log ended: still counted
+
+        want = ["rsync five host:/srv", "rsync six host:/srv", "rsync two host:/srv"]
+        transcript = {
+            "ts": at(12).astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "cli": "gemini", "repo": "blog",
+            "session_id": quiet, "source": "transcript", "tool": "run_command", "prefix": "rsync", "shape_flags": [],
+            "ask_first": False, "redacted_command": "rsync seven host:/srv", "reason": "BypassSandbox approval requested"}
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
+                mock.patch.object(Path, "home", return_value=self.home):
+            for scan in (False, True):
+                with self.subTest(transcripts=scan), \
+                        mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=[transcript]):
+                    events = prompt_log.load_events(days=7, include_transcripts=scan, path=log_file)
+                    self.assertEqual(sorted(e["redacted_command"] for e in events), want)
+            self.assertEqual(prompt_log.digest_summary(days=7)["total"], 3)
+
     def test_multiline_quoted_mail_filename_and_readonly_gcloud(self):
         from harness_lib import prompt_log
 

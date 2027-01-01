@@ -1097,6 +1097,12 @@ def scan_transcripts(
     return found
 
 
+_AGY_LOG_NAME_RE = re.compile(r"cli-(\d{4})(\d{2})\d{2}_\d{6}\.log$")
+_AGY_LOG_LINE_RE = re.compile(r"[A-Z](\d{2})(\d{2}) (\d{2}):(\d{2}):(\d{2})\.\d+ ")
+_AGY_SHOWN_RE = re.compile(r'Surfacing tool confirmation: "([^"]*)" at step (\d+)')
+_AGY_ANSWER_RE = re.compile(r"Responding to tool confirmation: convID=([^,\s]+), stepIdx=(\d+),.*?persistGrants=\[(.*)")
+
+
 def _with_session_repos(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """`events`, those without a repository given the first one known for their session."""
 
@@ -1114,6 +1120,75 @@ def _with_session_repos(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         else ev
         for ev in events
     ]
+
+
+def _read_agy_log(file_path: Path) -> tuple[float, float, list[tuple[float, str]], str] | None:
+    """(first time, last time, [(time, session) of each shell command a person answered], text) of one agy log."""
+    started = _AGY_LOG_NAME_RE.match(file_path.name)
+    if not started:
+        return None
+    try:
+        text = file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    year, month = int(started.group(1)), int(started.group(2))
+    times: list[float] = []
+    answers: list[tuple[float, str]] = []
+    tools: dict[str, str] = {}
+    for line in text.splitlines():
+        stamp = _AGY_LOG_LINE_RE.match(line)
+        if not stamp:
+            continue
+        mon, day, hour, minute, sec = (int(g) for g in stamp.groups())
+        try:  # local time without a year: a month before the file's own is in the next year
+            when = dt.datetime(year + (mon < month), mon, day, hour, minute, sec).timestamp()
+        except (ValueError, OverflowError, OSError):
+            continue
+        times.append(when)
+        shown = _AGY_SHOWN_RE.search(line)
+        if shown:
+            tools[shown.group(2)] = shown.group(1)
+            continue
+        answer = _AGY_ANSWER_RE.search(line)
+        if answer and tools.get(answer.group(2), "Bash") == "Bash" and answer.group(3).startswith(("command(", "]")):
+            answers.append((when, answer.group(1)))
+    return (min(times), max(times), answers, text) if times else None
+
+
+def _drop_unasked_agy(events: list[dict[str, Any]], *, since: float) -> list[dict[str, Any]]:
+    """`events` without the agy requests to leave the sandbox that agy settled by itself (its Auto mode or a rule).
+
+    The hook and the transcript see only the request. agy's own log names each confirmation a person answered, and
+    the request it belongs to is the session's newest one before it, since the session waits for the answer. A
+    request that no log covers (its session is in none, or it is outside the log's times) stays counted."""
+    requests: dict[str, list[tuple[float, int]]] = {}
+    for idx, ev in enumerate(events):
+        when = parse_iso(ev.get("ts"))
+        if (when is not None and ev.get("session_id") and str(ev.get("cli") or "").lower() == "gemini"
+                and ev.get("source") in ("sandbox_bypass", "transcript")):
+            requests.setdefault(str(ev["session_id"]), []).append((when.timestamp(), idx))
+    if not requests:
+        return events
+    covered: set[int] = set()
+    asked: set[int] = set()
+    try:
+        logs = [f for f in (Path.home() / ".gemini" / "antigravity-cli" / "log").glob("cli-*.log")
+                if f.stat().st_mtime >= since]
+    except OSError:
+        return events
+    for file_path in sorted(logs):
+        log = _read_agy_log(file_path)
+        if log is None:
+            continue
+        first, last, answers, text = log
+        for session, rows in requests.items():
+            if session in text:
+                covered.update(idx for when, idx in rows if first <= when <= last)
+        for answered, session in answers:
+            before = [row for row in requests.get(session, ()) if row[0] < answered + 1]
+            if before:
+                asked.add(max(before)[1])
+    return [ev for idx, ev in enumerate(events) if idx not in covered or idx in asked]
 
 
 def load_events(
@@ -1185,7 +1260,9 @@ def load_events(
         if _is_noisy_event(ev):
             continue
         filtered.append(ev)
-    return filtered
+    if target != log_path():  # agy's logs tell about this Mac's own prompt log, not about another file
+        return filtered
+    return _drop_unasked_agy(filtered, since=cutoff.timestamp())
 
 
 def classify_event(ev: dict[str, Any]) -> tuple[str, str]:
