@@ -1,13 +1,13 @@
-"""The findings of the daily review behind `harness-golden review`, `list`, `show` and `drop`: places in a project that
-no longer agree, in `<git common dir>/harness-golden/findings.json`, one file for the main checkout and every linked
-worktree, never in git status. See docs/design.md (State).
+"""The findings of the daily review behind `harness-golden review`, `list`, `show`, `planned` and `drop`: places in a
+project that no longer agree, in `<git common dir>/harness-golden/findings.json`, one file for the main checkout and
+every linked worktree, never in git status. See docs/design.md (State).
 
 The file is {"findings": [...], "reviewed": {"sha", "at"}, "last_run": {"at", "outcome", "reason"}}. `reviewed` is the
 commit of the last review whose answer was good and the time that it was stored, `last_run` how the last review ended,
 also one that stored no answer. Keys this version does not know stay. A finding has `number`, `kind`, `title`, `change`,
 `private`, `proof` ([{"at": "<path>:<line>", "quote"}]), `sha`, the commit it was proven in, `state` (`open`, `closed`:
-it no longer holds, `dropped`: the owner ended it) and `why` it ended, null while it is open. An ended finding stays, so
-its number is never given again.
+it no longer holds, `dropped`: the owner ended it) and `why` it ended, null while it is open. An open one whose fix is
+planned also has `planned`, the number of its ticket (#964). An ended finding stays, so its number is never given again.
 
 Standard library only; works with the python3 from Xcode's command line tools (3.9) or newer.
 """
@@ -22,6 +22,7 @@ import re
 from harness_lib import bugs, golden
 from harness_lib.backups import SHA_RE
 from harness_lib.cli import Problem
+from harness_lib.issues import Issues, Rest
 from harness_lib.snapshot import common_dir
 from harness_lib.text import one_line, write_json
 
@@ -44,6 +45,7 @@ def _is_finding(item):
     return (isinstance(item, dict) and type(item.get("number")) is int and isinstance(item.get("private"), bool)
             and all(isinstance(item.get(key), str) for key in ("kind", "title", "change", "sha", "state"))
             and isinstance(item.get("why"), (str, type(None))) and isinstance(item.get("proof"), list)
+            and type(item.get("planned")) in (int, type(None))
             and all(isinstance(place, dict) and isinstance(place.get("at"), str) and PLACE.fullmatch(place["at"])
                     and isinstance(place.get("quote"), str) for place in item["proof"]))
 
@@ -88,6 +90,14 @@ def reviewed(path):
     return sha if isinstance(sha, str) and SHA_RE.fullmatch(sha) else None
 
 
+def last_run(path):
+    """How the last review ended, {"at", "outcome", "reason"}, each a text or None; None before the first one."""
+    last = _load(path).get("last_run")
+    if not isinstance(last, dict):
+        return None
+    return {key: last[key] if isinstance(last.get(key), str) else None for key in ("at", "outcome", "reason")}
+
+
 def waiting(path):
     """The place of the file's project in a pass over all projects, the lowest first: one that the last pass left over,
     then one that was never reviewed, then the one reviewed longest ago."""
@@ -103,13 +113,31 @@ def show(path, number, public=False):
     return finding
 
 
+def planned(path, number, ticket):
+    """Note that the fix of the open finding `number` is planned in `ticket`, in place of an earlier one, and give the
+    finding."""
+    with bugs.lock(path):
+        data = _load(path)
+        finding = _numbered(data, number)
+        if finding["state"] != "open":
+            raise Problem(f"finding {number} is {finding['state']}, so there is no fix to plan")
+        finding["planned"] = ticket
+        _write(path, data)
+    return finding
+
+
+def _end(finding, state, why):
+    finding.update(state=state, why=why)
+    finding.pop("planned", None)
+
+
 def drop(path, number, why):
     """End finding `number` for good, a closed one too, and give it."""
     why = bugs.answer_text(why, WHY_LIMIT, "the why")
     with bugs.lock(path):
         data = _load(path)
         finding = _numbered(data, number)
-        finding.update(state="dropped", why=why)
+        _end(finding, "dropped", why)
         _write(path, data)
     return finding
 
@@ -213,10 +241,24 @@ def _keys(finding):
     return {(finding["kind"], _split(place)[0], place["quote"]) for place in finding["proof"]}
 
 
+def _closed(top, tickets):
+    """Those of the `tickets` that are closed on GitHub; one that gh cannot read counts as open."""
+    issues, closed = Issues(Rest(top)), set()
+    for ticket in tickets:
+        try:
+            found = issues.view(ticket, "state")
+        except Problem:
+            continue
+        if found and found["state"] == "CLOSED":
+            closed.add(ticket)
+    return closed
+
+
 def review(repo, text, sha=None):
     """Store what the answer in `text` found in the commit `sha` (None: the project's main branch), or change nothing
-    (Problem). First the open findings that no longer hold are closed. Then a proven finding is new unless an open or a
-    dropped one is the same. The commit is the reviewed one from now on, also when nothing was found.
+    (Problem). First the open findings that no longer hold are closed, and a planned one that the answer says still
+    holds loses its ticket when that is closed. Then a proven finding is new unless an open or a dropped one is the
+    same. The commit is the reviewed one from now on, also when nothing was found.
     {"sha", "new": [finding], "closed": [finding], "refused": [{"title", "why"}], "known", "left", "unknown"}, the last
     three counts: known findings, new ones beyond the five, and numbers in the answer's `known` that no finding has."""
     items, said = _answer(text)
@@ -224,6 +266,10 @@ def review(repo, text, sha=None):
     path = findings_path(top)
     sha, now = golden.resolve(top, golden.MAIN_REFS if sha is None else (sha,)), bugs.now()
     done = {"sha": sha, "new": [], "closed": [], "refused": [], "known": 0, "left": 0, "unknown": 0}
+    still = {number for number, (holds, _why) in said.items() if holds}
+    # gh is asked before the lock, so that no other call waits for it.
+    closed = _closed(top, {finding["planned"] for finding in listed(path)
+                           if finding.get("planned") and finding["number"] in still})
     with bugs.lock(path):
         data = _load(path)
         stored = data["findings"]
@@ -232,8 +278,10 @@ def review(repo, text, sha=None):
         for finding in still_open:
             holds, why = said.get(finding["number"], (True, ""))
             if not holds or not _has_quote(finding, lines):
-                finding.update(state="closed", why=GONE if holds else why)
+                _end(finding, "closed", GONE if holds else why)
                 done["closed"].append(finding)
+            elif finding["number"] in still and finding.get("planned") in closed:
+                del finding["planned"]
         done["unknown"] = len(said.keys() - {finding["number"] for finding in stored})
         number = max((finding["number"] for finding in stored), default=0)
         seen = set().union(*(_keys(finding) for finding in stored if finding["state"] != "closed"))

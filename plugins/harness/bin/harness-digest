@@ -8,9 +8,10 @@ for more than 3 days without a pull request, ticket worktrees (.claude/worktrees
 and no open pull request, and a `self-hosted` job in the workflows committed on main without an online runner that
 has its labels, since its pull requests' CI queues instead of failing (or that GitHub's runner list could not be
 read; `## Runners` when a runner is not online and docker does not answer). Also the three largest bug patterns in
-its bugs.md (harness-bugs), only read, and since when their grouping is overdue, shown even when GitHub could not be
-read. Then exhausted budgets and the runs that failed (billing, auth, error) or ended early (no PR) since the
-previous digest. Writes
+its bugs.md (harness-bugs), only read, and since when their grouping is overdue, and what harness-golden knows, only
+read too: the state of the golden documents on main, a last review that failed or was left for the next night, and the
+five newest open findings; both are shown even when GitHub could not be read. Then exhausted budgets and the runs that
+failed (billing, auth, error) or ended early (no PR) since the previous digest. Writes
 ~/.claude/harness/digest/<yyyy-mm-dd>.md, prints it, and sends one notification `Harness digest: <p> PRs to review, <q> need input, <s> stale`, then `, <k> parked` when any
 are (none when the first three are 0). An overdue grouping is enough to send it, and it then ends with
 `, bugs not grouped in <n> projects`. When more than half of the projects could not be read, it reads those
@@ -47,7 +48,7 @@ _LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__))
 if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
-    from harness_lib import bugs
+    from harness_lib import bugs, golden, golden_findings
     from harness_lib.backups import stop_group
     from harness_lib.cli import Parser, Problem, run_main
     from harness_lib.compute import local_summary as compute_summary
@@ -75,6 +76,7 @@ WIDTH = 160               # a longer title or question is cut
 NEEDS_INPUT = "**Needs your input**"
 BLOCKED = "status:blocked"   # the label of a parked ticket
 PARKED_SHOWN = 5          # parked tickets listed per project; the JSON has them all
+FINDINGS_SHOWN = 5        # open findings of the daily review listed per project, in the JSON too
 # The parked tickets with the times their labels were added, which `gh issue list` does not give.
 PARKED_QUERY = ("query($owner:String!,$name:String!){repository(owner:$owner,name:$name){"
                 f'issues(first:100,states:OPEN,labels:["{BLOCKED}"]){{nodes{{number title url createdAt '
@@ -208,12 +210,46 @@ def bug_patterns(path, now, deadline):
         return {"error": f"{type(err).__name__}: {' '.join(str(err).split())}"}
 
 
+def document_state(path):
+    """What `harness-golden check` finds on the project's main branch, the places as counts."""
+    found = golden.check(path, refs=golden.MAIN_REFS)
+    return {**{key: found[key] for key in ("missing", "stale", "commits_behind")},
+            **{key: len(found[key]) for key in ("unfilled", "dead_links", "gone_paths")}}
+
+
+def review_state(path):
+    """How the last daily review ended, the newest open findings, and how many more there are. A private one gives
+    nothing but its number."""
+    file = golden_findings.findings_path(path)
+    found = sorted(golden_findings.listed(file), key=lambda finding: finding["number"], reverse=True)
+    top = []
+    for finding in found[:FINDINGS_SHOWN]:
+        row = {"number": finding["number"], "private": finding["private"], "title": None, "places": [], "planned": None}
+        if not finding["private"]:
+            places = dict.fromkeys(place["at"] for place in finding["proof"])
+            row.update(title=clip(finding["title"]), places=list(places)[:2], planned=finding.get("planned"))
+        top.append(row)
+    return {"last_run": golden_findings.last_run(file), "top": top, "more": len(found) - len(top)}
+
+
+def golden_state(path):
+    """{"documents", "review"} of the project, {"error"} for the one that cannot be read. Never raises: each costs its
+    own lines, not the project."""
+    out = {}
+    for key, read in (("documents", document_state), ("review", review_state)):
+        try:
+            out[key] = read(path)
+        except Exception as err:
+            out[key] = {"error": bugs.reason(err)}
+    return out
+
+
 def project_digest(project, gh, now):
     """What waits on you in one project. "skipped" says why a project was not read (no origin remote);
     "error" is the one line for a project that could not be read; "parked_error" is the reason when only its
-    parked tickets could not be; "bugs" is read before GitHub, so it is there beside an "error" too."""
+    parked tickets could not be; "bugs" and "golden" are read before GitHub, so they are there beside an "error" too."""
     out = dict(project, repo=None, skipped=None, error=None, prs=[], needs_input=[], parked=[], parked_error=None,
-               in_progress=[], stale_worktrees=[], bugs=None)
+               in_progress=[], stale_worktrees=[], bugs=None, golden=None)
     deadline = time.monotonic() + GH_BUDGET
     try:
         path = project["path"]
@@ -226,6 +262,8 @@ def project_digest(project, gh, now):
             return out
         out["repo"] = repo_slug(url)
         out["bugs"] = bug_patterns(path, now, deadline)
+        out["golden"] = golden_state(path)
+        deadline = time.monotonic() + GH_BUDGET      # reading a long history takes nothing from GitHub's time
         if gh is None:
             raise Problem(f"gh not found ({gh_exe()}); install it with `brew install gh`")
         batches = []
@@ -381,6 +419,44 @@ def bug_lines(found):
     return lines
 
 
+def golden_lines(found):
+    """The lines of a project's `Golden documents` block; none when there is nothing to say."""
+    documents, review = found["documents"], found["review"]
+    lines = []
+    if "error" in documents:
+        lines.append(f"- could not check the documents: {documents['error']}")
+    else:
+        if documents["missing"]:
+            lines.append(f"- {golden.ENTRY} is missing")
+        if documents["stale"]:
+            behind = bugs.counted(documents["commits_behind"], "source commit")
+            lines.append(f"- stale: {behind} since the documents last changed")
+        if documents["unfilled"]:
+            left = bugs.counted(documents["unfilled"], "placeholder")
+            lines.append(f"- {golden.ENTRY} is not filled in: {left} left")
+        if documents["dead_links"]:
+            lines.append(f"- {bugs.counted(documents['dead_links'], 'dead link')}")
+        if documents["gone_paths"]:
+            lines.append(f"- {bugs.counted(documents['gone_paths'], 'gone path')}")
+    if "error" in review:
+        return [*lines, f"- could not read the findings: {review['error']}"]
+    last = review["last_run"]
+    if last and last["outcome"] in ("failed", golden_findings.LEFT):
+        reason = f": {clip(last['reason'])}" if last["reason"] else ""
+        lines.append(f"- the last review {'was ' if last['outcome'] != 'failed' else ''}{last['outcome']}{reason}")
+    for finding in review["top"]:
+        if finding["private"]:
+            lines.append(f"- finding {finding['number']}: private")
+            continue
+        marks = finding["places"] + ([f"planned in #{finding['planned']}"] if finding["planned"] else [])
+        lines.append(f"- finding {finding['number']}: {finding['title']} ({', '.join(marks)})")
+        if not finding["planned"]:
+            lines.append(f"  - plan one fix with `/harness:plan fix finding {finding['number']}`")
+    if review["more"]:
+        lines.append(f"- {review['more']} more: `harness-golden list`")
+    return lines
+
+
 def markdown(data):
     out = [f"# Harness digest, {data['date']}", ""]
     if not data["registered"]:
@@ -388,11 +464,14 @@ def markdown(data):
                 "`harness-projects add <path>` registers one.", ""]
     said = False
     for p in data["projects"]:
-        patterns = bug_lines(p["bugs"])
+        local = [("Bug patterns", bug_lines(p["bugs"]))]      # what is read on this Mac, without GitHub
+        if p["golden"]:
+            local.append(("Golden documents", golden_lines(p["golden"])))
+        local = [(title, lines) for title, lines in local if lines]
         if p["error"]:
             out += [f"## {p['name']}", f"- could not read it: {p['error']}", ""]
-            if patterns:
-                out += ["### Bug patterns", *patterns, ""]
+            for title, lines in local:
+                out += [f"### {title}", *lines, ""]
             said = True
             continue
         blocks = []
@@ -418,8 +497,7 @@ def markdown(data):
         problem = runner_problem(p.get("runner"))
         if problem:
             blocks.append(("Runner", [f"- {problem}"]))
-        if patterns:
-            blocks.append(("Bug patterns", patterns))
+        blocks += local
         if not blocks:
             continue
         said = True

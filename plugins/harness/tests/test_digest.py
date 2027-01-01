@@ -4,9 +4,9 @@
 
 The repositories are built once for the module: alpha has an `origin` on github.com (never contacted) and
 ticket worktrees under .claude/worktrees/ (one stale, one old but with an open PR, one fresh) plus an old
-worktree elsewhere; beta has no remote; gamma and delta have an origin and nothing waiting. Every test has its own
-temporary HOME with the registry, budgets.json and run records. A `fakebin` first on PATH holds gh (a
-wrapper around fakegh.py) and recorders for terminal-notifier, osascript, claude and launchctl, and the tests of the
+worktree elsewhere; beta has no remote; gamma and delta have an origin and nothing waiting. Those with an origin have a
+good golden page, because the digest says when it is missing (#964). Every test has its own temporary HOME with the
+registry, budgets.json and run records. A `fakebin` first on PATH holds gh (a wrapper around fakegh.py) and recorders for terminal-notifier, osascript, claude and launchctl, and the tests of the
 grouping (#872) and the check after it (#958) set HARNESS_CLAUDE to the scripted claude of claude_support.py, so
 nothing here reads the real ~/.claude, shows a notification, starts a model, loads a LaunchAgent or needs the network.
 The fake executables are written once: macOS checks a new executable on its first run, which costs time.
@@ -14,6 +14,12 @@ The fake executables are written once: macOS checks a new executable on its firs
 Left open of #958 (not pinned): whether a project is checked right after its own grouping or after all of them, where
 a planned pattern stands among the three, the order of a pattern's marks, what the JSON has in place of a private
 pattern's title and change, and how much of the limit a check uses up that was ended at its time limit.
+
+Settled here for #964, where the ticket does not say: the documents are read at the main branch, as by `harness-golden
+check --all-projects`; the newest finding is the one with the highest number; the block is there when GitHub cannot be
+read, and it sends no notification; `--json` has no text of a private finding either; a findings file that cannot be
+read costs its own block. Left open: the words and the order of the block's lines, its key in the JSON, whether planned
+findings count among the five, and whether dead links and gone paths are one count or two.
 """
 from __future__ import annotations
 
@@ -40,6 +46,7 @@ from importlib.machinery import SourceFileLoader
 from unittest import mock
 
 import claude_support
+import golden_support
 import launchd_support
 from gitrepo_support import run_in_process
 from work_support import wait_for
@@ -81,6 +88,7 @@ case " $* " in *" @me "*)
 esac
 exec "{py}" "{fakegh}" "$@"
 """
+PAGE = "# Golden\n\nAll of this is true now.\n"     # an entry page with nothing to say about it
 ALWAYS = 99                 # more failures than any digest has tries
 
 # What happens while the scripted claude works on a grouping (#872). WATCH notes what the digest had written and sent
@@ -202,6 +210,7 @@ def setUpModule():
         os.makedirs(alpha)
         git(alpha, "init", "-q")
         write(os.path.join(alpha, ".git", "info", "exclude"), ".claude/worktrees/\n")
+        write(os.path.join(alpha, golden_support.ENTRY), PAGE)
         commit(alpha, "README.md", "Initial commit")
         git(alpha, "remote", "add", "origin", "https://github.com/o/alpha.git")
         trees = os.path.join(alpha, ".claude", "worktrees")
@@ -219,6 +228,7 @@ def setUpModule():
             W[name] = path = os.path.join(root, name)
             os.makedirs(path)
             git(path, "init", "-q")
+            write(os.path.join(path, golden_support.ENTRY), PAGE)
             commit(path, "README.md", "Initial commit")
             git(path, "remote", "add", "origin", f"git@github.com:o/{name}.git")
         W["gone"] = os.path.join(root, "gone")                                           # registered, no such folder
@@ -413,6 +423,36 @@ OVER_LIMIT = r"(?i)\bchecked 0\b.*(\blimit\b|\bsix\b|\b6\b)"
 def to_check(*titles):
     """A bugs.md with these patterns, none of them checked yet, whose next grouping is not due."""
     return bugs_md(*(pattern(n, title, REPORT, bugs(4, 2)) for n, title in enumerate(titles, 1)), grouped=1)
+
+
+# Golden documents and findings (#964), in the shape of findings.json that docs/design.md (State) gives.
+FIX_FINDING = re.compile(r"`/harness:plan fix finding (\d+)`")
+MISSING = r"(?i)\bmissing\b|\bno docs/golden\.md\b"
+
+
+def a_finding(number, title=None, private=False, state="open"):
+    """A finding with three places of its own."""
+    return {"number": number, "kind": "contradiction", "title": title or f"Part {number} is told twice",
+            "change": f"Tell part {number} once.", "private": private, "sha": "a" * 40, "state": state,
+            "why": None if state == "open" else "It was put right.",
+            "proof": [{"at": f"src/part{number}.py:{line}", "quote": f"part {number} here"} for line in (11, 22, 33)]}
+
+
+def last_run(outcome, reason=None):
+    return {"at": "2027-01-01T05:30:00Z", "outcome": outcome, "reason": reason}
+
+
+def findings_told(lines, findings):
+    """[(number, its text)] of those of the `findings` whose title is in the block, in its order; the text goes from
+    the line with the title up to the next title."""
+    told = []
+    for line in lines:
+        number = next((found["number"] for found in findings if found["title"] in line), None)
+        if number is not None:
+            told.append((number, line))
+        elif told:
+            told[-1] = told[-1][0], f"{told[-1][1]}\n{line}"
+    return told
 
 
 class Digest(unittest.TestCase):
@@ -1286,6 +1326,186 @@ class Digest(unittest.TestCase):
         self.assertEqual(os.listdir(folder), ["bugs.md"])
         self.assertFalse(os.path.exists(os.path.join(W["delta"], ".git", "harness-bugs")))
         self.assertEqual([x[0] for x in self.lines(self.notifylog)], ["terminal-notifier"])      # and no claude
+
+    # ------------------------------------------------------------ golden documents and findings (#964)
+    def golden_project(self, name, page=PAGE, gone=(), later=0, **stored):
+        """Make the project `name` for this test, with an origin: one commit with this page (None: without one) and the
+        files `gone`, one that deletes those, and `later` commits to its code. `stored` is its findings.json."""
+        W[name] = path = os.path.join(self.tmp, name)
+        self.addCleanup(W.pop, name)
+        os.makedirs(path)
+        git(path, "init", "-q")
+        git(path, "remote", "add", "origin", f"https://github.com/o/{name}.git")
+        if page is not None:
+            write(os.path.join(path, golden_support.ENTRY), page)
+        for file in gone:
+            write(os.path.join(path, file), "x = 1\n")
+        commit(path, "README.md", "Start")
+        if gone:
+            for file in gone:
+                os.unlink(os.path.join(path, file))
+            commit(path, "README.md", "Delete them")
+        for number in range(later):
+            commit(path, "app.py", f"Step {number}")
+        if stored:
+            write(self.findings_file(name), json.dumps({"findings": [], **stored}))
+        return path
+
+    def findings_file(self, name):
+        return os.path.join(W[name], ".git", "harness-golden", "findings.json")
+
+    def golden_digest(self, *names, **extra):
+        """(the digest's JSON, the Markdown it wrote) with these projects registered. It starts no model and leaves the
+        findings as they are."""
+        def stored():
+            texts = dict.fromkeys(names)            # None for a project without the file
+            for name in names:
+                if os.path.exists(self.findings_file(name)):
+                    with open(self.findings_file(name), encoding="utf-8") as fh:
+                        texts[name] = fh.read()
+            return texts
+        self.registry(*names)
+        self.gh({"calls": [], "default": {"stdout": "[]"}})
+        claude_support.provide(W["native"], [])
+        before = stored()
+        p = (self.run_here if self.started else self.run_tool)("--json", HARNESS_CLAUDE=W["claude"], **extra)
+        self.started = True
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(claude_support.invocations(W["native"]), [])
+        self.assertNotIn("claude", [line[0] for line in self.lines(self.notifylog)])
+        self.assertEqual(stored(), before)
+        data = json.loads(p.stdout)
+        with open(data["file"], encoding="utf-8") as fh:
+            return data, fh.read()
+
+    def golden_block(self, text, name):
+        self.assertRegex(text, rf"(?m)^## {name}$")
+        lines = block(text, name, "Golden documents")
+        self.assertTrue(lines, f"nothing about the golden documents of {name}:\n{text}")
+        return lines
+
+    def commands(self, lines):
+        """The numbers of the findings that these lines propose to fix, in their order."""
+        return [int(number) for number in FIX_FINDING.findall("\n".join(lines))]
+
+    def test_shows_golden_documents_and_findings(self):
+        findings = [a_finding(1), a_finding(2), a_finding(3, state="closed"), a_finding(4, state="dropped")]
+        self.golden_project("bare", page=None)
+        self.golden_project("told", findings=findings)
+        self.golden_project("good", findings=[a_finding(1, state="closed")], last_run=last_run("reviewed"))
+        _, text = self.golden_digest("bare", "told", "good")
+
+        self.assertRegex("\n".join(self.golden_block(text, "bare")), MISSING)
+        lines = self.golden_block(text, "told")
+        self.assertNotRegex("\n".join(lines), MISSING)
+        told = findings_told(lines, findings)
+        self.assertEqual([number for number, _ in told], [2, 1])
+        for number, shown in told:
+            with self.subTest(finding=number):
+                self.assertEqual(self.commands([shown]), [number])
+                self.assertEqual(re.findall(r"src/part\d\.py:\d+", shown),
+                                 [f"src/part{number}.py:11", f"src/part{number}.py:22"])
+        self.assertNotIn("harness-golden list", text)
+        self.assertNotIn("## good", text)
+        self.assertNotIn("Nothing waiting on you.", text)
+        self.assertEqual(self.messages(), [])
+        self.assertFalse(os.path.exists(os.path.dirname(self.findings_file("bare"))))
+
+    def test_the_state_of_the_documents_is_told(self):
+        """Each of the first four projects has one thing to say, the last two have nothing."""
+        with open(golden_support.TEMPLATE, encoding="utf-8") as fh:
+            _, placeholder = golden_support.placeholders(fh.read())[0]
+        gone = ("lib/one.py", "lib/two.py")
+        self.golden_project("stale", later=11)
+        self.golden_project("template", page=f"{PAGE}\n## Goal\n{placeholder}\n")
+        self.golden_project("links", page=PAGE + "".join(f"\nSee [it](no-{n}.md).\n" for n in "abc"))
+        self.golden_project("paths", page=f"{PAGE}\nIt is in `{gone[0]}` and `{gone[1]}`.\n", gone=gone)
+        self.golden_project("almost", later=9)
+        branch = self.golden_project("branch")      # what counts is the main branch, not the one that is checked out
+        git(branch, "switch", "-q", "-c", "t/1-side")
+        os.unlink(os.path.join(branch, golden_support.ENTRY))
+        commit(branch, "README.md", "Without the page")
+        says = {"stale": r"(?i)\b11\b.*\bcommits?\b", "template": r"(?i)\bnot filled in\b|\bunfilled\b",
+                "links": r"(?i)\b3\b.*\blinks?\b", "paths": r"(?i)\b2\b.*\bpaths?\b", "missing": MISSING}
+        names = ("stale", "template", "links", "paths", "almost", "branch")
+        for case, extra in (("GitHub answers", {}), ("no gh", {"HARNESS_GH": os.path.join(self.tmp, "no-such-gh")})):
+            _, text = self.golden_digest(*names, **extra)
+            for name in names[:4]:
+                with self.subTest(case, project=name):
+                    shown = "\n".join(self.golden_block(text, name))
+                    self.assertEqual([state for state, words in says.items() if re.search(words, shown)], [name], shown)
+                    for target in ("no-a.md", *gone):      # the links and the paths are a count
+                        self.assertNotIn(target, shown)
+            with self.subTest(case, project="nothing to say"):
+                self.assertEqual(text.count("### Golden documents"), 4, text)
+
+    def test_a_failed_review_is_in_the_digest(self):
+        reason, quiet = "timed out after 900 s", ("unchanged", "off", "reviewed")
+        self.golden_project("failed", last_run=last_run("failed", reason))
+        self.golden_project("left", last_run=last_run("left for the next night"))
+        for outcome in quiet:
+            self.golden_project(outcome, last_run=last_run(outcome))
+        _, text = self.golden_digest("failed", "left", *quiet)
+        shown = "\n".join(self.golden_block(text, "failed"))
+        self.assertIn(reason, shown)
+        self.assertRegex(shown, r"(?i)\bfail")
+        self.assertIn("left for the next night", "\n".join(self.golden_block(text, "left")))
+        for outcome in quiet:
+            with self.subTest(outcome):
+                self.assertNotIn(f"## {outcome}", text)
+
+    def test_a_private_finding_keeps_its_text(self):
+        hidden = a_finding(8, "The login accepts an old key", private=True)
+        self.golden_project("told", findings=[a_finding(1), hidden])
+        data, text = self.golden_digest("told")
+        lines = self.golden_block(text, "told")
+        (line,) = [line for line in lines if re.search(r"\bprivate\b", line)]
+        self.assertRegex(line, r"\b8\b")
+        self.assertEqual(self.commands(lines), [1])
+        for shown in (text, json.dumps(data, ensure_ascii=False)):
+            for secret in (hidden["title"], hidden["change"], "src/part8.py", "part 8 here"):
+                self.assertNotIn(secret, shown)
+
+    def test_more_than_five_findings_are_counted(self):
+        seven = [a_finding(number) for number in range(1, 8)]
+        self.golden_project("seven", findings=seven)
+        self.golden_project("five", findings=seven[:5])
+        _, text = self.golden_digest("seven", "five")
+        for name, numbers in (("seven", [7, 6, 5, 4, 3]), ("five", [5, 4, 3, 2, 1])):
+            with self.subTest(name):
+                lines = self.golden_block(text, name)
+                self.assertEqual([number for number, _ in findings_told(lines, seven)], numbers)
+                self.assertEqual(self.commands(lines), numbers)
+                more = [line for line in lines if "harness-golden list" in line]
+                self.assertEqual(len(more), int(name == "seven"), lines)
+                if more:
+                    self.assertRegex(more[0], r"\b2 more\b")
+
+    def test_a_planned_finding_is_not_proposed(self):
+        """It names its ticket. Whether that is closed is not asked here, so gh gets the digest's usual calls."""
+        findings = [a_finding(1), a_finding(2)]
+        path = self.golden_project("told", findings=findings)
+        p = run_in_process(golden_support.TOOL, ["planned", "1", "--ticket", "44"], cwd=path, env=self.env())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        _, text = self.golden_digest("told")
+        lines = self.golden_block(text, "told")
+        told = dict(findings_told(lines, findings))
+        self.assertEqual({number: "planned in #44" in shown for number, shown in told.items()}, {2: False, 1: True})
+        self.assertEqual(self.commands(lines), [2])
+        self.assertFourListsAndTheParkedQuery("told")
+
+    def test_a_broken_findings_file_costs_its_block(self):
+        self.registry("alpha")
+        self.gh(alpha_scenario())
+        self.addCleanup(shutil.rmtree, os.path.dirname(self.findings_file("alpha")), True)
+        write(self.findings_file("alpha"), '{"findings": [')
+        p = self.run_tool()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.golden_block(p.stdout, "alpha")
+        usual = "\n".join(ALPHA_LINES)
+        for title in re.findall("^### (.*)$", usual, re.M):              # the rest of the project is all there
+            self.assertEqual(block(p.stdout, "alpha", title), block(usual, "alpha", title))
+        self.assertEqual(self.messages(), ["Harness digest: 1 PRs to review, 2 need input, 2 stale"])
 
     # ------------------------------------------------------------ the grouping after the digest (#872)
     def grouping(self, *registered, scenario=None, during=None, refused=(), **files):

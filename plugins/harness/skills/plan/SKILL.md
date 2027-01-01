@@ -1,7 +1,7 @@
 ---
 name: plan
 description: Turn a request into an epic and tasks on the project's GitHub board - interview the user, take advice from Astra or from a planning council the user named, have the planner decompose the work into tickets with definitions of done and the tests that must pass, create them as status:proposed and show them. Use when the user runs /harness:plan or asks to plan, spec or break down a piece of work.
-argument-hint: "[--no-interview] [--council claude,codex,gemini] [what you want to build or fix, or: fix bug pattern <n>]"
+argument-hint: "[--no-interview] [--council claude,codex,gemini] [what you want to build or fix, or: fix bug pattern <n>, or: fix finding <n>]"
 disable-model-invocation: true
 allowed-tools:
   - Bash(harness-pr gpt-status *)
@@ -13,6 +13,8 @@ allowed-tools:
   - Bash(harness-bugs show *)
   - Bash(harness-bugs check *)
   - Bash(harness-bugs planned *)
+  - Bash(harness-golden show *)
+  - Bash(harness-golden planned *)
 ---
 # Plan
 
@@ -21,7 +23,7 @@ The request: $ARGUMENTS
 Board today:
 !`harness-board board 2>/dev/null | head -40`
 
-You orchestrate; `harness:planner` (Opus, xhigh), the one canonical planner, decomposes; `harness-board` creates. This skill writes issues, never code. For the request `fix bug pattern <n>`, start with **A bug pattern** below; it says which of these steps apply.
+You orchestrate; `harness:planner` (Opus, xhigh), the one canonical planner, decomposes; `harness-board` creates. This skill writes issues, never code. For the request `fix bug pattern <n>`, start with **A bug pattern** below, and for `fix finding <n>` with **A finding**; they say which of these steps apply.
 
 1. **Read** enough of the code to ask informed questions: the modules this touches, how that area is tested, the verify and test commands (CLAUDE.md, `.claude/settings.json` env). List the sources the change must agree with: its contracts (`docs/design.md`, other docs), board and epic decisions, schemas and templates, and the generated or rendered consumers of what it changes; note any that are missing. If that means more than a handful of files, delegate the reading to an Explore agent and keep its conclusions.
 2. **Interview** the user with AskUserQuestion (skip this step when the arguments carry `--no-interview`, for a small request), a few questions at a time. Skip what the code already answers. Spend the questions on what they may not have considered: data shapes and edge cases, failure behavior, what must not change, how they will know it works, what is out of scope, risk (data, money, live systems, credentials), and whether anything needs this Mac's files or credentials.
@@ -47,5 +49,13 @@ For the request `fix bug pattern <n>`. The text of a line marked `private` never
 - **Plan one fix**: run `harness-bugs show <n> --public`. When it answers `pattern <n> is private`, tell the owner so and how many private lines there are, create no ticket and end the turn. Otherwise follow the steps above without steps 2 and 3, also when a council is named: the check has already named the change, and nothing from `bugs.md` is sent to an adviser. Step 1 reads the code that this output points to. In step 4 the planner gets, from `bugs.md`, only this output, no place it holds back, and is told not to run `harness-bugs` itself. It plans one fix for the whole pattern, whose ticket's outline says: find every other place with this pattern, fix the cause once, add the check that stops it from coming back, and, when the ticket's own tests pass, run `harness-bugs fixed <n>` (in the last ticket, if the size cap splits the fix).
 - **Note the plan** right after step 5 has created the tickets: run `harness-bugs planned <n> --ticket <m>`, `<m>` being the epic's number, or the ticket's when there is no epic. The digest then names that ticket and stops proposing the pattern.
 - In step 6, also tell the owner how many private lines the pattern has, never their text.
+
+## A finding
+For the request `fix finding <n>`: two or more places in the project that do not agree, found by the daily review. Of the findings, only what `harness-golden show <n> --public` prints may reach a ticket, the planner or an adviser.
+
+- **Look**: run `harness-golden show <n> --public`, always with `--public`. When it answers `finding <n> is private`, tell the owner so and that `harness-golden show <n>` in their own terminal prints it, create no ticket and end the turn. When it fails otherwise, report its message and stop. Its first line gives the state in brackets. `planned in #<m>`: a fix is planned already, so tell the owner in which ticket and end the turn, unless the owner asked to plan it again. `closed` or `dropped`: it has ended, so tell the owner why, as its last line says, and end the turn.
+- **Check the places**: read each place of the proof in the main branch as it is today, with enough around it to understand it. The quotes are from the commit that the output names, so a line may have moved. Find the cause: which of the places is wrong, why they came apart, and where else the same thing is said. When the places agree by now, tell the owner, plan nothing and end the turn; a later review closes the finding.
+- **Plan one fix**: follow the steps above without steps 2 and 3, also when a council is named: the finding already names the change. Step 1 reads the code around the places. In step 4 the planner gets, from the findings, only the output of `show <n> --public`, and is told not to run `harness-golden` itself. It plans one fix for the cause, whose ticket's outline says: put the places right so that they agree, correct every other place that says the same, and, where a check can, add the one that stops them from coming apart again. When neither the code nor the documents settle which place is right, that is an open question for the owner, not a guess.
+- **Note the plan** right after step 5 has created the tickets: run `harness-golden planned <n> --ticket <m>`, `<m>` being the epic's number, or the ticket's when there is no epic. The digest then names that ticket and stops proposing the finding. Nobody has to mark it as fixed: a later review closes it, or, when that ticket is closed and the finding still holds, proposes it again.
 
 If `harness-board` reports no remote or no `gh` login, stop and suggest `/harness:new-project`.
