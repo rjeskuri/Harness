@@ -111,6 +111,7 @@ Hooks run outside the sandbox with your permissions. Point `CLAUDE_VERIFY_CMD` a
 | `harness-worklog` | Hours from session transcripts for invoicing |
 | `harness-runner` | Self-hosted CI runners on the Mac for private projects: add, list, upgrade, remove |
 | `harness-bugs` | Note a bug in one line (`add`), in one `bugs.md` per project, kept inside `.git` and shared by its worktrees; `list` prints the patterns and the lines, `show` one pattern, `path` the file; `group` lets Claude say which open lines are the same kind and puts them into patterns, once its answer is checked; `harness-bugs check` stores what a look into the code found about a pattern, and `harness-bugs fixed` the day it was fixed; every review finding gets its line by itself, and `sync` brings those lines back in step with the recorded reviews |
+| `harness-golden` | `check` tells whether the project's golden page, `docs/golden.md`, is there and keeps up with the code: dead links, named paths that are gone, and how many source commits came after the last change to the documents (stale from 10). `--all-projects` reads the main branch of every registered project. It reads committed files only and changes nothing. [What the page holds](docs/guide.md#the-golden-page) |
 | `harness-compute` | Shared Azure Linux compute box across repositories: Osaka quota check, VM lifecycle (`up`, `down`, `destroy`, `status`, `ssh`), credit ledger (`budget`: $20 warn / $5 floor), cross-repo leases & keep-warm (`lease`, `hold`, `idle-check`, `watchdog`), remote `sync`/`exec`, and VM Harness `bootstrap`/`dispatch` |
 
 Two `harness-pr` options let a script finish a PR. `harness-pr checks P --head H [--wait] [--json]` counts only the checks of commit `H`. If the PR's head moves to another commit, it stops with `head-changed` and exit 1, and never reports success or failure for `H`. When GitHub never started any of the failed jobs, its JSON `outcome` is `not-started`, exit 1. `harness-pr land P --catch-up --loop --json` prints one JSON result on stdout and sends its progress to stderr. Its outcome is `landed`, `pending`, `ci-failure`, `not-started`, `uncovered-review`, `conflict`, `manual-land`, `refused` or `post-merge`, with land's usual exits. It keeps a receipt per PR, so running it again on a landed PR returns the same result without a second merge, cleanup, canary or dispatch. A land interrupted after the merge comes back as `post-merge`; finish it with a plain `harness-pr land P`.
@@ -125,7 +126,7 @@ Two `harness-pr` options let a script finish a PR. `harness-pr checks P --head H
 
 ## Per-project settings
 
-Under `env` in the project's `.claude/settings.json`; `.claude/settings.local.json` overrides it, and the process environment overrides both. The exception is `HARNESS_TEST_PATTERNS` and `HARNESS_SOURCE_EXEMPT`: they are read from the environment, then the main checkout's tracked `.claude/settings.json` only, never from a worktree or a `settings.local.json`.
+Under `env` in the project's `.claude/settings.json`; `.claude/settings.local.json` overrides it, and the process environment overrides both. The exception is `HARNESS_TEST_PATTERNS` and `HARNESS_SOURCE_EXEMPT`: they are read from the environment, then the main checkout's tracked `.claude/settings.json` only, never from a worktree or a `settings.local.json`. `harness-golden` reads these two and `HARNESS_GOLDEN_DOCS` from the committed `.claude/settings.json` alone.
 
 | Variable | Meaning | Default |
 |---|---|---|
@@ -133,6 +134,7 @@ Under `env` in the project's `.claude/settings.json`; `.claude/settings.local.js
 | `HARNESS_TEST_CMD` | Runs named test files; `{files}` becomes the paths | detected from `uv.lock`, `pyproject.toml`, `package.json` |
 | `HARNESS_TEST_PATTERNS` | Globs that mark a path as a test | `tests/**`, `test_*.py`, `*.test.js` and similar |
 | `HARNESS_SOURCE_EXEMPT` | Globs tests-first never gates | docs, markdown, config, lock files |
+| `HARNESS_GOLDEN_DOCS` | Globs of the project's golden documents; `docs/golden.md` is always one of them | `docs/golden.md` alone |
 | `HARNESS_WORKTREE_SETUP` | Command run in a fresh worktree | `uv sync` or `npm ci`, then `.worktreeinclude` files copied |
 | `HARNESS_DISPATCH_MAX` | Target repository's local ticket worker cap, including hourly dispatch | unset |
 | `HARNESS_COMPUTE` | `1` opts this repository into `harness-compute idle-check` cross-repo lookahead so the shared VM stays warm while this repo has active or `compute`-labeled ready work | unset |

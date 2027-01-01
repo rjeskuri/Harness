@@ -55,9 +55,11 @@ NAMES = {"Makefile", "Dockerfile", "CMakeLists.txt", "package.json", "tsconfig.j
          "poetry.lock", "yarn.lock"}
 
 
-def git(repo, *args):
+def git(repo, *args, **options):
+    """git's output in `repo`, as bytes; `options` (`input`) go to subprocess."""
     env = dict(os.environ, GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
-    return subprocess.check_output(["git", "-C", str(repo), *args], env=env, stderr=subprocess.DEVNULL, timeout=60)
+    return subprocess.check_output(["git", "-C", str(repo), *args], env=env, stderr=subprocess.DEVNULL, timeout=60,
+                                   **options)
 
 
 def common_dir(repo):
