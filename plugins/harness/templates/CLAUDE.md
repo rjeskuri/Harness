@@ -14,6 +14,7 @@ hooks, not here. When Claude makes the same mistake twice, add one line here.
 - Named test files: `{{test_cmd}}`, with `{files}` replaced by their paths
 
 ## Where things live
+- `docs/golden.md`: what is true of the project now (goal, what is live, decisions in force, dead ends). Read it first.
 - {{tests_dirs}}: the test suite.
 - `scripts/verify.sh`: the checks behind the verify command; `.github/workflows/ci.yml` runs it.
 - `.githooks/`: `pre-commit` (format and lint on staged files, no commits on main) and `pre-push` (no pushes to main, no force pushes).

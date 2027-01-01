@@ -21,6 +21,7 @@ from harness_lib.settings import DEFAULT_SOURCE_EXEMPT, DEFAULT_TEST_PATTERNS, g
 from harness_lib.snapshot import common_dir, git, pinned_env
 
 ENTRY = "docs/golden.md"
+TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, os.pardir, "templates", "golden.md")
 SETTING = "HARNESS_GOLDEN_DOCS"
 STALE = 10  # source commits since the last change to the set
 MAIN_REFS = ("refs/remotes/origin/main", "refs/heads/main", "HEAD")
@@ -37,6 +38,8 @@ LINK = re.compile(r"""\]\(\s*(?:<([^<>\n]*)>|((?:\\.|[^\s()\\]|\([^\s()]*\))+))"
 DEFINITION = re.compile(r"""^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:<([^<>\n]*)>|(\S+))[ \t]*(?:["'(].*)?$""", re.M)
 ELSEWHERE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:|//|#")
 LINE_SUFFIX = re.compile(r":\d+(?:-\d+)?\Z")
+COMMENT = re.compile(r"<!--.*?-->", re.S)
+PLACEHOLDER = re.compile(r"<[^<>\n]+>")
 
 
 # --------------------------------------------------------------- the rules
@@ -194,6 +197,20 @@ def findings(document, text, tree):
                  for kind in (dead, gone))
 
 
+def template_placeholders():
+    """Each `<...>` outside the comments of the entry page's template, read from the installed plugin."""
+    with open(TEMPLATE, encoding="utf-8") as fh:
+        return PLACEHOLDER.findall(COMMENT.sub("", fh.read()))
+
+
+def unfilled_places(text, asked):
+    """A finding for each of `asked`, the template's placeholders, that a line of the entry page's `text` still holds
+    outside an HTML comment."""
+    lines = COMMENT.sub(lambda comment: blank(comment.group()), text).split("\n")
+    return [{"at": f"{ENTRY}:{number}", "target": placeholder}
+            for number, line in enumerate(lines, 1) for placeholder in asked if placeholder in line]
+
+
 # --------------------------------------------------------------- reading git
 def decode(raw):
     return raw.decode("utf-8", "replace")
@@ -275,7 +292,9 @@ def check(path, *, project=None, refs=("HEAD",)):
         documents = sorted(name for name, (mode, _) in entries.items() if mode != SUBMODULE and is_document(name, env))
         texts = read_blobs(top, [entries[name][1] for name in documents])
         project = project or project_name(top)
-    except (subprocess.SubprocessError, ValueError) as err:
+        unfilled = (unfilled_places(texts[documents.index(ENTRY)], template_placeholders())
+                    if ENTRY in documents else [])
+    except (OSError, subprocess.SubprocessError, ValueError) as err:
         raise Problem(f"check failed in {top}: {err}") from None
     tree, dead, gone = Tree(entries, commits), [], []
     for name, text in zip(documents, texts):
@@ -285,7 +304,8 @@ def check(path, *, project=None, refs=("HEAD",)):
     behind = commits_behind(commits, env) if documents else None
     missing, stale = ENTRY not in documents, behind is not None and behind >= STALE
     return {"project": project, "path": top, "sha": sha, "docs": documents, "missing": missing, "dead_links": dead,
-            "gone_paths": gone, "commits_behind": behind, "stale": stale, "ok": not (missing or stale or dead or gone)}
+            "gone_paths": gone, "commits_behind": behind, "stale": stale, "unfilled": unfilled,
+            "ok": not (missing or stale or dead or gone or unfilled)}
 
 
 def check_all(projects):
