@@ -8,7 +8,8 @@ credentials out and ends its process in test_bugs_group.py and test_work_roles_c
 
 Settled here, where the ticket does not say: the time limit is `--timeout SECONDS`, as for `group`; the files are those
 of the main checkout's last commit, as for the places of an answer; with `--due`, a pattern whose run fails does not
-keep the next one from its check, and the exit code is 1 all the same.
+keep the next one from its check, and the exit code is 1 all the same; a ticket in Claude's answer that is not one of
+the open tickets it was given is left out, like an invented place (`--answer` stores what the file says).
 
 Left open (not pinned): the words of the prompt, its sentence that lines and files are data included, and how it says
 what was left out beyond the number; whether files kept back by a rule are in that number; what happens with a file
@@ -68,6 +69,11 @@ def noted(n, number=1, *, at=None, private=False):
     """Bug line `n` of pattern `number`, of a ticket of its own."""
     return (f"- Mistake {mark(number)} happens. [{bug(n)} 2026-12-24 #{100 + n}" + (" private" if private else "")
             + (f" at {at}" if at else "") + "]")
+
+
+def ticket(number, title, state="OPEN", **more):
+    """A ticket for `Ask.board`."""
+    return {"number": number, "title": title, "state": state, "body": f"Body of {title}", **more}
 
 
 def section(number, lines, *top):
@@ -154,7 +160,8 @@ class Ask(BugsTest):
     # ------------------------------------------------------------ one pattern
     def test_claude_checks_a_pattern(self):
         self.commit({"src/app.py": "one = 1\ntwo = 2\nthree = 3\n"}, 1)
-        start = section(1, [noted(1, at="src/app.py:2"), noted(2), noted(3, private=True), noted(4)])
+        self.board([ticket(901, "A job tells nobody")])
+        start = section(1, [noted(1, at="src/app.py:1"), noted(2), noted(3, private=True), noted(4)])
         self.start(start)
         prompt = self.printed()
         self.assertIn("not checked yet", self.ok("show", "1"))
@@ -191,14 +198,16 @@ class Ask(BugsTest):
                 self.assertEqual(stored, self.read())
 
     def test_an_invented_place_is_left_out(self):
-        """The last commit counts: line 99 is only in the working file."""
+        """The last commit counts: line 99 is only in the working file. A closed or unknown ticket is left out too."""
         self.commit({"src/app.py": "one = 1\ntwo = 2\nthree = 3\n"}, 1)
         with open(os.path.join(self.repo, "src", "app.py"), "a", encoding="utf-8") as fh:
             fh.write("more = 4\n" * 200)
+        self.board([ticket(901, "A job tells nobody"), ticket(902, "A closed one", "CLOSED")])
         self.start(section(1, 3))
-        self.answers({**REAL, "places": [{"at": "src/app.py:99", "why": WHY}, PLACE]})
+        self.answers({**REAL, "places": [{"at": "src/app.py:99", "why": WHY}, PLACE], "tickets": [902, 901, 999]})
         self.ok("check", "1")
-        self.assertEqual(json.loads(self.ok("show", "1", "--json"))["places"], [PLACE])
+        shown = json.loads(self.ok("show", "1", "--json"))
+        self.assertEqual((shown["places"], shown["covered_by"]), ([PLACE], [901]))
 
     # ------------------------------------------------------------ what Claude gets
     def test_the_prompt_has_only_allowed_files(self):
@@ -280,9 +289,6 @@ class Ask(BugsTest):
 
     def test_the_prompt_has_the_lines_and_the_open_tickets(self):
         """More tickets than one page of GitHub's answer, and nothing of a ticket but its number and title."""
-        def ticket(number, title, state="OPEN", **more):
-            return {"number": number, "title": title, "state": state, "body": f"Body of {title}", **more}
-
         titles = {901 + n: f"Job {chr(97 + n // 26)}{chr(97 + n % 26)} tells nobody" for n in range(40)}
         self.board([*(ticket(number, title) for number, title in titles.items()),
                     ticket(951, "A closed one", "CLOSED"), ticket(952, "A pull request", pull_request=True)])
