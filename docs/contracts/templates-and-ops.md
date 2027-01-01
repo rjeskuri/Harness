@@ -17,7 +17,7 @@
 
 Git hooks (`githooks-lib.sh`, written as `.githooks/lib.sh`; `pre-commit`, `pre-commit-python`, `pre-commit-node`, `pre-merge-commit` and `pre-push`, copied to a project's `.githooks/`, the hooks executable, reached through `core.hooksPath`; Harness's own `.githooks/` carries `lib.sh`, the plain `pre-commit`, `pre-merge-commit` and `pre-push`): the deterministic never-on-main layer, which git runs whatever the command was spelled as. `lib.sh` holds the one check, `harness_refuse_on_main <hook>`: it refuses while `git symbolic-ref --short HEAD` is `main` or `master` and `HEAD` exists (a repository with no commit yet makes its first one freely), with one stderr line `<hook>: refused: on <branch>. ...` naming `harness-work start <issue#>`, exit 1. `pre-commit` sources `lib.sh` (`. "$(dirname "$0")/lib.sh"`) and runs the check first; the stack's own checks (ruff, `npm run lint`) come after. `pre-merge-commit` runs the same check, so `git merge --no-ff` and a conflicted merge on main are refused too, with a second line saying `git merge --abort` undoes the merge git leaves in progress (a fast-forward merge makes no commit and runs no hook; the push is the gate). `pre-push` reads git's `<local ref> <local sha> <remote ref> <remote sha>` lines and refuses, one stderr line each and exit 1 at the end, a remote ref `refs/heads/main` or `refs/heads/master`, a delete (a zero local sha) and a push that is not a fast-forward (a remote sha that is not an ancestor of the local sha, which only a force push could land; a zero remote sha, a new branch, passes). `HARNESS_ALLOW_MAIN=1` in the environment skips both, as it does branch_guard; `harness-pr revert` sets it for its revert commit and push of main, and the scaffold for the first push of main. A fast-forward `git merge` on main runs no hook; the push is the gate. `tests/test_git_hooks.py` runs both against every template and Harness's own copies in temporary repositories.
 
-`pr_body.md`:
+`pr_body.md`, the text of a ticket's pull request. `{{notes_section}}` and `{{documents_section}}` are a whole section each, `## Notes` and `## Documents`, or nothing. Documents (#959) has the golden documents that the branch changes, or its reasons for changing none, and is there only when main has `docs/golden.md` (`harness-pr open`, under bin tools):
 
 ```markdown
 Closes #{{number}}
@@ -25,7 +25,7 @@ Closes #{{number}}
 ## Summary
 {{summary}}
 
-## Definition of done
+{{notes_section}}## Definition of done
 {{dod_checklist}}
 
 ## Tests
@@ -41,7 +41,7 @@ Verify:
 {{verify_tail}}
 ```
 
-## Review
+{{documents_section}}## Review
 {{review_summary}}
 
 ## Risks
