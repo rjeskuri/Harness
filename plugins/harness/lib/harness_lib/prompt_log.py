@@ -82,11 +82,13 @@ _ASK_FIRST_PATTERNS = (
     re.compile(r"\bharness-work\s+backup\b.*\b(?:delete|rm|prune|clear)\b", re.IGNORECASE),
     re.compile(r"\brm\b.*(?:harness/backups|harness-backups)", re.IGNORECASE),
     re.compile(r"\b(?:ssh-keygen|az\s+keyvault|az\s+login|aws\s+iam|op\s+signin)\b", re.IGNORECASE),
-    re.compile(r"\b(?:sendmail|mailx?|npm\s+publish|twine\s+upload)\b", re.IGNORECASE),
+    re.compile(r"\b(?:npm\s+publish|twine\s+upload)\b", re.IGNORECASE),
     re.compile(r"\b(?:stripe|twilio|sendgrid|salesforce|jotform)\b.*\b(?:delete|charge|pay|send)\b", re.IGNORECASE),
     re.compile(r"\baz\s+vm\s+(?:create|delete)\b", re.IGNORECASE),
     re.compile(r"\bgcloud\s+(?:projects\s+(?:create|delete)|billing\s+projects\s+(?:link|unlink)|iam\b|auth\s+login\b|secrets\b)", re.IGNORECASE),
 )
+_MAIL_BINS = frozenset({"sendmail", "mail", "mailx"})
+_PROJECTS_PATH_RE = re.compile(r"(/[^\"'\s]+/(?:[Pp]rojects)/([^/\"'\s]+))")
 
 _SHELL_TOOLS = frozenset({"bash", "run_command", "exec_command", "shell", "command"})
 _CANARY_PATH_MARKERS = ("/harness-gemini-canary-", "/harness-codex-canary-")
@@ -179,8 +181,10 @@ def _split_shell_segments(command: str) -> list[str]:
     return segments
 
 
-def _strip_unquoted_pipe(segment: str) -> str:
-    """Return `segment` up to the first unquoted single `|` (preserving `|` inside quotes)."""
+def _split_unquoted_pipes(segment: str) -> list[str]:
+    """Split `segment` on unquoted single `|` (preserving `|` inside quotes and `||`)."""
+    stages: list[str] = []
+    buf: list[str] = []
     quote: str | None = None
     escaped = False
     i = 0
@@ -188,26 +192,68 @@ def _strip_unquoted_pipe(segment: str) -> str:
     while i < n:
         ch = segment[i]
         if quote == "'":
+            buf.append(ch)
             if ch == "'":
                 quote = None
         elif escaped:
+            buf.append(ch)
             escaped = False
         elif ch == "\\":
+            buf.append(ch)
             escaped = True
         elif quote == '"':
+            buf.append(ch)
             if ch == '"':
                 quote = None
         elif ch in ("'", '"'):
             quote = ch
+            buf.append(ch)
         elif ch == "|" and segment[i : i + 2] != "||":
-            return segment[:i].strip()
+            part = "".join(buf).strip()
+            if part:
+                stages.append(part)
+            buf = []
+        else:
+            buf.append(ch)
         i += 1
-    return segment.strip()
+    part = "".join(buf).strip()
+    if part:
+        stages.append(part)
+    return stages
+
+
+def _strip_unquoted_pipe(segment: str) -> str:
+    """Return `segment` up to the first unquoted single `|` (preserving `|` inside quotes)."""
+    stages = _split_unquoted_pipes(segment)
+    return stages[0] if stages else segment.strip()
+
+
+def _has_command_binary(command: str, binaries: frozenset[str]) -> bool:
+    """True when any shell segment or pipeline stage invokes a binary in `binaries`."""
+    for seg in _split_shell_segments(command):
+        for stage in _split_unquoted_pipes(seg):
+            try:
+                tokens = shlex.split(stage)
+            except ValueError:
+                tokens = stage.split()
+            idx = 0
+            while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
+                idx += 1
+            while idx < len(tokens) and os.path.basename(tokens[idx]) in _WRAPPER_BINS:
+                idx += 1
+                while idx < len(tokens) and (tokens[idx].startswith("-") or _ENV_ASSIGN_RE.match(tokens[idx])):
+                    idx += 1
+            if idx < len(tokens) and os.path.basename(tokens[idx]).lower() in binaries:
+                return True
+    return False
 
 
 def _unquoted_shell_flags(command: str) -> set[str]:
-    """Shell operator/expansion flags that actually take effect outside quotes (or inside double quotes for expansions)."""
+    """Shell operator/expansion flags that actually take effect outside quotes (or inside double quotes for expansions),
+    plus `chain_newline` whenever a command spans multiple lines."""
     flags: set[str] = set()
+    if "\n" in command.strip():
+        flags.add("chain_newline")
     quote: str | None = None
     escaped = False
     i = 0
@@ -437,6 +483,8 @@ def is_ask_first(command: str, prefix: str = "") -> bool:
         return True
     if any(pat.search(text) for pat in _ASK_FIRST_PATTERNS):
         return True
+    if _has_command_binary(command, _MAIL_BINS):
+        return True
     tokens = _primary_tokens(command)
     stripped = _strip_global_options(tokens)
     if stripped != tokens:
@@ -542,7 +590,9 @@ def _is_noisy_event(ev: dict[str, Any]) -> bool:
         return True
     if source == "sandbox_bypass":
         ev_flags = set(ev.get("shape_flags") or ())
-        if not ev.get("ask_first") and "chain_newline" not in ev_flags and is_auto_allowed(str(ev.get("redacted_command") or "")):
+        cmd = str(ev.get("redacted_command") or "")
+        stale_ask = bool(ev.get("ask_first")) and (not cmd or cmd.endswith("…"))
+        if not stale_ask and "chain_newline" not in ev_flags and is_auto_allowed(cmd):
             return True
     return False
 
@@ -687,22 +737,55 @@ def _default_transcript_roots() -> list[tuple[str, Path]]:
     ]
 
 
+def _unescape_truncated_json_string(raw: str) -> str:
+    """Decode a truncated JSON string literal (leading `"` already stripped) without losing content."""
+    escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "/": "/"}
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n and raw[i + 1] in escapes:
+            out.append(escapes[raw[i + 1]])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _decode_agy_arg(value: Any) -> Any:
-    """Decode JSON-stringified tool_call args from agy transcripts (e.g. '"true"' or '"\\"git status\\""')."""
+    """Decode JSON-stringified tool_call args from agy transcripts (e.g. '"true"', '"\\"git status\\""',
+    or compact-log truncated strings beginning with `"`)."""
     if isinstance(value, str):
         stripped = value.strip()
         if stripped.lower() == "true":
             return True
         if stripped.lower() == "false":
             return False
-        if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
-            try:
-                decoded = json.loads(stripped)
-                if isinstance(decoded, str):
-                    return decoded
-            except ValueError:
-                pass
+        if stripped.startswith('"'):
+            if len(stripped) >= 2 and stripped.endswith('"'):
+                try:
+                    decoded = json.loads(stripped)
+                    if isinstance(decoded, str):
+                        return decoded
+                except ValueError:
+                    pass
+            body = stripped[1:-1] if len(stripped) >= 2 and stripped.endswith('"') else stripped[1:]
+            return _unescape_truncated_json_string(body)
     return value
+
+
+def _infer_repo_from_command(command: str) -> str:
+    """Infer canonical repository name from a workspace path inside `command`, or `"unknown"`."""
+    match = _PROJECTS_PATH_RE.search(command or "")
+    if not match:
+        return "unknown"
+    proj_path = match.group(1)
+    try:
+        return Path(canonical_path(proj_path)).name
+    except OSError:
+        return match.group(2)
 
 
 def _transcript_session_id(file_path: Path, default_cli: str) -> str:
@@ -773,10 +856,11 @@ def _extract_transcript_events(obj: dict[str, Any], default_cli: str, file_path:
             if not isinstance(cmd, str) or not cmd.strip() or is_auto_allowed(cmd):
                 continue
             prefix, flags = analyze_command(cmd)
+            ev_repo = repo if repo != "unknown" else _infer_repo_from_command(cmd)
             events.append({
                 "ts": ts,
                 "cli": default_cli,
-                "repo": repo,
+                "repo": ev_repo,
                 "session_id": sess,
                 "source": "transcript",
                 "tool": "run_command",
@@ -986,6 +1070,8 @@ def scan_transcripts(
             continue
         candidates = [root] if root.is_file() else list(root.rglob("*.jsonl"))
         for file_path in candidates:
+            if default_cli == "gemini" and "chunks" in file_path.parts:
+                continue
             if file_path.name == "transcript_full.jsonl" and (file_path.parent / "transcript.jsonl").is_file():
                 continue
             try:
@@ -1011,10 +1097,28 @@ def scan_transcripts(
     return found
 
 
+def _with_session_repos(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`events`, those without a repository given the first one known for their session."""
+
+    def session(ev: dict[str, Any]) -> tuple[str, str]:
+        return str(ev.get("cli") or "").lower(), str(ev.get("session_id") or "")
+
+    known: dict[tuple[str, str], str] = {}
+    for ev in events:
+        name = str(ev.get("repo") or "unknown")
+        if name != "unknown" and session(ev)[1]:
+            known.setdefault(session(ev), name)
+    return [
+        {**ev, "repo": known[session(ev)]}
+        if str(ev.get("repo") or "unknown") == "unknown" and session(ev) in known
+        else ev
+        for ev in events
+    ]
+
+
 def load_events(
     *,
     days: int = 7,
-    repo: str | None = None,
     cli: str | None = None,
     include_transcripts: bool = False,
     path: str | os.PathLike[str] | None = None,
@@ -1076,8 +1180,6 @@ def load_events(
         when = parse_iso(ev.get("ts"))
         if when is not None and when < cutoff:
             continue
-        if repo and str(ev.get("repo") or "").lower() != repo.lower():
-            continue
         if cli and str(ev.get("cli") or "").lower() != cli.lower():
             continue
         if _is_noisy_event(ev):
@@ -1091,7 +1193,8 @@ def classify_event(ev: dict[str, Any]) -> tuple[str, str]:
     prefix = str(ev.get("prefix") or "")
     cmd = str(ev.get("redacted_command") or "")
     flags = set(ev.get("shape_flags") or ())
-    if ev.get("ask_first") or is_ask_first(cmd, prefix):
+    ask_hit = is_ask_first(cmd, prefix) if cmd and not cmd.endswith("…") else bool(ev.get("ask_first") or is_ask_first(cmd, prefix))
+    if ask_hit:
         return (
             "ask_first_boundary",
             "Intentional ask-first safety boundary (backups/history, money/external, secrets/auth, or the shared permissions); do not auto-allow.",
@@ -1118,6 +1221,37 @@ def classify_event(ev: dict[str, Any]) -> tuple[str, str]:
     )
 
 
+def _canonical_repo_map(events: Iterable[dict[str, Any]], *, use_registry: bool) -> dict[str, str]:
+    """Map lowercased repository names to one canonical spelling so pre-canonical logs merge cleanly."""
+    canonical: dict[str, str] = {}
+    if use_registry:
+        try:
+            reg = json.loads(Path(harness_home("projects.json")).read_text(encoding="utf-8"))
+            projects = reg.get("projects") if isinstance(reg, dict) else None
+            if isinstance(projects, list):
+                for entry in projects:
+                    if isinstance(entry, dict):
+                        name = str(entry.get("name") or "").strip()
+                        if name:
+                            canonical[name.lower()] = name
+        except (OSError, ValueError):
+            pass
+    counts: dict[str, dict[str, int]] = {}
+    for ev in events:
+        name = str(ev.get("repo") or "unknown")
+        low = name.lower()
+        if low in canonical:
+            continue
+        counts.setdefault(low, {})[name] = counts.get(low, {}).get(name, 0) + 1
+    for low, variants in counts.items():
+        # Prefer mixed-case spelling (e.g. Harness over harness), then most frequent, then lexicographically first.
+        canonical[low] = max(
+            variants.items(),
+            key=lambda kv: (any(ch.isupper() for ch in kv[0]), kv[1], kv[0]),
+        )[0]
+    return canonical
+
+
 def build_report(
     *,
     days: int = 7,
@@ -1127,17 +1261,21 @@ def build_report(
     path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Rank the recent events where a person was asked, and total the guard refusals."""
-    events = load_events(days=days, repo=repo, cli=cli, include_transcripts=include_transcripts, path=path)
+    events = _with_session_repos(load_events(days=days, cli=cli, include_transcripts=include_transcripts, path=path))
+    if repo:
+        events = [ev for ev in events if str(ev.get("repo") or "").lower() == repo.lower()]
     asked = [ev for ev in events if not _is_guard_refusal(ev)]
+    repo_canon = _canonical_repo_map(asked, use_registry=(path is None))
     by_cli: dict[str, int] = {}
     by_repo: dict[str, int] = {}
     buckets: dict[tuple[str, str, str, str], dict[str, Any]] = {}
 
     for ev in asked:
-        ev_cli =str(ev.get("cli") or "unknown")
-        ev_repo = str(ev.get("repo") or "unknown")
+        ev_cli = str(ev.get("cli") or "unknown")
+        raw_repo = str(ev.get("repo") or "unknown")
+        ev_repo = repo_canon.get(raw_repo.lower(), raw_repo)
         prefix = str(ev.get("prefix") or ev.get("tool") or "unknown")
-        cause, suggestion =classify_event(ev)
+        cause, suggestion = classify_event(ev)
 
         by_cli[ev_cli] = by_cli.get(ev_cli, 0) + 1
         by_repo[ev_repo] = by_repo.get(ev_repo, 0) + 1

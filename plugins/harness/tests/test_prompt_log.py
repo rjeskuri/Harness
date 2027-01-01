@@ -979,6 +979,169 @@ class TestPromptLog(unittest.TestCase):
         self.assertEqual(by_source["codex_patch_approval"]["tool"], "apply_patch")
         self.assertEqual(by_source["codex_patch_approval"]["cli"], "codex")
 
+    def test_scan_transcripts_skips_chunks_decodes_truncated_quotes_and_infers_repo(self):
+        from harness_lib import prompt_log
+
+        conv_id = "fcddad7c-6eab-4ebb-99f0-423be52a79e8"
+        brain = self.home / ".gemini" / "antigravity-cli" / "brain"
+        logs_dir = brain / conv_id / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        for sub in ("chunks/transcript", "chunks/transcript_full"):
+            (logs_dir / sub).mkdir(parents=True)
+
+        fake_proj = self.home / "Projects" / "OkinawaDream"
+        fake_proj.mkdir(parents=True)
+        # Compact agy transcripts can truncate long JSON-encoded CommandLine values mid-string.
+        truncated_cmd = f'"node -e \'\\nimport {{ x }} from \\"{fake_proj}/src/index.ts\\";\\nconsole.log(x)'
+        planner_row = json.dumps({
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-31T12:00:00Z",
+            "tool_calls": [
+                {
+                    "name": "run_command",
+                    "args": {
+                        "BypassSandbox": "true",
+                        "CommandLine": truncated_cmd,
+                    },
+                },
+                {
+                    "name": "run_command",
+                    "args": {
+                        "BypassSandbox": "true",
+                        "CommandLine": '"gcloud compute instances start vm-1 --zone us-central1-a"',
+                    },
+                },
+            ],
+        }) + "\n"
+        (logs_dir / "transcript.jsonl").write_text(planner_row, encoding="utf-8")
+        (logs_dir / "transcript_full.jsonl").write_text(planner_row, encoding="utf-8")
+        (logs_dir / "chunks" / "transcript" / "00000000.jsonl").write_text(planner_row, encoding="utf-8")
+        (logs_dir / "chunks" / "transcript_full" / "00000000.jsonl").write_text(planner_row, encoding="utf-8")
+
+        events = prompt_log.scan_transcripts(since_days=3650, roots=[brain])
+        self.assertEqual(len(events), 2, events)
+        by_prefix = {e["prefix"]: e for e in events}
+        self.assertEqual(set(by_prefix), {"node", "gcloud compute"}, events)
+        self.assertEqual(by_prefix["node"]["repo"], "OkinawaDream")
+        self.assertFalse(by_prefix["node"]["redacted_command"].startswith('"'))
+
+        # A transcript event with no path hint inherits the real repo from same-session hook events in build_report().
+        import datetime as dt
+        from unittest import mock
+
+        now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        log_file = self.home / ".claude" / "harness" / "prompts" / "events-inherit.jsonl"
+        prompt_log.record_prompt(
+            "gemini",
+            repo="HorseTrackBetting",
+            session_id=conv_id,
+            source="sandbox_bypass",
+            tool="run_command",
+            command="gcloud compute instances stop vm-2 --zone asia-northeast1-b",
+            ts=now_iso,
+            path=log_file,
+        )
+        fresh_events = [dict(e, ts=now_iso) for e in events]
+        with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=fresh_events):
+            report = prompt_log.build_report(days=7, include_transcripts=True, path=log_file)
+        self.assertNotIn("unknown", report["by_repo"], report)
+        self.assertEqual(report["by_repo"], {"HorseTrackBetting": 2, "OkinawaDream": 1}, report)
+        # `--repo` counts the inherited event too, as the whole report does.
+        for name, count in report["by_repo"].items():
+            with self.subTest(repo=name), mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=fresh_events):
+                only = prompt_log.build_report(days=7, repo=name.lower(), include_transcripts=True, path=log_file)
+                self.assertEqual(only["by_repo"], {name: count}, only)
+
+    def test_expired_hook_does_not_suppress_current_transcript(self):
+        import datetime as dt
+        from unittest import mock
+        from harness_lib import prompt_log
+
+        now = dt.datetime.now(dt.timezone.utc)
+        today_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        old_iso = (now - dt.timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        conv_id = "reverse-cutoff-session-1"
+        cmd = "gcloud compute instances start vm-9 --zone us-central1-a"
+        log_file = self.home / ".claude" / "harness" / "prompts" / "events-reverse-cutoff.jsonl"
+        prompt_log.record_prompt(
+            "gemini",
+            repo="RealRepo",
+            session_id=conv_id,
+            source="sandbox_bypass",
+            tool="run_command",
+            command=cmd,
+            ts=old_iso,
+            path=log_file,
+        )
+        tr_event = {
+            "ts": today_iso,
+            "cli": "gemini",
+            "repo": "RealRepo",
+            "session_id": conv_id,
+            "source": "transcript",
+            "tool": "run_command",
+            "prefix": "gcloud compute",
+            "shape_flags": [],
+            "ask_first": False,
+            "redacted_command": cmd,
+            "reason": "BypassSandbox approval requested",
+        }
+        with mock.patch("harness_lib.prompt_log.scan_transcripts", return_value=[tr_event]):
+            merged = prompt_log.load_events(days=7, include_transcripts=True, path=log_file)
+        self.assertEqual(len(merged), 1, merged)
+        self.assertEqual(merged[0]["source"], "transcript")
+
+    def test_multiline_quoted_mail_filename_and_readonly_gcloud(self):
+        from harness_lib import prompt_log
+
+        # Single-line quoted python3 -c is auto-allowed, while multiline quoted python3 -c flags chain_newline.
+        self.assertTrue(prompt_log.is_auto_allowed("python3 -c 'import json; print(1 | 2)'"))
+        ml_py = "python3 -c '\nimport json\nprint(1)\n'"
+        _, ml_flags = prompt_log.analyze_command(ml_py)
+        self.assertIn("chain_newline", ml_flags)
+        self.assertFalse(prompt_log.is_auto_allowed(ml_py))
+
+        # Filenames containing `-mail.` must NOT trigger ask-first mail command detection,
+        # even when classifying an older log entry that stored a stale ask_first=True flag.
+        mail_test_cmd = "npm test -- tests/after-booking-mail.test.ts"
+        self.assertFalse(prompt_log.is_ask_first(mail_test_cmd))
+        cause, _ = prompt_log.classify_event({
+            "tool": "run_command", "prefix": "npm test", "shape_flags": [], "ask_first": True,
+            "redacted_command": mail_test_cmd,
+        })
+        self.assertNotEqual(cause, "ask_first_boundary")
+        self.assertTrue(prompt_log.is_ask_first("echo hi | mail -s subject user@example.com"))
+        self.assertTrue(prompt_log.is_ask_first("sendmail user@example.com < body.txt"))
+        self.assertTrue(prompt_log.is_ask_first("cat body.txt && /usr/sbin/sendmail -t"))
+
+        # Newly added read-only gcloud inspection commands are auto-allowed.
+        for ro_cmd in (
+            "gcloud compute instances get-serial-port-output vm-1 --zone us-central1-a",
+            "gcloud compute firewall-rules list --project my-proj",
+            "gcloud compute firewall-rules describe allow-rdp",
+            "gcloud billing projects list --billing-account 000000",
+            "gcloud compute images list --project windows-cloud",
+        ):
+            with self.subTest(cmd=ro_cmd):
+                self.assertTrue(prompt_log.is_auto_allowed(ro_cmd), ro_cmd)
+
+    def test_build_report_merges_case_variant_repo_names(self):
+        from harness_lib import prompt_log
+
+        log_file = self.home / ".claude" / "harness" / "prompts" / "events-case.jsonl"
+        for repo_name in ("harness", "Harness", "horsetrackbetting", "HorseTrackBetting"):
+            prompt_log.record_prompt(
+                "gemini",
+                repo=repo_name,
+                source="sandbox_bypass",
+                tool="run_command",
+                command="gcloud compute instances start vm-1 --zone us-central1-a",
+                path=log_file,
+            )
+        report = prompt_log.build_report(days=7, path=log_file)
+        self.assertEqual(report["by_repo"], {"Harness": 2, "HorseTrackBetting": 2}, report)
+        self.assertEqual(len(report["clusters"]), 2, report)
+
 
 if __name__ == "__main__":
     unittest.main()
