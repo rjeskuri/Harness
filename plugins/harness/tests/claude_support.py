@@ -185,6 +185,8 @@ found = next((mark for mark in marks if mark in prompt or any(mark in arg for ar
 payload = found is not None
 reply = (marks[found] if isinstance(marks, dict) else fixture["reply"]) if payload else "Ready."
 mode = fixture["mode"] if payload else "ok"
+if isinstance(mode, dict):
+    mode = mode.get(found, "ok")
 if payload and fixture.get("during"):
     # What happens elsewhere while Claude works: a command that has to end before the answer comes.
     import subprocess
@@ -204,7 +206,7 @@ if mode == "hang":
     with (root / "native.lease").open("w") as lease:
         fcntl.flock(lease, fcntl.LOCK_EX)
         (root / "native.ready").touch()
-        signal.alarm(15)
+        signal.alarm(fixture["hang"])
         signal.pause()
 if mode == "partial":
     sys.exit(0)
@@ -230,15 +232,18 @@ def install(root):
 
 
 def provide(root, payload, *, mode="ok", unsafe=None, reply="", model=MODEL, effort=None, session_id=SESSION,
-            stock=True, version=VERSION, account=ACCOUNT, reinit=None, rewrite=None, during=None):
+            stock=True, version=VERSION, account=ACCOUNT, reinit=None, rewrite=None, during=None, hang=15):
     """What the executable in `root` does from now on; its calls so far are forgotten. A prompt with one of the
     `payload` texts gets `reply` in this `mode`, any other gets "Ready."; a `payload` {text: reply} gives the reply of
-    its first text that the prompt has. `during` ({"args", "env"}) is a command it runs before that reply."""
+    its first text that the prompt has, and a `mode` {text: mode} the mode of that text, "ok" when it has none. `during`
+    ({"args", "env"}) is a command it runs before that reply. In the mode "hang" the file native.ready says that it
+    hangs, and it ends by itself after `hang` seconds."""
     Path(root, "native.json").write_text(json.dumps(dict(
         mode=mode, unsafe=unsafe, reply=reply, model=model, effort=effort, session_id=session_id, stock=stock,
-        version=version, account=account, reinit=reinit or {}, rewrite=rewrite, during=during,
+        version=version, account=account, reinit=reinit or {}, rewrite=rewrite, during=during, hang=hang,
         stock_agents=STOCK_AGENTS, stock_plugins=STOCK_PLUGINS, payload=payload)), encoding="utf-8")
-    Path(root, "native.calls").unlink(missing_ok=True)
+    for name in ("native.calls", "native.ready"):
+        Path(root, name).unlink(missing_ok=True)
 
 
 def invocations(root):

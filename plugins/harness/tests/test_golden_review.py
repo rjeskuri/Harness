@@ -3,10 +3,11 @@ and the run of Claude that gets it (ticket #962, `harness-golden review`).
 
     python3 -m unittest discover -s plugins/harness/tests -p test_golden_review.py
 
-The fixtures are in golden_support.py, with a scripted `gh` and a scripted `claude`. What an answer may hold and what it
-changes is pinned in test_golden_findings.py, how a print session keeps tools and credentials out in
-test_work_roles_claude.py. The tests look for a word that each part of the project holds, and for the number in front of
-it on its line, never for the words or headings of the prompt itself.
+The fixtures are in golden_support.py and golden_review_support.py, with a scripted `gh` and a scripted `claude`. What an
+answer may hold and what it changes is pinned in test_golden_findings.py, how a print session keeps tools and
+credentials out in test_work_roles_claude.py, the nightly pass over all projects in test_golden_nightly.py. The tests
+look for a word that each part of the project holds, and for the number in front of it on its line, never for the words
+or headings of the prompt itself.
 
 Settled here for a run of Claude: `last_run` in findings.json is {"at", "outcome", "reason"}, `at` the UTC second as in
 `reviewed`. `outcome` is `reviewed`, `failed`, or the word of a skip, `unchanged`, `no page` or `off`. `reason` is the
@@ -48,7 +49,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import sys
 import unittest
 
@@ -58,14 +58,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fakegh  # noqa: E402
 import gitrepo_support  # noqa: E402
-import golden_support  # noqa: E402
-from claude_support import CALLER_USER, install, invocations, option, provide  # noqa: E402
-from golden_support import (ENTRY, PAGE, TOOL, GoldenTest, commit, environment, git, tearDownModule,  # noqa: E402,F401
-                            write)
+from claude_support import invocations, option, provide  # noqa: E402
+from golden_review_support import (_FAKE, APP, NOTHING, OFF, ON_PAGE, SETTINGS, ReviewTest,  # noqa: E402,F401
+                                   finding, settings, setUpModule, tearDownModule)
+from golden_support import ENTRY, PAGE, TOOL, commit, environment, git, write  # noqa: E402
 from work_support import wait_for  # noqa: E402
 
-APP, RULES, DESIGN, SETTINGS = "src/app.py", "CLAUDE.md", "docs/design.md", ".claude/settings.json"
-ON_PAGE = (f"{ENTRY}:3", "The parts are in")      # a place in the entry page of the template
+RULES, DESIGN = "CLAUDE.md", "docs/design.md"
 GITHUB = "gh" + "p_" + "aB3" * 12
 LIMIT = 600_000  # bytes of the whole prompt
 WHOLE = 60_000  # bytes up to which a document is sent whole
@@ -73,37 +72,13 @@ MOST_PATHS = 20
 # What an answer has to hold for `review --answer` (docs/contracts/bin-tools.md), so the prompt has to ask for it.
 ANSWER = ("findings", "kind", "title", "change", "private", "proof", "quote", "known", "number", "holds", "why",
           "contradiction", "disagree", "rule", "decision")
-NOTHING = {"findings": [], "known": []}      # a good answer
-OFF = {"HARNESS_GOLDEN_REVIEW": "off"}
 # What runs in Claude's folder before it answers: one writes down what is in there, one runs commands.
 LISTING = "import json, os, sys\nwith open(sys.argv[1], 'w') as fh:\n    json.dump(os.listdir(), fh)"
 COMMANDS = "import json, subprocess, sys\nfor args in json.loads(sys.argv[1]):\n    subprocess.run(args, check=True)"
 
-_FAKE = {}
-
-
-def setUpModule():
-    golden_support.setUpModule()
-    _FAKE["root"] = golden_support._ROOT["path"]
-    _FAKE["claude"] = install(_FAKE["root"])
-    _FAKE["gh"] = os.path.join(_FAKE["root"], "gh")
-    with open(_FAKE["gh"], "w", encoding="utf-8") as fh:
-        fh.write(f'#!/bin/sh\nexec "{sys.executable}" "{os.path.join(HERE, "fakegh.py")}" "$@"\n')
-    os.chmod(_FAKE["gh"], 0o755)
-    gitrepo_support.register_inproc_fakegh(_FAKE["gh"])
-
-
-def settings(**env):
-    return json.dumps({"env": env})
-
 
 def ticket(number, title, body="Nothing more.", state="OPEN", **more):
     return {"number": number, "title": title, "state": state, "body": body, **more}
-
-
-def finding(title, *proof, kind="contradiction"):
-    return {"kind": kind, "title": title, "change": "Say it in one place.", "private": False,
-            "proof": [{"at": at, "quote": quote} for at, quote in proof]}
 
 
 def clock(minute):
@@ -134,7 +109,7 @@ def sized(head, size, tail=""):
     return head + "€" * (room // 3) + "x" * (room % 3) + tail
 
 
-class Review(GoldenTest):
+class Review(ReviewTest):
     """A project on GitHub, with no open ticket until `board` says so."""
 
     def setUp(self):
@@ -142,13 +117,6 @@ class Review(GoldenTest):
         git(self.repo, "remote", "add", "origin", "https://github.com/o/r.git")
         self.file = os.path.join(self.repo, ".git", "harness-golden", "findings.json")
         self.board()
-
-    def run_tool(self, *args, cwd=None, **extra):
-        # Always the scripted programs: without these the tool would look for the real ones on PATH.
-        fakes = {"HARNESS_CLAUDE": _FAKE["claude"], "HARNESS_GH": _FAKE["gh"],
-                 "FAKEGH_SCENARIO": os.path.join(self.tmp, "gh.json"),
-                 "USER": CALLER_USER, "ANTHROPIC_API_KEY": "synthetic-key"}
-        return super().run_tool(*args, cwd=cwd, **{**fakes, **extra})
 
     def board(self, *tickets, readable=True):
         """What GitHub has, whichever way the tool lists it; not `readable`, every call of gh fails."""
@@ -185,10 +153,6 @@ class Review(GoldenTest):
         self.assertEqual(found(words, prompt), [word for word in words if word in expected])
 
     # ------------------------------------------------------------ a run of Claude
-    def answers(self, answer, **how):
-        """What Claude answers from now on, a text as it is and anything else as JSON; its calls are forgotten."""
-        provide(_FAKE["root"], [""], reply=answer if isinstance(answer, str) else json.dumps(answer), **how)
-
     def asked(self):
         """The one call in which Claude got a prompt since `answers`."""
         calls = [call for call in invocations(_FAKE["root"]) if call.get("query") is True]
@@ -249,11 +213,6 @@ class Review(GoldenTest):
         """What a review must leave as it is."""
         return [git(self.repo, *args) for args in (("symbolic-ref", "HEAD"), ("for-each-ref",),
                                                    ("status", "--porcelain"), ("diff", "HEAD"))]
-
-    def leftovers(self):
-        """The commands of the processes that a run left: each has the scripted Claude's path in it."""
-        p = subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True, text=True, check=True, timeout=20)
-        return [line for line in p.stdout.splitlines() if _FAKE["claude"] in line]
 
     def test_a_review_stores_proven_findings(self):
         start = git(self.repo, "rev-parse", "HEAD")

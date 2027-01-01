@@ -38,9 +38,7 @@ import datetime as dt
 import glob
 import json
 import os
-import plistlib
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -50,7 +48,6 @@ if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 try:
     from harness_lib import bugs
-    from harness_lib.active_plugin import stable_plugin
     from harness_lib.backups import stop_group
     from harness_lib.cli import Parser, Problem, run_main
     from harness_lib.compute import local_summary as compute_summary
@@ -60,7 +57,7 @@ try:
     from harness_lib.registry import load_registry
     from harness_lib.repo import worktree_entries
     from harness_lib.runners import DOCKER_DOWN, not_online, runner_checks, runner_problem
-    from harness_lib.text import (age_text, first_line, harness_home, home, one_line, parse_iso_seconds, read_json,
+    from harness_lib.text import (age_text, first_line, harness_home, one_line, parse_iso_seconds, read_json,
                                   same_path)
 except Exception as exc:  # one line, exit 1 (docs/design.md, the shared lib)
     sys.exit(f"harness-digest: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}")
@@ -84,7 +81,6 @@ PARKED_QUERY = ("query($owner:String!,$name:String!){repository(owner:$owner,nam
                 "timelineItems(last:20,itemTypes:[LABELED_EVENT]){nodes{... on LabeledEvent{createdAt label{name}}}}"
                 "}}}}")
 FAILED = ("billing", "auth", "error", "early")   # early: ended ok, the ticket still in progress with no PR
-LABEL = "com.ryaneskuri.harness-digest"
 DIGEST_NAME = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
 
 
@@ -641,68 +637,6 @@ def group_and_check(projects, log):
         notify(f"Harness bugs: {', '.join(news)}", "harness-bugs")
 
 
-# --------------------------------------------------------------- launchd
-def plist_path():
-    return home("Library", "LaunchAgents", f"{LABEL}.plist")
-
-
-def launchctl(args):
-    """(exit code, first line of output) of a launchctl call; never raises."""
-    exe = os.environ.get("HARNESS_LAUNCHCTL") or "launchctl"
-    try:
-        done = subprocess.run([exe] + args, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
-                              stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError) as err:
-        return 1, str(getattr(err, "strerror", None) or err)
-    return done.returncode, first_line(done.stderr) or first_line(done.stdout) or f"exit {done.returncode}"
-
-
-def install_launchd():
-    path = plist_path()
-    tool = "bin/harness-digest"
-    script = str(stable_plugin(os.path.dirname(_LIB), tool) / tool)      # outlives the dated releases (#838)
-    job_path = ":".join(["/opt/homebrew/bin", "/usr/local/bin", home(".local", "bin"), "/usr/bin", "/bin"])
-    python = shutil.which("python3", path=job_path) or sys.executable    # the python3 the job's own PATH finds
-    log = harness_home("digest", "launchd.log")
-    job = {"Label": LABEL, "ProgramArguments": [python, script, "--scheduled"],
-           "StartCalendarInterval": {"Hour": 8, "Minute": 30}, "EnvironmentVariables": {"PATH": job_path},
-           "StandardOutPath": log, "StandardErrorPath": log, "RunAtLoad": False}
-    try:
-        os.makedirs(os.path.dirname(log), exist_ok=True)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as fh:
-            plistlib.dump(job, fh)
-    except OSError as err:
-        raise Problem(f"cannot write {path}: {err.strerror or err}")
-    domain = f"gui/{os.getuid()}"
-    launchctl(["bootout", f"{domain}/{LABEL}"])          # an older copy; failing means none was loaded
-    code, why = launchctl(["bootstrap", domain, path])
-    if code == 0:
-        print(f"harness-digest: wrote {path} and loaded it (launchctl bootstrap {domain}); it runs daily at 08:30, "
-              f"log {log}")
-        return
-    code2, why2 = launchctl(["load", "-w", path])
-    if code2 == 0:
-        print(f"harness-digest: wrote {path}; launchctl bootstrap failed ({why}), loaded it with launchctl load -w "
-              f"instead; it runs daily at 08:30, log {log}")
-        return
-    raise Problem(f"wrote {path} but could not load it: launchctl bootstrap: {why}; launchctl load -w: {why2}")
-
-
-def uninstall_launchd():
-    path = plist_path()
-    code, why = launchctl(["bootout", f"gui/{os.getuid()}/{LABEL}"])
-    unloaded = "unloaded it (launchctl bootout)" if code == 0 else f"it was not loaded ({why})"
-    try:
-        os.remove(path)
-        removed = f"removed {path}"
-    except FileNotFoundError:
-        removed = f"no {path} to remove"
-    except OSError as err:
-        raise Problem(f"{unloaded}; cannot remove {path}: {err.strerror or err}")
-    print(f"harness-digest: {unloaded}; {removed}")
-
-
 def main():
     ap = Parser(prog="harness-digest", description="The daily digest: PRs awaiting review, tickets that need "
                                                    "your input, stale work, budgets and failed runs.")
@@ -714,10 +648,12 @@ def main():
     job.add_argument("--install-launchd", action="store_true", help="run the digest daily at 08:30 (a LaunchAgent)")
     job.add_argument("--uninstall-launchd", action="store_true", help="remove the LaunchAgent")
     args = ap.parse_args()
-    if args.install_launchd:
-        install_launchd()
-    elif args.uninstall_launchd:
-        uninstall_launchd()
+    if args.install_launchd or args.uninstall_launchd:
+        from harness_lib import launch_agents as agents      # here, because its imports would slow the digest down
+        if args.install_launchd:
+            agents.install_daily(agents.DIGEST_LABEL, ["--scheduled"], 8, 30, harness_home("digest", "launchd.log"))
+        else:
+            agents.uninstall(agents.DIGEST_LABEL)
     else:
         data, text = digest(time.time())
         if args.json:
