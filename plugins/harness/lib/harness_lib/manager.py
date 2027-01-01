@@ -62,7 +62,7 @@ QUERY = """query($owner: String!, $name: String!, $endCursor: String) {
     issues(states: OPEN, first: 100, after: $endCursor) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number title url createdAt
+        number title url createdAt body
         labels(first: 30) { nodes { name } }
         blockedBy(first: 50) { nodes { number state } }
         subIssuesSummary { total completed }
@@ -638,6 +638,10 @@ def _listing(evening=False, github=None):
     for item in needs:
         if item["kind"] in ("run", "chat"):
             item["command"] = f"harness-manager watch {item['number']}"
+    lines_out, projects_out, rest_out = manager_state.pass_reasons(at)      # of the last pass of the queue (#921)
+    for row in tickets:
+        why = lines_out.get(order_name(row), projects_out.get(row["project"], rest_out))
+        row["why"] = clean(why) or None
     hours = machine.ticket_hours()
     footer = {"hours": None if hours is None else round(startable * hours, 1), "workers": machine.workers(),
               "usage": manager_usage.left(at)}
@@ -823,8 +827,9 @@ def render(data, room=None, columns=None, notes=()):
         if rows:
             rows[0].insert(0, f"  {tool.capitalize()}")
         running += rows
+    following = [[line_of(row, shortened(row["why"] or "", WIDTH))] for row in data["next"]]
     parts = [("Needs you", needs, None), ("Running", running, None),
-             (f"Next, queue {'on' if data['queue_on'] else 'off'}", [[line_of(row)] for row in data["next"]], SHOWN)]
+             (f"Next, queue {'on' if data['queue_on'] else 'off'}", following, SHOWN)]
     offers = []
     for row in data["proposals"]:
         line = line_of(row, row["command"])

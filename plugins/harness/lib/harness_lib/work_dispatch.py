@@ -1023,12 +1023,15 @@ def alert_at_limit(repo, numbers, exhausted):
             exhausted.append(_watchdog_exhausted(repo, latest_runs(ours)[n], tries_to_limit(repo, ours, n), False))
 
 
-def watchdog_dispatch(repo, driver, args, inactive, only=None, save_run_fn=None):
+def watchdog_dispatch(repo, driver, args, inactive, only=None, save_run_fn=None, check=None):
     """Start a project's ready tickets, or the tickets `only`, as the watchdog does: on `driver`, or on the one that
-    _resolve_watchdog_venue takes instead. (The venue, dispatch_repo's result, whether a start failed.)"""
+    _resolve_watchdog_venue takes instead. (The venue, dispatch_repo's result, whether a start failed.) `check` gets the
+    venue before anything is reserved, and raises a Problem when nothing may start there (#921)."""
     records = load_runs(strict=True)
     venue, driver_from = _resolve_watchdog_venue(repo, driver, records, dry_run=False)
     dispatch_budget(venue)
+    if check:
+        check(venue)
     start = argparse.Namespace(only=only, after=None, venue=venue, api=False, max=args.max, all_projects=False,
                                dry_run=False, json=True, skip_local=False, defer_after=False, handoff=None,
                                handoff_deadline=None, driver_from=driver_from, sweep_ticket=None)
