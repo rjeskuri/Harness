@@ -383,6 +383,17 @@ class PermsSyncTest(PermsHome):
             self.codex_rules.read_text(encoding="utf-8").splitlines(),
         )
 
+    def test_harness_golden_is_a_default_rule(self):
+        self.ok("sync", "--json")
+        codex = self.codex_rules.read_text(encoding="utf-8").splitlines()
+        for cli, rule, rules in (
+            ("claude", "Bash(harness-golden:*)", self.entries("claude", "allow")),
+            ("gemini", "command(harness-golden)", self.entries("gemini", "allow")),
+            ("codex", 'prefix_rule(pattern=["harness-golden"], decision="allow")', codex),
+        ):
+            with self.subTest(cli=cli):
+                self.assertIn(rule, rules)
+
     def test_a_forgotten_rule_stays_gone(self):
         self.share("just", "make lint", "make linter")
         for rule in ("just", "make lint"):  # one word and two: Claude spells them differently

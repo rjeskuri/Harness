@@ -93,6 +93,7 @@ DEFAULT_ALLOW = (
     "harness-work",
     "harness-red",
     "harness-bugs",
+    "harness-golden",
     "harness-gpt architect",
     "harness-gpt repo-review",
     "harness-gpt discover",
