@@ -323,19 +323,19 @@ def show(path, number, public=False):
 
 
 @contextmanager
-def _lock(path):
-    """One writer at a time: a lock on the list's folder, made when missing."""
+def lock(path):
+    """One writer at a time: a lock on the folder of the file `path`, made when missing."""
     folder = os.path.dirname(path)
     try:
         os.makedirs(folder, exist_ok=True)
-        lock = os.open(folder, os.O_RDONLY)
+        handle = os.open(folder, os.O_RDONLY)
     except OSError as err:
         raise Problem(f"cannot open {folder}: {err.strerror or err}") from None
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(handle, fcntl.LOCK_EX)
         yield
     finally:
-        os.close(lock)
+        os.close(handle)
 
 
 def _append(lines, noted, heading=HEADING):
@@ -401,7 +401,7 @@ def add(path, text, *, at=None, ticket=None, private=False):
     by hand get their id and date in the same write."""
     text, at = _checked(text, at)
     day = today()
-    with _lock(path):
+    with lock(path):
         lines, entries, _patterns = _load(path)
         typed = _give_ids(lines, entries)
         wanted = {"date": day, "ticket": ticket, "at": at, "review": False, "text": text}
@@ -519,7 +519,7 @@ def summary(common_dir, today):
 def nothing_new(path, fresh=False):
     """Whether there is nothing to ask a grouper: no line is open, or the open ones are those that the last success
     left; with `fresh`, there is no line at all. That is a success too and is noted, but makes no file."""
-    with _lock(path):
+    with lock(path):
         lines, entries, patterns = _load(path)
         ids = {entry["id"] for entry in _open(entries, patterns).values()}
         if fresh:
@@ -536,7 +536,7 @@ def nothing_new(path, fresh=False):
 
 def note_failure(path, reason):
     """Write `Failed: <time> <reason>` under the `Grouped:` line and change nothing else; how many lines are open."""
-    with _lock(path):
+    with lock(path):
         lines, entries, patterns = _load(path)
         _head, grouped, _failed = _notes(lines)
         _set_notes(lines, ([] if grouped is None else [lines[grouped]]) + [f"Failed: {now()} {reason}"])
@@ -548,7 +548,7 @@ def request(path, fresh=False):
     """What a grouper gets: the patterns, but for the topics, each with up to EXAMPLES of its lines, and every open
     line, with `not` for the patterns it was taken out of; with `fresh` no pattern and every line, without that mark.
     Lines typed by hand get their id first."""
-    with _lock(path):
+    with lock(path):
         lines, entries, patterns = _load(path)
         if _give_ids(lines, entries):
             _write(path, lines)
@@ -571,14 +571,15 @@ def read_answer(file):
         raise Problem(f"cannot read the answer {redact(file)}: {err.strerror or err}") from None
 
 
-def _parsed(text):
+def parsed(text):
+    """What an answer's JSON `text` holds."""
     try:
         return json.loads(text)
     except (ValueError, RecursionError) as err:
         raise Problem(f"the answer is not JSON: {err}") from None
 
 
-def _text(value, limit, what):
+def answer_text(value, limit, what):
     """An answer's text `value` as it is written, on one line; Problem, without the value, for one that must not be."""
     text = one_line(value) if isinstance(value, str) else ""
     if not text:
@@ -594,7 +595,7 @@ def _text(value, limit, what):
 
 def _answer(text):
     """The answer in `text`, an object with the lists `lines` and `new`; what they hold is not checked yet."""
-    answer = _parsed(text)
+    answer = parsed(text)
     if not isinstance(answer, dict) or not all(isinstance(answer.get(key), list) for key in ("lines", "new")):
         raise Problem("the answer is not an object with the lists `lines` and `new`")
     return answer
@@ -608,7 +609,7 @@ def _new_patterns(items):
         key = item.get("key") if isinstance(item, dict) else None
         if not isinstance(key, str) or key in found:
             raise Problem(f"new pattern {place} has no key of its own")
-        found[key] = {field: _text(item.get(field), limit, f"the {field} of new pattern {place}")
+        found[key] = {field: answer_text(item.get(field), limit, f"the {field} of new pattern {place}")
                       for field, limit in (("title", TITLE_LIMIT), ("change", CHANGE_LIMIT))}
     return found
 
@@ -658,7 +659,7 @@ def group(path, text, fresh=False, sent=None):
     {"grouped", "new_patterns": [number], "open", "skipped", "left_out": [{"title", "why"}]}."""
     answer, stamp = _answer(text), now()
     new = _new_patterns(answer["new"])
-    with _lock(path):
+    with lock(path):
         lines, entries, patterns = _load(path)
         _give_ids(lines, entries)
         was_open, kept = _open(entries, patterns), {} if fresh else patterns
@@ -718,7 +719,7 @@ def _regrouped(lines, moved, into, added, freed, fresh, note):
 def _result(text):
     """The checked result in `text`, {"verdict", "keep", "change", "places", "tickets"}: `keep` None without one, the
     `change` "" for a topic without one. Problem, without the value, for the first thing in it that must not be."""
-    result = _parsed(text)
+    result = parsed(text)
     verdict = result.get("verdict") if isinstance(result, dict) else None
     if verdict not in ("real", "partly", "topic"):
         raise Problem("the answer is not an object with the `verdict` real, partly or topic")
@@ -730,11 +731,12 @@ def _result(text):
             raise Problem("the answer's `keep` is not a list of line ids")
         if len(set(keep)) < len(keep):
             raise Problem("the answer's `keep` names a line twice")
-    change = "" if verdict == "topic" and change in (None, "") else _text(change, CHANGE_LIMIT, "the answer's change")
+    change = ("" if verdict == "topic" and change in (None, "")
+              else answer_text(change, CHANGE_LIMIT, "the answer's change"))
     places, tickets = ([] if result.get(key) is None else result[key] for key in ("places", "tickets"))
     if not isinstance(places, list) or not all(isinstance(place, dict) for place in places):
         raise Problem("the answer's `places` is not a list of objects")
-    places = [{key: _text(place.get(key), WHY_LIMIT, f"the `{key}` of place {n}") for key in ("at", "why")}
+    places = [{key: answer_text(place.get(key), WHY_LIMIT, f"the `{key}` of place {n}") for key in ("at", "why")}
               for n, place in enumerate(places, 1)]
     for n, place in enumerate(places, 1):
         if not re.fullmatch(".+:[0-9]+", place["at"]):
@@ -781,7 +783,7 @@ def checkable(path, number):
         raise Problem(f"pattern {number} has no line to check")
     if all(entry["id"] for entry in pattern["lines"]):
         return pattern
-    with _lock(path):
+    with lock(path):
         lines, entries, _patterns = _load(path)
         if _give_ids(lines, entries):
             _write(path, lines)
@@ -805,7 +807,7 @@ def check(path, number, text, asked=None, tickets=None):
     if tickets is not None:
         result["tickets"] = [n for n in result["tickets"] if n in tickets]
     found = _existing(os.path.dirname(os.path.dirname(path)), result["places"])
-    with _lock(path):
+    with lock(path):
         lines, entries, patterns = _load(path)
         pattern = _numbered(patterns, number)
         if asked and (_content(asked["title"], asked["change"], asked["lines"])
@@ -849,7 +851,7 @@ def _note(path, number, key, mark=""):
     """Store `<key>: <today> <mark><lines>` with pattern `number`, in place of an earlier one; {"number", "date",
     "count"}. Its lines typed by hand get their date now, because a later one would make them count as come back after
     a fix."""
-    with _lock(path):
+    with lock(path):
         lines, entries, patterns = _load(path)
         pattern, day = _numbered(patterns, number), today()
         _give_ids(lines, entries)
@@ -901,7 +903,7 @@ def sync_ticket(common_dir, ticket, rounds):
             if body not in gone:
                 found.setdefault(text_sha256(f"{ticket}\n{body}")[:8], (f, rnd))
     path = _list_path(common_dir)
-    with _lock(path):
+    with lock(path):
         lines, entries, _patterns = _load(path)
         noted, new = {entry["id"] for entry in entries.values()}, []
         for bug, (f, rnd) in found.items():
