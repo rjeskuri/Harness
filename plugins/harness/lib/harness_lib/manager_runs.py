@@ -10,6 +10,7 @@ Standard library only; works with the python3 from Xcode's command line tools (3
 
 from __future__ import annotations
 
+import glob
 import json
 import os
 import statistics
@@ -30,6 +31,18 @@ def ticket_record(main, n):
     """The record of ticket `n` of the main checkout `main`; {} without one."""
     record = read_json(harness_home("repos", path_key(main), "tickets", f"{n}.json"))
     return record if isinstance(record, dict) else {}
+
+
+def chat_plans(main, chats):
+    """{epic: (the chat, how many tickets, how many open questions)} of the plans (#942) that one of `chats`, by their
+    short ids, created for the main checkout `main`, from what `harness-board plan apply` keeps of each. One that is
+    not whole on GitHub yet is left out."""
+    found, folder = {}, harness_home("repos", path_key(main), "plans")
+    for path in glob.glob(os.path.join(glob.escape(folder), "*.json")) if chats else []:
+        plan = read_json(path)
+        if isinstance(plan, dict) and plan.get("whole") and plan.get("session") in chats:
+            found[plan["epic_number"]] = (plan["session"], len(plan["task_numbers"]), plan["open_questions"])
+    return found
 
 
 def limit_reset(short):
@@ -172,13 +185,15 @@ class Machine:
 
     def chats(self, mains):
         """{main checkout: {"works", "waits", "ended"}}, the background sessions in it, each part a list of (session,
-        when it ended or None); under None those in any other folder. The session of a run is no chat. One that will
-        work after a usage limit works; `ended` has those that ended in the last 24 hours."""
-        runs = {str(record.get("bg_id")) for main in mains for record in self.records.get(main, [])}
+        when it ended or None); under None those in any other folder. The session of a run is no chat, nor is the one
+        of a task whose plan is created (#942). One that will work after a usage limit works; `ended` has those that
+        ended in the last 24 hours."""
+        others = {str(record.get("bg_id")) for main in mains for record in self.records.get(main, [])}
+        others |= {task["bg_id"] for task in self.agents.tasks if task.get("plan")}
         found, since = {main: {"works": [], "waits": [], "ended": []} for main in [*mains, None]}, now() - RECENT
         for short, session in self.sessions.items():
             state, end = session.get("state"), None
-            if session.get("kind") != "background" or short in runs:
+            if session.get("kind") != "background" or short in others:
                 continue
             if state in ACTIVE_STATES or self.resets.get(short):
                 part = "works"

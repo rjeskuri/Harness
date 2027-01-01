@@ -341,7 +341,10 @@ def dispatch_budget(venue):
 
 def chat_state(task, agents):
     """`working`, `waiting` or `ended`: the chat of one of the manager's tasks (#917). One that Claude does not list
-    has ended. When Claude does not answer, one that is not known to have ended works."""
+    has ended, and so has one whose plan is created (#942), also while it still works. When Claude does not answer,
+    one that is not known to have ended works."""
+    if task.get("plan"):
+        return "ended"
     if not task["bg_id"]:
         return "working" if task["state"] == "starting" else "ended"
     listing = agents.get()
@@ -365,7 +368,7 @@ def active_runs(records, inactive):
         return before is None or any(before.get(key) != task.get(key) for key in ("bg_id", "started_at"))
     return {**{r["id"]: r for r in records if not r.get("ended_at") and inactive.get(r["id"]) != r},
             **{t["id"]: t for t in manager_state.tasks()
-               if (t["bg_id"] or t["state"] == "starting") and started_since(t)}}
+               if (t["bg_id"] or t["state"] == "starting") and not t.get("plan") and started_since(t)}}
 
 
 def positive_limit(value):

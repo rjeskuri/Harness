@@ -29,7 +29,7 @@ from harness_lib.cli import Problem, warn
 from harness_lib.drivers import DATA_OPT_INS, PROVIDER_NAMES, active_cli, data_refusal
 from harness_lib.gh import GhBatch, gh_binary, gh_exe
 from harness_lib.issues import Issues, Rest
-from harness_lib.manager_runs import Machine, last_answer, ticket_record
+from harness_lib.manager_runs import Machine, chat_plans, last_answer, ticket_record
 from harness_lib.merge_rule import main_env
 from harness_lib.owner_comments import (MARKER, NEEDS_INPUT, author_login, fetch, is_question, question_text,
                                         replies_since)
@@ -110,12 +110,12 @@ class Board:
     """One project's open issues and pull requests, sorted: `needs` (its Needs you items, each as (what it is sorted
     by, item)), `next` (the numbers of the tickets that can start), `waiting` (for each ticket that waits, the tickets
     it waits for) and `active` (how many tickets are approved, parked or wait for an answer). `main` is its main
-    checkout, `pages` and `prs` what GitHub answered. A ticket has at most one item: what it asks, else its pull
-    request, else its close."""
+    checkout, `pages` and `prs` what GitHub answered, `plans` what planned() was given. A ticket has at most one item:
+    what it asks, else its pull request, else its close, else its plan."""
 
     def __init__(self, project, main, pages, prs):
         self.name, self.path, self.main, self.needs = project.name, project.path, main, []
-        self.pages, self.prs = pages, prs
+        self.pages, self.prs, self.plans = pages, prs, {}
         self.login = pages[0]["data"]["viewer"]["login"].casefold()
         self.issues = {i["number"]: i for page in pages for i in page["data"]["repository"]["issues"]["nodes"]}
         self.labels = {n: label_names(self.issues[n]) for n in sorted(self.issues)}
@@ -231,6 +231,16 @@ class Board:
         else:
             return
         self.add("close", n, self.issues[n], what, "yes: close it", command, f"closes #{n}")
+
+    def planned(self, plans):
+        """The plans (#942) of chats that the manager started, as chat_plans gives them: each that is still proposed.
+        The pane calls this again for the same board."""
+        self.plans.update(plans)
+        for n, (_, tickets, questions) in sorted(plans.items()):
+            if "status:proposed" in self.labels.get(n, ()):
+                self.add("plan", n, self.issues[n], f"a plan with {counted(tickets, 'ticket')}"
+                         + (f" and {counted(questions, 'open question')}" if questions else ""), "yes: approve it",
+                         self.command(f"promote {n}"), f"approves #{n} and its tickets")
 
     def pull(self, pr):
         """A ready pull request of the owner's that only he lands, by its own label or its ticket's."""
@@ -443,13 +453,13 @@ def ended_chat(row, session, end):
 
 
 def task_row(name, task):
-    """The row of a stored task (#917) in the project `name`: it waits for a place, or its start was never confirmed."""
+    """The row of a stored task (#917) in the project `name`: it waits for a place, or has ended (ended_task)."""
     return {"id": f"task:{clean(task['id'])}", "kind": "task", "project": name, "ticket": None,
             "title": clean(task["words"])}
 
 
-def unconfirmed_task(name, task):
-    """The row of Done of a task that ended without a chat."""
+def ended_task(name, task):
+    """The row of Done of a task whose start was never confirmed, or whose plan is created (#942)."""
     row = task_row(name, task)
     return {**row, "id": f"done:{row['id']}", "tool": "claude", "stage": None, "started_at": task.get("started_at"),
             "resets_at": None, "ended_at": task["ended_at"], "result": clean(task["result"])}
@@ -505,6 +515,11 @@ def _listing(evening=False, github=None):
             kept.add(folder)
         live, issues, shown = machine.live(main), board.issues if board else {}, set()
         if board and not hold:
+            # Another tool does not get what a chat of another project, which can be private, said of its plan.
+            board.planned(chat_plans(main, {task["bg_id"] for task in stored
+                                            if task["bg_id"] and (not tool or task["path"] == main)}))
+            watch_by_obj.update((id(item), ("attach", clean(board.plans[item["ticket"]][0])))
+                                for _, item in board.needs if item["kind"] == "plan")
             shown = board.asked()
             needs += [(order, folder, item) for order, item in board.needs]
             tickets += [((1, "priority:high" not in board.labels[n]), folder,
@@ -521,7 +536,7 @@ def _listing(evening=False, github=None):
                  if task["state"] == "waiting"]
         tickets += [] if hold else waits
         ends = [(task, parse_iso(task.get("ended_at"))) for task in mine if task["state"] == "ended"]
-        done += [(-end.timestamp(), folder, unconfirmed_task(name, task)) for task, end in ends
+        done += [(-end.timestamp(), folder, ended_task(name, task)) for task, end in ends
                  if end and task.get("result") and end > at - RECENT]
 
         # A hold takes away what asks for the owner, not what runs or ran; its chats and its tasks are only counted.
@@ -812,14 +827,18 @@ def render(data, room=None, columns=None, notes=()):
     return "\n".join(cut(line, columns) for line in lines)
 
 
-def full_text(row, path):
+def full_text(row, path, chat):
     """The whole text behind a row of the list, whose project is in the folder `path`. For a question, a parking and an
     `ops` ticket that is the owner's newest such comment, for any other ticket, or without that comment, its body. A
-    pull request without a ticket has its own body, a stored task its words."""
+    pull request without a ticket has its own body, a stored task its words, a plan the last answer of its `chat`, or
+    its body without one."""
     if row["kind"] == "task":
         return row["title"]
     if row["kind"] == "chat":
         return last_answer(row["id"].split("chat:")[1].split(":")[0])[2]
+    said = last_answer(chat)[2] if row["kind"] == "plan" else ""
+    if said:
+        return said
     n = row["ticket"] or row["pr"]
     issue = Issues(Rest(path)).view(n, "body,labels")
     if issue is None:
@@ -836,7 +855,7 @@ def full_text(row, path):
 
 def show(number):
     """What `harness-manager show` prints: (the text behind the number, the line about what was left out or "")."""
-    data = listing()
+    data, targets = _listing()
     note = left_out_line(data)
     row = next((row for key in ("needs_you", "running", "next", "proposals", "done") for row in data[key]
                 if row["number"] == number), None)
@@ -845,5 +864,6 @@ def show(number):
         raise Problem(". ".join(filter(None, (f"no item of the list has the number {number}",
                                               unread and f"Not read: {unread}", note))))
     # Two projects can have one name, so the folder is the one that the number belongs to.
-    text = "\n".join(clean_lines(full_text(row, manager_state.folder_behind(number)))).strip("\n")
+    _, chat = targets.get(number, (None, None))
+    text = "\n".join(clean_lines(full_text(row, manager_state.folder_behind(number), chat))).strip("\n")
     return f"{line_of(row).strip()}\n\n{text or 'It has no text.'}", note

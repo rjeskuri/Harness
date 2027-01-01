@@ -24,7 +24,8 @@ def path_of(name):
 def _whole_task(task):
     return (isinstance(task, dict) and task.get("state") in TASK_STATES and task.get("kind") in ("code", "task")
             and all(isinstance(task.get(key), str) for key in ("project", "path", "words"))
-            and isinstance(task.get("bg_id") or "", str) and parse_iso(task.get("at")) is not None)
+            and isinstance(task.get("bg_id") or "", str) and isinstance(task.get("plan") or {}, dict)
+            and parse_iso(task.get("at")) is not None)
 
 
 def stored_tasks(tell=False):
