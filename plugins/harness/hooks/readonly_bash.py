@@ -1,11 +1,20 @@
 #!/usr/bin/env python3
-"""PreToolUse hook (matcher: Bash): keeps the reviewer and researcher agents read-only.
+"""PreToolUse hook (matcher: Bash): keeps the planner, reviewer and researcher agents read-only,
+and the commands of harness-manager that change something in the manager chat (#916).
 
 Plugin subagents ignore the `hooks` frontmatter field, so this guard ships in the plugin's
-hooks/hooks.json and runs before every Bash call, but acts only when the hook input's
-`agent_type` is harness:reviewer or harness:researcher (or reviewer or researcher, for
-copies of those agents outside the plugin). The field is absent in the main session, so
-the main session and every other agent pass through untouched.
+hooks/hooks.json and runs before every Bash call. What it refuses depends on the hook input's
+`agent_type`, which is absent in the main session (a name also counts without harness:, for
+copies of the agents outside the plugin):
+  - harness:manager without an `agent_id`, the manager chat: everything but one plain command,
+    harness-manager or harness-board show, ready, board or answers (harness_lib.shellwalk,
+    parse_plain_manager_command);
+  - every other session and subagent: a harness-manager command other than list, show, open,
+    watch and the bare tool, also behind a wrapper, a child shell, find -exec, python or the
+    run or exec of a package tool. A manager subagent is held to the manager chat's rule too;
+  - harness:planner, harness:reviewer and harness:researcher, the guarded agents: also a
+    command that changes something, as below.
+Every other command of the main session and of the other agents passes through untouched.
 
 For a guarded agent it splits the command into simple commands (on &&, ||, ;, |, &,
 newlines and parentheses, and inside $(...), backticks, sh -c strings and find -exec) and
@@ -89,11 +98,13 @@ try:
         command_words,
         is_manager_agent,
         is_manager_chat,
+        option_at,
         parse_plain_manager_command,
         split_command,
         stdin_program,
     )
     from harness_lib.hookio import deny, read_input, run_fail_open
+    from harness_lib.programs import WRAPPER_VALUES
 except Exception as exc:  # fail open, like the __main__ wrapper below: one line, exit 0
     sys.stderr.write(f"readonly_bash.py: cannot load harness_lib from {_LIB}: {' '.join(str(exc).split())}\n")
     sys.exit(0)
@@ -511,9 +522,28 @@ def refusal(command: str, depth: int = 0, void: str = "") -> tuple[str, str] | N
 # ---------- manager guard ----------
 
 
+PYTHON_VALUE_OPTIONS = {"-c", "-m", "-W", "-X", "--check-hash-based-pycs"}
+
+
+def _after_options(args: list[str], valued: set[str]) -> list[str]:
+    """`args` from the first word on that is no option and no value of an option in `valued`; [] behind a -c or -m in
+    `valued` (python's): what follows its value are the arguments of that code or module."""
+    k = 0
+    while k < len(args) and args[k].startswith("-") and args[k] != "-":
+        option, _, k = option_at(args, k, valued)
+        if option in ("-c", "-m"):
+            return []
+    return args[k:]
+
+
 def _manager_words_refusal(words: list[str], depth: int, *, via_xargs: bool = False) -> str | None:
     """Why `words` invokes a mutating `harness-manager` command in a non-manager session, or None."""
     name, args = os.path.basename(words[0]), words[1:]
+    if PYTHON.match(name):
+        script = _after_options(args, PYTHON_VALUE_OPTIONS)
+        if not script or os.path.basename(script[0]) != "harness-manager":
+            return None  # another program, whose arguments may name the tool
+        name, args = "harness-manager", script[1:]
     if name == "harness-manager":
         if not args:
             if via_xargs:
@@ -541,13 +571,11 @@ def _manager_words_refusal(words: list[str], depth: int, *, via_xargs: bool = Fa
                     return why
         return None
     if name in PACKAGE_TOOLS:
-        plain = [a for a in args if not a.startswith("-")]
-        if plain[:1] in (["run"], ["exec"]):
-            rest = args[args.index(plain[0]) + 1 :]
-            while rest and rest[0].startswith("-"):
-                rest = rest[1:]
-            sub_words = command_words(rest)
-            return _manager_words_refusal(sub_words, depth + 1) if sub_words else None
+        valued = WRAPPER_VALUES.get(name, set())
+        rest = _after_options(args, valued)
+        if rest[:1] in (["run"], ["exec"]):
+            sub_words = command_words(_after_options(rest[1:], valued))
+            return _manager_words_refusal(sub_words, depth + 1, via_xargs=via_xargs) if sub_words else None
         return None
     if name in SHELLS or name == "eval":
         if name == "eval":

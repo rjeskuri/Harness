@@ -43,6 +43,9 @@ ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 NUMBER = re.compile(r"\d+(\.\d+)?[smhd]?$")
 PYTHON = re.compile(r"python[0-9.]*$")
 SED_IN_PLACE = re.compile(r"-[nrsuzE]*i|--in-place(=|$)")
+# A $ or $+ that zsh 5.9 leaves as it is, by what follows, bare or in double quotes; any other may expand.
+LITERAL_DOLLAR = re.compile(r"""\$\+?(?=[ \t\n,./:%'"\]});<>&|\\]|\Z)""")
+DOLLAR_NAME = re.compile(r"\$(?:[=~^+#]*\w+|.?)", re.S)  # $name, $1 or $=name, else $ and a character: $?
 HEREDOC_START = re.compile(r"""(?<!<)<<(-?)[ \t]*((?:\\.|'[^']*'|"[^"]*"|[^\s;|&()<>'"\\])+)""", re.S)
 HASH_IN_PATTERN = re.compile(r"(?<=\()#[^\s'\"]*\)")  # (#i), (#) or (#|x), no comment
 ANSI_QUOTED = re.compile(r"\$'((?:[^'\\]|\\.)*)'?", re.S)  # $'...'
@@ -451,13 +454,29 @@ def is_manager_chat(data: dict) -> bool:
     return is_manager_agent(data.get("agent_type")) and not has_id
 
 
+def dollar_refusal(text: str, i: int) -> str | None:
+    """Why the `$` at text[i], unescaped and outside single quotes, is refused, naming what zsh would expand; None for
+    one that LITERAL_DOLLAR knows zsh leaves as it is."""
+    if LITERAL_DOLLAR.match(text, i):
+        return None
+    if text.startswith("$[", i):
+        return f"arithmetic expansion {text[i : i + 40]!r} is not allowed"
+    if text.startswith(("$(", "${"), i):
+        kind = "command substitution" if text[i + 1] == "(" else "expansion"
+        if text.startswith("$((", i):
+            kind = "arithmetic expansion"
+        return f"{kind} {text[i : closing(text, i + 1, MAX_DEPTH) + 1][:60]!r} is not allowed"
+    return f"expansion {DOLLAR_NAME.match(text, i).group()[:60]!r} is not allowed outside single quotes"
+
+
 def parse_plain_manager_command(command: str) -> tuple[list[str] | None, str | None]:
     """Strict quote-aware parser for one plain command allowed in the manager chat:
     `harness-manager` with any words, or `harness-board` whose first argument is one of
-    `show`, `ready`, `board`, `answers`. Allows literal shell punctuation and backticks /
-    `$(...)` inside single quotes (and escaped backticks inside double quotes), and rejects
+    `show`, `ready`, `board`, `answers`. Allows literal shell punctuation, backticks and `$`
+    inside single quotes (and escaped backticks and `$` inside double quotes), and rejects
     any second command, pipe, subshell, brace group/expansion, redirection, substitution,
-    leading assignment, wrapper/keyword, or disallowed binary/subcommand.
+    other `$` that zsh may expand, leading assignment, wrapper/keyword, or disallowed
+    binary/subcommand.
 
     Returns `(words, None)` when allowed, else `(None, reason)` naming the rejected part.
     """
@@ -528,13 +547,8 @@ def parse_plain_manager_command(command: str) -> tuple[list[str] | None, str | N
                     end = text.find("`", j + 1)
                     snippet = text[j : (end + 1 if end >= 0 else n)][:60]
                     return None, f"command substitution {snippet!r} is not allowed"
-                elif text.startswith("$(", j):
-                    end = closing(text, j + 1, MAX_DEPTH)
-                    snippet = text[j : min(end + 1, n)][:60]
-                    kind = "arithmetic expansion" if text.startswith("$((", j) else "command substitution"
-                    return None, f"{kind} {snippet!r} is not allowed"
-                elif text.startswith("$[", j):
-                    return None, f"arithmetic expansion {text[j : j + 40]!r} is not allowed"
+                elif text[j] == "$" and (why := dollar_refusal(text, j)):
+                    return None, why
                 else:
                     buf.append(text[j])
                     j += 1
@@ -554,13 +568,8 @@ def parse_plain_manager_command(command: str) -> tuple[list[str] | None, str | N
             end = text.find("`", i + 1)
             snippet = text[i : (end + 1 if end >= 0 else n)][:60]
             return None, f"command substitution {snippet!r} is not allowed"
-        elif text.startswith("$(", i):
-            end = closing(text, i + 1, MAX_DEPTH)
-            snippet = text[i : min(end + 1, n)][:60]
-            kind = "arithmetic expansion" if text.startswith("$((", i) else "command substitution"
-            return None, f"{kind} {snippet!r} is not allowed"
-        elif text.startswith("$[", i):
-            return None, f"arithmetic expansion {text[i : i + 40]!r} is not allowed"
+        elif c == "$" and (why := dollar_refusal(text, i)):
+            return None, why
         elif c in "<>" and text.startswith("(", i + 1):
             end = closing(text, i + 1, MAX_DEPTH)
             snippet = text[i : min(end + 1, n)][:60]
