@@ -26,10 +26,9 @@ from harness_lib.fleet import ACTIVE_STATES, WAITING_STATES
 from harness_lib.manager_chats import own_session_ids
 from harness_lib.manager_runs import last_answer
 from harness_lib.manager_state import field, save_task, tasks, update
-from harness_lib.reviews import shortened
 from harness_lib.text import first_line, harness_home, one_line, parse_iso, session_folder
-from harness_lib.work_core import REASON_MAX, dispatch_lock, iso, now, warn
-from harness_lib.work_dispatch import _alert_once as alert_once, chat_state, stop_refusal
+from harness_lib.work_core import dispatch_lock, iso, now, warn
+from harness_lib.work_dispatch import chat_state, stop_refusal
 from harness_lib.work_roles import stop_ticket_roles
 from harness_lib.work_runs import (end_run, gemini_agy_log_path, is_bg, is_gemini, record_repo, refusal_reset, reserved,
                                    run_live, save_run, session_refusal, session_transcript, stop_bg, stop_open)
@@ -41,8 +40,9 @@ REASON = f"wrote nothing for {SILENT} minutes"
 
 def free_places(records, agents):
     """Free the places of hung workers among the run `records` and the manager's tasks, and first finish the stops that
-    an earlier tick left open: [{"line", "why", "stopped"}]. `records` and `agents` are the tick's and are kept up to
-    date. What could not be stopped has one warning and is tried again by the next tick."""
+    an earlier tick left open: [{"line", "why", "stopped"}], and for a run what stop_run adds. `records` and `agents`
+    are the tick's and are kept up to date. What could not be stopped has one warning and is tried again by the next
+    tick."""
     at, repos = now().replace(microsecond=0), {}
     rows = [stop_run(record, repos, agents) for record in records if stop_open(record)]
     known, counts, runs, chats = field("silence.json", "runs"), {}, [], []
@@ -166,15 +166,12 @@ def session_state(short, agents):
 # --------------------------------------------------------------- stopping
 def stop_run(record, repos, agents):
     """Stop the worker of a closed run and then the live roles of its ticket, which would keep the ticket from a new
-    run. Only then is the stop no longer open. Its row of the report."""
-    n, why = record["ticket"], None
+    run. Only then is the stop no longer open. Its row: for the report, and for the notification of the tick (#941)
+    the `run` and what it `asked`."""
+    n, why, asked = record["ticket"], None, ""
     line = f"{os.path.basename(record['repo'])}#{n}"
-    if record["outcome"] == "error":
-        asked = ""
-        if is_bg(record) and session_state(record["bg_id"], agents) in WAITING_STATES:
-            asked = first_line(last_answer(record["bg_id"])[2])
-        alert_once(f"{record['id']}:hung", "Harness: hung run ended",
-                   shortened(f"{line} {record['error']}" + (f". It asked: {asked}" if asked else ""), REASON_MAX))
+    if is_bg(record) and session_state(record["bg_id"], agents) in WAITING_STATES:
+        asked = first_line(last_answer(record["bg_id"])[2])
     try:
         if run_live(record, agents):
             why = stop_refusal(record)
@@ -188,7 +185,7 @@ def stop_run(record, repos, agents):
     except (Problem, OSError) as err:
         why = one_line(err)
         warn(f"watchdog: {line} is not stopped, the next tick tries again: {why}")
-    return {"line": line, "why": record.get("error"), "stopped": why is None}
+    return {"line": line, "why": record.get("error"), "stopped": why is None, "run": record["id"], "asked": asked}
 
 
 def stop_chat(task, agents):

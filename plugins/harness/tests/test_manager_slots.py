@@ -3,7 +3,7 @@ that is stuck on a usage limit whose reset has passed, and ends a run or a chat 
 
     python3 -m unittest discover -s plugins/harness/tests -p test_manager_slots.py
 
-The fixtures are in manager_support.py (QueueTest): this Mac has two places, `placed` turns the queue on, and a tick is
+The fixtures are in manager_support.py (SlotsTest): this Mac has two places, `placed` turns the queue on, and a tick is
 at NOW unless a test says. A file is as old as `written` makes it. `silence` writes silence.json so that what it names
 has been silent for 119 minutes at NOW. `acts` has what the ticks did, in order: `stop b0000021` for a `claude stop`,
 and what was started as `launched` names it.
@@ -24,84 +24,18 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from manager_support import (  # noqa: E402
-    NOW, PLANNER, QueueTest, ago, ahead, answered, chat, epoch, moment, ready, session_id, setUpModule, task,
-    tearDownModule, watched_claude)
-from test_work_watchdog import FAKE_NOTIFY  # noqa: E402
-from work_support import (  # noqa: E402
-    BINS, SH, TOOL, executable, limited_transcript, prompted, read_text, usage_limit_refusal, write)
+    NOW, OLD, PLANNER, SlotsTest, ago, ahead, chat, epoch, moment, ready, session_id, setUpModule, task,
+    tearDownModule, written)
+from work_support import TOOL, limited_transcript, prompted, read_text, usage_limit_refusal, write  # noqa: E402
 
 __all__ = ["setUpModule", "tearDownModule"]
 
-OLD = ago(hours=3)              # when a hung worker wrote last
 TWO_HOURS = r"(?i)\b120\b|\btwo hours\b|\b2 ?h"     # in the reason of a silent worker
 ASKS = "Which date format should the importer write?"
 
-# In front of WATCHED_CLAUDE. Each `stop` adds a line to <FAKECLAUDE_LOG>.stops: the session, and the run records as
-# they were on disk then. With FAKECLAUDE_STOP_KILLS the watchdog dies there instead, and the session is not stopped.
-STOPPED_CLAUDE = """#!{python} -IS
-import glob, json, os, signal, sys
-argv = sys.argv[1:]
-if argv[:1] == ["stop"]:
-    if os.environ.get("FAKECLAUDE_STOP_KILLS"):
-        os.kill(os.getppid(), signal.SIGKILL)
-        sys.exit(1)
-    records = {{}}
-    for path in glob.glob(os.path.join(os.environ["HOME"], ".claude", "harness", "runs", "*.json")):
-        with open(path, encoding="utf-8") as fh:
-            records[os.path.basename(path)[:-len(".json")]] = json.load(fh)
-    with open(os.environ["FAKECLAUDE_LOG"] + ".stops", "a", encoding="utf-8") as fh:
-        fh.write(json.dumps([argv[-1], records]) + "\\n")
-os.execv({claude!r}, [{claude!r}] + argv)
-"""
-# ps, as the harness asks how long a process has run: longer than any run here, since HARNESS_NOW is not the real time.
-OLD_PROCESSES = f"""#!{SH}
-state=$(/bin/ps -o stat= -p "$4") || exit 1
-echo "$state 10-00:00:00"
-"""
 
-
-def slots_bin():
-    """The folder of this module's fakes, made once beside setUpModule's bins."""
-    folder = os.path.join(BINS["root"], "slotsbin")
-    if not os.path.isdir(folder):
-        executable(os.path.join(folder, "claude"),
-                   STOPPED_CLAUDE.format(python=sys.executable, claude=watched_claude()))
-        executable(os.path.join(folder, "terminal-notifier"), FAKE_NOTIFY)
-        executable(os.path.join(folder, "ps"), OLD_PROCESSES)
-    return folder
-
-
-def written(path, when, text=None):
-    """The file, last written at the stamp `when`."""
-    if text is not None:
-        write(path, text)
-    os.utime(path, (epoch(when),) * 2)
-    return path
-
-
-class ManagerSlots(QueueTest):
-    def setUp(self):
-        super().setUp()
-        self.claude = os.path.join(slots_bin(), "claude")
-        self.notify_log = os.path.join(self.tmp, "notify.log")
-        self.tool_env.update(NOTIFY_LOG=self.notify_log,
-                             PATH=os.pathsep.join([slots_bin(), self.env()["PATH"]]))
-
+class ManagerSlots(SlotsTest):
     # ----------------------------------------------------------- what is there
-    def transcript_path(self, short):
-        return os.path.join(self.home, ".claude", "projects", "-tmp-alpha", session_id(short) + ".jsonl")
-
-    def wrote(self, short, when, text="Reading the importer."):
-        """The session `short` said this at `when`, and has written nothing since."""
-        self.transcript(short, *answered("m1", when, text))
-        return written(self.transcript_path(short), when)
-
-    def session_run(self, ticket, when=OLD, text="Reading the importer."):
-        """A run of alpha's ticket in a background session that wrote last at `when`."""
-        run = self.run_of("alpha", ticket, ago(hours=5))
-        self.wrote(run["bg_id"], when, text)
-        return run
-
     def limited_run(self, ticket, hit, resets, *later):
         """A run of alpha's ticket whose session hit a usage limit at `hit`, and then came the entries `later`."""
         run = self.run_of("alpha", ticket, ago(hours=5))
@@ -117,26 +51,11 @@ class ManagerSlots(QueueTest):
         written(run["log"], OLD, "")
         return run, process
 
-    def silence(self, *keys, since=OLD, minutes=115, at=ago(minutes=4)):
-        """silence.json: these runs and chats wrote last at `since`, and at the last tick, at `at`, had been silent for
-        so many minutes."""
-        write(os.path.join(self.state, "silence.json"), json.dumps({"runs": {
-            key: {"written_at": since, "silent": minutes * 60, "at": at} for key in keys}}))
-
     # ----------------------------------------------------------- what happened
-    def record(self, run):
-        return self.read_json(os.path.join(self.runs_dir(), run["id"] + ".json"))
-
     def acts(self):
         names = iter(self.launched())
         return [f"stop {call['argv'][-1]}" if call["argv"][0] == "stop" else next(names)
                 for call in self.claude_calls() if call["argv"][0] == "stop" or "--bg" in call["argv"]]
-
-    def notifications(self):
-        """The text of each notification."""
-        if not os.path.exists(self.notify_log):
-            return []
-        return [" ".join(json.loads(line)) for line in read_text(self.notify_log).splitlines()]
 
     def assertRuns(self, *runs):
         """Nothing was stopped, and these runs have not ended."""
@@ -346,6 +265,7 @@ class ManagerSlots(QueueTest):
             self.sessions(self.session_of(run))
             self.silence(run["id"], minutes=116)
             self.tool_env["FAKECLAUDE_STOP_FAIL"] = "b0000021"
+            self.tick(now=ago(minutes=4))       # the first tick of a queue sends nothing (#941)
             for tries, minutes in ((1, 0), (2, 5)):
                 p = self.tick(now=ahead(minutes=minutes))
                 self.assertEqual(self.acts(), ["stop b0000021"] * tries)

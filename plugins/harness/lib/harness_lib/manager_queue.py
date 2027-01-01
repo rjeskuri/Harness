@@ -36,6 +36,7 @@ from harness_lib.work_dispatch import (_watchdog_repo as listed_repo, active_run
 from harness_lib.work_runs import Agents, claude_config_file, load_runs, of_repo, sweep
 
 FEW = 4     # a project with fewer open tickets cannot tell which files most of them name
+REUSE = 300     # seconds: a tick uses a younger reading of GitHub again (#941)
 
 
 def start_pass():
@@ -134,10 +135,19 @@ class Checks:
         return self.runners[main]
 
 
-def run_pass(args, agents, inactive, exhausted, save_run_fn=None):
+def recent_reading():
+    """The saved reading of GitHub, which can be the pane's, when it is less than REUSE seconds old, else None. As in a
+    new reading, a project that could not be read has no board."""
+    found = manager.saved_github(load_registry(), manager.asking_tool(), REUSE)
+    return found and {**found, "rows": [(project, None if why else board, why, at)
+                                        for project, board, why, at in found["rows"]]}
+
+
+def run_pass(args, agents, inactive, exhausted, save_run_fn=None, reuse=False):
     """One pass: {"started": [line], "not_started": [{"line", "why"}], "why"}, `why` being what ended the pass before
     the last line, else None. `args`, `agents`, `inactive` and `exhausted` are the tick's. `inactive` is from before its
-    first start, so whatever the tick has started counts as a worker. GitHub is read only when a place is free."""
+    first start, so whatever the tick has started counts as a worker. GitHub is read only when a place is free, and with
+    `reuse` only when there is no recent_reading()."""
     report = {"started": [], "not_started": [], "why": None}
     pressure_warned, opened, unread, checks = [], {}, {}, Checks(inactive)
 
@@ -204,7 +214,7 @@ def run_pass(args, agents, inactive, exhausted, save_run_fn=None):
         report["why"] = full()
         if not report["why"]:
             projects = {folder_of(project): project for project in load_registry()}
-            found = manager.listing()
+            found = manager.listing(github=recent_reading() if reuse else None)
             unread = {row["project"]: row["why"] for row in found["unread"]}
             report["why"] = take_lines()
     except (Problem, OSError) as err:
