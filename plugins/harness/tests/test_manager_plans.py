@@ -23,7 +23,7 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from manager_support import (  # noqa: E402
-    DARK, NOW, PLAN, PLANNER, SORT, TasksTest, ago, answered, chat, numbered, plan, proposed, ready, sections,
+    DARK, NOW, PLANNER, SORT, TasksTest, ago, answered, chat, numbered, plan, proposed, ready, sections,
     session_id, setUpModule, task, tearDownModule)
 from work_support import wait_for, write  # noqa: E402
 
@@ -49,11 +49,6 @@ class ManagerPlans(TasksTest):
         """starts.json with these tickets, each as (name, minutes before NOW)."""
         write(os.path.join(self.state, "starts.json"), json.dumps(
             [{"ticket": name, "at": ago(minutes=minutes)} for name, minutes in tickets]))
-
-    def launched(self):
-        """What each session was started for, in order: a ticket as `alpha#51`, a code task as its words."""
-        found = [(project, prompt, re.match(r"/harness:work (\d+)", prompt)) for project, prompt in self.started()]
-        return [f"{project}#{work[1]}" if work else prompt.replace(PLAN, "") for project, prompt, work in found]
 
     def run_session(self, ticket, state="working"):
         """The session of the run that was started for alpha's ticket, as Claude lists it."""
