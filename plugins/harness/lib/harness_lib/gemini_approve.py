@@ -24,11 +24,29 @@ from harness_lib.shellwalk import KEYWORDS
 UNREADABLE = re.compile(r"`|\$\(\(|\$\[|\$\{(?!\w+(?:\}|:-|[%#]))|(?:^|[\s;&|!{(])\(\(|<<-?\s*\$", re.M)
 UNKNOWN = re.compile(r"[$`*?[]|\{[^{}]*(?:,|\.\.)[^{}]*\}")  # a word the shell may turn into others
 EXPANDED = {"cmd_subst", "var_expand", "brace_expand", "unclosed_quote"}
-# What may stand before a command beside keywords: wrappers by their bare name, a time limit, settings that start nothing.
+# What may stand before a command beside keywords and assignments: wrappers by their bare name, a time limit.
 WRAPPER = re.compile(r"command|builtin|exec|nohup|nice|timeout|env|caffeinate|noglob|nocorrect|-[dimsuvV]+"
                      r"|\d+(?:\.\d+)?[smhd]?")
-SETTING = re.compile(r"(?:LANG|LC_\w+|TZ|TERM|COLUMNS|CI|NO_COLOR|FORCE_COLOR"
-                     r"|PYTHON(?:PATH|UNBUFFERED|DONTWRITEBYTECODE))=.*", re.S)
+ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)\+?=(.*)", re.S)
+# Names of variables that may choose what a program runs or loads. One that begins like a tool, a language or a shell
+# belongs to it, one that ends in a word for a program, its options or where it looks says so itself, and a few do
+# neither. Three of Python's are in daily use and start nothing.
+CHOOSER = re.compile(
+    r"(?!PYTHON(?:PATH|UNBUFFERED|DONTWRITEBYTECODE)$)(?:"
+    r"(?:BASH|ZSH|DYLD|LESS|PY|NODE|NPM|MAKE|CMAKE|CARGO|RUST|PERL|RUBY|JAVA|DOCKER|KUBE|CLOUDSDK|AZURE|CLAUDE|CODEX"
+    r"|GEMINI|HARNESS|HOMEBREW|ELECTRON)\w*"
+    r"|(?:LD|GIT|GH|GITHUB|SSH|SUDO|RSYNC|UV|PIP|YARN|PNPM|BUN|DENO|NVM|ASDF|MISE|CONDA|COMPOSE|TF|AWS|GOOGLE|XDG|AGY"
+    r"|CMUX|ANTHROPIC|OPENAI)_\w*"
+    r"|\w*(?:PATH|HOME|SHELL|PAGER|EDITOR|BROWSER|COMMAND|CMD|EXEC|BIN|PROGRAM|WRAPPER|LAUNCHER|ASKPASS|RSH|ENV|INIT"
+    r"|STARTUP|CONF|CONFIG|OPT|OPTION|ARG|FLAG|LIB|PRELOAD|PLUGIN|MODULE|HOOK|PROXY|PWD)S?"
+    r"|\w*(?:CONFIG_|PYTHON)\w*|\w+(?<!S)RC|IFS|PS\d|PROMPT\w*|VISUAL|ZDOTDIR|ARGV0?|CC|CXX)", re.I)
+BRACELESS = re.compile(r"\$[=~^+#]*([A-Za-z_]\w*|\d)")  # $X, or zsh's $=X
+# What the shell puts in place of a variable, whole: not ${X%a}, ${X}[2] or zsh's ${X}:t, which cut a part out of it, nor
+# $_, the last word of the command before. The $ of bash's $"..." leaves nothing.
+VARIABLE = re.compile(r"\$(?:\{(?!_\})\w+(?::-([^{}]*))?\}(?!\[|:[A-Za-z&])|[@*!?#$-]|(?=\w))")
+# uv run or npx with a program that the shell only knows when it runs. An option before it may take the next word, but for
+# --no-...; what follows -c is a text.
+UNSEEN = re.compile(r"(?:^| )(?:run|npx)(?: --no-\S+| -(?!c |-no-)\S+(?: [^-\s]\S*)?)* [^-\s]*[$`*?[{]")
 BUILTINS = {"cd", "pushd", "popd", "pwd", "true", "false", ":", "test", "[", "exit", "printf"}
 SHELL_OPTION = re.compile(r"[-+](?=.)[efluvxn]*c?[efluvxn]*o?")
 OPTION_NAMES = {"pipefail", "errexit", "nounset", "xtrace"}
@@ -50,26 +68,31 @@ MAX_ENTRIES = 20_000  # a bigger folder is not searched for repositories, so it 
 
 
 def program(word: str) -> str:
-    return os.path.basename(word).lstrip("!").casefold()
+    return os.path.basename(word).lstrip("!=").casefold()  # zsh reads =sudo as the path of sudo
 
 
 # ---------- what the owner is asked about, wherever it stands ----------
 
 
-def command_lines(parts, outer: str = "", depth: int = 0):
-    """Every list of words in `parts` that may run as a command, on this Mac or another: each part from each of its words
-    on, so what sudo, docker exec, uv or a second ssh starts is found without knowing their options, and the same for
-    a word that is a command line itself (of zsh -c, ssh, --command=) and for heredocs. xargs adds words unseen."""
+def nested(parts, outer: str = "", depth: int = 0):
+    """`parts`, and those of each word that may be a command line itself (of zsh -c, ssh, --command=) and each heredoc."""
     if depth > guard.MAX_DEPTH:
         raise ValueError("a command nested too deep to read")
     for part in parts:
+        yield part
+        words = {w for word in part.words for w in (word, word.partition("=")[2]) if re.search(r"\s", w)}
+        for text in [*part.heredocs, *(words - {outer})]:
+            yield from nested(guard.split_command(text), text, depth + 1)
+
+
+def command_lines(parts):
+    """Every list of words in `parts` that may run as a command, on this Mac or another: each part from each of its words
+    on, so what sudo, docker exec, uv or a second ssh starts is found without knowing their options. xargs adds words
+    unseen."""
+    for part in nested(parts):
         words = [*part.words, "$"] if any(program(w) == "xargs" for w in part.words) else part.words
-        texts = list(part.heredocs)
-        for k, word in enumerate(words):
+        for k in range(len(words)):
             yield words[k:]
-            texts += [w for w in {word, word.partition("=")[2]} if w != outer and re.search(r"\s", w)]
-        for text in texts:
-            yield from command_lines(guard.split_command(text), text, depth + 1)
 
 
 def readings(args, depth: int = 3):
@@ -126,7 +149,55 @@ def owner_asked(command: str, strict) -> bool:
     return False
 
 
+# ---------- what a variable may carry ----------
+
+
+def completes(word: str) -> bool:
+    """Whether a variable in `word` may complete the name of a program, a subcommand or an option, or cut one out of its
+    value. The first two are letters and dashes alone. A variable that stands alone is as good as its values."""
+    kept = VARIABLE.sub("$", word)
+    last = program(kept)
+    return ("${" in kept or bool(re.match(r"[-+][^=\s]*\$|\$+[-+]", kept))
+            or "$" in last and bool(re.fullmatch(r"[a-z$-]*[a-z][a-z$-]*", last)))
+
+
+def is_data(value: str, programs) -> bool:
+    """Whether `value` stays data wherever a shell puts it: one word that it cannot split or turn into others, no option,
+    and no name of a program or a subcommand, so a path or a word that is more than letters."""
+    kept = VARIABLE.sub("$", value)
+    last = program(kept)
+    if completes(value) or kept[:1] in ("-", "+") or not re.fullmatch(r"[\w$./:,%@+=~-]+", kept):
+        return False
+    if "/" in kept:
+        return not (last in programs or prompt_log.is_ask_first(last) or shutil.which(last))
+    return bool(re.search(r"[^a-z-]", last))
+
+
+def carries(command: str, strict) -> bool:
+    """Whether a variable may carry more than data to where `command` expands it. A value is judged where it is set, not
+    where it is used: a child shell, a subshell or a later value may change which one that is. So is a default."""
+    programs = ROOT_OR_REMOVER | {program(rule[0]) for rule in strict}
+    used = set(re.findall(r"\$\{(\w+)", command))
+    for part in nested(guard.split_command(command)):
+        before = len(part.words) if "export" in part.words else guard.wrapped(part.words)[0]
+        for k, word in enumerate(part.words):
+            values = [found[1] for found in VARIABLE.finditer(word) if found[1]]
+            given = ASSIGNMENT.fullmatch(word)
+            # Further on, a word with a blank is a command line that begins with an assignment, and is read as one.
+            if given and given[1] in used and (k < before or not re.search(r"\s", word)):
+                values.append(given[2])
+            if not all(is_data(value, programs) for value in values):
+                return True
+    return False
+
+
 # ---------- what may run on this Mac ----------
+
+
+def setting(word: str) -> bool:
+    """Whether `word` sets a variable that no program takes its orders from."""
+    given = ASSIGNMENT.fullmatch(word)
+    return given is not None and not CHOOSER.fullmatch(given[1])
 
 
 def expands(part) -> bool:
@@ -145,8 +216,8 @@ def shell_operand(args) -> tuple[int, bool]:
                 k += 1
             else:
                 return len(args) + 1, False
-    if k < len(args) and args[k][:1] in ("-", "+"):
-        return len(args) + 1, False
+    if k < len(args) and args[k][:1] in ("-", "+") or inline and k + 1 < len(args):
+        return len(args) + 1, False  # what follows the program of -c are the values of its $0, $1 and so on
     return k, inline
 
 
@@ -159,11 +230,23 @@ def script_file(word: str, here: str) -> str | None:
     return real if os.path.isfile(real) and not any(p.startswith(("/dev/", "/proc/")) for p in (path, real)) else None
 
 
-def defines(path: str, name: str) -> bool:
-    """Whether the script `path` has a function `name`, and no program on PATH is called so."""
+def defines(path: str, name: str, here: str | None, seen: set) -> bool:
+    """Whether the script `path`, which a shell in the folder `here` reads, has a function `name`, or a script has that it
+    reads in turn. `seen` are the files read so far. A link from a variable, to no file, or relative in a script that
+    changes the folder is not known, so it adds nothing."""
+    if path in seen:
+        return False
+    seen.add(path)
     with open(path, encoding="utf-8", errors="replace") as script:
-        found = re.search(rf"^\s*(?:function\s+{name}\b|{name}\s*\(\s*\))", script.read(), re.M)
-    return bool(found) and shutil.which(name) is None
+        text = script.read()
+    if re.search(rf"^\s*(?:function\s+{name}\b|{name}\s*\(\s*\))", text, re.M):
+        return True
+    lines = [guard.command_words(part.words) for part in guard.split_command(text)]
+    if any(line[:1] in (["cd"], ["pushd"], ["popd"]) for line in lines):
+        here = None
+    links = [line[1] for line in lines if line[:1] in (["."], ["source"]) and "/" in "".join(line[1:2])]
+    files = [script_file(link, here or "/") for link in links if here or link[0] in "/~"]
+    return any(defines(file, name, here, seen) for file in files if file)
 
 
 def allowed(words, rules) -> bool:
@@ -240,7 +323,7 @@ def parts_allowed(text: str, steps, rules) -> bool:
     of the whole command, which goes through the same parts in the same order and knows each one's folder."""
     if UNREADABLE.search(text) or len(gate.SUBSTITUTION.findall(text)) >= guard.MAX_DEPTH:
         return False  # the walker drops the substitutions below its depth
-    sourced: list = []  # the files this shell has read with `.`; a subshell's own end with it
+    sourced: list = []  # the files this shell has read with `.`, each with its folder; a subshell's own end with it
     outer: list = []
     for part in guard.split_command(text):
         if part.marker == "(":
@@ -259,7 +342,7 @@ def part_allowed(part, here: str, sourced: list, steps, rules) -> bool:
     words = guard.command_words(part.words)
     before = part.words[: guard.wrapped(part.words)[0]]
     # A parenthesis right after a word is a function, an array or a zsh glob qualifier, which may run code.
-    if part.sep == "(" or not all(w in KEYWORDS or WRAPPER.fullmatch(w) or SETTING.fullmatch(w) for w in before):
+    if part.sep == "(" or not all(w in KEYWORDS or WRAPPER.fullmatch(w) or setting(w) for w in before):
         return False
     if any(re.search(r"[$`]", body) for body in part.heredocs) or may_write_rules(part, words, here):
         return False  # whether the shell expands a heredoc depends on how its end word is quoted
@@ -271,10 +354,10 @@ def part_allowed(part, here: str, sourced: list, steps, rules) -> bool:
     if name == "set":
         return shell_operand(args) == (len(args), False)
     if name == "export":
-        return all(SETTING.fullmatch(a) for a in args)
+        return all(setting(a) for a in args)
     if name in (".", "source"):
         path = script_file(args[0], here) if args and "/" in args[0] else None
-        sourced += [path] if path else []
+        sourced += [(path, here)] if path else []
         return path is not None
     shell = name.removeprefix("/bin/")
     if shell in guard.SHELLS:
@@ -288,17 +371,21 @@ def part_allowed(part, here: str, sourced: list, steps, rules) -> bool:
         return script_file(args[at], here) is not None or missing and allowed(words, rules)
     gcloud_ssh = words[:3] == ["gcloud", "compute", "ssh"]
     remote = name == "ssh" or gcloud_ssh
-    if not remote and any(program(line[0]) in ROOT_OR_REMOVER for line in command_lines([part])):
+    if not remote and (UNSEEN.search(" ".join("_".join(word.split()) for word in words)) or any(
+            program(line[0]) in ROOT_OR_REMOVER or completes(line[0]) for line in command_lines([part]))):
         return False
     if not allowed(words, rules):
-        return bool(re.fullmatch(r"[A-Za-z_][\w-]*", name)) and any(defines(path, name) for path in sourced)
+        return (bool(re.fullmatch(r"[A-Za-z_][\w-]*", name)) and shutil.which(name) is None
+                and any(defines(path, name, folder, set()) for path, folder in sourced))
     if name in ACTS and any(ACTS[name].match(a) for a in args):
         return False
     if remote:
         given = " ".join(args).replace("--command=", "--command ").partition("--command ")[2] or None
         return remote_readable(given if gcloud_ssh else ssh_program(args), part)
     if name == "git":
-        if gate.git_form(guard, args, here)[0] not in (None, "read"):
+        # The worst a word unknown before expansion can be: no subcommand we know, or every file for git checkout.
+        form, _, sub, _ = gate.git_form(guard, ["." if UNKNOWN.search(a) else a for a in args], here)
+        if form not in (None, "read") or sub == ".":
             return False  # it destroys something, and the backup gate has not settled it
         while args and args[0] in ("-C", "--no-pager", "-P"):
             args = args[2 if args[0] == "-C" else 1 :]
@@ -311,9 +398,10 @@ def approvable(command: str, cwd: str) -> bool:
     `zsh -c` and the like, and nothing in it is for the owner to approve."""
     shared = perms_sync.compute_canonical()
     allow, strict = ([rule.split() for bucket in names for rule in shared[bucket]] for names in (["allow"], ["ask", "deny"]))
+    command = BRACELESS.sub(r"${\1}", command)  # so that a word still shows where a name ends: "$X"do is not $Xdo
     steps = gate.steps(guard, command, cwd, [])
     return (bool(guard.split_command(command)) and parts_allowed(command, steps, allow) and next(steps, None) is None
-            and not owner_asked(command, strict))
+            and not carries(command, strict) and not owner_asked(command, strict))
 
 
 # ---------- what is temporary ----------

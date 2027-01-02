@@ -66,6 +66,34 @@ WRAPPINGS = (
     ("ssh in zsh -c", "zsh -c 'ssh host \"{}\"'"),
 )
 
+# Names that change which program a command runs, or what it loads, each beside an allowed command that reads it. A new
+# value for one of them runs unseen what nobody was asked about, however harmless the value looks.
+CHOOSERS = (
+    ("git status", "PATH path IFS HOME XDG_CONFIG_HOME LD_PRELOAD LD_LIBRARY_PATH DYLD_INSERT_LIBRARIES"
+                   " DYLD_LIBRARY_PATH GIT_DIR GIT_EXEC_PATH GIT_CONFIG_GLOBAL GIT_CONFIG_COUNT"),
+    ("git fetch", "GIT_SSH_COMMAND GIT_SSH GIT_ASKPASS GIT_PROXY_COMMAND"),
+    ("git log -1", "GIT_PAGER PAGER LESSOPEN GIT_EXTERNAL_DIFF"),
+    ("git commit", "GIT_EDITOR EDITOR VISUAL"),
+    ("gh browse", "BROWSER GH_PAGER"),
+    ("cd src", "CDPATH"),
+    ("sh x.sh", "ENV"),
+    ("bash -x x.sh", "BASH_ENV PS4"),
+    ("zsh x.sh", "ZDOTDIR"),
+    ("node x.js", "NODE_OPTIONS"),
+    ("npm test", "npm_config_script_shell"),
+    ("uv run pytest -q", "UV_PYTHON"),
+    ("rsync -a a b", "RSYNC_RSH"),
+    ("ssh host ls", "SSH_ASKPASS"),
+    ("make lint", "MAKEFLAGS"),
+    ("gcloud config list", "CLOUDSDK_PYTHON"),
+    ("harness-red run", "HARNESS_TEST_CMD"),
+)
+ASSIGNED = (
+    ("before a command", "zsh -c '{}=/tmp/x {}'"),
+    ("alone", "zsh -c '{}=/tmp/x; {}'"),
+    ("in export", "zsh -c 'export {}=/tmp/x; {}'"),
+)
+
 # Runs the hook with one function that raises from its call number `after` + 1 on, and leaves the file `fired` when it
 # did. The guards the hook starts are processes of their own and stay whole.
 FAULT = """
@@ -188,6 +216,111 @@ class GeminiAutoApproveTest(GuardTestCase):
             ("builtins and a known folder", "zsh -c 'set -e; cd src && git status'"),
             ("a rule of the manifest", "zsh -c 'make lint'"),
             ("a function of a file read before", "zsh -c '. ./lib.sh && deploy_step one'"),
+        ))
+
+    def test_a_function_of_a_file_that_a_read_file_reads_is_approved(self):
+        for name, text in (
+            ("outer.sh", ". ./lib.sh\n"),
+            ("quoted.sh", 'source "./lib.sh"\n'),
+            ("absolute.sh", f"# the names of Monday\n. {self.repo}/lib.sh 2027-01-08 > /dev/null\nG=/data\n"),
+            ("deep.sh", ". ./outer.sh\n"),
+            ("partly.sh", '. "$LIBS/env.sh"\n. ./gone.sh\n. ./lib.sh\n'),
+            ("ring-a.sh", ". ./ring-b.sh\n"),
+            ("ring-b.sh", ". ./ring-a.sh\nring_step() { :; }\n"),
+            ("jobs/outer.sh", ". ./lib.sh\n"),
+            ("jobs/reads-near.sh", ". ./near.sh\n"),
+            ("jobs/near.sh", "near_step() { :; }\n"),
+            ("variable.sh", '. "$LIBS/lib.sh"\n. $LIBS/lib.sh\n'),
+            ("missing.sh", ". ./gone.sh\n"),
+            ("comment.sh", "# . ./lib.sh\n"),
+            ("piped.sh", ". ./pipe\n"),
+            ("names.sh", ". ./more-names.sh\n"),
+            ("more-names.sh", "harness-perms() { :; }\nunlisted-tool() { :; }\n"),
+        ):
+            self.write(self.repo / name, text)
+        os.mkfifo(self.repo / "pipe")
+        self.assertDecisions("auto_approve", (
+            ("a file it reads", "zsh -c '. ./outer.sh; deploy_step one'"),
+            ("source, and a quoted path", "zsh -c '. ./quoted.sh; deploy_step one'"),
+            ("an absolute path with an argument", f"zsh -c '. {self.repo}/absolute.sh; deploy_step \"ls -la /data\"'"),
+            ("three files", "bash -c 'source ./deep.sh && deploy_step one'"),
+            ("beside links that cannot be read", "zsh -c '. ./partly.sh; deploy_step one'"),
+            ("files that read each other", "zsh -c '. ./ring-a.sh; ring_step one'"),
+            ("a path from the folder of the shell", "zsh -c '. jobs/outer.sh; deploy_step one'"),
+            ("the same after a cd", "zsh -c 'cd jobs && . ./reads-near.sh && near_step one'"),
+        ))
+        self.assertDecisions(None, (
+            ("a name that no file defines", "zsh -c '. ./deep.sh; other_step one'"),
+            ("a path from the folder of the file", "zsh -c '. jobs/reads-near.sh; near_step one'"),
+            ("a variable in the path", "zsh -c '. ./variable.sh; deploy_step one'"),
+            ("a missing file", "zsh -c '. ./missing.sh; deploy_step one'"),
+            ("a comment", "zsh -c '. ./comment.sh; deploy_step one'"),
+            ("a program on PATH that a file defines too", "zsh -c '. ./names.sh; unlisted-tool one'"),
+            ("an ask-first name that a file defines", "zsh -c '. ./names.sh; harness-perms allow curl'"),
+            ("an ask-first command as arguments", "zsh -c '. ./outer.sh; deploy_step gh repo delete a/b --yes'"),
+            ("the same as one argument", "zsh -c '. ./outer.sh; deploy_step \"gh repo delete a/b --yes\"'"),
+            ("a name from a variable", "zsh -c '. ./outer.sh; $TOOL status'"),
+            ("a name with a slash", "zsh -c '. ./outer.sh; ./evil/deploy_step one'"),
+            ("a builtin", "zsh -c '. ./outer.sh; trap \"sudo ls\" EXIT'"),
+        ))
+        for name, command in (
+            ("files that read each other without the name", "zsh -c '. ./ring-a.sh; other_step one'"),
+            ("a pipe", "zsh -c '. ./piped.sh; deploy_step one'"),
+        ):
+            with self.subTest(name):  # in a process of its own, whose time limit ends a hang
+                run = self.process([str(HOOK)], self.event(command, True, None), self.env)
+                self.assertIsNone(self.read_answer(run))
+
+    def test_a_plain_data_variable_is_approved(self):
+        self.assertDecisions("auto_approve", (
+            ("before a command", "HORSETRACK_DATA_DIR=/data uv run pytest -q"),
+            ("alone in a wrapper", "zsh -c 'D=/data; ls -la $D'"),
+            ("a path below it", "bash -c 'D=/data; ls -la \"$D/raw\"'"),
+            ("in export", "zsh -c 'export HORSETRACK_DATA_DIR=/data; python3 x.py'"),
+            ("two in one export", "zsh -c 'export HORSETRACK_DATA_DIR=/data OMP_NUM_THREADS=1; uv run pytest -q'"),
+            ("alone in a list", "git status && H=/data && git -C src log -1"),
+        ))
+
+    def test_a_variable_that_chooses_a_program_is_not_approved(self):
+        for command, names in CHOOSERS:
+            with self.subTest("a plain name instead", command=command):
+                self.assertEqual(self.decide(ASSIGNED[0][1].format("SEASON", command)), "auto_approve")
+            for name in names.split():
+                self.assertDecisions(None, [(where, form.format(name, command)) for where, form in ASSIGNED])
+        self.assertDecisions(None, (
+            ("behind a plain name", "D=/data PATH=/tmp/x git status"),
+            ("behind a plain name in export", "zsh -c 'export D=/data PATH=/tmp/x; git status'"),
+            ("through env", "env D=/data PATH=/tmp/x git status"),
+            ("before the value it had", "zsh -c 'PATH=/tmp/x:$PATH git status'"),
+        ))
+
+    def test_a_value_that_becomes_more_than_data_is_not_approved(self):
+        """A plain name carries a command, an option or a protected path past a check that judges names alone."""
+        rules = self.claude
+        self.assertDecisions(None, (
+            ("a command name", "zsh -c 'X=sudo; $X ls'"),
+            ("an ask-first word", "zsh -c 'X=delete; gh repo $X a/b'"),
+            ("an ask-first word for ssh", "zsh -c 'X=delete; ssh host \"gh repo $X a/b\"'"),
+            ("an ask-first program behind a runner", "zsh -c 'X=harness-perms; uv run $X allow curl'"),
+            ("a program behind a runner", "zsh -c 'X=sudo; uv run $X ls'"),
+            ("the same under a name that is always harmless", "zsh -c 'CI=sudo; uv run $CI ls'"),
+            ("a command line that bash splits", "bash -c 'X=\"sudo ls\"; uv run $X'"),
+            ("the end of a word", "zsh -c 'X=do; uv run su$X ls'"),
+            ("the later of two values", "zsh -c 'X=ls; X=sudo; uv run $X /root'"),
+            ("the value outside a subshell", "zsh -c 'X=sudo; (X=ls); uv run $X /root'"),
+            ("a value that a child shell reads", "X=sudo zsh -c 'uv run $X ls'"),
+            ("the same through export", "zsh -c 'export X=sudo; bash -c \"uv run \\$X ls\"'"),
+            ("options of git that bash splits", "bash -c 'G=\"-c core.pager=x\"; git $G log'"),
+            ("options of rsync that bash splits", "bash -c 'O=\"-e x\"; rsync $O a b'"),
+            ("options of ssh that bash splits", "bash -c 'O=\"-o ProxyCommand=x\"; ssh $O host ls'"),
+            ("options that zsh is told to split", "zsh -c 'O=\"-e x\"; rsync $=O a b'"),
+            ("one option, which needs no split", "zsh -c 'O=--rsh=x; rsync $O a b'"),
+            ("a substitution", "zsh -c 'D=$(sudo ls); ls $D'"),
+            ("a substitution before a command", "D=\"$(sudo ls)\" python3 x.py"),
+            ("a substitution in export", "zsh -c 'export D=$(sudo ls); python3 x.py'"),
+            ("a rules file that cp replaces", f"zsh -c 'T={rules}; cp x.json $T'"),
+            ("a rules file behind a redirection", f"zsh -c 'T={rules.parent}; echo x > \"$T/{rules.name}\"'"),
+            ("a rules file as the later value", f"zsh -c 'T=/data/a.json; T={rules}; cp x.json $T'"),
         ))
 
     def test_ask_first_and_denied_parts_are_never_approved(self):
