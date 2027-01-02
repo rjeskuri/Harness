@@ -67,6 +67,7 @@ WRITER_FORBIDDEN_GIT = {"commit", "push", "merge", "rebase", "cherry-pick", "tag
 REMOVER_CMDS = {"rm", "unlink", "rmdir"}
 SHELL_BUILTINS = {"cd", "pushd", "popd", "pwd", "true", "false", ":", "export", "unset", "local", "set", "builtin", "command"}
 GEMINI_CMD_RULE_RE = re.compile(r"^command\((.+)\)$")
+FAILED = ("failed", "")  # judge()'s answer for a guard that broke, where None is one with nothing to say
 
 
 class GeminiDenied(ValueError):
@@ -87,6 +88,11 @@ def agy_force_ask(reason: str) -> None:
 
 def agy_allow(reason: str) -> None:
     emit({"decision": "allow", "reason": reason})
+
+
+def agy_auto_approve(reason: str) -> None:
+    """Runs the call without agy's own prompt, where `allow` only hands it on to agy's permission rules (#993)."""
+    emit({"decision": "auto_approve", "reason": reason})
 
 
 def path_spellings(path) -> set[Path]:
@@ -317,7 +323,7 @@ def guard_events(data: dict, role: str | None) -> tuple[list, list, dict]:
         raise TypeError("expected an agy PreToolUse event with toolCall.name")
     tool = tool_call["name"]
     tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
-    shell_info: dict = {"has_remover": False, "parts": [], "command": ""}
+    shell_info: dict = {"has_remover": False, "parts": [], "command": "", "cwd": ""}
 
     # Role-scoped tool isolation before touching the shared guard core.
     if role in READONLY_ROLES:
@@ -368,7 +374,7 @@ def guard_events(data: dict, role: str | None) -> tuple[list, list, dict]:
         effective_cwd = os.path.realpath(os.path.join(cwd, sub_cwd)) if isinstance(sub_cwd, str) and sub_cwd else cwd
         event_base = dict(base, cwd=effective_cwd)
         has_remover, walked_parts = check_shell_parts(command, effective_cwd, role, protected)
-        shell_info = {"has_remover": has_remover, "parts": walked_parts, "command": command}
+        shell_info = {"has_remover": has_remover, "parts": walked_parts, "command": command, "cwd": effective_cwd}
         bash.append(dict(event_base, tool_name="Bash", tool_input={"command": command}))
     elif tool in FILE_TOOLS:
         target = _resolve_file_path(tool_args, cwd)
@@ -405,12 +411,16 @@ async def judge(job) -> tuple[str, str] | None:
             str(HOOKS / name),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
-        output, _ = await asyncio.wait_for(proc.communicate(json.dumps(event).encode("utf-8")), timeout)
+        output, errors = await asyncio.wait_for(proc.communicate(json.dumps(event).encode("utf-8")), timeout)
+        # The guards fail open: one that broke exits 0 without an answer, but for a line on stderr.
+        silent = FAILED if proc.returncode or errors.strip() else None
+        if not output.strip():
+            return silent
         reply = json.loads(output)
     except (OSError, asyncio.TimeoutError, ValueError, RecursionError):
-        return None
+        return FAILED
     finally:
         if proc is not None and proc.returncode is None:
             try:
@@ -420,12 +430,12 @@ async def judge(job) -> tuple[str, str] | None:
             await proc.wait()
     decision = reply.get("hookSpecificOutput") if isinstance(reply, dict) else None
     if not isinstance(decision, dict):
-        return None
+        return silent
     kind = decision.get("permissionDecision")
     if kind not in ("deny", "ask", "allow"):
-        return None
+        return silent
     if kind == "allow" and name != "backup_gate.py":
-        return None
+        return silent
     path = event["tool_input"].get("file_path")
     where = f" ({path})" if path else ""
     reason = decision.get("permissionDecisionReason") or kind
@@ -451,13 +461,14 @@ def _log_gemini_decision(data: dict, decision: str, reason: str, *, source: str 
     )
 
 
-async def check_guards(jobs, role: str | None) -> tuple[str, str] | None:
+async def check_guards(jobs, role: str | None) -> tuple[tuple[str, str] | None, bool]:
+    """What the guards decide together, None for nothing, and whether one of them failed to judge the call."""
     tasks = [asyncio.create_task(judge(job)) for job in jobs]
     verdicts = await asyncio.gather(*tasks)
     chosen = None
     allowed = None
     for verdict in verdicts:
-        if verdict is None:
+        if verdict is None or verdict == FAILED:
             continue
         kind, reason = verdict
         if kind == "deny" or (kind == "ask" and role is not None):
@@ -472,7 +483,19 @@ async def check_guards(jobs, role: str | None) -> tuple[str, str] | None:
             allowed = ("allow", reason)
     if chosen is None:
         chosen = allowed
-    return chosen
+    return chosen, FAILED in verdicts
+
+
+def _spares_prompt(check: str, *args) -> bool:
+    """The answer of gemini_approve.py's function `check`, loaded only for a call that needs it. A failure is a no, so
+    the owner is asked as before."""
+    try:
+        from harness_lib import gemini_approve
+
+        return getattr(gemini_approve, check)(*args) is True
+    except (Exception, SystemExit) as exc:  # noqa: BLE001
+        sys.stderr.write(f"gemini_pretool.py: {check}: {' '.join(str(exc).split())}\n")
+        return False
 
 
 def main() -> None:
@@ -496,7 +519,7 @@ def main() -> None:
         _log_gemini_decision(data, "deny", str(exc))
         agy_deny(str(exc))
         return
-    verdict = asyncio.run(check_guards(guard_jobs(bash, files), role)) if (bash or files) else None
+    verdict, failed = asyncio.run(check_guards(guard_jobs(bash, files), role)) if (bash or files) else (None, False)
     is_headless = (role is not None) or (os.environ.get("HARNESS_HEADLESS") == "1")
     tool_call = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
     tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
@@ -518,8 +541,12 @@ def main() -> None:
         return
 
     # Because permissions.allow includes command(rm|unlink|rmdir) for agy headless print mode, any
-    # remover command that backup_gate.py did NOT back up and approve must be explicitly gated here.
-    if verdict is None and shell_info["has_remover"]:
+    # remover command that backup_gate.py did NOT back up and approve must be explicitly gated here. Where a person can
+    # be asked, the removal of temporary files alone is left to agy (#993).
+    command, cwd = shell_info["command"], shell_info["cwd"]
+    if verdict is None and shell_info["has_remover"] and (
+        is_headless or failed or not _spares_prompt("temporary", command, cwd, str(data.get("conversationId") or ""))
+    ):
         if is_headless:
             reason = (
                 "backup_gate.py: Refused unbacked rm/unlink/rmdir in headless/role session "
@@ -554,8 +581,12 @@ def main() -> None:
         agy_allow(verdict[1])
         return
 
-    # This row counts as a person being asked, so a session where nobody can be asked writes none.
+    # This row counts as a person being asked, so a session where nobody can be asked writes none, nor does an approved
+    # call. A guard that failed has not judged the call, so then nothing approves it.
     if is_shell and bypass and not is_headless:
+        if not failed and not shell_info["has_remover"] and _spares_prompt("approvable", command, cwd):
+            agy_auto_approve("gemini_pretool.py: the shared rules allow every part of this command.")
+            return
         _log_gemini_decision(data, "ask", "BypassSandbox approval requested", source="sandbox_bypass")
 
 

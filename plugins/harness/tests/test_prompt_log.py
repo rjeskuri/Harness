@@ -109,7 +109,7 @@ class TestPromptLog(unittest.TestCase):
         gemini_payload = {
             "toolCall": {
                 "name": "run_command",
-                "args": {"CommandLine": "ssh azureuser@198.51.100.11 'ps aux'", "BypassSandbox": True},
+                "args": {"CommandLine": "scp azureuser@198.51.100.11:/data/train.log .", "BypassSandbox": True},
             },
             "cwd": str(self.repo),
             "conversationId": "gemini-s1",
@@ -306,13 +306,13 @@ class TestPromptLog(unittest.TestCase):
         self.assertFalse(log_file.exists(), "canary fixture should not create events.jsonl")
 
         # 2) Clean single-step auto-allowed commands on BypassSandbox=True are NOT logged;
-        #    non-allowed commands, chained commands, and ssh_vm commands ARE logged.
+        #    a command on no shared list IS logged, also in a chain or a pipe whose first command is allowed.
         for cmd in (
             "harness-work role start coder --ticket 5 --brief-file brief.md --json",
             "gh pr view 12 --repo rjeskuri/Harness",
             "jq .status state.json",
-            "cd /tmp && git status",
-            "ssh azureuser@198.51.100.11 'ps aux'",
+            "cd /tmp && git status && jq .status state.json",
+            "ssh azureuser@198.51.100.11 'ps aux' | jq -R .",
         ):
             payload = {
                 "toolCall": {"name": "run_command", "args": {"CommandLine": cmd, "BypassSandbox": True}},
