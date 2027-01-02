@@ -53,15 +53,20 @@ OPTION_NAMES = {"pipefail", "errexit", "nounset", "xtrace"}
 SSH_OPTION = re.compile(r"(?:BatchMode|Connect(?:Timeout|ionAttempts)|StrictHostKeyChecking|UserKnownHostsFile|Port|User"
                         r"|ServerAlive(?:Interval|CountMax)|Identit(?:iesOnly|yFile)|LogLevel|RequestTTY)[=\s].*", re.I)
 PUSH_WORD = re.compile(r"-[unqv]+|--(?:set-upstream|tags|dry-run|quiet|verbose|progress)|[^-+:$`*?[{][^$`*?[{]*")
-# Words of allowed programs that make them start a program or delete, or may do so (a variable among find's).
+# Words of allowed programs that make them start a program or delete, or may do so (a variable among find's, a
+# substitution among rsync's).
 ACTS = {
     "find": re.compile(r"-(?:exec|ok|delete|fprint|fls)|.*\$", re.S),
-    "rsync": re.compile(r"-[^-]*e|--(?:rs|de|rem)"),
+    "rsync": re.compile(r"-[^-]*e|--(?:rs|de|rem)|\$\("),
     "git": re.compile(r"--(?:exe|ext-|upl|rece|conf|open)|-[xO]|(?:config|run|foreach)$"),
     "gcloud": re.compile(r"--(?:ssh|scp)-flag|--$"),
     "gh": re.compile(r".*delete", re.I | re.S),
     "az": re.compile(r".*delete", re.I | re.S),
 }
+# A word the shell may turn into several, options too: a substitution or a brace list begins it or ends an option's name.
+SEVERAL = re.compile(r"(?:-[^=\s]*)?(?:\$\(|\{)")
+# The worst these can be for git: what backup_gate.git_form takes for destroying, and "$", a word nobody knows.
+WORST = ["drop", "$", "--hard", "--force", "--delete"]
 ROOT_OR_REMOVER = {"sudo", "doas", "su"} | gate.REMOVERS
 FOREIGN = ("claude-", "cc-daemon-")  # folders in /tmp that belong to another tool's running session
 MAX_ENTRIES = 20_000  # a bigger folder is not searched for repositories, so it is not surely temporary
@@ -338,6 +343,18 @@ def parts_allowed(text: str, steps, rules) -> bool:
     return True
 
 
+def destroys(args, here: str) -> bool:
+    """Whether `git args` may destroy something, which the backup gate has not settled. An unknown word counts as the
+    worst it can be: a subcommand we do not know, a folder we do not know, a path that is there, or WORST. When the
+    folder is unknown or not there yet, every plain word counts as a path that is there."""
+    known = [w for a in args for w in (WORST if SEVERAL.match(a) else ["$"] if UNKNOWN.search(a) else [a])]
+    form, where, sub, rest = gate.git_form(guard, known, here)  # after -C, "$" makes `where` None
+    lost = where is None or not os.path.isdir(where)
+    paths = ["." if a == "$" or lost and not a.startswith("-") else a for a in rest]
+    forms = {form, gate.git_form(guard, [sub, *paths], here)[0]}
+    return sub == "$" or not forms <= {None, "read"}
+
+
 def part_allowed(part, here: str, sourced: list, steps, rules) -> bool:
     words = guard.command_words(part.words)
     before = part.words[: guard.wrapped(part.words)[0]]
@@ -377,16 +394,15 @@ def part_allowed(part, here: str, sourced: list, steps, rules) -> bool:
     if not allowed(words, rules):
         return (bool(re.fullmatch(r"[A-Za-z_][\w-]*", name)) and shutil.which(name) is None
                 and any(defines(path, name, folder, set()) for path, folder in sourced))
-    if name in ACTS and any(ACTS[name].match(a) for a in args):
+    # Each item of a brace list, as in {-delete,-print}, is a word as well.
+    if name in ACTS and any(ACTS[name].match(item) for a in args for item in re.split("[{,]", a)):
         return False
     if remote:
         given = " ".join(args).replace("--command=", "--command ").partition("--command ")[2] or None
         return remote_readable(given if gcloud_ssh else ssh_program(args), part)
     if name == "git":
-        # The worst a word unknown before expansion can be: no subcommand we know, or every file for git checkout.
-        form, _, sub, _ = gate.git_form(guard, ["." if UNKNOWN.search(a) else a for a in args], here)
-        if form not in (None, "read") or sub == ".":
-            return False  # it destroys something, and the backup gate has not settled it
+        if destroys(args, here):
+            return False
         while args and args[0] in ("-C", "--no-pager", "-P"):
             args = args[2 if args[0] == "-C" else 1 :]
         return not args or not args[0].startswith("-") or args == ["--version"]  # -c chooses programs git starts

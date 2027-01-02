@@ -323,6 +323,42 @@ class GeminiAutoApproveTest(GuardTestCase):
             ("a rules file as the later value", f"zsh -c 'T=/data/a.json; T={rules}; cp x.json $T'"),
         ))
 
+    def test_git_that_destroys_in_a_folder_from_a_variable_is_not_approved(self):
+        """Git works in the folder after -C: only.py and jobs/ are there, and not where the command starts."""
+        other = self.make_repo("home/other", branch="topic")
+        self.write(other / "only.py", "x = 1\n")
+        self.write(other / "jobs" / "a.py", "x = 1\n")
+        self.git(other, "add", "-A")
+        self.git(other, "commit", "-q", "-m", "Add only.py and jobs")
+        self.write(other / "only.py", "x = 2\n")
+        self.write(other / "jobs" / "a.py", "x = 2\n")
+        assigned = f"zsh -c 'H={other}; {{}}'"
+        self.assertDecisions(None, (
+            ("a file below $HOME", "git -C $HOME/other checkout only.py"),
+            ("a file", assigned.format('git -C "$H" checkout only.py')),
+            ("a folder", assigned.format("git -C $H checkout jobs")),
+            ("a variable above the folder", f"zsh -c 'H={self.home}; git -C $H/other checkout only.py'"),
+            ("a literal folder below the variable", "git -C $HOME -C other checkout only.py"),
+            ("behind another option", assigned.format("git --no-pager -C $H checkout only.py")),
+            ("the file from a variable too", assigned.format('F=only.py; git -C "$H" checkout "$F"')),
+            ("the file alone from a variable", f"zsh -c 'F=only.py; git -C {other} checkout $F'"),
+            ("a literal folder", f"git -C {other} checkout only.py"),
+        ))
+        # The hook's own environment holds another value for H than the one the command gives it.
+        self.assertDecisions(None, (("a file, H set before", assigned.format("git -C $H checkout only.py")),),
+                             H=str(self.repo))
+        for expected, forms in (
+            (None, ("checkout -- only.py", "restore only.py", "reset --hard", "clean -fd", "stash drop",
+                    "branch -D old")),
+            ("auto_approve", ("pull --ff-only", "status", "log -1", "diff", "checkout -b new")),
+        ):
+            for form in forms:
+                self.assertDecisions(expected, (
+                    ("below $HOME", f"git -C $HOME/other {form}"),
+                    ("assigned", assigned.format(f'git -C "$H" {form}')),
+                ))
+        self.assertDecisions("auto_approve", (("a branch in a literal folder", f"git -C {other} checkout topic"),))
+
     def test_ask_first_and_denied_parts_are_never_approved(self):
         for wrapping, form in WRAPPINGS:
             for command in ASK_FIRST if "ssh" in wrapping else ASK_FIRST + UNLISTED:
