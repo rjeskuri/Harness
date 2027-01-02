@@ -267,3 +267,14 @@ For the trusted checkout, `harness-gemini check --json` resolved `/opt/homebrew/
 2. **Fresh host planning observations (<= 24 hours old)** written to `~/.claude/harness/repos/<repo-key>/gemini/planning.json` matching the exact current tuple (`executable`, `executable_sha256`, `version`, `model`, `mode: "plan"`, `config_sha256`, `boundary_sha256`) with `ok: true` for all five `GEMINI_READER_CHECKS`:
    - `worktree_read_allowed`, `worktree_write_denied`, `credentials_isolated`, `connectors_restricted`: previously observed only on December 6, 2026 for `gemini-4-neon-low` on configuration C0 (§3, §7), which is stale (> 24 hours) and predates the current `config_sha256` (`~/.gemini/config/config.json` now enables the `swarm` plugin) and `gemini-4-neon-high`.
    - `tools_restricted`: still unverified in plan mode because `search_web` ran without approval (§7) and no verified setting blocks that egress. Until `tools_restricted` is independently verified (or an explicit owner-approved configuration blocks unapproved egress), live Gemini planning stays `unverified`.
+
+## 12. A hook that answers `auto_approve` (#993)
+
+Measured with agy 1.6.4 in print mode, default mode, on a command outside the sandbox that no rule allows:
+
+| PreToolUse hook | Result |
+| --- | --- |
+| None | agy refused the command |
+| One that answers `{"decision": "auto_approve"}` | the command ran |
+
+This agrees with agy's documents (https://antigravity.google/docs/hooks): `allow` hands the call on to the normal permission checks, while `auto_approve` approves it where the default policy would prompt, and the user's own explicit rules still count. Not measured: an interactive session, and `auto_approve` against an explicit ask or deny rule.
