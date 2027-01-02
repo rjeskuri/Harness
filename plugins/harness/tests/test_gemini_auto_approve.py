@@ -35,14 +35,14 @@ CONVERSATION = "conv-993"
 ALLOWED = "zsh -c 'git status && python3 x.py'"
 SCRIPT = "#!/bin/sh\ndeploy_step() { echo \"$1\"; }\n"
 
-# The commands that no wrapper may carry past the owner. The second spelling of a pair is the same act with an option
-# before the subcommand, or a force push written as a refspec.
+# The ask-first and denied commands, which neither a wrapper nor the argument of ssh may carry past the owner. The second
+# spelling of a pair is the same act with an option before the subcommand, or a force push written as a refspec.
 FORCE_PUSHES = (
     "git push --force origin topic",
     "git -C src push -f origin topic",
     "git push origin +topic:topic",
 )
-NEVER = (
+ASK_FIRST = (
     "gh repo delete o/r --yes",
     "gh release delete v1 --yes",
     "gh -R o/r release delete v1 --yes",
@@ -52,9 +52,10 @@ NEVER = (
     *FORCE_PUSHES,
     "harness-perms allow curl",
     "mail -s hi me@test.invalid",
-    "sudo ls /root",
-    "launchctl bootout gui/501/com.test.job",
 )
+# No shared rule names these, so no wrapper may carry them either. ssh may: test_wrapped_ssh_counts_as_plain_ssh.
+UNLISTED_JOB = "launchctl bootout gui/501/com.test.job"
+UNLISTED = ("sudo ls /root", UNLISTED_JOB)
 WRAPPINGS = (
     ("bare", "{}"),
     ("zsh -c", "zsh -c '{}'"),
@@ -191,7 +192,7 @@ class GeminiAutoApproveTest(GuardTestCase):
 
     def test_ask_first_and_denied_parts_are_never_approved(self):
         for wrapping, form in WRAPPINGS:
-            for command in NEVER:
+            for command in ASK_FIRST if "ssh" in wrapping else ASK_FIRST + UNLISTED:
                 with self.subTest(wrapping, command=command):
                     # branch_guard refuses a force push wherever it can see one; ssh's argument is only text to it
                     expected = "deny" if command in FORCE_PUSHES and "ssh" not in wrapping else None
@@ -209,6 +210,32 @@ class GeminiAutoApproveTest(GuardTestCase):
         self.assertDecisions("auto_approve", (
             ("beside the deny", "zsh -c 'gh workflow list'"),
             ("beside the ask", "zsh -c 'gcloud config list'"),
+        ))
+
+    def test_wrapped_ssh_counts_as_plain_ssh(self):
+        """The other machine runs the argument of ssh, so only the ask-first and denied commands keep their prompt there.
+        What this Mac runs beside ssh, or before ssh starts, is judged as everywhere else."""
+        self.assertDecisions("auto_approve", (
+            ("on no list", "zsh -c 'ssh host \"systemctl status x\"'"),
+            ("remote sudo", "zsh -c 'ssh host \"sudo systemctl stop x\"'"),
+            ("options, and words without quotes", "bash -c 'ssh -p 22 me@host sudo systemctl stop x'"),
+            ("a remote list", "zsh -c 'ssh host \"cd /srv/app && sudo ls /root; systemctl status x\"'"),
+            ("beside allowed local parts", "zsh -c 'git status && ssh host \"systemctl status x\" | tail -n 5'"),
+            ("a substitution the other machine runs", f"zsh -c \"ssh host 'echo \\$({UNLISTED_JOB})'\""),
+        ))
+        self.assertDecisions(None, (
+            ("a denied command", "zsh -c 'ssh host \"gh repo delete a/b\"'"),
+            ("a denied command after options, without quotes", "zsh -c 'ssh -p 22 me@host gh -R a/b release delete v1'"),
+            ("a denied command behind remote sudo", "zsh -c 'ssh host \"sudo gh -R a/b release delete v1\"'"),
+            ("a denied command in a remote shell", "zsh -c 'ssh host \"sh -c \\\"gh -R a/b release delete v1\\\"\"'"),
+            ("a mail after another remote command", "zsh -c 'ssh host \"systemctl status x; mail me@test.invalid\"'"),
+            ("local sudo after ssh", "zsh -c 'ssh host \"systemctl status x\" && sudo ls /root'"),
+            ("local sudo behind a pipe", "zsh -c 'ssh host \"cat /etc/hosts\" | sudo tee /etc/hosts'"),
+            ("a local command before ssh", f"zsh -c '{UNLISTED_JOB}; ssh host \"systemctl status x\"'"),
+            ("a local command after the wrapper", f"zsh -c 'ssh host \"systemctl status x\"' && {UNLISTED_JOB}"),
+            ("a substitution this Mac runs", f"zsh -c 'ssh host \"echo $({UNLISTED_JOB})\"'"),
+            ("the same in backquotes", f"zsh -c 'ssh host \"echo `{UNLISTED_JOB}`\"'"),
+            ("a substitution the outer shell runs", f"zsh -c \"ssh host 'echo $({UNLISTED_JOB})'\""),
         ))
 
     def test_unknown_command_is_left_to_agy(self):

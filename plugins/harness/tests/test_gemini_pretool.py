@@ -325,7 +325,7 @@ class GeminiPreToolTest(unittest.TestCase):
     def test_a_sandbox_bypass_counts_as_a_prompt_only_where_a_person_can_be_asked(self):
         agy_settings = self.home / ".gemini" / "antigravity-cli" / "settings.json"
         agy_settings.parent.mkdir(parents=True)
-        agy_settings.write_text(json.dumps({"permissions": {"allow": ["command(git status)"]}}), encoding="utf-8")
+        agy_settings.write_text(json.dumps({"permissions": {"allow": ["command(terraform plan)"]}}), encoding="utf-8")
         log = self.home / ".claude" / "harness" / "prompts" / "events.jsonl"
         for session, extra_env, prompts in (
             ("headless", {"HARNESS_HEADLESS": "1"}, 0),
@@ -336,7 +336,7 @@ class GeminiPreToolTest(unittest.TestCase):
                 log.unlink(missing_ok=True)
                 decision, _ = self.run_hook(
                     "run_command",
-                    {"CommandLine": "cd src && git status", "BypassSandbox": True},
+                    {"CommandLine": "cd src && terraform plan", "BypassSandbox": True},
                     **extra_env,
                 )
                 self.assertEqual(decision, {})
@@ -455,7 +455,10 @@ class GeminiPreToolTest(unittest.TestCase):
         self.assertIn("branch_guard.py", main_rm.get("reason", ""))
 
         # 7) Out-of-project rm by interactive orchestrator: never allowed, and force_ask overrides permissions.allow.
-        outside = self.tmp / "outside.txt"
+        #    The file lies outside /tmp and $TMPDIR, where a removal does not ask (#993).
+        outside_dir = Path(os.path.realpath(tempfile.mkdtemp(prefix="harness-gemini-outside-", dir="/var/tmp")))
+        self.addCleanup(shutil.rmtree, outside_dir, True)
+        outside = outside_dir / "outside.txt"
         outside.write_text("keep\n", encoding="utf-8")
         out_rm, _ = self.run_hook(
             "run_command",
