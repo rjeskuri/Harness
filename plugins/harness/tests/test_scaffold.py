@@ -294,15 +294,18 @@ class Render(ScaffoldTest):
         """Harness's own .claude/settings.json follows the template: the nine rules, no wildcard.
 
         Its env holds exactly the verify command, the test map (#264), the red-run timeout (#378: the own-tests
-        run of a wide ticket outlasts the 300 s default) and the epic the daily dead-code scan files under (#498,
-        a number: 497); any other key fails, HARNESS_ULTRAREVIEW too (#443)."""
+        run of a wide ticket outlasts the 300 s default), the epic the daily dead-code scan files under (#498,
+        a number: 497) and the golden documents harness-golden checks (#952); any other key fails,
+        HARNESS_ULTRAREVIEW too (#443)."""
         data = json.loads(self.read(REPO, ".claude", "settings.json"))
         allow = data["permissions"]["allow"]
         self.assertNotIn(WILDCARD, allow)
         self.assertEqual(allow, BASE_ALLOW + HARNESS_NINE)
         env = data["env"]
         self.assertEqual(set(env), {"CLAUDE_VERIFY_CMD", "HARNESS_TEST_MAP", "HARNESS_TEST_TIMEOUT",
-                                    "HARNESS_DEADCODE_EPIC"})
+                                    "HARNESS_DEADCODE_EPIC", "HARNESS_GOLDEN_DOCS"})
+        self.assertEqual(env["HARNESS_GOLDEN_DOCS"],
+                         "docs/golden.md,docs/design.md,docs/contracts/*.md,docs/guide.md,README.md")
         epic = str(env["HARNESS_DEADCODE_EPIC"])
         self.assertTrue(epic.isdigit(), epic)
         self.assertEqual(int(epic), 497)
